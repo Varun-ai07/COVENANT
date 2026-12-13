@@ -24,6 +24,13 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: contracts/package-lock.json
+      # The contracts lockfile resolves one dependency over git+ssh
+      # (matter-labs/era-contracts via the Chainlink tree). Runners have no SSH
+      # key, so rewrite git+ssh to https before installing.
+      - name: Allow public git dependencies over https
+        run: |
+          git config --global url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
       - run: npm ci
       - name: Compile contracts
         run: npx hardhat compile
