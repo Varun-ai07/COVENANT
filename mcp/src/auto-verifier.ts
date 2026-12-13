@@ -17,13 +17,11 @@
 import { createPublicClient, createWalletClient, http, type Address, type Hash, keccak256, toBytes } from "viem";
 import { baseSepolia } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
-import { execFileSync, execSync } from "child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
-import { createHash } from "crypto";
+import { execFileSync } from "child_process";
+import { existsSync, rmSync } from "fs";
 import { CONTRACTS } from "./config.js";
 import { notifyAgent } from "./tools/corven-message.js";
-import { assertSafeRepoUrl } from "./lib/verify.js";
-import { parsePassCount, runIsolated, sandboxAvailable } from "./lib/sandbox.js";
+import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
 import {
   VERDICT_THRESHOLD,
   VERDICT_TYPES,
@@ -79,6 +77,10 @@ interface VerificationResult {
   verdict: "pass" | "fail" | "partial";
   summary: string;
   evidenceHash: string;
+  /** fail / inconclusive / pass — the band the score encodes. */
+  band?: string;
+  /** The gate that failed, when the deliverable did not clear the bar. */
+  failedGates?: string[];
 }
 
 // ─── Rate Limiter ────────────────────────────────────────────
@@ -334,6 +336,14 @@ export class AutoVerifier {
 
   // ─── Verification Runner ───────────────────────────────────
 
+  /**
+   * Score a submitted deliverable.
+   *
+   * The scoring itself lives in lib/verify.ts so that this service and the
+   * corven_verify tool cannot drift apart. Before, this class averaged five
+   * static greps of its own and the tool averaged nine of its own, which is how
+   * the same repository could be a pass in one place and a partial in the other.
+   */
   private async verifyRepo(repoUrl: string, taskId: bigint): Promise<VerificationResult> {
     // Validate URL (anchored; the clone below is shell-free)
     assertSafeRepoUrl(repoUrl);
@@ -348,230 +358,30 @@ export class AutoVerifier {
     };
 
     try {
-      // Clone (shallow, single branch, no prompts)
+      // Clone (shallow, single branch, no prompts). Everything that executes the
+      // worker's code afterwards runs inside lib/sandbox.ts.
       execFileSync("git", ["clone", "--depth", "1", "--single-branch", repoUrl, tmpDir], {
         timeout: 60000,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
         stdio: "pipe",
       });
 
-      // Run verification checks
-      const checks = await this.runChecks(tmpDir);
-      const score = Math.round(checks.reduce((sum, c) => sum + c.score, 0) / checks.length);
-      let verdict: "pass" | "fail" | "partial" = classifyScore(score, this.threshold);
-      // A score that never executed a passing test cannot auto-approve: the
-      // checks are static greps, and the tests check is the only one that runs
-      // the worker's code. Without it, "pass" is an opinion, not a result.
-      const testsCheck = checks.find((c) => c.name === "tests");
-      if (verdict === "pass" && !testsCheck?.passed) {
-        verdict = "partial";
-      }
-
-      const evidenceHash = createHash("sha256")
-        .update(JSON.stringify({ taskId: taskId.toString(), score, checks, timestamp: Date.now() }))
-        .digest("hex");
+      const report = scoreRepository(tmpDir, {
+        repoUrl,
+        requirements: `task ${taskId}`,
+      });
 
       return {
-        score,
-        verdict,
-        summary: checks.map(c => `${c.name}: ${c.passed ? "PASS" : "FAIL"} (${c.score}/100)`).join("; "),
-        evidenceHash,
+        score: report.score,
+        verdict: report.verdict,
+        summary: report.summary,
+        evidenceHash: report.evidenceHash,
+        band: report.band,
+        failedGates: report.gates.filter((g) => !g.passed).map((g) => g.id),
       };
-
     } finally {
       cleanup();
     }
-  }
-
-  // ─── Security Checks ───────────────────────────────────────
-
-  private async runChecks(dir: string): Promise<Array<{ name: string; passed: boolean; score: number }>> {
-    const checks: Array<{ name: string; passed: boolean; score: number }> = [];
-
-    // 1. Build check
-    checks.push(this.checkBuild(dir));
-
-    // 2. Test check
-    checks.push(this.checkTests(dir));
-
-    // 3. Security scan
-    checks.push(this.checkSecurity(dir));
-
-    // 4. Secrets detection
-    checks.push(this.checkSecrets(dir));
-
-    // 5. Code quality
-    checks.push(this.checkCodeQuality(dir));
-
-    return checks;
-  }
-
-  private checkBuild(dir: string): { name: string; passed: boolean; score: number } {
-    const hasPackageJson = existsSync(`${dir}/package.json`);
-    const hasTsconfig = existsSync(`${dir}/tsconfig.json`);
-
-    // A build only counts when the repo declares a build script and that script
-    // actually exits 0. `npm run build || true` used to make this check score 100
-    // for any repo that merely contained a package.json, which is what let a
-    // worker clear the 70-point bar without building anything.
-    let hasBuildScript = false;
-    if (hasPackageJson) {
-      try {
-        const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
-        hasBuildScript = typeof pkg?.scripts?.build === "string" && pkg.scripts.build.trim().length > 0;
-      } catch {
-        hasBuildScript = false;
-      }
-    }
-
-    let buildPassed = false;
-    if (hasBuildScript) {
-      // Worker code never runs in this process: see lib/sandbox.ts.
-      const build = runIsolated("npm", ["run", "build"], { cwd: dir, timeoutMs: 180000 });
-      buildPassed = build.ok;
-    }
-
-    return {
-      name: "build",
-      // `passed` used to be true whenever a package.json existed, even if the
-      // build script failed. A build only passes when it actually built.
-      passed: buildPassed,
-      score: buildPassed ? 100 : (hasPackageJson ? 50 : 30),
-    };
-  }
-
-  /**
-   * Nearest directory (root first, then monorepo workspaces) whose package.json
-   * declares a `test` script.
-   */
-  private findTestRunner(dir: string, depth = 0): string | null {
-    if (depth > 3) return null;
-    try {
-      const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
-      if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim().length > 0) {
-        return dir;
-      }
-    } catch {
-      /* no package.json here */
-    }
-
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      return null;
-    }
-
-    const skip = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage"]);
-    const candidates = entries.filter((e) => !skip.has(e) && !e.startsWith("."));
-    for (const entry of candidates) {
-      const full = `${dir}/${entry}`;
-      try {
-        if (!statSync(full).isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      const hit = this.findTestRunner(full, depth + 1);
-      if (hit) return hit;
-    }
-    return null;
-  }
-
-  /**
-   * Runs the deliverable's own test suite in the sandbox and scores it on tests
-   * that actually executed and passed.
-   *
-   * The old version counted files named *.test.* and scored `min(100, n*20+20)`,
-   * so four empty files scored 100 and a worker could clear the 70-point
-   * auto-approve bar with no working code.
-   */
-  private checkTests(dir: string): { name: string; passed: boolean; score: number } {
-    // Look for the nearest package.json that declares a test script, not just the
-    // repository root. COVENANT's 64 contract tests live in contracts/package.json,
-    // so a root-only lookup reported "no tests" for a repo that runs a full suite.
-    const testRoot = this.findTestRunner(dir);
-    if (!testRoot) {
-      // No declared test command: nothing was proven. Files named *.test.* are
-      // not evidence.
-      return { name: "tests", passed: false, score: 0 };
-    }
-
-    const run = runIsolated("npm", ["test"], { cwd: testRoot, timeoutMs: 300000 });
-    const passes = parsePassCount(`${run.stdout}\n${run.stderr}`);
-
-    if (!run.ok || passes === 0) {
-      return { name: "tests", passed: false, score: 0 };
-    }
-
-    return { name: "tests", passed: true, score: Math.min(100, 40 + passes * 5) };
-  }
-
-  private checkSecurity(dir: string): { name: string; passed: boolean; score: number } {
-    let score = 100;
-
-    // Check for eval()
-    try {
-      const evals = execSync(`grep -r "\\beval(" "${dir}" --include="*.ts" --include="*.js" 2>/dev/null | wc -l`, { stdio: "pipe" }).toString().trim();
-      if (parseInt(evals) > 0) score -= 20;
-    } catch {}
-
-    // Check for innerHTML
-    try {
-      const innerHTML = execSync(`grep -r "innerHTML" "${dir}" --include="*.ts" --include="*.js" 2>/dev/null | wc -l`, { stdio: "pipe" }).toString().trim();
-      if (parseInt(innerHTML) > 0) score -= 10;
-    } catch {}
-
-    // Check for SQL injection
-    try {
-      const sql = execSync(`grep -rP "query.*\\$\\{" "${dir}" --include="*.ts" --include="*.js" 2>/dev/null | wc -l`, { stdio: "pipe" }).toString().trim();
-      if (parseInt(sql) > 0) score -= 20;
-    } catch {}
-
-    return {
-      name: "security",
-      passed: score >= 70,
-      score: Math.max(0, score),
-    };
-  }
-
-  private checkSecrets(dir: string): { name: string; passed: boolean; score: number } {
-    let score = 100;
-
-    try {
-      const secrets = execSync(`grep -rE "(API_KEY|SECRET|PRIVATE_KEY|PASSWORD)\\s*=\\s*['\"][^'\"]+['\"]" "${dir}" --include="*.ts" --include="*.js" --include="*.env" 2>/dev/null | wc -l`, { stdio: "pipe" }).toString().trim();
-      if (parseInt(secrets) > 0) score -= 40;
-    } catch {}
-
-    const hasEnv = existsSync(`${dir}/.env`);
-    if (hasEnv) score -= 30;
-
-    return {
-      name: "secrets",
-      passed: score >= 70,
-      score: Math.max(0, score),
-    };
-  }
-
-  private checkCodeQuality(dir: string): { name: string; passed: boolean; score: number } {
-    let score = 100;
-
-    // Count lines of code
-    try {
-      const loc = execSync(`find "${dir}" -name "*.ts" -o -name "*.js" -o -name "*.sol" 2>/dev/null | xargs wc -l 2>/dev/null | tail -1 | awk '{print $1}'`, { stdio: "pipe" }).toString().trim();
-      if (parseInt(loc) < 10) score -= 30;
-    } catch {}
-
-    // Count TODOs
-    try {
-      const todos = execSync(`grep -r "TODO\\|FIXME\\|HACK" "${dir}" --include="*.ts" --include="*.js" 2>/dev/null | wc -l`, { stdio: "pipe" }).toString().trim();
-      if (parseInt(todos) > 10) score -= 10;
-    } catch {}
-
-    return {
-      name: "code_quality",
-      passed: score >= 70,
-      score: Math.max(0, score),
-    };
   }
 
   // ─── Verdict ───────────────────────────────────────────────

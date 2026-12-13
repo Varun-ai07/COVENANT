@@ -92,6 +92,11 @@ export function runIsolated(
         ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
         ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
         ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
+        // Name resolution: without /etc/hosts a runner that resolves `localhost`
+        // (vitest starts a Vite server) fails with EAI_AGAIN and a working suite
+        // looks broken. The file is bound read-only; the network namespace is
+        // still unshared, so nothing can reach a real host through it.
+        ...(existsSync("/etc/hosts") ? ["--ro-bind", "/etc/hosts", "/etc/hosts"] : []),
         "--dev", "/dev",
         "--proc", "/proc",
         "--tmpfs", "/tmp",

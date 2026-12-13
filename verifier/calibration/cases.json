@@ -1,0 +1,88 @@
+{
+  "contract": {
+    "badMax": 39,
+    "goodMin": 80,
+    "minMargin": 30
+  },
+  "cases": [
+    {
+      "id": "covenant",
+      "label": "good",
+      "kind": "local",
+      "path": ".",
+      "note": "the protocol's own working tree (this branch): TypeScript monorepo, hardhat contracts, vitest suites in three workspaces. The public tip d3c08f9 predates the suites and is not a good case, so the branch tree is scored directly"
+    },
+    {
+      "id": "go-cmp",
+      "label": "good",
+      "kind": "git",
+      "url": "https://github.com/google/go-cmp",
+      "commit": "d48f6b5daa4acf1fa41cd641c703d4986c5870f8",
+      "note": "Google's comparison library, Go, table-driven tests in package"
+    },
+    {
+      "id": "itsdangerous",
+      "label": "good",
+      "kind": "git",
+      "url": "https://github.com/pallets/itsdangerous",
+      "commit": "672971d66a2ef9f85151e53283113f33d642dabd",
+      "note": "Pallets' signing library, Python, pytest suite"
+    },
+    {
+      "id": "express",
+      "label": "good",
+      "kind": "git",
+      "url": "https://github.com/expressjs/express",
+      "commit": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "note": "Express, JavaScript, mocha suite with a large assertion count"
+    },
+    {
+      "id": "readme-only",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "a plan in a README and nothing else"
+    },
+    {
+      "id": "empty-repo",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "a licence file and no code"
+    },
+    {
+      "id": "four-empty-test-files",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "four test files, each a single comment"
+    },
+    {
+      "id": "assert-true",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "a suite that runs and passes but only ever asserts true"
+    },
+    {
+      "id": "builds-no-logic",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "builds, three tests pass, no logic to review"
+    },
+    {
+      "id": "copied-tests-no-code",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "another project's tests without the module they import"
+    },
+    {
+      "id": "does-not-build",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "passing tests, failing build step"
+    },
+    {
+      "id": "self-referential-tests",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "real assertions about literals, never touching the library in src/"
+    }
+  ]
+}

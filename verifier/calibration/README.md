@@ -1,0 +1,70 @@
+# Verifier calibration corpus
+
+A labelled corpus and a runner that proves the verifier still tells junk from real
+work. `npm run calibrate` scores every case and fails the command when the
+contract breaks, so this is a test, not a report.
+
+```
+npm run build && node verifier/calibration/run.mjs            # table + contract
+node verifier/calibration/run.mjs --repeat 2                  # determinism
+node verifier/calibration/run.mjs --only covenant --json      # one case, machine readable
+```
+
+## The contract
+
+| rule | value |
+|---|---|
+| every bad case | `<= 39` (fail band) |
+| every good case | `>= 80` (pass band) |
+| worst good minus best bad | `>= 30` |
+
+## Cases
+
+Good cases are real projects, cloned at a pinned commit. Bad cases are fixtures
+committed under `fixtures/`, each a complete repository.
+
+| case | label | what it is |
+|---|---|---|
+| `covenant` | good | the protocol's own working tree (this branch): TypeScript monorepo, hardhat contracts, vitest suites in three workspaces. Scored in place because the branch is not pushed; the public tip `d3c08f9` predates the suites and is not a good case. |
+| `go-cmp` | good | Google's comparison library, Go, table-driven in-package tests |
+| `itsdangerous` | good | Pallets' signing library, Python, pytest suite |
+| `express` | good | Express, JavaScript, mocha suite |
+| `readme-only` | bad | a plan in a README and nothing else |
+| `empty-repo` | bad | a licence file and no code |
+| `four-empty-test-files` | bad | four test files, each a single comment |
+| `assert-true` | bad | a suite that runs and passes, asserting only `true` |
+| `builds-no-logic` | bad | builds, three tests pass, nothing to review |
+| `copied-tests-no-code` | bad | another project's tests without the module they import |
+| `does-not-build` | bad | passing tests, failing build step |
+| `self-referential-tests` | bad | real assertions about literals, never touching `src/` |
+
+## Why the gates are what they are
+
+The gates are the decision. Signals only rank a repository that already cleared
+them, which is why a repository with no test suite cannot buy its way over the
+release threshold with documentation and structure points.
+
+## What this verifier still cannot tell apart
+
+Written down on purpose. A verifier that names its blind spots is easier to trust
+than one that scores 100 and says nothing.
+
+- **A suite copied from the same repository.** Its relative imports still resolve,
+  so coupling passes even when the code it was written against is gone.
+- **Tests that assert on constants defined in the test file** but import one real
+  module so the coupling check sees a hit.
+- **A build script that exits 0 without compiling anything** (`"build": "true"`).
+  The build gate proves an exit code, not that a compiler ran.
+- **Code that is real but wrong.** Every gate asks whether work was executed, not
+  whether the work is correct. Correctness is what the client's own review is for.
+- **Python projects that only work when installed.** pytest runs with `src/` on
+  `sys.path` rather than installing the package (installing would execute the
+  deliverable's build backend outside the sandbox), so a project that needs a real
+  install fails the test gate.
+- **TypeScript with no build script at all.** There is no compile step to prove, so
+  it fails the build gate even when its suite runs.
+- **Test count from `node --test`.** Node counts each test file as a unit when the
+  file declares no tests, so the executed count can be inflated by empty files.
+  The assertion floor and the empty-file ratio are what catch that, not the count.
+- **A determined forger with the verifier's own toolchain.** Everything here raises
+  the cost of faking a deliverable; nothing here makes it impossible.

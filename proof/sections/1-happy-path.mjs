@@ -7,7 +7,7 @@
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import { contracts, wallets, taskRecord, submitVerdict, STATUS, eth, chainId } from "../lib/seed.mjs";
-import { artifact } from "../lib/chain.mjs";
+import { artifact, ROOT } from "../lib/chain.mjs";
 
 const STAKE = ethers.parseEther("0.01");
 const AMOUNT = ethers.parseEther("0.5");
@@ -83,8 +83,14 @@ await runSection("1. full happy path", async () => {
 
   let verification = null;
   try {
-    const { verifyProject } = await import("../../mcp/dist/lib/verify.js");
-    verification = await verifyProject(REPO, "A working agent-task escrow protocol", "standard");
+    // This section releases money, so it scores the tree it is proving. The
+    // public tip can lag the branch under test, and a clone of an older tree is
+    // not the deliverable: the verdict has to describe what is on disk here.
+    const { scoreRepository } = await import("../../mcp/dist/lib/verify.js");
+    verification = scoreRepository(ROOT, {
+      repoUrl: REPO,
+      requirements: "A working agent-task escrow protocol",
+    });
   } catch (e) {
     fail("real verifier scores the deliverable", "a numeric score", `verifier threw: ${e && e.message}`);
   }
@@ -99,8 +105,8 @@ await runSection("1. full happy path", async () => {
       `score ${verification.score}, verdict "${verification.verdict}", ${verification.checks?.length ?? 0} checks`
     );
     observe(
-      `verifier on the protocol's own repo: score ${verification.score}, verdict ${verification.verdict}, ` +
-        `failing checks: ${(verification.checks || []).filter((c) => !c.passed).map((c) => c.dimension).join(", ") || "none"}`
+      `verifier on the protocol's own tree: score ${verification.score}, verdict "${verification.verdict}", ` +
+        `gates ${verification.gates.filter((g) => g.passed).length}/${verification.gates.length} passed`
     );
   }
 
