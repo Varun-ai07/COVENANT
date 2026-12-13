@@ -77,7 +77,9 @@ export type TaskStatus =
   | "Completed"
   | "Disputed"
   | "Failed"
-  | "Cancelled";
+  | "Cancelled"
+  /** CovenantEscrow V5 appends Settled: a disputed task closed by the arbiter. */
+  | "Settled";
 
 // ============================================================================
 // Priority Levels

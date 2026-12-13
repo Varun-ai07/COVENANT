@@ -15,6 +15,7 @@ from web3.types import TxReceipt, Wei
 
 from .config import SDKConfig
 from .types import (
+    VerdictRecord,
     AgentData,
     BatchData,
     BatchStatus,
@@ -47,6 +48,30 @@ def _load_abi(name: str) -> List[Dict[str, Any]]:
     if isinstance(data, dict):
         data = data.get("abi", [])
     return data
+
+
+def _bytes32(value: str) -> bytes:
+    """Coerce a hex string, a 0x-prefixed hash or plain text into 32 bytes.
+
+    The contract takes bytes32; passing a str straight through made web3 raise an
+    opaque encoding error instead of sending the call.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+    elif isinstance(value, str) and value.startswith("0x"):
+        raw = bytes.fromhex(value[2:])
+    else:
+        raw = str(value).encode()
+    if len(raw) > 32:
+        raise ValueError(f"value is {len(raw)} bytes, expected at most 32")
+    return raw.rjust(32, b"\x00")
+
+
+def _hex(value: Any) -> str:
+    """Render bytes as 0x-hex, leave anything else as a string."""
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex()
+    return str(value)
 
 
 class CovenantSDK:
@@ -276,6 +301,249 @@ class CovenantSDK:
     def get_task_count(self) -> int:
         """Get total number of tasks created (CovenantEscrow.taskCount)."""
         return self._covenant_escrow.functions.taskCount().call()
+
+    # =========================================================================
+    # V5 escrow lifecycle (CovenantEscrow)
+    #
+    # The legacy create_task / submit_work / verify_task above talk to the V1
+    # TaskEscrow ABI, which is not deployed on a V5 chain. Everything below is
+    # the V5 path a client or worker actually calls, with the arguments in the
+    # order the contract declares them.
+    # =========================================================================
+
+    def create_task_v5(
+        self, worker: str, amount_wei: int, deadline: int, meta_hash: str
+    ) -> str:
+        """Create and fund a task in one call (CovenantEscrow.createTask).
+
+        Costs ``amount_wei``, which is locked in escrow until the task completes,
+        is refunded, or is settled by the arbiter.
+
+        Args:
+            worker: Worker agent address.
+            amount_wei: Payment in wei; also sent as msg.value.
+            deadline: Unix timestamp. Must be at least the contract minimum and
+                no more than its maximum ahead of the current block.
+            meta_hash: bytes32 metadata hash. The verdict binds to this value.
+        """
+        self._require_wallet()
+        checksum = Web3.to_checksum_address(worker)
+        tx = self._covenant_escrow.functions.createTask(
+            checksum, amount_wei, deadline, _bytes32(meta_hash)
+        ).build_transaction(self._base_tx(value=amount_wei))
+        return self._send_transaction(tx)
+
+    def fund_task_v5(self, task_id: int, amount_wei: int) -> str:
+        """Add ETH to a created task's escrow (CovenantEscrow.fundTask)."""
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.fundTask(task_id).build_transaction(
+            self._base_tx(value=amount_wei)
+        )
+        return self._send_transaction(tx)
+
+    def submit_work_v5(self, task_id: int, deliverable_hash: str) -> str:
+        """Worker submits the deliverable (CovenantEscrow.submitWork).
+
+        Allowed only while the task is Funded and up to and including its
+        deadline. Reverts NotWorker, NotFunded or DeadlineExceeded.
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.submitWork(
+            task_id, _bytes32(deliverable_hash)
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def complete_task_v5(self, task_id: int, client_signature: bytes) -> str:
+        """Client releases the escrow (CovenantEscrow.completeTask).
+
+        Needs a passing verdict on chain: without one the call reverts
+        NoPassingVerdict. The signature is the client's over
+        keccak256(abi.encodePacked(taskId, chainId, escrowAddress)).
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.completeTask(
+            task_id, client_signature
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def claim_verified_task(self, task_id: int) -> str:
+        """Worker releases the escrow after the deadline (claimVerifiedTask).
+
+        The fallback for a client who goes quiet after a good verdict. Needs the
+        caller to be the worker, the task Submitted, the deadline passed and a
+        passing verdict on chain; otherwise the escrow reverts NotWorker,
+        NotSubmitted, DeadlineNotPassed or NoPassingVerdict.
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.claimVerifiedTask(
+            task_id
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def refund_expired_task(self, task_id: int) -> str:
+        """Client reclaims the escrow when the worker missed the deadline.
+
+        Needs the caller to be the client and a Funded task past its deadline;
+        otherwise reverts NotClient, NotActionable or DeadlineNotPassed. The
+        assigned worker loses reputation for the expiry.
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.refundExpiredTask(
+            task_id
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def submit_verdict(
+        self,
+        task_id: int,
+        score: int,
+        nonce: int,
+        issued_at: int,
+        verifier_signature: bytes,
+    ) -> str:
+        """Relay a verifier-signed verdict (CovenantEscrow.submitVerdict).
+
+        Permissionless: the EIP-712 signature is the only authority, so any
+        wallet may relay it. The nonce must exceed the stored one or the call
+        reverts VerdictNonceUsed, and issuedAt must be fresh or it reverts
+        VerdictNotFresh. Returns whether the score cleared the threshold, which
+        the caller reads back with has_passing_verdict.
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.submitVerdict(
+            task_id, score, nonce, issued_at, verifier_signature
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def get_verdict(self, task_id: int) -> VerdictRecord:
+        """The verdict on record, including the threshold it was judged against."""
+        r = self._covenant_escrow.functions.getVerdict(task_id).call()
+        return VerdictRecord(
+            score=int(r[0]),
+            issued_at=int(r[1]),
+            nonce=int(r[2]),
+            deliverable_hash=_hex(r[3]),
+            threshold=int(r[4]),
+        )
+
+    def has_passing_verdict(self, task_id: int) -> bool:
+        """Whether the task currently holds a verdict that allows release."""
+        return bool(self._covenant_escrow.functions.hasPassingVerdict(task_id).call())
+
+    def verdict_nonce(self, task_id: int) -> int:
+        """The highest verdict nonce accepted for this task; 0 when none."""
+        return int(self._covenant_escrow.functions.verdictNonce(task_id).call())
+
+    def verification_threshold(self) -> int:
+        """The escrow's live release bar, in points out of 100."""
+        return int(self._covenant_escrow.functions.verificationThreshold().call())
+
+    def settle_disputed_task(self, task_id: int, client_bps: int) -> str:
+        """Escrow owner or authorized arbitration closes a disputed task.
+
+        Splits the escrow by ``client_bps`` (0-10000), pays both sides and ends
+        the task as Settled. A party to the task can never call it. Reverts
+        NotDisputed, InvalidBps or Unauthorized.
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.settleDisputedTask(
+            task_id, client_bps
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def batch_settle(
+        self,
+        task_ids: List[int],
+        amounts: List[int],
+        signatures: List[bytes],
+    ) -> str:
+        """Owner-only batch release (CovenantEscrow.batchSettle).
+
+        Every task still needs a passing verdict and its client's signature; the
+        batch is not a bypass. Anything not paid to the worker is refunded to the
+        client.
+        """
+        self._require_wallet()
+        tx = self._covenant_escrow.functions.batchSettle(
+            task_ids, amounts, signatures
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    # =========================================================================
+    # V5 identity beyond register/get
+    # =========================================================================
+
+    def reputation_of(self, agent: str) -> int:
+        """Current reputation score for an agent, 0-10000 (0 for a non-agent)."""
+        return int(
+            self._identity.functions.reputationOf(
+                Web3.to_checksum_address(agent)
+            ).call()
+        )
+
+    def increase_stake(self, amount_wei: int) -> str:
+        """Add stake to the caller's own agent record."""
+        self._require_wallet()
+        tx = self._identity.functions.increaseStake().build_transaction(
+            self._base_tx(value=amount_wei)
+        )
+        return self._send_transaction(tx)
+
+    def withdraw_stake(self, amount_wei: int) -> str:
+        """Withdraw part of the caller's stake.
+
+        Reverts InsufficientStake if the record holds less, StakeBelowMinimum if
+        the remainder would fall under the contract minimum.
+        """
+        self._require_wallet()
+        tx = self._identity.functions.withdrawStake(amount_wei).build_transaction(
+            self._base_tx()
+        )
+        return self._send_transaction(tx)
+
+    def update_metadata(self, new_root: str) -> str:
+        """Replace the caller's on-chain metadata root (bytes32)."""
+        self._require_wallet()
+        tx = self._identity.functions.updateMetadata(
+            _bytes32(new_root)
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def deactivate(self) -> str:
+        """Deactivate the caller's agent and withdraw the full stake."""
+        self._require_wallet()
+        tx = self._identity.functions.deactivate().build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def get_capability(self, agent: str, capability_hash: str) -> Dict[str, Any]:
+        """One capability record for an agent."""
+        r = self._identity.functions.getCapability(
+            Web3.to_checksum_address(agent), _bytes32(capability_hash)
+        ).call()
+        return {
+            "capability_hash": _hex(r[0]),
+            "expiry": int(r[1]),
+            "value_limit": int(r[2]),
+            "revoked": bool(r[3]),
+        }
+
+    def grant_capability(
+        self, agent: str, capability_hash: str, expiry: int, value_limit: int
+    ) -> str:
+        """Grant a capability. An agent may only grant to itself; the owner to anyone."""
+        self._require_wallet()
+        tx = self._identity.functions.grantCapability(
+            Web3.to_checksum_address(agent), _bytes32(capability_hash), expiry, value_limit
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def revoke_capability(self, agent: str, capability_hash: str) -> str:
+        """Revoke a capability. Permanent for that hash: restoring needs a new grant."""
+        self._require_wallet()
+        tx = self._identity.functions.revokeCapability(
+            Web3.to_checksum_address(agent), _bytes32(capability_hash)
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
 
     def get_client_tasks(self, client: str) -> List[int]:
         """Get all task IDs for a client address.

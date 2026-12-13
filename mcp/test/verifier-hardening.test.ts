@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertSafeRepoUrl, cloneRepo } from "../src/lib/verify.js";
+import { assertSafeRepoUrl, cloneRepo, scoreRepository, type VerificationResult } from "../src/lib/verify.js";
 import { AutoVerifier } from "../src/auto-verifier.js";
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
@@ -37,55 +37,57 @@ test("rejects a URL with a query or fragment appended", () => {
   assert.throws(() => assertSafeRepoUrl("https://github.com/a/b;rm -rf /"));
 });
 
-test("cloneRepo with an injection URL never runs the payload", async () => {
+test("cloneRepo with an injection URL never runs the payload", () => {
   const marker = "/tmp/covenant-pwned";
   if (existsSync(marker)) rmSync(marker, { force: true });
-  await assert.rejects(() => cloneRepo("https://github.com/a/b$(touch /tmp/covenant-pwned)"));
+  // cloneRepo validates synchronously and throws before spawning anything, so
+  // this is assert.throws. The old assert.rejects waited for a promise that was
+  // never returned and failed on the sync throw instead of on the payload.
+  assert.throws(() => cloneRepo("https://github.com/a/b$(touch /tmp/covenant-pwned)"));
   assert.equal(existsSync(marker), false, "the payload executed on the verifier host");
 });
 
-test("checkBuild scores a failing build as a failure, not 100", () => {
+/**
+ * The build gate lives in scoreRepository (lib/verify.ts), not on AutoVerifier:
+ * AutoVerifier is the polling loop that calls the verifier. These three tests
+ * used to reach for `av.checkBuild`, a method that no longer exists, so they
+ * failed on a TypeError and proved nothing. They now drive the real gate.
+ */
+function buildGate(result: VerificationResult) {
+  const gate = result.gates.find((g) => g.id === "build");
+  assert.ok(gate, `no build gate; got ${result.gates.map((g) => g.id).join(", ")}`);
+  return gate;
+}
+
+async function scoreFixture(pkg: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), "covenant-buildcheck-"));
   try {
-    writeFileSync(
-      join(dir, "package.json"),
-      JSON.stringify({ name: "worker-deliverable", scripts: { build: "exit 1" } })
-    );
-    const av = new AutoVerifier({ rpcUrl: "http://127.0.0.1:1", pollIntervalMs: 60000, maxConcurrent: 1 });
-    const result = (av as unknown as { checkBuild: (d: string) => { passed: boolean; score: number } }).checkBuild(dir);
-    assert.equal(result.score, 50, `a failing build scored ${result.score}`);
-    assert.equal(result.passed, false);
+    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    return await scoreRepository(dir, { install: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("a failing build fails the build gate and cannot reach the pass band", async () => {
+  const result = await scoreFixture({ name: "worker-deliverable", scripts: { build: "exit 1" } });
+  const gate = buildGate(result);
+  assert.equal(gate.passed, false, `a failing build passed the gate: ${gate.detail}`);
+  assert.match(gate.detail, /exit 1/, `the detail does not name the failing build: ${gate.detail}`);
+  assert.notEqual(result.verdict, "pass", `a failing build was reported as ${result.verdict}`);
 });
 
-test("checkBuild gives 100 only when the build script actually exits 0", () => {
-  const dir = mkdtempSync(join(tmpdir(), "covenant-buildcheck-ok-"));
-  try {
-    writeFileSync(
-      join(dir, "package.json"),
-      JSON.stringify({ name: "worker-deliverable", scripts: { build: "exit 0" } })
-    );
-    const av = new AutoVerifier({ rpcUrl: "http://127.0.0.1:1", pollIntervalMs: 60000, maxConcurrent: 1 });
-    const result = (av as unknown as { checkBuild: (d: string) => { passed: boolean; score: number } }).checkBuild(dir);
-    assert.equal(result.score, 100);
-    assert.equal(result.passed, true);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("a build script that exits 0 passes the build gate", async () => {
+  const result = await scoreFixture({ name: "worker-deliverable", scripts: { build: "exit 0" } });
+  const gate = buildGate(result);
+  assert.equal(gate.passed, true, `a successful build failed the gate: ${gate.detail}`);
+  assert.match(gate.detail, /exit 0/);
 });
 
-test("checkBuild does not award 100 for a package.json with no build script", () => {
-  const dir = mkdtempSync(join(tmpdir(), "covenant-buildcheck-none-"));
-  try {
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "worker-deliverable" }));
-    const av = new AutoVerifier({ rpcUrl: "http://127.0.0.1:1", pollIntervalMs: 60000, maxConcurrent: 1 });
-    const result = (av as unknown as { checkBuild: (d: string) => { passed: boolean; score: number } }).checkBuild(dir);
-    assert.equal(result.score, 50, `empty package.json scored ${result.score}`);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("a package.json with no build script does not pass the build gate", async () => {
+  const result = await scoreFixture({ name: "worker-deliverable" });
+  const gate = buildGate(result);
+  assert.equal(gate.passed, false, "a repository with nothing to build passed the build gate");
 });
 
 let failed = 0;

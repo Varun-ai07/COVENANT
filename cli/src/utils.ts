@@ -52,6 +52,8 @@ export const TASK_STATUS: Record<number, string> = {
   5: "Completed",
   6: "Failed",
   7: "Cancelled",
+  // Appended by CovenantEscrow V5: a disputed task closed by the arbiter.
+  8: "Settled",
 };
 
 export const MARKET_STATUS: Record<number, string> = {

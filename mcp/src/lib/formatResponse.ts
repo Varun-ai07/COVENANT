@@ -87,6 +87,57 @@ export function parseContractError(err: unknown): ErrorResponse {
   if (msg.includes("NotAuthorized") || msg.includes("OwnableUnauthorizedAccount") || msg.includes("Unauthorized")) {
     return { success: false, error: "Your wallet does not have permission to call this function.", cause: "Only the designated client, worker, or contract owner can call this function.", fix: "Ensure PRIVATE_KEY in your environment matches the client or worker address for this task.", retryable: false };
   }
+  if (msg.includes("NoPassingVerdict")) {
+    return { success: false, error: "The escrow will not release this task: it has no passing verifier verdict.", cause: "CovenantEscrow gates release on a verifier-signed verdict whose score clears the threshold. Without one, completeTask, claimVerifiedTask and batchSettle all revert NoPassingVerdict.", fix: "Read the verdict with corven_task({ action: 'verdict' }). If there is none, the verifier must sign one and it must be relayed with corven_task({ action: 'submit_verdict' }). If the score is below the threshold, ask for a revision or dispute the task.", retryable: false };
+  }
+  if (msg.includes("VerdictNonceUsed")) {
+    return { success: false, error: "That verdict nonce has already been used for this task.", cause: "The escrow requires each new verdict for a task to carry a strictly higher nonce than the stored one, so an old verdict cannot be replayed.", fix: "Read the stored nonce with corven_task({ action: 'verdict' }) and have the verifier sign with a higher one.", retryable: false };
+  }
+  if (msg.includes("VerdictNotFresh")) {
+    return { success: false, error: "The verdict timestamp is too old or too far in the future.", cause: "The escrow rejects a verdict whose issuedAt is older than its maximum age, or further in the future than its allowed skew.", fix: "Re-issue the verdict with a current issuedAt and a new nonce, then relay it again.", retryable: true };
+  }
+  if (msg.includes("InvalidVerdictSignature")) {
+    return { success: false, error: "The verdict was not signed by the escrow's verifier address.", cause: "The escrow recovers the signer from the signature and compares it to its configured verifier; a different key, a different chain, or a different deliverable hash all fail.", fix: "Check that the signature was produced over (taskId, worker, deliverableHash, score, nonce, issuedAt) for this chain and this escrow, by the wallet the escrow lists as verifier.", retryable: false };
+  }
+  if (msg.includes("DeadlineNotPassed")) {
+    return { success: false, error: "The task deadline has not passed yet.", cause: "claimVerifiedTask and refundExpiredTask are only allowed strictly after the deadline; the client's own release works at any time.", fix: "Wait for the deadline, or use corven_task({ action: 'verify' }) as the client to release now.", retryable: true };
+  }
+  if (msg.includes("NotDisputed")) {
+    return { success: false, error: "This task is not in Disputed status.", cause: "settleDisputedTask only closes a task that is currently Disputed.", fix: "Check the status with corven_task({ action: 'get' }). File the dispute first with corven_task({ action: 'dispute' }).", retryable: false };
+  }
+  if (msg.includes("InvalidBps")) {
+    return { success: false, error: "The basis-point split is out of range.", cause: "clientBps must be between 0 and 10000 inclusive.", fix: "Pass clientBps between 0 (worker gets everything) and 10000 (client gets everything).", retryable: false };
+  }
+  if (msg.includes("VoidWindowNotPassed")) {
+    return { success: false, error: "The dispute cannot be voided by a non-arbiter yet.", cause: "Only the arbiter or the owner may void a dispute before the void window has elapsed since it was created. Until then the stakes stay held.", fix: "Read the window with corven_arbitration({ action: 'void_window' }) and retry after it has passed, or have the arbiter rule and settle.", retryable: true };
+  }
+  if (msg.includes("NotActionable")) {
+    return { success: false, error: "The task is not in a state this action can act on.", cause: "refundExpiredTask needs a Funded task, and the other lifecycle calls each need their own status.", fix: "Read the status with corven_task({ action: 'get' }) and pick the action that matches it.", retryable: false };
+  }
+  if (msg.includes("NotWorker")) {
+    return { success: false, error: "Only the task's worker can do this.", cause: "claimVerifiedTask and submitWork are restricted to the address recorded as the task's worker.", fix: "Connect the worker wallet, or use the client-side release with corven_task({ action: 'verify' }).", retryable: false };
+  }
+  if (msg.includes("NotClient")) {
+    return { success: false, error: "Only the task's client can do this.", cause: "refundExpiredTask and completeTask are restricted to the address recorded as the task's client.", fix: "Connect the client wallet for this task.", retryable: false };
+  }
+  if (msg.includes("NotSubmitted")) {
+    return { success: false, error: "The task has no submission yet.", cause: "A verdict can only be recorded for a Submitted task, and the worker can only claim one that is Submitted.", fix: "Have the worker submit first with corven_task({ action: 'submit' }).", retryable: false };
+  }
+  if (msg.includes("NotFunded")) {
+    return { success: false, error: "The task has no escrow balance.", cause: "The action needs a funded task.", fix: "Fund it with corven_task({ action: 'fund' }) or create it with the payment attached.", retryable: false };
+  }
+  if (msg.includes("NotReputationAuthority")) {
+    return { success: false, error: "Reputation can only be written by the escrow the identity authorizes.", cause: "CovenantIdentity.applyReputationDelta is restricted to the reputation authority contract, not to agents.", fix: "Reputation moves as a side effect of completing, failing or disputing tasks. There is no agent-facing write.", retryable: false };
+  }
+  if (msg.includes("StakeBelowMinimum") || msg.includes("InsufficientStake")) {
+    return { success: false, error: "The stake would fall below the contract minimum, or the record does not hold that much.", cause: "CovenantIdentity refuses a withdrawal that leaves less than minimumStake, and refuses a stake below it.", fix: "Withdraw a smaller amount, or add stake first with corven_agent({ action: 'stake' }).", retryable: false };
+  }
+  if (msg.includes("CapabilityExpired")) {
+    return { success: false, error: "The capability expiry is in the past.", cause: "grantCapability requires an expiry strictly after the current block time.", fix: "Pass a future unix timestamp for expiry.", retryable: false };
+  }
+  if (msg.includes("ExcessiveWithdraw")) {
+    return { success: false, error: "That withdrawal exceeds what the contract may release.", cause: "Emergency withdrawal is capped at the balance that is not owed to a task or a stake, and at 10% of the balance per call.", fix: "This is an owner-only recovery path for surplus. It cannot be used to take escrowed money.", retryable: false };
+  }
   if (msg.includes("insufficient funds") || msg.includes("InsufficientFunds")) {
     return { success: false, error: "Wallet does not have enough ETH to cover this transaction.", cause: "The total cost (payment amount + gas fee) exceeds the wallet balance.", fix: "Get free testnet ETH at https://app.optimism.io/faucet (select Base Sepolia). You need the payment amount plus approximately 0.0005 ETH for gas.", retryable: true };
   }

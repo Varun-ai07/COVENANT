@@ -22,7 +22,8 @@ import ParallelTaskBatchABI from "./contracts/ParallelTaskBatch.json" with { typ
 import AgentCollectiveABI from "./contracts/AgentCollective.json" with { type: "json" };
 import MultiTokenEscrowABI from "./contracts/MultiTokenEscrow.json" with { type: "json" };
 import COVENANTRouterABI from "./contracts/COVENANTRouter.json" with { type: "json" };
-import type { ContractAddresses } from "./types.js";
+import type { ContractAddresses, DisputeRecord } from "./types.js";
+import { DisputeRuling } from "./types.js";
 
 /**
  * Decoded struct returned by a contract getter. viem types a runtime-loaded
@@ -243,6 +244,82 @@ export class CovenantSDKV5 {
       functionName: "getDispute",
       args: [disputeId],
     })) as DecodedStruct;
+  }
+
+  /**
+   * Release both stakes of a dispute that will not be settled by a ruling.
+   *
+   * Two callers reach it: the arbiter or owner once the task has left Disputed by
+   * another route, or anyone once the void window has elapsed since the dispute
+   * was created with no ruling recorded. Voiding returns the stakes only; the
+   * escrow task stays Disputed and still needs settleDisputedTask. A void is not
+   * a decision.
+   */
+  async voidDispute(disputeId: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "voidDispute",
+      args: [disputeId],
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
+  /** The worker's share of a Split award in basis points; the client gets 10000 minus it. */
+  async splitBpsOf(disputeId: bigint): Promise<number> {
+    const v = await this.publicClient.readContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "splitBpsOf",
+      args: [disputeId],
+    });
+    return Number(v as number | bigint);
+  }
+
+  /**
+   * The staleness window in seconds before anyone may void an unruled dispute.
+   *
+   * The contract reads a stored zero as its default, so this returns the
+   * effective value rather than the raw slot.
+   */
+  async disputeVoidWindow(): Promise<number> {
+    const [stored, fallback] = await Promise.all([
+      this.publicClient.readContract({
+        address: this.addresses.CovenantArbitration,
+        abi: CovenantArbitrationABI.abi,
+        functionName: "disputeVoidWindow",
+        args: [],
+      }) as Promise<bigint>,
+      this.publicClient.readContract({
+        address: this.addresses.CovenantArbitration,
+        abi: CovenantArbitrationABI.abi,
+        functionName: "DEFAULT_VOID_WINDOW",
+        args: [],
+      }) as Promise<bigint>,
+    ]);
+    const effective = BigInt(stored) === 0n ? BigInt(fallback) : BigInt(stored);
+    return Number(effective);
+  }
+
+  /** Typed view of getDispute, with the ruling named and the split on both sides' scale. */
+  async disputeRecord(disputeId: bigint): Promise<DisputeRecord> {
+    const raw = (await this.getDispute(disputeId)) as unknown as readonly unknown[];
+    const o = raw as unknown as Record<string, unknown>;
+    const ruling = Number(o.ruling ?? raw[2] ?? 0) as DisputeRuling;
+    const workerSplitBps = Number(o.splitBps ?? raw[3] ?? 0);
+    return {
+      taskId: BigInt((o.taskId ?? raw[0] ?? 0n) as bigint),
+      disputant: (o.disputant ?? raw[1]) as Address,
+      ruling,
+      workerSplitBps,
+      createdAt: Number(o.createdAt ?? raw[4] ?? 0),
+      evidenceHash: (o.evidenceHash ?? raw[5]) as `0x${string}`,
+      clientStake: BigInt((o.clientStake ?? raw[6] ?? 0n) as bigint),
+      workerStake: BigInt((o.workerStake ?? raw[7] ?? 0n) as bigint),
+      settled: Boolean(o.settled ?? raw[8]),
+    };
   }
 
   async disputeCount(): Promise<bigint> {

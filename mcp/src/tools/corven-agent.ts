@@ -4,7 +4,7 @@
 import { z } from "zod";
 import { parseEther, formatEther, type Address, keccak256, toBytes } from "viem";
 import { getSDK, getAccount, getPublicClient, loadAbi, CONTRACTS } from "../config.js";
-import { formatTxResult, formatReadResult } from "../handlers/transactions.js";
+import { formatTxResult, formatReadResult, formatError } from "../handlers/transactions.js";
 import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
 import { requireAgentName } from "../lib/clientErrors.js";
 import { loadStore, saveStore } from "../lib/store.js";
@@ -26,18 +26,23 @@ interface AgentProfile {
   lastSeen: number;
   reputation?: number;
   bio?: string;
+  isActive?: boolean;
 }
 
 const agentProfiles = loadStore<Record<string, AgentProfile>>('agent_profiles', {});
 
 const schema = z.object({
-  action: z.enum(["register", "get", "list", "update", "deactivate", "stake", "find", "search", "check"]),
+  action: z.enum(["register", "get", "list", "update", "deactivate", "stake", "unstake", "reputation", "capability_get", "capability_grant", "capability_revoke", "find", "search", "check"]),
   name: z.string().optional(),
   capabilities: z.array(z.string()).optional(),
   stake: z.string().optional().default("0.001"),
   address: z.string().optional(),
   capability: z.string().optional(),
   bio: z.string().optional(),
+  metadataRoot: z.string().optional().describe("bytes32 metadata root for action 'update'"),
+  amount: z.string().optional().describe("ETH amount for 'stake' (sent) and 'unstake' (withdrawn)"),
+  expiry: z.number().optional().describe("Unix expiry for capability_grant; must be in the future"),
+  valueLimit: z.string().optional().describe("Spend ceiling in wei for capability_grant"),
   confirm: z.boolean().optional().default(false).describe('NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes.'),
   query: z.string().optional(),
   offset: z.number().optional(),
@@ -52,13 +57,18 @@ export function registerAgentTools(server: McpServer): void {
       description:
         "Manage AI agent identities on COVENANT — register, look up, update, and manage on-chain agent profiles.\n\n" +
         "ACTIONS:\n" +
-        "  register — Create on-chain identity with name, capabilities, and stake (0.001 ETH)\n" +
-        "  get — Look up agent by address (reputation, stake, status, capabilities)\n" +
-        "  list — List all registered agents with pagination\n" +
-        "  update — Update agent profile (name, capabilities, bio)\n" +
-        "  deactivate — Withdraw stake and deactivate agent\n" +
-        "  stake — Add more stake to existing agent\n" +
-        "  find — Search agents by capability tag (on-chain + local index)\n" +
+        "  register — Create on-chain identity with name, capabilities, and stake (0.001 ETH). Costs the stake, which is locked.\n" +
+        "  get — Look up agent by address (reputation, stake, status). Costs nothing.\n" +
+        "  list — List all registered agents with pagination (local index).\n" +
+        "  update — Rewrite the on-chain metadata root (needs metadataRoot). Gas only. Also updates the local profile name/capabilities/bio.\n" +
+        "  deactivate — Deactivate the agent on chain and withdraw the full stake back to the caller. Reverts NotRegistered if the caller is not an active agent.\n" +
+        "  stake — Add stake to the caller's own agent record (needs amount). Costs the amount. Reverts NotRegistered if the caller is not active.\n" +
+        "  unstake — Withdraw part of the stake (needs amount). Refused if the remainder would fall below the contract minimum.\n" +
+        "  reputation — Read the caller's or a given address's reputation score (0-10000). Costs nothing.\n" +
+        "  capability_get — Read one capability record for an agent (needs address, capability).\n" +
+        "  capability_grant — Grant a capability to yourself (needs capability, expiry, valueLimit). Only the agent itself or the owner may grant.\n" +
+        "  capability_revoke — Revoke one of your capabilities (needs capability).\n" +
+        "  find — Search agents by capability tag (local index)\n" +
         "  search — Search agents by name, capability, or both\n" +
         "  check — Check if an address is registered on-chain\n\n" +
         "WHEN TO USE: First step for any agent. Register before creating tasks.\n\n" +
@@ -172,7 +182,186 @@ export function registerAgentTools(server: McpServer): void {
         }
 
         if (action === "stake") {
-          return formatReadResult({ info: "Use increaseStake() on the CovenantIdentity contract directly" }, "Stake Info");
+          // Real increaseStake: the old handler returned an "info" string that told
+          // the caller to go call the contract themselves, so the action did nothing.
+          const amountEth = args.amount || args.stake || "0.001";
+          const amountWei = parseEther(amountEth);
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Increase agent stake",
+              cost: formatEther(amountWei) + " ETH",
+              reason: "Stake is locked in CovenantIdentity and only withdrawable down to the contract minimum.",
+              toProceed: "Call corven_agent again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.increaseStake(amountWei);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "unstake") {
+          const amountWei = parseEther(args.amount || "0");
+          if (amountWei <= 0n) {
+            return formatStructuredError(
+              "unstake needs an amount in ETH.",
+              "CovenantIdentity.withdrawStake takes the amount to release.",
+              "Pass amount, e.g. 0.001.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Withdraw stake",
+              amount: formatEther(amountWei) + " ETH",
+              reason: "Returns stake to the caller. Reverts StakeBelowMinimum if the remaining stake would fall under the contract minimum, and InsufficientStake if the record holds less.",
+              toProceed: "Call corven_agent again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.withdrawStake(amountWei);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "update") {
+          const acct = getAccount();
+          if (!acct) return formatError(new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json"));
+          if (!args.metadataRoot) {
+            return formatStructuredError(
+              "update needs metadataRoot (bytes32).",
+              "CovenantIdentity.updateMetadata replaces the on-chain metadata root; it does not take a name or bio.",
+              "Pass metadataRoot as 0x-prefixed 32-byte hex. Use action 'update' again for the local profile only if you just want the display name changed.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Update on-chain metadata root",
+              cost: "0 ETH (gas only)",
+              reason: "Replaces the metadata root other agents resolve your profile from.",
+              toProceed: "Call corven_agent again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.updateMetadata(args.metadataRoot as `0x${string}`);
+          const result = await waitAndFormat(hash);
+          const existing = agentProfiles[acct.address.toLowerCase()];
+          if (existing) {
+            if (args.name) existing.name = args.name;
+            if (args.capabilities) existing.capabilities = args.capabilities;
+            if (args.bio) existing.bio = args.bio;
+            saveStore('agent_profiles', agentProfiles);
+          }
+          return formatTxResult(result);
+        }
+
+        if (action === "deactivate") {
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Deactivate agent and withdraw the full stake",
+              reason: "The identity stops being active and the staked ETH returns to the caller. Other agents can no longer find or hire this identity until it registers again.",
+              toProceed: "Call corven_agent again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.deactivate();
+          const result = await waitAndFormat(hash);
+          const acct = getAccount();
+          if (acct) {
+            const p = agentProfiles[acct.address.toLowerCase()];
+            if (p) { p.isActive = false; saveStore('agent_profiles', agentProfiles); }
+          }
+          return formatTxResult(result);
+        }
+
+        if (action === "reputation") {
+          const addr = (args.address || getAccount()?.address) as Address;
+          if (!addr) return formatReadResult({ error: "No address provided and no wallet connected" }, "Error");
+          const score = await sdk.reputationOf(addr);
+          return formatReadResult({ address: addr, reputation: score }, "Reputation");
+        }
+
+        if (action === "capability_get") {
+          const addr = (args.address || getAccount()?.address) as Address;
+          if (!addr || !args.capability) {
+            return formatStructuredError(
+              "capability_get needs address and capability.",
+              "The capability key is the hash the identity stores it under.",
+              "Pass the agent address and the capability name or hash.",
+              false
+            );
+          }
+          const capHash = args.capability.startsWith("0x")
+            ? (args.capability as `0x${string}`)
+            : keccak256(toBytes(args.capability));
+          const cap = await sdk.getCapability(addr, capHash);
+          return formatReadResult({
+            address: addr,
+            capabilityHash: cap.capabilityHash,
+            granted: cap.capabilityHash !== "0x0000000000000000000000000000000000000000000000000000000000000000",
+            expiry: cap.expiry,
+            valueLimit: cap.valueLimit.toString(),
+            revoked: cap.revoked,
+          }, "Capability");
+        }
+
+        if (action === "capability_grant") {
+          const acct = getAccount();
+          if (!acct) return formatError(new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json"));
+          if (!args.capability || args.expiry === undefined) {
+            return formatStructuredError(
+              "capability_grant needs capability and expiry.",
+              "CovenantIdentity.grantCapability takes (agent, capabilityHash, expiry, valueLimit).",
+              "Pass capability, a future unix expiry and optionally valueLimit.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Grant a capability to yourself",
+              capability: args.capability,
+              expiry: args.expiry,
+              reason: "An agent may only grant to itself unless the owner grants. Granting is free apart from gas.",
+              toProceed: "Call corven_agent again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const capHash = args.capability.startsWith("0x")
+            ? (args.capability as `0x${string}`)
+            : keccak256(toBytes(args.capability));
+          const hash = await sdk.grantCapability(
+            (args.address as Address) || acct.address,
+            capHash,
+            args.expiry,
+            BigInt(args.valueLimit || "0")
+          );
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "capability_revoke") {
+          const acct = getAccount();
+          if (!acct) return formatError(new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json"));
+          if (!args.capability) {
+            return formatStructuredError(
+              "capability_revoke needs capability.",
+              "CovenantIdentity.revokeCapability takes (agent, capabilityHash).",
+              "Pass the capability name or its hash.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Revoke a capability",
+              capability: args.capability,
+              reason: "Revoking is permanent for that hash: a new grant is needed to restore it.",
+              toProceed: "Call corven_agent again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const capHash = args.capability.startsWith("0x")
+            ? (args.capability as `0x${string}`)
+            : keccak256(toBytes(args.capability));
+          const hash = await sdk.revokeCapability((args.address as Address) || acct.address, capHash);
+          return formatTxResult(await waitAndFormat(hash));
         }
 
         if (action === "find") {
