@@ -36,6 +36,11 @@ jobs:
         run: npx hardhat compile
       - name: Run contract tests
         run: npx hardhat test
+      # A stale ABI copy is how the clients silently broke: the escrow grew
+      # totalEscrowed and the MCP's copy still described the old surface. The
+      # artifacts are right here, so this is where drift is cheap to catch.
+      - name: Check shipped ABI copies match the compiled contracts
+        run: node ../scripts/check-abis.mjs
 
   node:
     name: TypeScript — build, lint, tests, pack check

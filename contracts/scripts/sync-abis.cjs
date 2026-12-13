@@ -20,13 +20,16 @@ const path = require("path");
 const ROOT = path.join(__dirname, "..", "..");
 const ARTIFACTS = path.join(__dirname, "..", "artifacts", "contracts", "v5", "core");
 
-const CONTRACTS = ["CovenantEscrow", "CovenantIdentity", "CovenantArbitration"];
+// One manifest, shared with scripts/check-abis.mjs, so the writer and the checker
+// can never disagree about which copies exist.
+const MANIFEST = JSON.parse(fs.readFileSync(path.join(__dirname, "abi-copies.json"), "utf8"));
+const CONTRACTS = MANIFEST.contracts;
 
 const TARGETS = [
-  { dir: "mcp/src/abis", contracts: CONTRACTS },
-  { dir: "covenant-sdk/src/contracts", contracts: CONTRACTS },
-  { dir: "agents/abis", contracts: CONTRACTS },
-  { dir: "covenant-sdk-python/covenant_sdk/abis", contracts: CONTRACTS },
+  ...MANIFEST.copies.map((dir) => ({ dir, contracts: CONTRACTS })),
+  // Build output is gitignored but stale copies here still ship inside the
+  // published tarball, so refresh them too when a build has run.
+  ...MANIFEST.buildOutput.map((dir) => ({ dir, contracts: CONTRACTS })),
 ];
 
 let updated = 0;

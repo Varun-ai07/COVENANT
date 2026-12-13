@@ -1,0 +1,13 @@
+{
+  "_comment": "Every committed copy of a V5 core ABI. sync-abis.cjs writes these; scripts/check-abis.mjs fails the build when one drifts from the compiled artifact.",
+  "contracts": ["CovenantEscrow", "CovenantIdentity", "CovenantArbitration"],
+  "copies": [
+    "mcp/src/abis",
+    "covenant-sdk/src/contracts",
+    "agents/abis",
+    "covenant-sdk-python/covenant_sdk/abis"
+  ],
+  "buildOutput": [
+    "mcp/dist/abis"
+  ]
+}

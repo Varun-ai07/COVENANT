@@ -100,6 +100,7 @@ slots and `DisputeStorage.splitBps` changes width. Deploy fresh proxies and migr
 cd contracts
 npx hardhat compile
 node scripts/sync-abis.cjs          # refresh every shipped ABI copy
+node ../scripts/check-abis.mjs      # fails if any copy drifted from the artifact
 npx hardhat run scripts/deploy-v5.cjs --network <target>
 ```
 
