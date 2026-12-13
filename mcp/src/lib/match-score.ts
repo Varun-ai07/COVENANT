@@ -41,6 +41,34 @@ export function priceCompetitivenessScore(stakeWei: bigint, maxStakeWei: bigint)
   return Number((stakeWei * 10000n) / maxStakeWei) / 10000;
 }
 
+/**
+ * Weights for the V5 record. V5 CovenantIdentity has no price, no
+ * tasksCompleted and no capabilities array, so the V5 score drops success rate
+ * and keeps the three fields the contract actually stores: capability grants,
+ * stake (skin in the game) and reputation. 30 + 15 + 55 = 100, so the result is
+ * a real 0..1 score with no renormalisation.
+ */
+export const V5_WEIGHTS = {
+  capability: 30,
+  stake: 15,
+  reputation: 55,
+} as const;
+
+const V5_WEIGHT_SUM = Object.values(V5_WEIGHTS).reduce((a, b) => a + b, 0);
+
+export function computeV5MatchScore(factors: {
+  capabilityMatch: number;
+  stakeCompetitiveness: number;
+  reputation: number;
+}): number {
+  const raw =
+    (factors.capabilityMatch * V5_WEIGHTS.capability +
+      factors.stakeCompetitiveness * V5_WEIGHTS.stake +
+      factors.reputation * V5_WEIGHTS.reputation) /
+    V5_WEIGHT_SUM;
+  return Math.min(1, Math.max(0, raw));
+}
+
 export function reputationScore(reputation: number): number {
   return Math.min(Math.max(reputation, 0) / MAX_REPUTATION, 1);
 }

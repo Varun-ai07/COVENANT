@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Dict, Optional
 
@@ -15,11 +16,11 @@ DEFAULT_ADDRESSES: Dict[int, ContractAddresses] = {
         TaskEscrow="0xFD081B5cB8bAE37DC878078bE3165932b0bC0BB3",
         ReceiptVerifier="0xa47D15099be6aC516B53a6859D468E9004eEf76b",
         OpenTaskMarket="0x5ccF09469222E5046b0830c6d71ed6B912bE70e6",
-        ParallelTaskBatch="0xaf23D40668f0e33426824Bf2027A0E9cD26c11Bc",
-        AgentCollective="0x0CDE9560D2E95338922c40A52A2c81cdd20613d1",
+        ParallelTaskBatch="0x0000000000000000000000000000000000000000",
+        AgentCollective="0x0000000000000000000000000000000000000000",
         AgentInsurance="0x1798d370e3C566001A84F38EbDc0F6F1Db6bdd55",
         DisputeArbitration="0x37A62C6eDd18461CCe00B6772Da8640C75DE740e",
-        COVENANTRouter="0x565C48FEFc39c9D98a37cCE30583913C7d0d5e09",
+        COVENANTRouter="0x0000000000000000000000000000000000000000",
         CovenantIdentity="0xFa1bFd34290bf12A2F09Ea24Cda05E71cc79c1fF",
         CovenantEscrow="0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77",
         CovenantSettlement="0x61124E9aDAd3167ED1DB644a901a5838c8725251",
@@ -30,19 +31,43 @@ DEFAULT_ADDRESSES: Dict[int, ContractAddresses] = {
         TrainingMarketplace="0x9A34ea8a30eD68c18b4Eb51B80916B90a7118f3D",
         GrantProgram="0xE6ce269829E6c33A9038e055De026A804C5c464A",
         RevisionManager="0xAEB709652712307092FE10Ffa0a58a0850b82Ad8",
-        MultiTokenEscrow="0x0bd7E7E75AA828957AfE7445E17E58A278Bf256e",
+        MultiTokenEscrow="0x0000000000000000000000000000000000000000",
     ),
     # Hardhat Local
+    #
+    # A local node has no permanent addresses: deploy-v5.cjs prints a fresh set
+    # on every run. The V5 values below are the ones a clean
+    # `npx hardhat node` + `node scripts/deploy-v5.cjs --network localhost`
+    # produces (the deploy sequence is deterministic from an empty chain).
+    # Any other deployment should pass SDKConfig(contract_addresses=...), and
+    # COVENANT_IDENTITY_ADDRESS / COVENANT_ESCROW_ADDRESS in the environment
+    # override just those two.
+    #
+    # CovenantIdentity and CovenantEscrow are the two the SDK reads for every
+    # agent and task call, so those must be right.
     31337: ContractAddresses(
+        CovenantIdentity="0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+        CovenantEscrow="0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
+        CovenantSettlement="0x5FC8d32690cc91D4c39d9d3abcBD16989F875707",
+        CovenantArbitration="0xa513E6E4b8f2a923D98304ec87F64353C4D5C853",
+        CovenantAttestation="0x8A791620dd6260079BF849Dc5567aDC3F2FdC318",
+        CovenantGovernance="0xB7f8BC63BbcaD18155201308C8f3540b07f84F5e",
+        InsurancePool="0x9A9f2CCfdE556A7E9Ff0848998Aa4a0CFD8863AE",
+        TrainingMarketplace="0x0DCd1Bf9A1b36cE34237eEaFef220932846BCD82",
+        GrantProgram="0x0B306BF915C4d645ff596e518fAf3F9669b97016",
+        RevisionManager="0x3Aa5ebB10DC797CAC828524e59A333d0A371443c",
+        # Not deployed by deploy-v5.cjs (extensions live in deploy-extensions.cjs)
+        ParallelTaskBatch="0x0000000000000000000000000000000000000000",
+        AgentCollective="0x0000000000000000000000000000000000000000",
+        MultiTokenEscrow="0x0000000000000000000000000000000000000000",
+        COVENANTRouter="0x0000000000000000000000000000000000000000",
+        # Legacy V1 contracts are not deployed by deploy-v5.cjs
         AgentRegistry="0x0000000000000000000000000000000000000000",
         TaskEscrow="0x0000000000000000000000000000000000000000",
         ReceiptVerifier="0x0000000000000000000000000000000000000000",
         OpenTaskMarket="0x0000000000000000000000000000000000000000",
-        ParallelTaskBatch="0x0000000000000000000000000000000000000000",
-        AgentCollective="0x0000000000000000000000000000000000000000",
         AgentInsurance="0x0000000000000000000000000000000000000000",
         DisputeArbitration="0x0000000000000000000000000000000000000000",
-        COVENANTRouter="0x0000000000000000000000000000000000000000",
     ),
     # Base Mainnet (placeholder)
     8453: ContractAddresses(
@@ -88,19 +113,29 @@ class SDKConfig:
         return url
 
     def get_addresses(self) -> ContractAddresses:
-        """Get contract addresses, using overrides if provided."""
+        """Get contract addresses: explicit overrides, then env, then defaults."""
         defaults = DEFAULT_ADDRESSES.get(self.chain_id)
         if not defaults:
             raise ValueError(
                 f"Unsupported chain ID: {self.chain_id}. "
                 f"Supported: {list(DEFAULT_ADDRESSES.keys())}"
             )
+
+        # The two contracts every agent and task call goes through can also be
+        # set from the environment, so a local deployment works without code
+        # changes.
+        env_overrides = {
+            "CovenantIdentity": os.environ.get("COVENANT_IDENTITY_ADDRESS"),
+            "CovenantEscrow": os.environ.get("COVENANT_ESCROW_ADDRESS"),
+        }
+
+        merged = {
+            k: env_overrides.get(k) or getattr(defaults, k)
+            for k in ContractAddresses.__dataclass_fields__
+        }
         if self.contract_addresses:
-            # Merge overrides onto defaults
-            return ContractAddresses(
-                **{
-                    k: getattr(self.contract_addresses, k) or getattr(defaults, k)
-                    for k in ContractAddresses.__dataclass_fields__
-                }
-            )
-        return defaults
+            for k in ContractAddresses.__dataclass_fields__:
+                value = getattr(self.contract_addresses, k)
+                if value:
+                    merged[k] = value
+        return ContractAddresses(**merged)

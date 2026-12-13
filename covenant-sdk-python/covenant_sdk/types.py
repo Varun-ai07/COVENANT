@@ -8,15 +8,24 @@ from typing import List, Optional
 
 
 class TaskStatus(IntEnum):
-    """Task lifecycle status matching the on-chain enum."""
+    """Task lifecycle status, in the order CovenantEscrow V5 declares it.
 
-    Created = 0
-    Open = 0  # alias for Created
-    Funded = 1
-    InProgress = 2
+    The contract enum is
+    ``None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled``.
+    Slot 0 has no Python name (``None`` is a keyword), so it is ``Unset`` here;
+    no task is ever created in it.
+
+    The previous values were the legacy V1 order (Funded at 1, Completed at 4),
+    so a V5 record decoded through them reported a Funded task as InProgress and
+    a Completed task as Failed.
+    """
+
+    Unset = 0  # on chain: TaskStatus.None
+    Created = 1
+    Funded = 2
     Submitted = 3
-    Completed = 4
-    Disputed = 5
+    Disputed = 4
+    Completed = 5
     Failed = 6
     Cancelled = 7
 
@@ -25,7 +34,7 @@ class TaskStatus(IntEnum):
         try:
             return cls(value)
         except ValueError:
-            return cls.Created
+            return cls.Unset
 
 
 class BatchStatus(IntEnum):
@@ -62,17 +71,27 @@ class QueryType(IntEnum):
 
 @dataclass(frozen=True)
 class AgentData:
-    """Agent profile data returned from AgentRegistry.getAgent()."""
+    """Agent profile data returned from CovenantIdentity.getAgent().
 
-    did: str  # bytes32 hex
-    wallet: str
+    CovenantIdentity V5 stores seven fields:
+    ``owner, stake, reputation, registeredAt, lastActivity, active, metadataRoot``.
+    The fields below are mapped onto them: ``wallet`` is the owner, ``did`` is
+    the metadata root, ``staked_amount`` is the stake and ``last_task_at`` is
+    the last activity. ``name``, ``capabilities``, ``tasks_completed``,
+    ``tasks_failed`` and ``total_value_transacted`` are not part of the V5
+    record, so they are empty here rather than guessed; capabilities are
+    per-agent hashed grants checked with ``hasCapability``.
+    """
+
+    did: str  # bytes32 hex — metadataRoot
+    wallet: str  # owner
     reputation: int
     is_active: bool
     tasks_completed: int
     tasks_failed: int
     staked_amount: int  # wei
     registered_at: int  # unix timestamp
-    last_task_at: int
+    last_task_at: int  # lastActivity
     name: str
     total_value_transacted: int  # wei
     capabilities: List[str]
@@ -80,14 +99,21 @@ class AgentData:
 
 @dataclass(frozen=True)
 class TaskData:
-    """Task data returned from TaskEscrow.getTask()."""
+    """Task data returned from CovenantEscrow.getTask().
+
+    CovenantEscrow V5 stores seven fields:
+    ``client, worker, amount, deadline, status, disputeCount, metaHash``.
+    ``payment`` is the amount and ``description_hash`` is the meta hash. The V5
+    record has no deliverable hash, priority, milestone flag or parent task, so
+    those fields stay empty instead of carrying a guessed value.
+    """
 
     task_id: int
     client: str
     worker: str
-    payment: int  # wei
+    payment: int  # wei — amount
     deadline: int  # unix timestamp
-    description_hash: str
+    description_hash: str  # metaHash
     deliverable_hash: str
     status: TaskStatus
     created_at: int

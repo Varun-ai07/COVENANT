@@ -238,12 +238,28 @@ export async function executeOrPrepare(
   }
 
   // Gap 5: Chain validation
+  // A hardcoded 84532 rejected every local node and fork even when the
+  // addresses were right. What actually matters is that the target address
+  // holds a contract on the chain the RPC serves, so check that instead.
   const publicClient = getPublicClient();
   const chainId = await publicClient.getChainId();
-  if (chainId !== 84532) {
+  try {
+    const code = await publicClient.getBytecode({ address: contractAddress });
+    if (!code || code === "0x") {
+      return {
+        status: "error",
+        error:
+          `No contract deployed at ${contractAddress} on chain ${chainId}. ` +
+          `Set the COVENANT_*_ADDRESS variables for this network, or point ` +
+          `BASE_SEPOLIA_RPC_URL at the right chain.`,
+      };
+    }
+  } catch (e) {
     return {
       status: "error",
-      error: "Wrong network. Please switch to Base Sepolia (chain ID 84532).",
+      error: `Could not read chain ${chainId} at ${contractAddress}: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
     };
   }
 

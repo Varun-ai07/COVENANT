@@ -32,6 +32,41 @@ import {
 
 const ABI = loadAbi("CovenantEscrow");
 
+/**
+ * Deadline input → unix seconds.
+ *
+ * Accepts a unix timestamp ("1735689600") or a calendar date ("2026-12-20",
+ * "2026-12-20T18:00:00Z"). `new Date()` is only used for the date form: parsing
+ * "2026-12-20" with parseInt() yielded the year 2026, which the contract read as
+ * a deadline in 1970 and rejected with DeadlineTooSoon.
+ */
+export function parseDeadline(input: string, nowSeconds = Math.floor(Date.now() / 1000)): number {
+  const trimmed = input.trim();
+  if (trimmed === "") throw new Error("Deadline is required");
+
+  if (/^\d+$/.test(trimmed)) {
+    const asSeconds = Number(trimmed);
+    if (!Number.isSafeInteger(asSeconds) || asSeconds <= 0) {
+      throw new Error(`Invalid unix timestamp: ${input}`);
+    }
+    return asSeconds;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isNaN(parsedMs)) {
+    throw new Error(
+      `Invalid deadline: ${input}. Use a unix timestamp (seconds) or an ISO date such as 2026-12-20.`
+    );
+  }
+  const asSeconds = Math.floor(parsedMs / 1000);
+  if (asSeconds <= nowSeconds) {
+    throw new Error(
+      `Deadline ${trimmed} is in the past (${new Date(asSeconds * 1000).toISOString()}).`
+    );
+  }
+  return asSeconds;
+}
+
 // ── Interactive prompt helpers ─────────────────────────────────
 
 function promptUser(question: string): Promise<string> {
@@ -68,22 +103,11 @@ async function create(
   }
 
   if (!deadline) {
-    const input = await promptUser("  Enter deadline (YYYY-MM-DD or Unix timestamp): ");
-    // Check if it looks like a date string
-    if (input.includes("-")) {
-      const ts = Math.floor(new Date(input).getTime() / 1000);
-      if (isNaN(ts) || ts <= 0) throw new Error(`Invalid date: ${input}`);
-      deadline = String(ts);
-    } else {
-      deadline = input;
-    }
+    deadline = await promptUser("  Enter deadline (YYYY-MM-DD or Unix timestamp): ");
   }
 
   const amountWei = parseEther(payment);
-  const deadlineNum = parseInt(deadline, 10);
-  if (isNaN(deadlineNum) || deadlineNum <= 0) {
-    throw new Error("Deadline must be a positive Unix timestamp");
-  }
+  const deadlineNum = parseDeadline(deadline);
 
   await preWriteGuard(
     `Create a task for worker ${shortAddr(worker)} with ${payment} ETH payment.`,
@@ -96,11 +120,15 @@ async function create(
   printField("Deadline", toDate(deadlineNum));
   printField("Meta Hash", metaHash);
 
+  // V5 createTask is payable and funds the task in the same call: without the
+  // value the contract reverts InsufficientValue after the guard already told
+  // the user their 0.1 ETH would be spent.
   const result = await writeContract(
     CONTRACTS.CovenantEscrow,
     ABI,
     "createTask",
-    [worker as Address, amountWei, BigInt(deadlineNum), metaHash as `0x${string}`]
+    [worker as Address, amountWei, BigInt(deadlineNum), metaHash as `0x${string}`],
+    amountWei
   );
 
   printSuccess(`Task created — block ${result.blockNumber}`);
@@ -333,7 +361,7 @@ export function registerTaskCommand(parent: Command): void {
     .description("Create a new task (must fund separately)")
     .option("--worker <addr>", "Worker agent's Ethereum address")
     .option("--amount <eth>", "Payment amount in ETH")
-    .option("--deadline <ts>", "Unix timestamp deadline (seconds)")
+    .option("--deadline <ts>", "Unix timestamp (seconds) or a date such as 2026-12-20")
     .option("--meta <hash>", "Metadata hash (bytes32)")
     .action(async (opts) => {
       try {

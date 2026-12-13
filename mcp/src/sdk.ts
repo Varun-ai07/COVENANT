@@ -4,6 +4,7 @@
  */
 import type { Address, PublicClient, WalletClient, Hash, Chain, Account } from "viem";
 import { baseSepolia } from "viem/chains";
+import { defineChain } from "viem";
 
 // V5 ABIs
 import CovenantIdentityABI from "./abis/CovenantIdentity.json" with { type: "json" };
@@ -17,15 +18,45 @@ export class CovenantSDK {
   protected publicClient: PublicClient;
   protected walletClient?: WalletClient;
   private addresses: ContractAddresses;
+  /** Fallback chain when the RPC cannot be reached; see getChain(). */
   protected chain: Chain;
   protected account?: Account;
+  private fallbackChainId: number;
+  private rpcUrl?: string;
 
   constructor(config: CovenantConfig) {
     this.publicClient = config.publicClient;
     this.walletClient = config.walletClient;
     this.account = config.walletClient?.account;
     this.addresses = config.contractAddresses as ContractAddresses;
-    this.chain = baseSepolia;
+    this.chain = config.chain ?? baseSepolia;
+    this.fallbackChainId = config.chainId ?? this.chain.id;
+    this.rpcUrl = config.rpcUrl ?? config.chain?.rpcUrls?.default?.http?.[0];
+  }
+
+  /**
+   * The chain the connected RPC actually serves.
+   *
+   * Every write is signed with this id. Hardcoding one (84532) meant a write
+   * aimed at a local node or a fork was signed for Base Sepolia and rejected.
+   * The RPC's own answer wins; the configured chain is only a fallback for
+   * when the node cannot be reached.
+   */
+  protected async getChain(): Promise<Chain> {
+    let chainId: number;
+    try {
+      chainId = await this.publicClient.getChainId();
+    } catch {
+      return this.chain;
+    }
+    if (chainId === this.chain.id) return this.chain;
+    if (chainId === baseSepolia.id) return baseSepolia;
+    return defineChain({
+      id: chainId,
+      name: `chain-${chainId}`,
+      nativeCurrency: { decimals: 18, name: "Ether", symbol: "ETH" },
+      rpcUrls: { default: { http: [this.rpcUrl ?? "http://127.0.0.1:8545"] } },
+    });
   }
 
   protected requireWallet(): void {
@@ -112,7 +143,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantIdentity,
       abi: CovenantIdentityABI.abi,
       functionName: "register", args: [stake, metadataRoot],
-      value: stake, chain: this.chain, account: this.account!,
+      value: stake, chain: await this.getChain(), account: this.account!,
     });
   }
 
@@ -147,7 +178,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
       functionName: "createTask", args: [worker, amount, deadline, metaHash],
-      value: amount, chain: this.chain, account: this.account!,
+      value: amount, chain: await this.getChain(), account: this.account!,
     });
   }
 
@@ -157,7 +188,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
       functionName: "submitWork", args: [taskId, deliverableHash],
-      chain: this.chain, account: this.account!,
+      chain: await this.getChain(), account: this.account!,
     });
   }
 
@@ -167,7 +198,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
       functionName: "completeTask", args: [taskId, clientSignature],
-      chain: this.chain, account: this.account!,
+      chain: await this.getChain(), account: this.account!,
     });
   }
 
@@ -177,7 +208,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
       functionName: "disputeTask", args: [taskId],
-      chain: this.chain, account: this.account!,
+      chain: await this.getChain(), account: this.account!,
     });
   }
 
@@ -187,7 +218,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
       functionName: "cancelTask", args: [taskId],
-      chain: this.chain, account: this.account!,
+      chain: await this.getChain(), account: this.account!,
     });
   }
 
@@ -197,7 +228,7 @@ export class CovenantSDK {
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
       functionName: "fundTask", args: [taskId],
-      value: amount, chain: this.chain, account: this.account!,
+      value: amount, chain: await this.getChain(), account: this.account!,
     });
   }
 

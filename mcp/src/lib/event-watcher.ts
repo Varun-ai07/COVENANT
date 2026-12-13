@@ -111,6 +111,23 @@ const RECONNECT_BASE_MS = 2000;
 const RECONNECT_MAX_MS = 60000;
 const POLL_FALLBACK_MS = 15000;
 
+/**
+ * Convert a decoded event payload into something JSON can hold.
+ * bigint becomes a decimal string; arrays and plain objects are walked.
+ */
+function toJsonSafe(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(toJsonSafe);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = toJsonSafe(inner);
+    }
+    return out;
+  }
+  return value;
+}
+
 class EventWatcher {
   private client: PublicClient;
   private unwatchers: (() => void)[] = [];
@@ -152,13 +169,17 @@ class EventWatcher {
   }
 
   private saveState(): void {
-    // Serialize bigint for JSON
+    // Event args are decoded by viem and routinely carry bigints. JSON has no
+    // bigint, so a bare JSON.stringify threw "Do not know how to serialize a
+    // BigInt" on every write of the store — on startup and again on shutdown,
+    // where the throw escaped stop() and killed the process.
     const serializable = {
       ...this.state,
       lastBlock: this.state.lastBlock.toString(),
       events: this.state.events.slice(-MAX_EVENTS).map((e) => ({
         ...e,
         blockNumber: e.blockNumber.toString(),
+        args: toJsonSafe(e.args) as Record<string, unknown>,
       })),
     };
     saveStore(STORE_NAME, serializable);
@@ -218,7 +239,13 @@ class EventWatcher {
     }
 
     this.isRunning = false;
-    this.saveState();
+    // Persisting state is best effort: a shutdown that throws takes the whole
+    // process with it, which is exactly what happened on every stop().
+    try {
+      this.saveState();
+    } catch (error) {
+      console.error("[EventWatcher] Could not persist state on stop:", error);
+    }
     console.error("[EventWatcher] Stopped");
   }
 

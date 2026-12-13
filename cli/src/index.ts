@@ -57,6 +57,130 @@ interface AiCommandOptions {
   baseUrl?: string;
 }
 
+// ── Status command ────────────────────────────────────────────
+
+export interface ContractStatus {
+  name: string;
+  address: string;
+  deployed: boolean;
+}
+
+/**
+ * Which configured contracts actually hold code on the connected chain.
+ *
+ * `status` used to print "18/18 deployed and verified" from a constant, so it
+ * said the same thing whether or not anything was deployed. This asks the chain.
+ */
+export async function checkContracts(): Promise<ContractStatus[]> {
+  const client = getPublicClient();
+  const entries = Object.entries(CONTRACTS);
+  return Promise.all(
+    entries.map(async ([name, address]) => {
+      try {
+        const code = await client.getBytecode({ address });
+        return { name, address, deployed: !!code && code !== "0x" };
+      } catch {
+        return { name, address, deployed: false };
+      }
+    })
+  );
+}
+
+async function showStatus(): Promise<void> {
+  const account = getAccount();
+
+  if (!isQuietMode() && !isJsonMode()) printBanner();
+
+  const contracts = await checkContracts().catch(() => [] as ContractStatus[]);
+  const deployed = contracts.filter((c) => c.deployed).length;
+  const missing = contracts.filter((c) => !c.deployed).map((c) => c.name);
+
+  if (isJsonMode()) {
+    let balance = "0";
+    let agentCount = 0;
+    try {
+      const client = getPublicClient();
+      if (account) {
+        const bal = await client.getBalance({ address: account.address });
+        balance = formatEther(bal);
+      }
+      const identityAbi = loadAbi("CovenantIdentity");
+      const count = await client.readContract({
+        address: CONTRACTS.CovenantIdentity,
+        abi: identityAbi,
+        functionName: "totalAgents",
+        args: [],
+      }) as bigint;
+      agentCount = Number(count);
+    } catch { /* ok */ }
+
+    console.log(JSON.stringify({
+      connected: !!account,
+      address: account?.address ?? null,
+      network: CHAIN_NAME,
+      chainId: CHAIN.id,
+      balance: balance + " ETH",
+      spendingCap: formatEther(SPENDING_LIMIT) + " ETH/session",
+      sessionSpent: formatEther(getTotalSpent()) + " ETH",
+      contracts: contracts.length,
+      contractsDeployed: deployed,
+      missingContracts: missing,
+      totalAgents: agentCount,
+    }, null, 2));
+    return;
+  }
+
+  if (account) {
+    let reputation = 0;
+    try {
+      const client = getPublicClient();
+      const identityAbi = loadAbi("CovenantIdentity");
+      const data = (await client.readContract({
+        address: CONTRACTS.CovenantIdentity,
+        abi: identityAbi,
+        functionName: "getAgent",
+        args: [account.address],
+      })) as DecodedContractReturn;
+      reputation = agentReputation(data);
+    } catch { /* ok */ }
+
+    console.log();
+    console.log(
+      chalk.green("  ⛓ Connected") + "   " +
+      chalk.white(shortAddr(account.address)) + "   " +
+      chalk.green("●") + "  " +
+      chalk.gray("Reputation") + " " + chalk.white(String(reputation))
+    );
+    console.log(chalk.gray("  Network") + "      " + chalk.white(`${CHAIN_NAME} (${CHAIN.id})`));
+  } else {
+    console.log(chalk.yellow("  ⚓ Disconnected"));
+    console.log(chalk.gray("  Network") + "      " + chalk.white(`${CHAIN_NAME} (${CHAIN.id})`));
+  }
+
+  try {
+    const client = getPublicClient();
+    if (account) {
+      const balance = await client.getBalance({ address: account.address });
+      console.log(chalk.gray("  Balance") + "      " + chalk.yellow(`${formatEther(balance)} ETH`));
+    }
+  } catch {
+    console.log(chalk.gray("  Balance") + "      " + chalk.yellow("Unable to fetch"));
+  }
+
+  console.log(chalk.gray("  Session") + "      " +
+    chalk.white(`${formatEther(getTotalSpent())} ETH spent`) + chalk.gray(" / ") +
+    chalk.white(`${formatEther(SPENDING_LIMIT)} ETH limit`)
+  );
+  const contractColor = deployed === contracts.length ? chalk.green : chalk.yellow;
+  console.log(chalk.gray("  Contracts") + "    " +
+    contractColor(`${deployed}/${contracts.length} deployed on ${CHAIN_NAME}`)
+  );
+  if (missing.length > 0) {
+    console.log(chalk.gray("  Missing") + "      " + chalk.yellow(missing.join(", ")));
+  }
+  console.log();
+}
+
 export function buildProgram(): Command {
 const program = new Command();
 
@@ -110,93 +234,6 @@ function showHelp(): void {
   console.log(chalk.gray('    covenant task get 1 --json'));
   console.log(chalk.gray('    covenant status --quiet'));
   console.log(chalk.gray('    covenant ai "How many agents are registered?"'));
-  console.log();
-}
-
-// ── Status command ────────────────────────────────────────────
-
-async function showStatus(): Promise<void> {
-  const account = getAccount();
-
-  if (!isQuietMode() && !isJsonMode()) printBanner();
-
-  if (isJsonMode()) {
-    let balance = "0";
-    let agentCount = 0;
-    try {
-      const client = getPublicClient();
-      if (account) {
-        const bal = await client.getBalance({ address: account.address });
-        balance = formatEther(bal);
-      }
-      const identityAbi = loadAbi("CovenantIdentity");
-      const count = await client.readContract({
-        address: CONTRACTS.CovenantIdentity,
-        abi: identityAbi,
-        functionName: "totalAgents",
-        args: [],
-      }) as bigint;
-      agentCount = Number(count);
-    } catch { /* ok */ }
-
-    console.log(JSON.stringify({
-      connected: !!account,
-      address: account?.address ?? null,
-      network: CHAIN_NAME,
-      chainId: CHAIN.id,
-      balance: balance + " ETH",
-      spendingCap: formatEther(SPENDING_LIMIT) + " ETH/session",
-      sessionSpent: formatEther(getTotalSpent()) + " ETH",
-      contracts: Object.keys(CONTRACTS).length,
-      totalAgents: agentCount,
-    }, null, 2));
-    return;
-  }
-
-  if (account) {
-    let reputation = 0;
-    try {
-      const client = getPublicClient();
-      const identityAbi = loadAbi("CovenantIdentity");
-      const data = (await client.readContract({
-        address: CONTRACTS.CovenantIdentity,
-        abi: identityAbi,
-        functionName: "getAgent",
-        args: [account.address],
-      })) as DecodedContractReturn;
-      reputation = agentReputation(data);
-    } catch { /* ok */ }
-
-    console.log();
-    console.log(
-      chalk.green("  ⛓ Connected") + "   " +
-      chalk.white(shortAddr(account.address)) + "   " +
-      chalk.green("●") + "  " +
-      chalk.gray("Reputation") + " " + chalk.white(String(reputation))
-    );
-    console.log(chalk.gray("  Network") + "      " + chalk.white(`${CHAIN_NAME} (${CHAIN.id})`));
-  } else {
-    console.log(chalk.yellow("  ⚓ Disconnected"));
-    console.log(chalk.gray("  Network") + "      " + chalk.white(`${CHAIN_NAME} (${CHAIN.id})`));
-  }
-
-  try {
-    const client = getPublicClient();
-    if (account) {
-      const balance = await client.getBalance({ address: account.address });
-      console.log(chalk.gray("  Balance") + "      " + chalk.yellow(`${formatEther(balance)} ETH`));
-    }
-  } catch {
-    console.log(chalk.gray("  Balance") + "      " + chalk.yellow("Unable to fetch"));
-  }
-
-  console.log(chalk.gray("  Session") + "      " +
-    chalk.white(`${formatEther(getTotalSpent())} ETH spent`) + chalk.gray(" / ") +
-    chalk.white(`${formatEther(SPENDING_LIMIT)} ETH limit`)
-  );
-  console.log(chalk.gray("  Contracts") + "    " +
-    chalk.green(`${Object.keys(CONTRACTS).length}/${Object.keys(CONTRACTS).length} deployed and verified`)
-  );
   console.log();
 }
 

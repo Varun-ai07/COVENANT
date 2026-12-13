@@ -55,7 +55,11 @@ describe("decodeTaskRecord", () => {
     const task = decodeTaskRecord(TUPLE)!;
     expect(task.metaHash).not.toBe("3");
     expect(TASK_STATUS[task.status]).toBe("Submitted");
-    expect(TASK_STATUS[task.disputeCount]).toBe("InProgress");
+    // disputeCount is 2, which is a count and not a status: in V5 index 2 is
+    // Funded, so reading the count through TASK_STATUS cannot look like a
+    // status the way the old "InProgress" label did.
+    expect(task.disputeCount).toBe(2);
+    expect(TASK_STATUS[task.disputeCount]).not.toBe(TASK_STATUS[task.status]);
   });
 
   it("returns null for a value that is not a task record", () => {

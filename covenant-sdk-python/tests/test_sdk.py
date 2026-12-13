@@ -110,49 +110,154 @@ class TestSDKConstruction(unittest.TestCase):
 
 
 class TestParsing(unittest.TestCase):
-    def test_parse_agent_maps_every_field(self):
+    def test_parse_agent_maps_the_seven_v5_fields(self):
         result = (
-            b"\x01" * 32,  # did
-            "0x1111111111111111111111111111111111111111",  # wallet
+            "0x1111111111111111111111111111111111111111",  # owner
+            900,  # stake
             42,  # reputation
-            True,  # is_active
-            7,  # tasks_completed
-            1,  # tasks_failed
-            900,  # staked_amount
-            1_700_000_000,  # registered_at
-            1_700_000_500,  # last_task_at
-            "agent-one",  # name
-            1234,  # total_value_transacted
-            ["data-analysis"],  # capabilities
+            1_700_000_000,  # registeredAt
+            1_700_000_500,  # lastActivity
+            True,  # active
+            b"\x01" * 32,  # metadataRoot
         )
         agent = CovenantSDK._parse_agent(result)
-        self.assertEqual(agent.reputation, 42)
-        self.assertTrue(agent.is_active)
-        self.assertEqual(agent.tasks_completed, 7)
+        self.assertEqual(agent.wallet, "0x1111111111111111111111111111111111111111")
         self.assertEqual(agent.staked_amount, 900)
-        self.assertEqual(agent.name, "agent-one")
-        self.assertEqual(agent.capabilities, ["data-analysis"])
+        self.assertEqual(agent.reputation, 42)
+        self.assertEqual(agent.registered_at, 1_700_000_000)
+        self.assertEqual(agent.last_task_at, 1_700_000_500)
+        self.assertTrue(agent.is_active)
+        self.assertEqual(agent.did, (b"\x01" * 32).hex())
 
-    def test_parse_task_maps_status_enum(self):
+    def test_parse_agent_rejects_a_legacy_twelve_field_tuple(self):
+        legacy = tuple(range(12))
+        with self.assertRaises(ValueError):
+            CovenantSDK._parse_agent(legacy)
+
+    def test_parse_task_maps_the_seven_v5_fields(self):
         result = (
             "0x1111111111111111111111111111111111111111",  # client
             "0x2222222222222222222222222222222222222222",  # worker
-            1000,  # payment
+            1000,  # amount
             1_700_000_000,  # deadline
-            b"\x02" * 32,  # description_hash
-            b"\x03" * 32,  # deliverable_hash
-            1,  # status
-            1_699_000_000,  # created_at
-            0,  # completed_at
-            2,  # priority
-            0,  # uses_milestones index 10 filler
-            False,  # uses_milestones
-            0,  # parent_task_id
+            2,  # status — Funded in V5
+            0,  # disputeCount
+            b"\x02" * 32,  # metaHash
         )
         task = CovenantSDK._parse_task(9, result)
         self.assertEqual(task.task_id, 9)
         self.assertEqual(task.payment, 1000)
-        self.assertEqual(task.status, TaskStatus.from_int(1))
+        self.assertEqual(task.deadline, 1_700_000_000)
+        self.assertEqual(task.description_hash, (b"\x02" * 32).hex())
+        self.assertEqual(task.status, TaskStatus.Funded)
+
+    def test_parse_task_rejects_a_legacy_thirteen_field_tuple(self):
+        legacy = tuple(range(13))
+        with self.assertRaises(ValueError):
+            CovenantSDK._parse_task(1, legacy)
+
+    def test_every_v5_status_value_maps_to_its_own_name(self):
+        expected = ["Unset", "Created", "Funded", "Submitted", "Disputed", "Completed", "Failed", "Cancelled"]
+        self.assertEqual([TaskStatus.from_int(i).name for i in range(8)], expected)
+
+
+class TestV5WiringAgainstTheRealABIs(unittest.TestCase):
+    """Build the client offline and decode the ABIs that ship with the package.
+
+    Nothing here talks to a node: constructing a web3 Contract is local, and the
+    ABI is the one committed under covenant_sdk/abis.
+    """
+
+    def setUp(self):
+        # A local-node config with no RPC traffic.
+        self.sdk = CovenantSDK(SDKConfig(chain_id=31337, rpc_url="http://127.0.0.1:8545"))
+
+    def _components(self, contract, function_name):
+        fn = contract.get_function_by_name(function_name)
+        return fn.abi["outputs"][0]["components"]
+
+    def test_chain_31337_configures_the_v5_contracts(self):
+        addresses = DEFAULT_ADDRESSES[31337]
+        self.assertRegex(addresses.CovenantIdentity, HEX_ADDRESS)
+        self.assertRegex(addresses.CovenantEscrow, HEX_ADDRESS)
+
+    def test_agent_record_is_read_from_covenant_identity(self):
+        self.assertEqual(
+            self.sdk._identity.address.lower(),
+            self.sdk.addresses.CovenantIdentity.lower(),
+        )
+        names = [c["name"] for c in self._components(self.sdk._identity, "getAgent")]
+        self.assertEqual(
+            names,
+            ["owner", "stake", "reputation", "registeredAt", "lastActivity", "active", "metadataRoot"],
+        )
+
+    def test_task_record_is_read_from_covenant_escrow(self):
+        self.assertEqual(
+            self.sdk._covenant_escrow.address.lower(),
+            self.sdk.addresses.CovenantEscrow.lower(),
+        )
+        names = [c["name"] for c in self._components(self.sdk._covenant_escrow, "getTask")]
+        self.assertEqual(
+            names,
+            ["client", "worker", "amount", "deadline", "status", "disputeCount", "metaHash"],
+        )
+
+    def test_abi_field_order_matches_the_decoder_order(self):
+        # Encode a record in the ABI's own field order and decode it through the
+        # SDK parser: a shifted index would land a value in the wrong attribute.
+        components = self._components(self.sdk._identity, "getAgent")
+        values = {
+            "owner": "0x" + "ab" * 20,
+            "stake": 7,
+            "reputation": 321,
+            "registeredAt": 1_700_000_111,
+            "lastActivity": 1_700_000_222,
+            "active": True,
+            "metadataRoot": b"\x09" * 32,
+        }
+        record = tuple(values[c["name"]] for c in components)
+        agent = CovenantSDK._parse_agent(record)
+        self.assertEqual(agent.wallet, values["owner"])
+        self.assertEqual(agent.staked_amount, values["stake"])
+        self.assertEqual(agent.reputation, values["reputation"])
+        self.assertEqual(agent.registered_at, values["registeredAt"])
+        self.assertEqual(agent.last_task_at, values["lastActivity"])
+        self.assertEqual(agent.is_active, values["active"])
+        self.assertEqual(agent.did, values["metadataRoot"].hex())
+
+        components = self._components(self.sdk._covenant_escrow, "getTask")
+        values = {
+            "client": "0x" + "11" * 20,
+            "worker": "0x" + "22" * 20,
+            "amount": 5,
+            "deadline": 1_800_000_000,
+            "status": 5,
+            "disputeCount": 2,
+            "metaHash": b"\x07" * 32,
+        }
+        record = tuple(values[c["name"]] for c in components)
+        task = CovenantSDK._parse_task(3, record)
+        self.assertEqual(task.client, values["client"])
+        self.assertEqual(task.worker, values["worker"])
+        self.assertEqual(task.payment, values["amount"])
+        self.assertEqual(task.deadline, values["deadline"])
+        self.assertEqual(task.status, TaskStatus.Completed)
+        self.assertEqual(task.description_hash, values["metaHash"].hex())
+
+    def test_v5_count_selectors_exist_and_legacy_ones_do_not(self):
+        self.assertIsNotNone(self.sdk._identity.get_function_by_name("totalAgents"))
+        self.assertIsNotNone(self.sdk._covenant_escrow.get_function_by_name("taskCount"))
+        for legacy in ("getAgentCount",):
+            with self.assertRaises(ValueError):
+                self.sdk._identity.get_function_by_name(legacy)
+        with self.assertRaises(ValueError):
+            self.sdk._covenant_escrow.get_function_by_name("taskCounter")
+
+    def test_register_is_uint96_plus_bytes32_and_payable(self):
+        fn = self.sdk._identity.get_function_by_name("register")
+        self.assertEqual([i["type"] for i in fn.abi["inputs"]], ["uint96", "bytes32"])
+        self.assertEqual(fn.abi["stateMutability"], "payable")
 
 
 class TestMethodSurface(unittest.TestCase):

@@ -32,14 +32,24 @@ export function isQuietMode(): boolean { return _quietMode; }
 
 // ── Status labels ─────────────────────────────────────────────
 
+/**
+ * V5 CovenantEscrow.TaskStatus, in the order the contract declares it
+ * (contracts/v5/core/CovenantEscrow.sol): None, Created, Funded, Submitted,
+ * Disputed, Completed, Failed, Cancelled.
+ *
+ * The legacy V1 order put Funded at 1 and Completed at 4, so reading a V5
+ * record through it printed "InProgress" for a Funded task and "Failed" for a
+ * Completed one. Position 1 is the state createTask writes for a task with no
+ * worker yet, which is why it reads "Created" and not "Assigned".
+ */
 export const TASK_STATUS: Record<number, string> = {
-  0: "Created",
-  1: "Funded",
-  2: "InProgress",
+  0: "None",
+  1: "Created",
+  2: "Funded",
   3: "Submitted",
-  4: "Completed",
-  5: "Failed",
-  6: "Disputed",
+  4: "Disputed",
+  5: "Completed",
+  6: "Failed",
   7: "Cancelled",
 };
 

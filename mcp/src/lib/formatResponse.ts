@@ -52,9 +52,11 @@ export function formatStructuredError(
   cause: string,
   fix: string,
   retryable = true
-): { isError: false; content: Array<{ type: "text"; text: string }> } {
+): { isError: true; content: Array<{ type: "text"; text: string }> } {
   return {
-    isError: false,
+    // A failure the host can see as a failure. With isError:false the calling
+    // model was told the call succeeded and reported the error text as data.
+    isError: true,
     content: [{ type: "text", text: `${error}\n\nWhat happened: ${cause}\n\nNext step: ${fix}` }],
   };
 }

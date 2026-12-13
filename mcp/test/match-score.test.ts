@@ -15,6 +15,8 @@ import {
   successRateScore,
   reputationScore,
   computeMatchScore,
+  V5_WEIGHTS,
+  computeV5MatchScore,
 } from "../src/lib/match-score.js";
 
 const tests: Array<[string, () => void]> = [];
@@ -95,6 +97,49 @@ test("capability matching is case-insensitive and handles empty requirements", (
 test("success rate handles a brand-new worker", () => {
   assert.equal(successRateScore(0, 0), 0.5);
   assert.equal(successRateScore(3, 1), 0.75);
+});
+
+// ── V5 scoring ────────────────────────────────────────────────
+// V5 CovenantIdentity stores (owner, stake, reputation, registeredAt,
+// lastActivity, active, metadataRoot). There is no tasksCompleted, no
+// capabilities array and no price, so the V5 score is capability grants +
+// stake + reputation.
+
+test("V5 weights are 30/15/55 and sum to exactly 100", () => {
+  assert.deepEqual(V5_WEIGHTS, { capability: 30, stake: 15, reputation: 55 });
+  const sum = V5_WEIGHTS.capability + V5_WEIGHTS.stake + V5_WEIGHTS.reputation;
+  assert.equal(sum, 100);
+});
+
+test("a V5 perfect worker scores exactly 1", () => {
+  const score = computeV5MatchScore({
+    capabilityMatch: 1,
+    stakeCompetitiveness: 1,
+    reputation: 1,
+  });
+  assert.equal(score, 1);
+});
+
+test("V5 score with no capability and no reputation is the stake share", () => {
+  const score = computeV5MatchScore({
+    capabilityMatch: 0,
+    stakeCompetitiveness: 1,
+    reputation: 0,
+  });
+  assert.ok(Math.abs(score - 0.15) < 1e-12, `got ${score}`);
+});
+
+test("V5 scores stay inside 0..100", () => {
+  for (let i = 0; i < 5000; i++) {
+    const score = computeV5MatchScore({
+      capabilityMatch: Math.random(),
+      stakeCompetitiveness: Math.random(),
+      reputation: Math.random(),
+    });
+    assert.ok(score >= 0 && score <= 1, `score out of range: ${score}`);
+  }
+  assert.equal(computeV5MatchScore({ capabilityMatch: 9, stakeCompetitiveness: 9, reputation: 9 }), 1);
+  assert.equal(computeV5MatchScore({ capabilityMatch: -9, stakeCompetitiveness: -9, reputation: -9 }), 0);
 });
 
 let failed = 0;
