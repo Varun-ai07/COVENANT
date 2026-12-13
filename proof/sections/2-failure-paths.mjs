@@ -8,7 +8,7 @@
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import {
-  contracts, wallets, register, taskRecord, submitVerdict, STATUS, eth, chainId,
+  contracts, wallets, register, createTask, submit, complete, taskRecord, submitVerdict, STATUS, eth, chainId,
 } from "../lib/seed.mjs";
 
 const JUNK = "https://github.com/octocat/Hello-World";
@@ -50,8 +50,6 @@ await runSection("2. failure paths", async () => {
   };
 
   // ── A. a deliverable that scores below the gate ────────────────
-  // Cloned from GitHub on purpose: this keeps the remote clone and the URL check
-  // exercised, while section 1 scores the branch's own tree in place.
   const { verifyProject } = await import("../../mcp/dist/lib/verify.js");
   const junk = await verifyProject(JUNK, "A working agent-task escrow protocol", "standard");
   observe(`verifier: junk repo ${junk.score}/100 "${junk.verdict}" (cloned from ${JUNK})`);
@@ -66,7 +64,7 @@ await runSection("2. failure paths", async () => {
     "a repository with no code stays below the release threshold",
     junk.score < 70,
     "score below 70",
-    `score ${junk.score} (section 1 scores the protocol's own tree)`
+    `score ${junk.score}`
   );
 
   const taskA = await newTask("0.3");
@@ -302,6 +300,59 @@ await runSection("2. failure paths", async () => {
     secondClaim.reverted,
     "a second claimVerifiedTask reverts",
     secondClaim.reverted ? secondClaim.error : "paid twice"
+  );
+
+  // ── G. a worker-less task cannot take ETH at creation ──────────
+  // createTask with no worker used to accept value, which both charged the
+  // client and locked the ETH with no worker to pay. It is now a two-step
+  // create (no value) then fundTask.
+  const ZERO = "0x0000000000000000000000000000000000000000";
+  const amountG = ethers.parseEther("0.1");
+  const deadlineG = Number((await p.getBlock("latest")).timestamp) + 4200;
+  const escrowBeforeG = await p.getBalance(escrowAddress);
+  const escrowedBeforeG = await escrow.totalEscrowed();
+  const openWithValue = await reverts(
+    escrow.connect(client).createTask(ZERO, amountG, deadlineG, ethers.id("open-task"), { value: amountG })
+  );
+  const escrowAfterG = await p.getBalance(escrowAddress);
+  check(
+    "a worker-less create with value is refused and takes nothing",
+    openWithValue.reverted && escrowAfterG === escrowBeforeG,
+    "createTask reverts (Overpayment) and the escrow balance is unchanged",
+    `${openWithValue.reverted ? openWithValue.error : "accepted the value"}; escrow ${eth(escrowBeforeG)} -> ${eth(escrowAfterG)}`
+  );
+
+  const openCreate = await escrow.connect(client).createTask(ZERO, amountG, deadlineG, ethers.id("open-task"));
+  await openCreate.wait();
+  const openId = await escrow.taskCount();
+  const openTask = await taskRecord(openId);
+  const funded = await escrow.connect(client).fundTask(openId, { value: amountG });
+  await funded.wait();
+  const fundedTask = await taskRecord(openId);
+  check(
+    "fundTask then funds a worker-less task exactly once",
+    openTask.status === 1 &&
+      fundedTask.status === 2 &&
+      escrowAfterG - escrowBeforeG === 0n &&
+      (await p.getBalance(escrowAddress)) === escrowBeforeG + amountG &&
+      (await escrow.totalEscrowed()) === escrowedBeforeG + amountG,
+    "status 1 Created with no ETH taken, then status 2 Funded with +0.1 ETH escrowed once",
+    `created ${STATUS[openTask.status]}, funded ${STATUS[fundedTask.status]}, escrow ` +
+      `${eth(await p.getBalance(escrowAddress))}, totalEscrowed ${eth(await escrow.totalEscrowed())}`
+  );
+
+  // ── H. self-dealing must not farm reputation ──────────────────
+  const repBeforeSelf = Number((await identity.getAgent(client.address)).reputation);
+  const selfTask = await createTask({ client, worker: client, amountEth: "0.1", meta: "self-deal" });
+  await submit({ worker: client, taskId: selfTask.id, deliverable: "self-deal" });
+  await complete({ client, taskId: selfTask.id, verifier: deployer, score: 90 });
+  const repAfterSelf = Number((await identity.getAgent(client.address)).reputation);
+  const selfAfter = await taskRecord(selfTask.id);
+  check(
+    "a self-dealing completion leaves reputation untouched",
+    selfAfter.status === 5 && repAfterSelf === repBeforeSelf,
+    "status 5 Completed and reputation unchanged",
+    `status ${STATUS[selfAfter.status]}, reputation ${repBeforeSelf} -> ${repAfterSelf}`
   );
 
   const identityAddress = await identity.getAddress();

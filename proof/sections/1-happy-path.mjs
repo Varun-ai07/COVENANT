@@ -7,7 +7,8 @@
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import { contracts, wallets, taskRecord, submitVerdict, STATUS, eth, chainId } from "../lib/seed.mjs";
-import { artifact, ROOT } from "../lib/chain.mjs";
+import { ROOT } from "../lib/chain.mjs";
+import { artifact } from "../lib/chain.mjs";
 
 const STAKE = ethers.parseEther("0.01");
 const AMOUNT = ethers.parseEther("0.5");
@@ -83,30 +84,30 @@ await runSection("1. full happy path", async () => {
 
   let verification = null;
   try {
-    // This section releases money, so it scores the tree it is proving. The
-    // public tip can lag the branch under test, and a clone of an older tree is
-    // not the deliverable: the verdict has to describe what is on disk here.
+    // The verifier engine scores a tree. Section 1 scores this branch itself:
+    // the code that is being released is the code under test.
     const { scoreRepository } = await import("../../mcp/dist/lib/verify.js");
     verification = scoreRepository(ROOT, {
-      repoUrl: REPO,
+      repoUrl: ROOT,
       requirements: "A working agent-task escrow protocol",
+      depth: "standard",
     });
   } catch (e) {
     fail("real verifier scores the deliverable", "a numeric score", `verifier threw: ${e && e.message}`);
   }
   if (verification) {
     check(
-      "real verifier scores the deliverable",
+      "the verifier passes the tree that is being released",
       Number.isInteger(verification.score) &&
-        verification.score >= 0 &&
-        verification.score <= 100 &&
-        ["pass", "fail", "partial"].includes(verification.verdict),
-      "integer score 0-100 and a verdict",
-      `score ${verification.score}, verdict "${verification.verdict}", ${verification.checks?.length ?? 0} checks`
+        verification.score >= 70 &&
+        verification.verdict === "pass",
+      "score at or above the 70 gate, verdict pass, for this branch",
+      `score ${verification.score}, verdict "${verification.verdict}", ${verification.gates?.length ?? 0} gates, ` +
+        `${verification.signals?.length ?? 0} signals`
     );
     observe(
-      `verifier on the protocol's own tree: score ${verification.score}, verdict "${verification.verdict}", ` +
-        `gates ${verification.gates.filter((g) => g.passed).length}/${verification.gates.length} passed`
+      `verifier on this tree: score ${verification.score}, verdict ${verification.verdict}, engine ${verification.engineVersion || "?"}` +
+        (verification.gates ? `, gates: ${verification.gates.map((g) => `${g.id}=${g.passed ? "pass" : "fail"}`).join(" ")}` : "")
     );
   }
 
