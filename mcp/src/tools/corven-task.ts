@@ -65,7 +65,9 @@ async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
   return { status: "success", txHash: hash, blockNumber: receipt.blockNumber, gasUsed: receipt.gasUsed };
 }
 
-const TASK_STATUS = ["None", "Created", "Funded", "Submitted", "Completed", "Failed", "Disputed", "Cancelled"];
+// CovenantEscrow V5 TaskStatus, in declaration order:
+// None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled.
+const TASK_STATUS = ["None", "Created", "Funded", "Submitted", "Disputed", "Completed", "Failed", "Cancelled"];
 
 const schema = z.object({
   action: z.enum(["create", "fund", "submit", "verify", "dispute", "get", "list", "submit_milestone", "verify_milestone", "cancel"]),
@@ -343,6 +345,17 @@ export function registerTaskTools(server: McpServer): void {
 
         if (action === "get") {
           const task = await sdk.getTask(BigInt(args.taskId || 0));
+
+          // getTask does not revert for an unknown id: it returns a zeroed
+          // record, which used to be reported as a real task.
+          if (!task.client || /^0x0+$/.test(String(task.client))) {
+            return formatStructuredError(
+              `No task with id ${args.taskId}.`,
+              "CovenantEscrow.getTask returned an empty record for that id.",
+              "Use corven_task({ action: 'list' }) or create the task first.",
+              false
+            );
+          }
 
           const result: Record<string, any> = {
             taskId: Number(task.taskId || args.taskId),

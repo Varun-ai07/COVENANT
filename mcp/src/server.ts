@@ -1,8 +1,10 @@
 /**
- * COVENANT MCP Server — 23 consolidated domain tools.
+ * COVENANT MCP Server — consolidated domain tools.
  *
  * Each tool is a domain router with an `action` parameter.
- * One tool per concept instead of 131 individual tools.
+ * One tool per concept instead of 131 individual tools. The count is read back
+ * from the server after registration, so the startup line cannot drift from
+ * what is actually exposed.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { info } from "./logger.js";
@@ -38,6 +40,21 @@ import { registerEncryptTools } from "./tools/corven-encrypt.js";
 
 // Legacy tools (kept during migration)
 import { registerCovenantHelpTools } from "./tools/covenant-help.js";
+
+/**
+ * How many tools this server actually exposes.
+ *
+ * The startup line used to be a hardcoded number and had drifted below the real
+ * count (28 logged, 32 registered). Reading the registry keeps the two equal.
+ */
+export function countRegisteredTools(server: McpServer): number {
+  const registry = (server as unknown as { _registeredTools?: Record<string, unknown> })
+    ._registeredTools;
+  if (!registry) {
+    throw new Error("MCP SDK no longer exposes _registeredTools; count tools explicitly");
+  }
+  return Object.keys(registry).length;
+}
 
 export function createServer(): McpServer {
   const server = new McpServer({
@@ -95,6 +112,6 @@ export function createServer(): McpServer {
   // ── Help ──────────────────────────────────────────────────────
   registerCovenantHelpTools(server); // corven_help: protocol guide
 
-  info("[SERVER] 28 corven_ domain tools registered");
+  info(`[SERVER] ${countRegisteredTools(server)} corven_ domain tools registered`);
   return server;
 }

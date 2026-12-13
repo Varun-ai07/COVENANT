@@ -46,6 +46,7 @@ import { registerArbitrationCommand } from "./commands/arbitration.js";
 import { registerAttestationCommand } from "./commands/attestation.js";
 import { registerGovernanceCommand } from "./commands/governance.js";
 import { registerRevisionCommand } from "./commands/revision.js";
+import { registerVerifyCommand } from "./commands/verify.js";
 import { CovenantAI } from "./ai.js";
 import { getProvider, listProviders } from "./ai-providers.js";
 import { AI_API_KEY, AI_BASE_URL, AI_MODEL } from "./config.js";
@@ -57,68 +58,43 @@ interface AiCommandOptions {
   baseUrl?: string;
 }
 
-export function buildProgram(): Command {
-const program = new Command();
+// ── Status command ────────────────────────────────────────────
 
-// ── Custom help ───────────────────────────────────────────────
-
-function showHelp(): void {
-  printBanner();
-
-  console.log(chalk.bold.white("  Commands:"));
-  console.log();
-  const cmds: [string, string][] = [
-    ["agent", "Agent identity — register, get, stake, deactivate, capability, total"],
-    ["task", "Task escrow — create, fund, get, submit, complete, cancel, dispute, fail, count"],
-    ["market", "Open task marketplace — post, bid, select, get"],
-    ["settlement", "Payment streams — create, withdraw, cancel, get, count"],
-    ["disputes", "Dispute arbitration (V1) — file, vote, get"],
-    ["arbitration", "Dispute resolution (V5) — create, stake, rule, settle, get, count"],
-    ["attestation", "Attestations — attest, verify, revoke, list, count"],
-    ["governance", "DAO governance — propose, vote, execute, veto, get, count"],
-    ["revision", "Task revisions — request, submit, get, count"],
-    ["batches", "Parallel task batches — create, get, status, aggregate"],
-    ["collectives", "Agent collectives — create, join, get"],
-    ["insurance", "Insurance pool (V5) — join, file-claim, vote, approve, balance, count"],
-    ["receipts", "ERC-8004 receipts (V1) — get, count"],
-    ["milestones", "Milestone tasks (V1) — create, submit, verify"],
-    ["protocol", "Protocol stats — stats, leaderboard"],
-  ];
-
-  for (const [cmd, desc] of cmds) {
-    console.log(chalk.cyan(`    ${cmd.padEnd(14)}`) + chalk.gray(desc));
-  }
-
-  console.log();
-  console.log(chalk.bold.white("  AI:"));
-  console.log(chalk.cyan("    ai [text]".padEnd(17)) + chalk.gray("AI assistant — interactive REPL or one-shot query"));
-
-  console.log();
-  console.log(chalk.bold.white("  Meta:"));
-  console.log(chalk.cyan("    status".padEnd(17)) + chalk.gray("Show wallet, network, contracts, and spending cap"));
-  console.log(chalk.cyan("    help".padEnd(17)) + chalk.gray("Show this help message"));
-  console.log(chalk.cyan("    version".padEnd(17)) + chalk.gray("Show CLI version"));
-
-  console.log();
-  console.log(chalk.bold.white("  Flags:"));
-  console.log(chalk.cyan("    --json".padEnd(17)) + chalk.gray("Output raw JSON instead of formatted text"));
-  console.log(chalk.cyan("    --quiet".padEnd(17)) + chalk.gray("Minimal output — just results, no banners"));
-
-  console.log();
-  console.log(chalk.bold.white("  Examples:"));
-  console.log(chalk.gray('    covenant agent register --stake 0.001 --metadata 0xabc...'));
-  console.log(chalk.gray('    covenant task get 1 --json'));
-  console.log(chalk.gray('    covenant status --quiet'));
-  console.log(chalk.gray('    covenant ai "How many agents are registered?"'));
-  console.log();
+export interface ContractStatus {
+  name: string;
+  address: string;
+  deployed: boolean;
 }
 
-// ── Status command ────────────────────────────────────────────
+/**
+ * Which configured contracts actually hold code on the connected chain.
+ *
+ * `status` used to print "18/18 deployed and verified" from a constant, so it
+ * said the same thing whether or not anything was deployed. This asks the chain.
+ */
+export async function checkContracts(): Promise<ContractStatus[]> {
+  const client = getPublicClient();
+  const entries = Object.entries(CONTRACTS);
+  return Promise.all(
+    entries.map(async ([name, address]) => {
+      try {
+        const code = await client.getBytecode({ address });
+        return { name, address, deployed: !!code && code !== "0x" };
+      } catch {
+        return { name, address, deployed: false };
+      }
+    })
+  );
+}
 
 async function showStatus(): Promise<void> {
   const account = getAccount();
 
   if (!isQuietMode() && !isJsonMode()) printBanner();
+
+  const contracts = await checkContracts().catch(() => [] as ContractStatus[]);
+  const deployed = contracts.filter((c) => c.deployed).length;
+  const missing = contracts.filter((c) => !c.deployed).map((c) => c.name);
 
   if (isJsonMode()) {
     let balance = "0";
@@ -147,7 +123,9 @@ async function showStatus(): Promise<void> {
       balance: balance + " ETH",
       spendingCap: formatEther(SPENDING_LIMIT) + " ETH/session",
       sessionSpent: formatEther(getTotalSpent()) + " ETH",
-      contracts: Object.keys(CONTRACTS).length,
+      contracts: contracts.length,
+      contractsDeployed: deployed,
+      missingContracts: missing,
       totalAgents: agentCount,
     }, null, 2));
     return;
@@ -194,9 +172,71 @@ async function showStatus(): Promise<void> {
     chalk.white(`${formatEther(getTotalSpent())} ETH spent`) + chalk.gray(" / ") +
     chalk.white(`${formatEther(SPENDING_LIMIT)} ETH limit`)
   );
+  const contractColor = deployed === contracts.length ? chalk.green : chalk.yellow;
   console.log(chalk.gray("  Contracts") + "    " +
-    chalk.green(`${Object.keys(CONTRACTS).length}/${Object.keys(CONTRACTS).length} deployed and verified`)
+    contractColor(`${deployed}/${contracts.length} deployed on ${CHAIN_NAME}`)
   );
+  if (missing.length > 0) {
+    console.log(chalk.gray("  Missing") + "      " + chalk.yellow(missing.join(", ")));
+  }
+  console.log();
+}
+
+export function buildProgram(): Command {
+const program = new Command();
+
+// ── Custom help ───────────────────────────────────────────────
+
+function showHelp(): void {
+  printBanner();
+
+  console.log(chalk.bold.white("  Commands:"));
+  console.log();
+  const cmds: [string, string][] = [
+    ["agent", "Agent identity — register, get, stake, deactivate, capability, total"],
+    ["task", "Task escrow — create, fund, get, submit, complete, cancel, dispute, fail, count"],
+    // complete needs the client's signed verdict; `covenant verify submit` signs it
+    ["market", "Open task marketplace — post, bid, select, get"],
+    ["settlement", "Payment streams — create, withdraw, cancel, get, count"],
+    ["disputes", "Dispute arbitration (V1) — file, vote, get"],
+    ["arbitration", "Dispute resolution (V5) — create, stake, rule, settle, get, count"],
+    ["attestation", "Attestations — attest, verify, revoke, list, count"],
+    ["governance", "DAO governance — propose, vote, execute, veto, get, count"],
+    ["revision", "Task revisions — request, submit, get, count"],
+    ["batches", "Parallel task batches — create, get, status, aggregate"],
+    ["collectives", "Agent collectives — create, join, get"],
+    ["insurance", "Insurance pool (V5) — join, file-claim, vote, approve, balance, count"],
+    ["receipts", "ERC-8004 receipts (V1) — get, count"],
+    ["milestones", "Milestone tasks (V1) — create, submit, verify"],
+    ["protocol", "Protocol stats — stats, leaderboard"],
+    ["verify", "Completion verdict — submit (sign + complete), check"],
+  ];
+
+  for (const [cmd, desc] of cmds) {
+    console.log(chalk.cyan(`    ${cmd.padEnd(14)}`) + chalk.gray(desc));
+  }
+
+  console.log();
+  console.log(chalk.bold.white("  AI:"));
+  console.log(chalk.cyan("    ai [text]".padEnd(17)) + chalk.gray("AI assistant — interactive REPL or one-shot query"));
+
+  console.log();
+  console.log(chalk.bold.white("  Meta:"));
+  console.log(chalk.cyan("    status".padEnd(17)) + chalk.gray("Show wallet, network, contracts, and spending cap"));
+  console.log(chalk.cyan("    help".padEnd(17)) + chalk.gray("Show this help message"));
+  console.log(chalk.cyan("    version".padEnd(17)) + chalk.gray("Show CLI version"));
+
+  console.log();
+  console.log(chalk.bold.white("  Flags:"));
+  console.log(chalk.cyan("    --json".padEnd(17)) + chalk.gray("Output raw JSON instead of formatted text"));
+  console.log(chalk.cyan("    --quiet".padEnd(17)) + chalk.gray("Minimal output — just results, no banners"));
+
+  console.log();
+  console.log(chalk.bold.white("  Examples:"));
+  console.log(chalk.gray('    covenant agent register --stake 0.001 --metadata 0xabc...'));
+  console.log(chalk.gray('    covenant task get 1 --json'));
+  console.log(chalk.gray('    covenant status --quiet'));
+  console.log(chalk.gray('    covenant ai "How many agents are registered?"'));
   console.log();
 }
 
@@ -225,6 +265,7 @@ registerArbitrationCommand(program);
 registerAttestationCommand(program);
 registerGovernanceCommand(program);
 registerRevisionCommand(program);
+registerVerifyCommand(program);
 
 // ── Custom help command ───────────────────────────────────────
 

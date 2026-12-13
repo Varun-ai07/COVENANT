@@ -2,7 +2,7 @@
  * Inlined shared types from @covenant/shared-types.
  * Kept local so the MCP package is self-contained when published to npm.
  */
-import type { Address, PublicClient, WalletClient } from "viem";
+import type { Address, Chain, PublicClient, WalletClient } from "viem";
 
 export const TASK_STATUS = {
   0: "Created",
@@ -229,6 +229,10 @@ export interface ContractAddresses {
 
 export interface CovenantConfig {
   chainId: number;
+  /** Chain the configured RPC serves. Used until the RPC reports its own id. */
+  chain?: Chain;
+  /** RPC endpoint, so a chain object can be built for an id we do not know. */
+  rpcUrl?: string;
   publicClient: PublicClient;
   walletClient?: WalletClient;
   contractAddresses?: Partial<ContractAddresses>;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -73,6 +74,10 @@ class CovenantSDK:
         # Load ABIs
         self._registry_abi = _load_abi("AgentRegistry")
         self._escrow_abi = _load_abi("TaskEscrow")
+        # V5 records live in CovenantIdentity / CovenantEscrow. The legacy
+        # AgentRegistry / TaskEscrow ABIs are kept for the V1-only calls.
+        self._identity_abi = _load_abi("CovenantIdentity")
+        self._covenant_escrow_abi = _load_abi("CovenantEscrow")
         self._market_abi = _load_abi("OpenTaskMarket")
         self._batch_abi = _load_abi("ParallelTaskBatch")
         self._collective_abi = _load_abi("AgentCollective")
@@ -113,6 +118,15 @@ class CovenantSDK:
             address=Web3.to_checksum_address(self._addresses.DisputeArbitration),
             abi=self._dispute_abi,
         )
+        # V5 contracts — everything below reads these, not the V1 pair.
+        self._identity: Contract = self._w3.eth.contract(
+            address=Web3.to_checksum_address(self._addresses.CovenantIdentity),
+            abi=self._identity_abi,
+        )
+        self._covenant_escrow: Contract = self._w3.eth.contract(
+            address=Web3.to_checksum_address(self._addresses.CovenantEscrow),
+            abi=self._covenant_escrow_abi,
+        )
 
     # =========================================================================
     # Properties
@@ -142,12 +156,12 @@ class CovenantSDK:
             AgentData with on-chain profile fields.
         """
         checksum = Web3.to_checksum_address(address)
-        result = self._registry.functions.getAgent(checksum).call()
-        return self._parse_agent(result)
+        result = self._identity.functions.getAgent(checksum).call()
+        return self._parse_agent(result, address=checksum)
 
     def get_agent_count(self) -> int:
-        """Get total number of registered agents."""
-        return self._registry.functions.getAgentCount().call()
+        """Get total number of registered agents (CovenantIdentity.totalAgents)."""
+        return self._identity.functions.totalAgents().call()
 
     def find_agents(
         self,
@@ -165,7 +179,16 @@ class CovenantSDK:
         Returns:
             List of agent addresses matching the criteria.
         """
-        addresses = self._registry.functions.getAgentsByCapability(capability).call()
+        # V5 has no capability index: capabilities are hashed grants, so hash
+        # the tag the same way the contract does and keep the holders.
+        tag_hash = Web3.keccak(text=capability)
+        addresses = [
+            addr
+            for addr in self.get_all_agents(limit=1000)
+            if self._identity.functions.hasCapability(
+                Web3.to_checksum_address(addr), tag_hash
+            ).call()
+        ]
 
         if min_reputation is not None:
             filtered: List[str] = []
@@ -189,7 +212,20 @@ class CovenantSDK:
         Returns:
             List of agent addresses.
         """
-        addresses = self._registry.functions.getAllAgents().call()
+        # CovenantIdentity V5 has no getAllAgents(): the AgentRegistered event
+        # log is the only enumeration it offers.
+        logs = self._identity.events.AgentRegistered.get_logs(
+            from_block=self._from_block(), to_block="latest"
+        )
+        seen = set()
+        addresses: List[str] = []
+        for entry in logs:
+            addr = entry["args"]["agent"]
+            key = addr.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            addresses.append(addr)
         return list(addresses[offset : offset + limit])
 
     def register_agent(
@@ -209,8 +245,15 @@ class CovenantSDK:
         assert self._account is not None
 
         stake_wei = self._w3.to_wei(stake_eth, "ether")
-        tx = self._registry.functions.register(
-            name, capabilities
+        # V5 register(uint96 stake, bytes32 metadataRoot) is payable; the old
+        # register(string,string[]) selector does not exist and the call failed
+        # at gas estimation. The name is folded into the metadata root, which is
+        # the only free-form slot V5 keeps on the record. Capabilities are
+        # per-agent hashed grants (grantCapability, owner-only), not part of
+        # registration.
+        metadata_root = Web3.keccak(text=name)
+        tx = self._identity.functions.register(
+            stake_wei, metadata_root
         ).build_transaction(self._base_tx(value=stake_wei))
         return self._send_transaction(tx)
 
@@ -227,12 +270,12 @@ class CovenantSDK:
         Returns:
             TaskData with on-chain task fields.
         """
-        result = self._escrow.functions.getTask(task_id).call()
+        result = self._covenant_escrow.functions.getTask(task_id).call()
         return self._parse_task(task_id, result)
 
     def get_task_count(self) -> int:
-        """Get total number of tasks created."""
-        return self._escrow.functions.taskCounter().call()
+        """Get total number of tasks created (CovenantEscrow.taskCount)."""
+        return self._covenant_escrow.functions.taskCount().call()
 
     def get_client_tasks(self, client: str) -> List[int]:
         """Get all task IDs for a client address.
@@ -1062,44 +1105,78 @@ class CovenantSDK:
     def _send_transaction(self, tx: Dict[str, Any]) -> str:
         """Estimate gas, sign, and send a transaction. Returns tx hash."""
         assert self._account is not None
+        # _base_tx seeds gas with 0 as a placeholder. Passing that placeholder
+        # to eth_estimateGas makes the node reject the call ("requires at least
+        # 21776 gas but got 0"), so estimate without the field and set it after.
+        tx.pop("gas", None)
         tx["gas"] = self._w3.eth.estimate_gas(tx)
         signed = self._account.sign_transaction(tx)
         tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
         return tx_hash.hex()
 
     @staticmethod
-    def _parse_agent(result: tuple) -> AgentData:
-        """Parse on-chain Agent struct tuple into AgentData."""
+    def _parse_agent(result: tuple, address: Optional[str] = None) -> AgentData:
+        """Parse a V5 CovenantIdentity.AgentRecord into AgentData.
+
+        The record is (owner, stake, reputation, registeredAt, lastActivity,
+        active, metadataRoot) — seven fields, in that order. Decoding it as the
+        legacy twelve-field AgentRegistry record is what raised
+        BadFunctionCallOutput.
+        """
+        if len(result) != 7:
+            raise ValueError(
+                f"expected the 7-field V5 agent record, got {len(result)} fields"
+            )
+        owner, stake, reputation, registered_at, last_activity, active, metadata_root = result
         return AgentData(
-            did=result[0].hex() if isinstance(result[0], bytes) else str(result[0]),
-            wallet=result[1],
-            reputation=result[2],
-            is_active=bool(result[3]),
-            tasks_completed=result[4],
-            tasks_failed=result[5],
-            staked_amount=result[6],
-            registered_at=result[7],
-            last_task_at=result[8],
-            name=result[9],
-            total_value_transacted=result[10],
-            capabilities=result[11],
+            did=metadata_root.hex() if isinstance(metadata_root, (bytes, bytearray)) else str(metadata_root),
+            wallet=owner,
+            reputation=reputation,
+            is_active=bool(active),
+            # Not part of the V5 record.
+            tasks_completed=0,
+            tasks_failed=0,
+            staked_amount=stake,
+            registered_at=registered_at,
+            last_task_at=last_activity,
+            name="",
+            total_value_transacted=0,
+            capabilities=[],
         )
 
     @staticmethod
     def _parse_task(task_id: int, result: tuple) -> TaskData:
-        """Parse on-chain Task struct tuple into TaskData."""
+        """Parse a V5 CovenantEscrow.Task into TaskData.
+
+        The record is (client, worker, amount, deadline, status, disputeCount,
+        metaHash) — seven fields, in that order. The legacy thirteen-field
+        TaskEscrow record is what used to be decoded here.
+        """
+        if len(result) != 7:
+            raise ValueError(
+                f"expected the 7-field V5 task record, got {len(result)} fields"
+            )
+        client, worker, amount, deadline, status, _dispute_count, meta_hash = result
         return TaskData(
             task_id=task_id,
-            client=result[0],
-            worker=result[1],
-            payment=result[2],
-            deadline=result[3],
-            description_hash=result[4],
-            deliverable_hash=result[5],
-            status=TaskStatus.from_int(result[6]),
-            created_at=result[7],
-            completed_at=result[8],
-            priority=result[9],
-            uses_milestones=result[11],
-            parent_task_id=result[12],
+            client=client,
+            worker=worker,
+            payment=amount,
+            deadline=deadline,
+            description_hash=meta_hash.hex() if isinstance(meta_hash, (bytes, bytearray)) else str(meta_hash),
+            # Not part of the V5 record.
+            deliverable_hash="",
+            status=TaskStatus.from_int(status),
+            created_at=0,
+            completed_at=0,
+            priority=0,
+            uses_milestones=False,
+            parent_task_id=0,
         )
+
+    def _from_block(self) -> int:
+        """First block to scan for events: COVENANT_FROM_BLOCK, else 0."""
+        raw = os.environ.get("COVENANT_FROM_BLOCK")
+        if raw is None or raw == "":
+            return 0
+        return int(raw)

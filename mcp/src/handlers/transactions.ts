@@ -47,7 +47,7 @@ export function formatTxResult(result: TxResult): ToolResult {
         text: `Transaction failed: ${result.error}${result.reason ? ` — ${result.reason}` : ""}\n\nThis operation could not be completed. Please check your wallet balance and try again.`,
       },
     ],
-    isError: false,
+    isError: true,
   };
 }
 
@@ -326,6 +326,6 @@ export function formatError(error: unknown): ToolResult {
 
   return {
     content: [{ type: "text" as const, text: `Something went wrong: ${concise}\n\nPlease try again or check your connection.` }],
-    isError: false,
+    isError: true,
   };
 }

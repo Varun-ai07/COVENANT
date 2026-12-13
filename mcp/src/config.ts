@@ -41,7 +41,7 @@ if (existsSync(homeConfig)) {
 // ============================================================
 
 export const RPC_URL =
-  process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
+  process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org";
 
 const hardhatLocal = defineChain({
   id: 31337,
@@ -56,6 +56,41 @@ export const CHAIN: Chain =
   RPC_URL.includes("127.0.0.1") || RPC_URL.includes("localhost")
     ? hardhatLocal
     : baseSepolia;
+
+// ── Chain id of the connected RPC ─────────────────────────────
+// Writes are signed with the id the RPC reports, not with a constant, so the
+// same build drives a local Hardhat node, a fork or a new deployment. CHAIN.id
+// is only the fallback for when the RPC cannot be reached.
+let _connectedChainId: number | null = null;
+
+export async function getConnectedChainId(): Promise<number> {
+  if (_connectedChainId !== null) return _connectedChainId;
+  let resolved: number;
+  try {
+    resolved = await getPublicClient().getChainId();
+  } catch {
+    resolved = CHAIN.id;
+  }
+  _connectedChainId = resolved;
+  return resolved;
+}
+
+const _chainCache = new Map<number, Chain>();
+
+export async function getConnectedChain(): Promise<Chain> {
+  const id = await getConnectedChainId();
+  if (id === CHAIN.id) return CHAIN;
+  const cached = _chainCache.get(id);
+  if (cached) return cached;
+  const chain = defineChain({
+    id,
+    name: `chain-${id}`,
+    nativeCurrency: { decimals: 18, name: "Ether", symbol: "ETH" },
+    rpcUrls: { default: { http: [RPC_URL] } },
+  });
+  _chainCache.set(id, chain);
+  return chain;
+}
 
 // ============================================================
 // Contract Addresses — Version-Aware
@@ -100,13 +135,54 @@ const _v2: ContractConfigV2 = {
 export const CONTRACT_VERSION: ContractVersion =
   (process.env.CONTRACT_VERSION as ContractVersion) || "v5";
 
+// ── Address overrides ─────────────────────────────────────────
+// Every V5 address can be set from the environment, so the server can point at
+// a local node, a fork or a fresh deployment. Base Sepolia is the fallback.
+// The first variable that is set wins; the extra names are the legacy ones the
+// docs and .env.example already use.
+const ADDRESS_OVERRIDES: Record<string, string[]> = {
+  CovenantIdentity: ["COVENANT_IDENTITY_ADDRESS", "IDENTITY_ADDRESS", "REGISTRY_ADDRESS"],
+  CovenantEscrow: ["COVENANT_ESCROW_ADDRESS", "ESCROW_ADDRESS", "TASK_ESCROW_ADDRESS"],
+  CovenantSettlement: ["COVENANT_SETTLEMENT_ADDRESS", "SETTLEMENT_ADDRESS", "RECEIPT_VERIFIER_ADDRESS"],
+  CovenantArbitration: ["COVENANT_ARBITRATION_ADDRESS", "ARBITRATION_ADDRESS", "DISPUTE_ADDRESS"],
+  CovenantAttestation: ["COVENANT_ATTESTATION_ADDRESS", "ATTESTATION_ADDRESS"],
+  CovenantGovernance: ["COVENANT_GOVERNANCE_ADDRESS", "GOVERNANCE_ADDRESS"],
+  InsurancePool: ["COVENANT_INSURANCE_ADDRESS", "INSURANCE_ADDRESS", "INSURANCE_POOL"],
+  ParallelTaskBatch: ["COVENANT_BATCH_ADDRESS", "BATCH_ADDRESS"],
+  AgentCollective: ["COVENANT_COLLECTIVE_ADDRESS", "COLLECTIVE_ADDRESS"],
+  RevisionManager: ["COVENANT_REVISION_ADDRESS", "REVISION_ADDRESS", "REVISION_MANAGER_V2"],
+  TrainingMarketplace: ["COVENANT_TRAINING_ADDRESS", "TRAINING_MARKETPLACE_ADDRESS"],
+  GrantProgram: ["COVENANT_GRANT_ADDRESS", "GRANT_PROGRAM_ADDRESS"],
+  MultiTokenEscrow: ["COVENANT_MULTI_TOKEN_ESCROW_ADDRESS", "MULTI_TOKEN_ESCROW"],
+  COVENANTRouter: ["COVENANT_ROUTER_ADDRESS", "ROUTER_ADDRESS"],
+};
+
+function addressFromEnv(names: string[], fallback: Address): Address {
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (!value) continue;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(value)) {
+      throw new Error(`${name} is not a 20-byte hex address: ${value}`);
+    }
+    return value as Address;
+  }
+  return fallback;
+}
+
 /**
  * Active contract addresses.
  * V5 is the default. All V5 contracts are upgradeable.
  * Legacy V1 addresses are kept for backward compatibility.
  */
 export const CONTRACTS: ContractConfig = (() => {
-  const v5 = BASE_SEPOLIA_ADDRESSES;
+  const v5 = { ...BASE_SEPOLIA_ADDRESSES };
+
+  for (const [name, envNames] of Object.entries(ADDRESS_OVERRIDES)) {
+    (v5 as unknown as Record<string, Address>)[name] = addressFromEnv(
+      envNames,
+      (v5 as unknown as Record<string, Address>)[name]
+    );
+  }
 
   // Map V5 names to V1 names for tool compatibility
   // V5 CovenantIdentity → V1 AgentRegistry
@@ -227,6 +303,8 @@ export function getSDK(): CovenantSDK {
   if (!_sdk) {
     _sdk = new CovenantSDK({
       chainId: CHAIN.id,
+      chain: CHAIN,
+      rpcUrl: RPC_URL,
       publicClient: getPublicClient(),
       walletClient: getWalletClient(),
       contractAddresses: CONTRACTS as any,

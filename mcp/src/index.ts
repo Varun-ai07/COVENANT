@@ -68,11 +68,21 @@ async function main(): Promise<void> {
     });
   }
 
-  // Graceful shutdown — stop auto-verifier, clean temp dirs
+  // Graceful shutdown — stop auto-verifier, clean temp dirs.
+  // Each step is guarded: a throw here used to escape the handler and take the
+  // process down with a stack trace instead of a clean exit.
   const shutdown = () => {
     console.error("[BOOT] Shutting down...");
-    if (autoVerifier) autoVerifier.stop();
-    eventWatcher.stop();
+    try {
+      if (autoVerifier) autoVerifier.stop();
+    } catch (error) {
+      console.error("[BOOT] AutoVerifier stop failed:", error);
+    }
+    try {
+      eventWatcher.stop();
+    } catch (error) {
+      console.error("[BOOT] Event watcher stop failed:", error);
+    }
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);

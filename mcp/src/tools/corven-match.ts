@@ -1,39 +1,26 @@
 /**
  * corven_match — Smart Worker Matching MCP Tool
  *
- * Multi-factor scoring algorithm to find the best workers for tasks.
+ * Multi-factor scoring over the V5 on-chain agent record.
  */
 import { z } from "zod";
-import { formatEther } from "viem";
-import { loadAbi, CONTRACTS, getAccount } from "../config.js";
-import { executeOrPrepare, readContract } from "../handlers/wallet.js";
-import { formatTxResult, formatReadResult } from "../handlers/transactions.js";
+import { formatEther, isAddress, type Address } from "viem";
+import { formatReadResult } from "../handlers/transactions.js";
 import { parseContractError, formatStructuredError } from "../lib/formatResponse.js";
-import { loadStore } from "../lib/store.js";
+import {
+  listRegisteredAgents,
+  readAgent,
+  heldCapabilities,
+  type OnChainAgent,
+} from "../lib/agent-directory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-const ABI = loadAbi("AgentRegistry");
-
-interface AgentProfile {
-  address: string;
-  name: string;
-  capabilities: string[];
-  registeredAt: number;
-  lastSeen: number;
-  reputation?: number;
-  bio?: string;
-}
-
-const agentProfiles = loadStore<Record<string, AgentProfile>>('agent_profiles', {});
-
 // Scoring weights and helpers live in ../lib/match-score.ts so they can be unit
-// tested without loading the chain client. The documented 30/20/15/55 weights
-// are normalised there because they sum to 120 and used to produce scores >100%.
+// tested without loading the chain client.
 import {
   capabilityMatchScore,
-  successRateScore,
   reputationScore,
-  computeMatchScore,
+  computeV5MatchScore,
 } from "../lib/match-score.js";
 
 // ─── Input Schemas ───────────────────────────────────────────
@@ -49,19 +36,51 @@ const matchSchema = z.object({
 });
 
 interface ScoredAgent {
-  address: string;
-  name: string;
+  address: Address;
   reputation: number;
-  capabilities: string[];
-  tasksCompleted: number;
-  tasksFailed: number;
-  stakedAmountEth: string;
+  stakeEth: string;
+  active: boolean;
+  registeredAt: number;
+  capabilities: Record<string, boolean>;
   score: number;
   scoreBreakdown: {
     capabilityMatch: number;
-    successRate: number;
-    priceCompetitiveness: number;
+    stakeCompetitiveness: number;
     reputation: number;
+  };
+}
+
+function scoreAgent(
+  agent: OnChainAgent,
+  caps: Record<string, boolean>,
+  maxStakeWei: bigint
+): ScoredAgent {
+  const tags = Object.keys(caps);
+  const held = tags.filter((t) => caps[t]);
+  const capScore = capabilityMatchScore(held, tags);
+  const stakeScore =
+    maxStakeWei === 0n ? 0 : Number((agent.stake * 10000n) / maxStakeWei) / 10000;
+  const repScore = reputationScore(agent.reputation);
+
+  const total = computeV5MatchScore({
+    capabilityMatch: capScore,
+    stakeCompetitiveness: stakeScore,
+    reputation: repScore,
+  });
+
+  return {
+    address: agent.address,
+    reputation: agent.reputation,
+    stakeEth: formatEther(agent.stake),
+    active: agent.active,
+    registeredAt: agent.registeredAt,
+    capabilities: caps,
+    score: Math.round(total * 10000) / 10000,
+    scoreBreakdown: {
+      capabilityMatch: Math.round(capScore * 10000) / 10000,
+      stakeCompetitiveness: Math.round(stakeScore * 10000) / 10000,
+      reputation: Math.round(repScore * 10000) / 10000,
+    },
   };
 }
 
@@ -76,13 +95,12 @@ export function registerMatchTools(server: McpServer): void {
     {
       title: "Smart Worker Matching",
       description:
-        "Find the best workers for your task using multi-factor scoring.\n\n" +
-        "STATUS: This tool is in preview mode. Some actions may return placeholder data.\n\n" +
+        "Find the best workers for your task using multi-factor scoring, read from CovenantIdentity on chain.\n\n" +
         "ACTIONS:\n" +
-        "  find  — Discover and rank agents by capability match, success rate, price competitiveness, and reputation.\n" +
-        "  match — Get a detailed match score for a specific worker against your requirements.\n\n" +
-        "SCORING: capability_match(25%) + success_rate(16.7%) + price_competitiveness(12.5%) + reputation(45.8%) — the documented 30/20/15/55 weighting, normalised so the total is a real 0-100 score.\n" +
-        "WORKFLOW: corven_match find → corven_get_agent (inspect top candidates) → corven_create_task.\n" +
+        "  find  — Enumerate registered agents from the AgentRegistered event log and rank them by capability grants, stake and reputation.\n" +
+        "  match — Score one worker address against your requirements.\n\n" +
+        "SCORING: capability grants (30%) + stake (15%) + reputation (55%). These are the fields V5 CovenantIdentity actually stores; capabilities are checked with hasCapability(keccak256(tag)).\n" +
+        "WORKFLOW: corven_match find → corven_agent (inspect top candidates) → corven_task (create).\n" +
         "WHEN TO USE: Before creating a task to find the optimal worker. Free read-only call, no gas cost.\n\n" +
         "NEXT STEP: Inspect top candidates with corven_agent({ action: 'get' }), then create a task.\n\n" +
         "OUTPUT RULES:\n" +
@@ -119,36 +137,61 @@ export function registerMatchTools(server: McpServer): void {
             const { minReputation: minRep, limit: maxResults } = parsed.data;
             const reqCaps = params.capabilities || [];
 
-            // Search agent_profiles store
-            const { loadStore } = await import("../lib/store.js");
-            const profiles = loadStore<Record<string, any>>("agent_profiles", {});
+            // On-chain only: who registered (event log), then each record.
+            const addresses = await listRegisteredAgents();
+            if (addresses.length === 0) {
+              return formatReadResult(
+                {
+                  count: 0,
+                  matches: [],
+                  query: { capabilities: reqCaps, minReputation: minRep },
+                  note: "No AgentRegistered events on this chain yet.",
+                },
+                "Worker Match — 0 candidates"
+              );
+            }
 
-            const matches = Object.entries(profiles)
-              .map(([addr, p]: [string, any]) => {
-                const agentCaps = p.capabilities || [];
-                const capMatch = reqCaps.length === 0
-                  ? 1
-                  : reqCaps.filter((c: string) => agentCaps.some((ac: string) => ac.toLowerCase() === c.toLowerCase())).length / reqCaps.length;
-                const reputation = p.reputation || 0;
-                const score = capMatch * 0.3 + Math.min(reputation / 1000, 1) * 0.7;
-                return { address: addr, name: p.name || "", capabilities: agentCaps, reputation, score, source: "local" };
-              })
-              .filter((m) => m.score > 0 && (minRep ? m.reputation >= minRep : true))
+            const agents: OnChainAgent[] = [];
+            for (const addr of addresses) {
+              const agent = await readAgent(addr);
+              if (!agent) continue;
+              if (minRep !== undefined && agent.reputation < minRep) continue;
+              agents.push(agent);
+            }
+
+            const maxStake = agents.reduce(
+              (max, a) => (a.stake > max ? a.stake : max),
+              0n
+            );
+
+            const scored: ScoredAgent[] = [];
+            for (const agent of agents) {
+              const caps = await heldCapabilities(agent.address, reqCaps);
+              scored.push(scoreAgent(agent, caps, maxStake));
+            }
+
+            const matches = scored
+              .filter((m) => m.score > 0)
               .sort((a, b) => b.score - a.score)
               .slice(0, maxResults);
 
-            return formatReadResult({
-              count: matches.length,
-              matches: matches.map((m) => ({
-                address: m.address,
-                name: m.name,
-                capabilities: m.capabilities,
-                reputation: m.reputation,
-                score: Math.round(m.score * 100) / 100,
-                source: m.source,
-              })),
-              query: { capabilities: reqCaps, minReputation: minRep },
-            }, `Worker Match — ${matches.length} candidates`);
+            return formatReadResult(
+              {
+                count: matches.length,
+                matches: matches.map((m) => ({
+                  address: m.address,
+                  reputation: m.reputation,
+                  stakeEth: m.stakeEth,
+                  active: m.active,
+                  capabilities: m.capabilities,
+                  score: m.score,
+                  scoreBreakdown: m.scoreBreakdown,
+                })),
+                query: { capabilities: reqCaps, minReputation: minRep },
+                source: "CovenantIdentity (on chain)",
+              },
+              `Worker Match — ${matches.length} candidates`
+            );
           }
 
           case "match": {
@@ -166,13 +209,16 @@ export function registerMatchTools(server: McpServer): void {
             }
             const { workerAddress, capabilities: reqCaps } = parsed.data;
 
-            const agent = (await readContract(
-              CONTRACTS.AgentRegistry,
-              ABI,
-              "getAgent",
-              [workerAddress]
-            )) as any;
+            if (!isAddress(workerAddress)) {
+              return formatStructuredError(
+                "Invalid worker address.",
+                `${workerAddress} is not a 20-byte hex address`,
+                "Pass a full 0x... address.",
+                true
+              );
+            }
 
+            const agent = await readAgent(workerAddress as Address);
             if (!agent) {
               return formatStructuredError(
                 "Agent not found.",
@@ -182,44 +228,22 @@ export function registerMatchTools(server: McpServer): void {
               );
             }
 
-            const caps: string[] = agent.capabilities ?? [];
-            const completed = Number(agent.tasksCompleted ?? 0);
-            const failed = Number(agent.tasksFailed ?? 0);
-            const stake = BigInt(agent.stakedAmount ?? 0);
-            const rep = Number(agent.reputation ?? 0);
-
-            const capScore = capabilityMatchScore(caps, reqCaps);
-            const srScore = successRateScore(completed, failed);
-            const priceScore = 0.5;
-            const repScore = reputationScore(rep);
-
-            const total = computeMatchScore({
-              capabilityMatch: capScore,
-              successRate: srScore,
-              priceCompetitiveness: priceScore,
-              reputation: repScore,
-            });
+            const caps = await heldCapabilities(agent.address, reqCaps);
+            const scored = scoreAgent(agent, caps, agent.stake);
 
             return formatReadResult(
               {
-                address: workerAddress,
-                name: agent.name ?? "Unknown",
-                reputation: rep,
-                capabilities: caps,
-                tasksCompleted: completed,
-                tasksFailed: failed,
-                stakedAmountEth: (() => {
-                  try { return formatEther(stake); } catch { return "0"; }
-                })(),
-                score: Math.round(total * 10000) / 10000,
-                scoreBreakdown: {
-                  capabilityMatch: Math.round(capScore * 10000) / 10000,
-                  successRate: Math.round(srScore * 10000) / 10000,
-                  priceCompetitiveness: Math.round(priceScore * 10000) / 10000,
-                  reputation: Math.round(repScore * 10000) / 10000,
-                },
+                address: scored.address,
+                reputation: scored.reputation,
+                stakeEth: scored.stakeEth,
+                active: scored.active,
+                registeredAt: scored.registeredAt,
+                capabilities: scored.capabilities,
+                score: scored.score,
+                scoreBreakdown: scored.scoreBreakdown,
+                source: "CovenantIdentity (on chain)",
               },
-              `Match score for ${agent.name ?? workerAddress}: ${Math.round(total * 10000) / 10000}`
+              `Match score for ${workerAddress}: ${scored.score}`
             );
           }
 
