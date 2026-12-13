@@ -526,9 +526,12 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       reason: "quick depth does not run the deliverable's tests",
     };
   } else {
-    const install = plan.install ? runWithNetwork(plan.install, INSTALL_TIMEOUT_MS) : null;
-    if (install && !install.ok) {
-      environmentError = `dependency install failed (${plan.install?.cmd} exit ${install.exitCode})`;
+    for (const step of plan.install) {
+      const run = runWithNetwork(step, INSTALL_TIMEOUT_MS);
+      if (!run.ok) {
+        environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
+        break;
+      }
     }
 
     if (plan.build) {
@@ -799,7 +802,7 @@ type TestFamily = "node-tap" | "vitest" | "mocha" | "pytest" | "unittest" | "go"
 interface Plan {
   ecosystem: "node" | "python" | "go" | "rust" | "java" | "make" | "none";
   family: TestFamily;
-  install: Command | null;
+  install: Command[];
   build: Command | null;
   test: Command | null;
 }
@@ -818,7 +821,7 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
     return {
       ecosystem: "go",
       family: "go",
-      install: allowInstall ? { cmd: go, args: ["mod", "download"], cwd: dir } : null,
+      install: allowInstall ? [{ cmd: go, args: ["mod", "download"], cwd: dir }] : [],
       build: { cmd: go, args: ["build", "./..."], cwd: dir },
       test: { cmd: go, args: ["test", "./...", "-count=1", "-v"], cwd: dir },
     };
@@ -828,7 +831,7 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
     return {
       ecosystem: "rust",
       family: "cargo",
-      install: null,
+      install: [],
       build: { cmd: "cargo", args: ["build", "--offline"], cwd: dir },
       test: { cmd: "cargo", args: ["test", "--offline"], cwd: dir },
     };
@@ -838,7 +841,7 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
     return {
       ecosystem: "java",
       family: "maven",
-      install: null,
+      install: [],
       build: { cmd: "mvn", args: ["-q", "-o", "-DskipTests", "compile"], cwd: dir },
       test: { cmd: "mvn", args: ["-q", "-o", "test"], cwd: dir },
     };
@@ -848,7 +851,7 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
     return {
       ecosystem: "java",
       family: "gradle",
-      install: null,
+      install: [],
       build: { cmd: "gradle", args: ["--offline", "-q", "compileJava"], cwd: dir },
       test: { cmd: "gradle", args: ["--offline", "-q", "test"], cwd: dir },
     };
@@ -868,14 +871,14 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
       return {
         ecosystem: "make",
         family: "node-tap",
-        install: null,
+        install: [],
         build: /^build:/m.test(makefile) ? { cmd: "make", args: ["build"], cwd: dir } : null,
         test: { cmd: "make", args: ["test"], cwd: dir },
       };
     }
   }
 
-  return { ecosystem: "none", family: "node-tap", install: null, build: null, test: null };
+  return { ecosystem: "none", family: "node-tap", install: [], build: null, test: null };
 }
 
 function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
@@ -886,12 +889,14 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
       Object.keys(root.devDependencies ?? {}).length > 0);
 
   const lockfile = ["package-lock.json", "npm-shrinkwrap.json"].find((f) => existsSync(join(dir, f)));
-  const install: Command | null =
+  const install: Command[] =
     allowInstall && hasDeps
-      ? lockfile
-        ? { cmd: "npm", args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir }
-        : { cmd: "npm", args: ["install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir }
-      : null;
+      ? [
+          lockfile
+            ? { cmd: "npm", args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir }
+            : { cmd: "npm", args: ["install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir },
+        ]
+      : [];
 
   const buildScript = typeof root?.scripts?.build === "string" && root.scripts.build.trim() !== "";
   const testScript = typeof root?.scripts?.test === "string" && root.scripts.test.trim() !== "";
@@ -923,13 +928,33 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
     }
   }
 
+  // No build script is not the same as nothing to compile: for plain JavaScript
+  // the ecosystem's compile step is a parse check, and a tree whose sources do not
+  // parse is a tree that cannot run. TypeScript without a build script still has
+  // no compile step to prove, and says so in the gate's reason.
+  const jsSources = files
+    .filter((f) => /\.(js|mjs|cjs)$/.test(f) && !isTestFile(f))
+    .sort()
+    .slice(0, 200);
+
   return {
     ecosystem: "node",
     family: nodeFamily(root?.scripts?.test ?? ""),
     install,
     build: buildScript
       ? { cmd: "npm", args: ["run", "build"], cwd: dir }
-      : null,
+      : jsSources.length > 0
+        ? {
+            cmd: "sh",
+            args: [
+              "-c",
+              'for f in "$@"; do node --check "$f" || { echo "syntax error: $f"; exit 1; }; done',
+              "sh",
+              ...jsSources,
+            ],
+            cwd: dir,
+          }
+        : null,
     test: testScript ? { cmd: "npm", args: ["test"], cwd: dir } : null,
   };
 }
@@ -941,19 +966,69 @@ function nodeFamily(script: string): TestFamily {
   return "vitest";
 }
 
+
+/**
+ * The test dependencies a Python project declares for itself.
+ *
+ * A suite that cannot import `freezegun` proves nothing about the code, and the
+ * project already says which packages it needs: `[dependency-groups]` (PEP 735)
+ * or `[project.optional-dependencies]`, under a test-ish key. Names only; pip
+ * resolves the rest.
+ */
+function pythonTestDeps(dir: string): string[] {
+  const toml = readText(join(dir, "pyproject.toml")) ?? "";
+  const found = new Set<string>();
+  let section = "";
+  let collecting = false;
+  let collectingKey = "";
+
+  const take = (line: string) => {
+    for (const match of line.matchAll(/["']([^"']+)["']/g)) {
+      const name = match[1].trim().split(/[\s<>=!;[\]]/)[0];
+      if (name) found.add(name);
+    }
+  };
+
+  for (const raw of toml.split("\n")) {
+    const line = raw.trim();
+    if (collecting) {
+      take(line);
+      if (line.includes("]")) collecting = false;
+      continue;
+    }
+    const sec = line.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      section = sec[1];
+      continue;
+    }
+    if (section !== "dependency-groups" && section !== "project.optional-dependencies") continue;
+    const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*\[(.*)$/);
+    if (!kv) continue;
+    if (!/^(tests?|testing|dev)$/i.test(kv[1])) continue;
+    collectingKey = kv[1];
+    void collectingKey;
+    take(kv[2]);
+    if (!kv[2].includes("]")) collecting = true;
+  }
+  return [...found];
+}
+
 function pythonPlan(dir: string, allowInstall: boolean): Plan {
   // A private virtualenv inside the tree holds only third-party tooling (pytest).
   // The deliverable's own package is never installed, so no build backend of
   // theirs runs outside the sandbox.
   const venv = join(dir, ".covenant", "venv");
   const python = join(venv, "bin", "python");
-  const install: Command | null = allowInstall
-    ? {
-        cmd: "python3",
-        args: ["-m", "venv", venv],
-        cwd: dir,
-      }
-    : null;
+  // pytest, plus whatever the project declares as its own test dependencies.
+  // Nothing of the deliverable's is installed: its build backend would run
+  // outside the sandbox, so the tree is imported from src/ instead.
+  const deps = ["pytest", ...pythonTestDeps(dir)];
+  const install: Command[] = allowInstall
+    ? [
+        { cmd: "python3", args: ["-m", "venv", venv], cwd: dir },
+        { cmd: join(venv, "bin", "pip"), args: ["install", "-q", ...new Set(deps)], cwd: dir },
+      ]
+    : [];
 
   return {
     ecosystem: "python",
@@ -1017,27 +1092,13 @@ function whichBinary(name: string): string {
 }
 
 /**
- * The sandbox gives the child an empty environment, a throwaway HOME, no network
- * and a writable mount only for the tree. Nothing here is inherited, so a key in
- * the verifier's own environment cannot reach worker code.
+ * Everything the deliverable's code touches runs through lib/sandbox.ts: an empty
+ * environment (no key), no network, a hard wall-clock timeout, and only the cloned
+ * tree writable.
  */
 function runInSandbox(command: Command, timeoutMs: number) {
-  return runIsolated("sh", ["-c", SANDBOX_HOSTS_SEED + 'exec "$@"', "sh", command.cmd, ...command.args], {
-    cwd: command.cwd,
-    timeoutMs,
-  });
+  return runIsolated(command.cmd, command.args, { cwd: command.cwd, timeoutMs });
 }
-
-/**
- * The sandbox mounts no /etc/hosts, so a runner that resolves `localhost` (vitest
- * starts a Vite server) dies with EAI_AGAIN and a working suite looks broken.
- * bwrap gives the child a private tmpfs root, so seeding the file there is
- * invisible outside the child and cannot weaken the isolation. The write is
- * best-effort: on the non-namespaced fallback the host's /etc/hosts is already
- * correct and the redirect simply fails.
- */
-const SANDBOX_HOSTS_SEED =
-  "printf '127.0.0.1 localhost\\n::1 localhost\\n' > /etc/hosts 2>/dev/null || true; ";
 
 interface RunResult {
   ok: boolean;

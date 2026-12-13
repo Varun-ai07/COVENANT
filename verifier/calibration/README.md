@@ -43,3 +43,28 @@ committed under `fixtures/`, each a complete repository.
 The gates are the decision. Signals only rank a repository that already cleared
 them, which is why a repository with no test suite cannot buy its way over the
 release threshold with documentation and structure points.
+
+## What this verifier still cannot tell apart
+
+Written down on purpose. A verifier that names its blind spots is easier to trust
+than one that scores 100 and says nothing.
+
+- **A suite copied from the same repository.** Its relative imports still resolve,
+  so coupling passes even when the code it was written against is gone.
+- **Tests that assert on constants defined in the test file** but import one real
+  module so the coupling check sees a hit.
+- **A build script that exits 0 without compiling anything** (`"build": "true"`).
+  The build gate proves an exit code, not that a compiler ran.
+- **Code that is real but wrong.** Every gate asks whether work was executed, not
+  whether the work is correct. Correctness is what the client's own review is for.
+- **Python projects that only work when installed.** pytest runs with `src/` on
+  `sys.path` rather than installing the package (installing would execute the
+  deliverable's build backend outside the sandbox), so a project that needs a real
+  install fails the test gate.
+- **TypeScript with no build script at all.** There is no compile step to prove, so
+  it fails the build gate even when its suite runs.
+- **Test count from `node --test`.** Node counts each test file as a unit when the
+  file declares no tests, so the executed count can be inflated by empty files.
+  The assertion floor and the empty-file ratio are what catch that, not the count.
+- **A determined forger with the verifier's own toolchain.** Everything here raises
+  the cost of faking a deliverable; nothing here makes it impossible.

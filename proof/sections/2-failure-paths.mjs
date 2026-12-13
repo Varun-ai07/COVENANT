@@ -50,10 +50,11 @@ await runSection("2. failure paths", async () => {
   };
 
   // ── A. a deliverable that scores below the gate ────────────────
+  // Cloned from GitHub on purpose: this keeps the remote clone and the URL check
+  // exercised, while section 1 scores the branch's own tree in place.
   const { verifyProject } = await import("../../mcp/dist/lib/verify.js");
   const junk = await verifyProject(JUNK, "A working agent-task escrow protocol", "standard");
-  const good = await verifyProject(GOOD, "A working agent-task escrow protocol", "standard");
-  observe(`verifier: junk repo ${junk.score}/100 "${junk.verdict}", protocol repo ${good.score}/100 "${good.verdict}"`);
+  observe(`verifier: junk repo ${junk.score}/100 "${junk.verdict}" (cloned from ${JUNK})`);
 
   check(
     "the verifier does not pass a repository with no code",
@@ -65,7 +66,7 @@ await runSection("2. failure paths", async () => {
     "a repository with no code stays below the release threshold",
     junk.score < 70,
     "score below 70",
-    `score ${junk.score} (the protocol's own repo scores ${good.score})`
+    `score ${junk.score} (section 1 scores the protocol's own tree)`
   );
 
   const taskA = await newTask("0.3");

@@ -77,7 +77,7 @@ const gateIds = ["build", "tests_execute", "assertions", "code_substance", "test
 const mark = (report) => gateIds.map((id) => (report.gates.find((g) => g.id === id)?.passed ? "+" : "-")).join("");
 const pad = (s, n) => String(s).padEnd(n);
 
-console.log(`engine ${ENGINE_VERSION} · ${cases.length} cases · repeat ${repeat}`);
+if (!asJson) console.log(`engine ${ENGINE_VERSION} · ${cases.length} cases · repeat ${repeat}`);
 if (!asJson) {
   console.log("");
   console.log(`${pad("case", 24)} ${pad("label", 6)} ${pad("score", 6)} ${pad("band", 13)} ${pad("gates", 7)} reason`);
