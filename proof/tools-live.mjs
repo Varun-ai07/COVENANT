@@ -15,7 +15,7 @@
  * Every check prints PASS or FAIL with its evidence. The script exits non-zero
  * when any check fails.
  */
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,9 +35,15 @@ const KEYS = {
   third: "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
 };
 
-const deployed = JSON.parse(
-  readFileSync(join(ROOT, "contracts", "v5", "deployed-addresses.json"), "utf8")
-).contracts;
+// The tracked record is the Base Sepolia deployment. A run against a local node
+// has its own record, written by deploy-v5.cjs, and reading the tracked one there
+// points every call at an address that has no code on that chain.
+const localRecord = join(ROOT, "contracts", "v5", "deployed-addresses.localhost.json");
+const recordPath =
+  /127\.0\.0\.1|localhost/.test(RPC) && existsSync(localRecord)
+    ? localRecord
+    : join(ROOT, "contracts", "v5", "deployed-addresses.json");
+const deployed = JSON.parse(readFileSync(recordPath, "utf8")).contracts;
 const IDENTITY = deployed.CovenantIdentity;
 const ESCROW = deployed.CovenantEscrow;
 const ARB = deployed.CovenantArbitration;
