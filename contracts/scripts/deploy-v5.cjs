@@ -168,6 +168,61 @@ async function main() {
   console.log("Setting authorized arbitration on Escrow...");
   await escrow.setAuthorizedArbitration(deployed.CovenantArbitration);
 
+  // The escrow is the only contract allowed to move an agent's reputation score.
+  // Without this every payout still works, but every reputation write is silently
+  // skipped (ReputationUpdateSkipped), which is how reputation died the first time.
+  console.log("Setting reputation authority on Identity...");
+  await identity.setReputationAuthority(deployed.CovenantEscrow);
+
+  // The escrow is fail-closed: until a verifier is set, completeTask reverts with
+  // NoPassingVerdict and no task can ever be released.
+  const verifierAddress = process.env.VERIFIER_ADDRESS || deployer.address;
+  if (!process.env.VERIFIER_ADDRESS) {
+    console.warn("\n   WARNING: VERIFIER_ADDRESS is not set — using the deployer as the verifier.");
+    console.warn("   The escrow works, but the deployer key can then sign verdicts that release escrow.");
+    console.warn("   Set VERIFIER_ADDRESS to the auto-verifier key before taking real work.\n");
+  }
+  console.log(`Setting escrow verifier to ${verifierAddress}...`);
+  await escrow.setVerifier(verifierAddress);
+
+  // ═══════════════════════════════════════════════════════════════
+  // POST-DEPLOY ASSERTIONS
+  // ═══════════════════════════════════════════════════════════════
+
+  console.log("\n═══ VERIFYING WIRING ═══");
+
+  const expected = [
+    ["escrow.verifier", await escrow.verifier(), verifierAddress],
+    ["identity.reputationAuthority", await identity.reputationAuthority(), deployed.CovenantEscrow],
+    ["escrow.authorizedArbitration", await escrow.authorizedArbitration(), deployed.CovenantArbitration],
+    ["escrow.authorizedSettlement", await escrow.authorizedSettlement(), deployed.CovenantSettlement],
+  ];
+
+  const failures = [];
+  for (const [label, actual, want] of expected) {
+    const ok =
+      actual &&
+      actual !== ethers.ZeroAddress &&
+      actual.toLowerCase() === want.toLowerCase();
+    console.log(`  ${ok ? "ok  " : "FAIL"} ${label} = ${actual}`);
+    if (!ok) failures.push(`${label} is ${actual}, expected ${want}`);
+  }
+
+  const threshold = await escrow.verificationThreshold();
+  console.log(`  ${threshold > 0n ? "ok  " : "FAIL"} escrow.verificationThreshold = ${threshold}`);
+  if (threshold === 0n) failures.push("escrow.verificationThreshold is 0, nothing could ever pass");
+
+  if (failures.length > 0) {
+    // A deployment that produces an escrow nobody can release from, or an identity
+    // that silently ignores every reputation write, is worse than no deployment:
+    // it looks healthy and pays nobody.
+    throw new Error(
+      `Deployment produced a dead escrow. Fix the wiring before using these addresses:\n  - ${failures.join("\n  - ")}`
+    );
+  }
+
+  console.log("  all authorities wired: release, reputation and dispute settlement are live");
+
   // ═══════════════════════════════════════════════════════════════
   // SAVE ADDRESSES
   // ═══════════════════════════════════════════════════════════════
@@ -183,6 +238,13 @@ async function main() {
     deployedAt: new Date().toISOString(),
     deploymentType: "UUPS Proxy",
     contracts: deployed,
+    authorities: {
+      verifier: verifierAddress,
+      reputationAuthority: deployed.CovenantEscrow,
+      authorizedArbitration: deployed.CovenantArbitration,
+      authorizedSettlement: deployed.CovenantSettlement,
+      verificationThreshold: Number(await escrow.verificationThreshold()),
+    },
     note: "V5 UUPS proxies — addresses are PERMANENT. Use upgrades.upgradeProxy() for logic upgrades.",
   };
   fs.writeFileSync(v5Path, JSON.stringify(v5Data, null, 2));

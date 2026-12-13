@@ -161,6 +161,79 @@ export class CovenantSDK {
     });
   }
 
+  /**
+   * Record a verifier-signed EIP-712 verdict. The escrow will not release money
+   * without one whose score clears `verificationThreshold` (default 70).
+   */
+  async submitVerdict(
+    taskId: bigint,
+    score: number,
+    nonce: bigint,
+    issuedAt: bigint,
+    verifierSignature: `0x${string}`,
+  ): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "submitVerdict",
+      args: [taskId, score, nonce, issuedAt, verifierSignature],
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
+  async hasPassingVerdict(taskId: bigint): Promise<boolean> {
+    return (await this.publicClient.readContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "hasPassingVerdict",
+      args: [taskId],
+    })) as boolean;
+  }
+
+  async getVerdict(taskId: bigint): Promise<{
+    score: number;
+    issuedAt: bigint;
+    nonce: bigint;
+    deliverableHash: `0x${string}`;
+  }> {
+    const r = (await this.publicClient.readContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "getVerdict",
+      args: [taskId],
+    })) as any;
+    return {
+      score: Number(r.score ?? r[0] ?? 0),
+      issuedAt: BigInt(r.issuedAt ?? r[1] ?? 0),
+      nonce: BigInt(r.nonce ?? r[2] ?? 0),
+      deliverableHash: (r.deliverableHash ?? r[3]) as `0x${string}`,
+    };
+  }
+
+  async verdictNonce(taskId: bigint): Promise<bigint> {
+    return (await this.publicClient.readContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "verdictNonce",
+      args: [taskId],
+    })) as bigint;
+  }
+
+  /** Arbiter path: split a disputed task's escrow by basis points and close it. */
+  async settleDisputedTask(taskId: bigint, clientBps: number): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "settleDisputedTask",
+      args: [taskId, clientBps],
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
   async completeTask(taskId: bigint, clientSignature: `0x${string}`): Promise<Hash> {
     this.requireWallet();
     return this.walletClient!.writeContract({

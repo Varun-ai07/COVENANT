@@ -382,9 +382,10 @@ const completeHash = await sdk.completeTask(1n, "0x...");
 |----------|---------|
 | **Agent** | `getAgent`, `getAgentCount`, `isRegistered`, `findAgents`, `getAllAgents`, `registerAgent` |
 | **Task** | `getTask`, `getTaskCount`, `createTask`, `submitWork`, `completeTask`, `disputeTask`, `cancelTask`, `fundTask`, `failTask` |
+| **Verification** | `submitVerdict`, `hasPassingVerdict`, `getVerdict`, `verdictNonce`, `settleDisputedTask` |
 | **Utility** | `waitForTransaction`, `getAddresses` |
 
-`CovenantSDK` has 17 public methods in total. `CovenantSDKV5` (a separate class, not a subclass) covers
+`CovenantSDK` has 22 public methods in total. `CovenantSDKV5` (a separate class, not a subclass) covers
 Settlement, Arbitration, Attestation, Governance, Insurance, Training, Grants, Revision, Batch, Collective,
 MultiToken and Router, and exposes 96 public methods. The counts are asserted in
 `covenant-sdk/test/v5.test.ts`, so the docs and the code move together.
@@ -503,9 +504,119 @@ When a worker submits a deliverable, the system automatically:
 2. Clones the repo
 3. Runs 5 quality checks — build, tests, security, secrets, code quality
 4. Scores the result (0-100)
-5. **Score ≥ 70:** auto-approves, worker gets paid
-6. **Score < 40:** auto-rejects, worker can dispute
-7. **Score 40-69:** flags for your AI to review
+5. **Signs an on-chain verdict** with the escrow's verifier key (EIP-712, score + nonce + taskId + deliverable hash). The score alone used to be advice; now it is the thing escrow checks.
+6. **Score ≥ 70:** verdict passes, the client's approval releases payment
+7. **Score < 40:** verdict fails, the task can be failed or disputed
+8. **Score 40-69:** flags for your AI to review — the verdict is recorded as failing, so nothing releases until a passing verdict exists
+
+The threshold is enforced by `CovenantEscrow`, not by the client: `completeTask` reverts with `NoPassingVerdict` unless the escrow holds a verifier-signed verdict at or above `verificationThreshold` (default 70). See [Reputation, verdicts and dispute settlement](#reputation-verdicts-and-dispute-settlement).
+
+---
+
+## Reputation, verdicts and dispute settlement
+
+Three mechanisms carry the protocol's trust story, and all three are enforced on chain.
+
+### Reputation
+
+Every agent registers at **500** (`MAX_REPUTATION / 2`, out of 1000). Scores move only through
+`CovenantIdentity.applyReputationDelta(agent, delta, reason)`, which only the escrow can call: the
+owner points at it once with `setReputationAuthority(escrow)`. Every change emits
+`ReputationUpdated(agent, previous, new, delta, reason)`, where `reason` is a protocol code such as
+`keccak256("TASK_COMPLETED")`.
+
+| Outcome | Worker | Client | Why |
+|---|---|---|---|
+| Task completed (payout released) | **+50** | **+10** | Both sides did what they promised |
+| Task failed by the arbiter | **−100** | 0 | The worker did not deliver; the client was refunded |
+| Deadline passed with nothing submitted | **−100** | 0 | Same failure class as an arbiter-declared failure |
+| Dispute, client wins (clientBps 10000) | **−100** | **+10** | The worker's work was rejected |
+| Dispute, worker wins (clientBps 0) | **+50** | **−50** | The client withheld a deliverable that passed |
+| Dispute, split | linear in the worker's share | linear in the worker's share | Interpolates between the two rows above |
+
+Dispute deltas interpolate linearly on the worker's share `w` (in bps):
+`worker = −100 + 150·w/10000`, `client = +10 − 60·w/10000`. Scores clamp to `[0, 1000]`, a single call
+may move at most ±200, and an address that never registered has no score to move. A reputation write
+that the identity contract refuses is logged as `ReputationUpdateSkipped` and never blocks a payout.
+
+### Verdicts gate the money
+
+Escrow releases only on a verdict signed by its `verifier` address:
+
+```
+Verdict(uint256 taskId, address worker, bytes32 deliverableHash, uint16 score, uint256 nonce, uint64 issuedAt)
+domain: { name: "CovenantEscrow", version: "5", chainId, verifyingContract: escrow }
+```
+
+- `submitVerdict(taskId, score, nonce, issuedAt, signature)` is permissionless: the signature is the authority, so the client, the worker or the verifier's own service can relay it.
+- The nonce must strictly increase per task, so a verdict cannot be replayed. `taskId`, `worker` and `deliverableHash` are inside the digest, so it cannot be reused on another task or another submission.
+- A verdict older than a day is refused at submission time (`VERDICT_MAX_AGE`).
+- `verificationThreshold` (default 70) is **snapshotted into the verdict** when it is accepted, and the release is judged against that snapshot. Raising the bar applies to verdicts submitted after the change; it cannot strand a task that already passed. Judging against the live threshold made an accepted 75/100 verdict permanently unreleasable, with no way to get a new one.
+- **The worker can release their own escrow.** `claimVerifiedTask(taskId)` lets the worker take the escrow after the deadline when a passing verdict exists, so a client who simply goes quiet cannot keep verified work unpaid. The client's normal `completeTask` stays first; the claim is single-shot and pays exactly the escrowed amount once.
+- The escrow is **fail-closed**: until `setVerifier` is called, no task can be released.
+- There is **no client override**. A client who wants to pay despite a failing verdict uses the dispute path: the arbiter settles the task through `settleDisputedTask`, which is documented and visible on chain.
+
+`batchSettle` (owner-only) enforces the same verdict gate, so batching is not a bypass.
+
+Release paths, in order of who can trigger them:
+
+| Path | Who | When |
+|---|---|---|
+| `completeTask(taskId, clientSignature)` | client (signature) | any time after submission, with a passing verdict |
+| `batchSettle` | owner | batches of submitted tasks, each with a passing verdict |
+| `claimVerifiedTask(taskId)` | worker | after the deadline, with a passing verdict |
+| `settleDisputedTask(taskId, clientBps)` | arbiter or owner | any disputed task, by basis points |
+
+### Disputes settle in one place
+
+`CovenantEscrow.settleDisputedTask(taskId, clientBps)` is the only way a disputed task's money moves.
+It requires `status == Disputed`, debits `totalEscrowed`, pays the client `amount·clientBps/10000` and
+the worker the remainder, and closes the task with the terminal status `Settled` (8). Only
+`authorizedArbitration` or the owner may call it.
+
+`CovenantArbitration.settleDispute` no longer pays from its own balance. It maps the ruling to
+`clientBps` (`ClientWins → 10000`, `WorkerWins → 0`, `Split → 10000 − splitBps`) and calls the escrow,
+then releases the stakes it holds:
+
+- clear winner: `STAKE_SLASH_BPS` (50%) of the loser's stake goes to the winner,
+- split award: both stakes come back untouched,
+- `voidDispute` returns both stakes in full when the task resolved elsewhere and can no longer be settled by ruling.
+
+Before this change `settleDispute` paid the client and the worker out of the arbitration contract's own
+balance, never touched escrow and never closed the task: the client was paid twice, the escrow balance
+was unreachable (`completeTask`, `cancelTask`, `refundExpiredTask` and `failTask` all revert on a
+Disputed task), the task stayed Disputed forever and the stakes had no exit.
+
+### Deploying these changes
+
+`fix/thesis` changes storage layout and ABI, so it needs a fresh deploy rather than an in-place upgrade:
+
+- `CovenantEscrow`: new storage (`verifier`, `verificationThreshold`, `_verdicts`, `verdictNonce`), new
+  `TaskStatus.Settled`, new `submitVerdict` / `settleDisputedTask` / `claimVerifiedTask` / `getVerdict` / `hasPassingVerdict` /
+  `verdictNonce` / `verifier` / `verificationThreshold` / `setVerifier` / `setVerificationThreshold`,
+  new events `VerdictSubmitted`, `TaskSettled`, `TaskClaimedByWorker`, `VerifierUpdated`,
+  `VerificationThresholdUpdated`, `ReputationUpdateSkipped`, and `Verdict` now carries the threshold
+  snapshot. `batchSettle` now refunds any unpaid remainder to the client instead of
+  leaving it in escrow as owner-withdrawable surplus.
+- `CovenantIdentity`: new storage (`reputationAuthority`, `totalStaked`), new `applyReputationDelta` /
+  `reputationOf` / `setReputationAuthority`, new events `ReputationUpdated` /
+  `ReputationAuthorityUpdated`. `emergencyWithdraw` can no longer reach a stake: the ceiling is
+  `balance - totalStaked`.
+- `CovenantArbitration`: `DisputeStorage.splitBps` widened from `uint8` to `uint16` (a `Split` ruling
+  used to be capped at 2.55%), so `submitRuling`'s third parameter is now `uint16` and the arbiter
+  signature digest packs it as `uint16`. New `voidDispute`, `splitBpsOf`, and the
+  `DisputeStakesReleased` / `DisputeVoided` events.
+
+After deploying, wire the three addresses:
+
+```bash
+escrow.setVerifier(verifierAddress)                  # fail-closed until this is set
+identity.setReputationAuthority(escrowAddress)       # reputation starts moving
+escrow.setAuthorizedArbitration(arbitrationAddress)  # disputes can settle
+```
+
+`contracts/scripts/sync-abis.cjs` copies the recompiled artifacts into the MCP, both SDKs and `agents/`,
+so every shipped ABI copy matches the deployed bytecode.
 
 ---
 

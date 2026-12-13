@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, statSync, existsSync } from "fs";
 import { join, extname } from "path";
 import { createHash } from "crypto";
 import { loadStore, saveStore } from "./store.js";
+import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -270,14 +271,12 @@ export async function verifyProject(
   const integrationCheck = checks.find((c) => c.dimension === "integration_tests");
   const testQuality = (testCheck?.score || 0) + (integrationCheck?.score || 0);
 
-  const verdict: "pass" | "fail" | "partial" =
-    score >= 75 && testQuality >= 100
-      ? "pass"
-      : score >= 60
-        ? "pass"
-        : score >= 35
-          ? "partial"
-          : "fail";
+  // The threshold is no longer a convention that only the UI knew about: the
+  // escrow refuses to release below VERDICT_THRESHOLD, so this verdict must agree
+  // with it or a "pass" here would produce a signature that cannot pay anyone.
+  // A missing test suite already costs the testing check 50 points, so a repo with
+  // no tests cannot reach the bar by other means.
+  const verdict: "pass" | "fail" | "partial" = classifyScore(score, VERDICT_THRESHOLD);
 
   const summary = generateSummary(checks, score, requirements);
   const recommendations = generateRecommendations(checks);
@@ -387,10 +386,8 @@ async function checkArchitecture(dir: string): Promise<CheckResult> {
 
   const hasSrc =
     existsSync(join(dir, "src")) || existsSync(join(dir, "app"));
-  const hasTests =
-    existsSync(join(dir, "test")) ||
-    existsSync(join(dir, "tests")) ||
-    existsSync(join(dir, "__tests__"));
+  // Nested suites count: `contracts/test/`, `packages/x/tests/` and friends.
+  const hasTests = findTestFiles(dir).length > 0;
   const hasDocs =
     existsSync(join(dir, "docs")) || existsSync(join(dir, "README.md"));
   const hasConfig =
@@ -529,44 +526,38 @@ async function checkTesting(dir: string): Promise<CheckResult> {
   const issues: string[] = [];
   let score = 100;
 
-  const hasTests =
-    existsSync(join(dir, "test")) ||
-    existsSync(join(dir, "tests")) ||
-    existsSync(join(dir, "__tests__")) ||
-    existsSync(join(dir, "spec"));
+  // Fix (fix/thesis): this used to look for test/ tests/ __tests__/ spec/ in the
+  // repository root only. COVENANT keeps 64 passing contract tests in
+  // contracts/test/*.cjs, so the check reported "no test files found" for a repo
+  // that runs a real suite, and a junk repo scored the same as a tested one.
+  const testFiles = findTestFiles(dir);
+  const sourceFiles = getFiles(dir, SOURCE_EXTS);
 
-  if (!hasTests) {
-    issues.push("No test files found");
+  let assertionCount = 0;
+  for (const testFile of testFiles.slice(0, 100)) {
+    try {
+      const content = readFileSync(testFile, "utf-8");
+      assertionCount += (content.match(/\b(expect|assert)\s*\(/g) || []).length;
+    } catch {
+      continue;
+    }
+  }
+
+  if (testFiles.length === 0) {
+    issues.push("No test files found anywhere in the repository tree");
     score -= 50;
   } else {
-    const testFiles = getFiles(dir, [
-      ".test.ts",
-      ".test.js",
-      ".spec.ts",
-      ".spec.js",
-      ".test.tsx",
-    ]);
-    const sourceFiles = getFiles(dir, [".ts", ".tsx", ".js", ".jsx"]);
-
-    const coverage =
-      sourceFiles.length > 0
-        ? (testFiles.length / sourceFiles.length) * 100
-        : 0;
-    if (coverage < 30) {
-      issues.push(`Low test coverage: ${coverage.toFixed(0)}%`);
-      score -= 20;
-    } else if (coverage < 60) {
-      issues.push(`Moderate test coverage: ${coverage.toFixed(0)}%`);
-      score -= 10;
+    if (assertionCount === 0) {
+      issues.push("Test files contain no assertions");
+      score -= 30;
+    } else if (assertionCount < 10) {
+      issues.push(`Only ${assertionCount} assertions across ${testFiles.length} test files`);
+      score -= 15;
     }
 
-    let assertionCount = 0;
-    for (const testFile of testFiles.slice(0, 50)) {
-      const content = readFileSync(testFile, "utf-8");
-      assertionCount += (content.match(/expect\(/g) || []).length;
-    }
-    if (testFiles.length > 0 && assertionCount / testFiles.length < 3) {
-      issues.push("Low assertion density in tests");
+    const ratio = sourceFiles.length > 0 ? (testFiles.length / sourceFiles.length) * 100 : 0;
+    if (ratio < 5) {
+      issues.push(`Test-to-source file ratio: ${ratio.toFixed(1)}%`);
       score -= 10;
     }
   }
@@ -574,11 +565,12 @@ async function checkTesting(dir: string): Promise<CheckResult> {
   return {
     dimension: "testing",
     score: Math.max(0, score),
-    details: `Tests found: ${hasTests}`,
+    details: `Test files: ${testFiles.length}, Assertions: ${assertionCount}, Source files: ${sourceFiles.length}`,
     issues,
     passed: score >= 70,
   };
 }
+
 
 async function checkDocumentation(dir: string): Promise<CheckResult> {
   const issues: string[] = [];
@@ -749,10 +741,7 @@ async function checkIntegrationTests(dir: string): Promise<CheckResult> {
     }
   } else {
     // Check if unit tests exist at all (fallback score)
-    const hasUnitTests =
-      existsSync(join(dir, "test")) ||
-      existsSync(join(dir, "tests")) ||
-      existsSync(join(dir, "__tests__"));
+    const hasUnitTests = findTestFiles(dir).length > 0;
 
     if (hasUnitTests) {
       issues.push("No integration tests found (only unit tests)");
@@ -812,6 +801,70 @@ function countPattern(dir: string, pattern: RegExp): number {
     if (matches) count += matches.length;
   }
   return count;
+}
+
+/** Source extensions the checks scan. */
+const SOURCE_EXTS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sol", ".py", ".go", ".rs"];
+
+/** Directories whose contents are test code, wherever they sit in the tree. */
+const TEST_DIR_NAMES = new Set([
+  "test",
+  "tests",
+  "__tests__",
+  "spec",
+  "e2e",
+  "integration",
+  "__integration__",
+  "__e2e__",
+]);
+
+/**
+ * Every test file in the repository, at any depth.
+ *
+ * A file counts as a test when its name follows a common convention
+ * (x.test.ts, x.spec.js, test_x.py, X_test.go, x.t.sol) or when it lives under a
+ * test directory. `__tests__` is in TEST_DIR_NAMES, and getFiles skips entries
+ * starting with "_", so directories are walked explicitly here.
+ */
+function findTestFiles(dir: string, depth = 0): string[] {
+  const found: string[] = [];
+  if (depth > 12) return found;
+
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return found;
+  }
+
+  const inTestDir = TEST_DIR_NAMES.has(dir.split("/").pop() || "");
+
+  for (const entry of entries) {
+    if (SKIP_DIRS.has(entry)) continue;
+    const fullPath = join(dir, entry);
+    let stat;
+    try {
+      stat = statSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      if (entry.startsWith(".") && entry !== "__tests__") continue;
+      found.push(...findTestFiles(fullPath, depth + 1));
+      continue;
+    }
+    if (isTestFileName(entry) || inTestDir) found.push(fullPath);
+  }
+
+  return found;
+}
+
+function isTestFileName(name: string): boolean {
+  if (/\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/.test(name)) return true;
+  if (/^test_.*\.py$/.test(name) || /_test\.py$/.test(name)) return true;
+  if (/(^Test.*|.*Tests?)\.(java|kt|cs|scala)$/.test(name)) return true;
+  if (/\.t\.sol$/.test(name)) return true;
+  return false;
 }
 
 function getFiles(dir: string, extensions: string[]): string[] {

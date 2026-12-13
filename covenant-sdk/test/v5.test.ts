@@ -93,12 +93,14 @@ describe("CovenantSDKV5", () => {
 describe("documented method surface", () => {
   // These numbers are quoted in README.md. If the SDK surface changes, the
   // docs change with it in the same commit.
-  it("CovenantSDK exposes 17 public methods", () => {
+  it("CovenantSDK exposes 22 public methods", () => {
     const publicMethods = Object.getOwnPropertyNames(CovenantSDK.prototype).filter(
       (name) => name !== "constructor" && !name.startsWith("_") &&
         !["requireWallet", "parseAgentData", "parseTaskData", "mapV5Status"].includes(name),
     );
-    expect(publicMethods).toHaveLength(17);
+    // 17 before fix/thesis; +5 verdict/settlement methods:
+    // submitVerdict, hasPassingVerdict, getVerdict, verdictNonce, settleDisputedTask.
+    expect(publicMethods).toHaveLength(22);
   });
 
   it("CovenantSDKV5 exposes 96 public methods", () => {
