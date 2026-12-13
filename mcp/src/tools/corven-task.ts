@@ -204,7 +204,7 @@ export function registerTaskTools(server: McpServer): void {
               action: "Approve and release payment for task #" + args.taskId,
               worker: taskInfo.worker,
               payment: formatEther(taskInfo.payment) + " ETH",
-              reason: "Releases escrowed ETH to worker. A client signature is generated automatically.",
+              reason: "Releases escrowed ETH to worker. Requires a passing verifier verdict on chain; a client signature is generated automatically.",
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
@@ -222,6 +222,20 @@ export function registerTaskTools(server: McpServer): void {
           const taskData = await sdk.getTask(taskIdBig);
           if (taskData.client.toLowerCase() !== account.address.toLowerCase()) {
             return formatError(new Error(`Only the task client (${taskData.client}) can verify. You are ${account.address}.`));
+          }
+
+          // The escrow only releases on a verifier verdict that clears its threshold.
+          // Check it here so the client gets a clear reason instead of a bare revert.
+          const passing = await sdk.hasPassingVerdict(taskIdBig);
+          if (!passing) {
+            const verdict = await sdk.getVerdict(taskIdBig);
+            return formatError(
+              new Error(
+                verdict.nonce === 0n
+                  ? `Task #${args.taskId} has no verifier verdict on chain yet, so the escrow will not release payment. The verifier must attest first (corven_verify deep, then the verifier submits the verdict).`
+                  : `Task #${args.taskId} scored ${verdict.score}/100, below the escrow's threshold, so payment cannot release. Ask for a revision, or dispute the task and let the arbiter settle it.`
+              )
+            );
           }
 
           const pad32 = (val: bigint | number | string) => {

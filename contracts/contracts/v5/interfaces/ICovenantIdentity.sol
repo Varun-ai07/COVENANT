@@ -27,6 +27,8 @@ interface ICovenantIdentity {
     event StakeWithdrawn(address indexed agent, uint96 amount);
     event CapabilityGranted(address indexed agent, bytes32 capabilityHash, uint32 expiry);
     event CapabilityRevoked(address indexed agent, bytes32 capabilityHash);
+    event ReputationAuthorityUpdated(address indexed authority);
+    event ReputationUpdated(address indexed agent, uint16 previousReputation, uint16 newReputation, int16 delta, bytes32 reason);
 
     function register(uint96 stake, bytes32 metadataRoot) external payable;
     function deactivate() external;
@@ -37,6 +39,11 @@ interface ICovenantIdentity {
     function grantCapability(address agent, bytes32 capabilityHash, uint32 expiry, uint128 valueLimit) external;
     function revokeCapability(address agent, bytes32 capabilityHash) external;
     function isRegistered(address agent) external view returns (bool);
+    /// @notice Only callable by `reputationAuthority`; moves one agent's score.
+    function applyReputationDelta(address agent, int16 delta, bytes32 reason) external returns (uint16 newReputation);
+    function reputationOf(address agent) external view returns (uint16);
+    function reputationAuthority() external view returns (address);
+    function setReputationAuthority(address authority) external;
     function getAgent(address agent) external view returns (AgentRecord memory);
     function getCapability(address agent, bytes32 capabilityHash) external view returns (CapabilityRecord memory);
     function hasCapability(address agent, bytes32 capabilityHash) external view returns (bool);

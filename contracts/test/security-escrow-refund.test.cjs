@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
+const { submitVerdict } = require("./helpers/verdict.cjs");
 
 /**
  * Security regression tests for CovenantEscrow.
@@ -10,13 +11,13 @@ const { ethers, upgrades } = require("hardhat");
  * submitWork().
  */
 describe("CovenantEscrow — deadline refund path", function () {
-  let escrow, owner, client, worker, stranger;
+  let escrow, owner, client, worker, stranger, verifier;
 
   const HOUR = 60 * 60;
   const AMOUNT = ethers.parseEther("0.01");
 
   async function deploy() {
-    [owner, client, worker, stranger] = await ethers.getSigners();
+    [owner, client, worker, stranger, verifier] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("CovenantEscrow");
     escrow = await upgrades.deployProxy(Factory, [ethers.ZeroAddress === "0x" ? owner.address : owner.address], { kind: "uups" });
     await escrow.waitForDeployment();
@@ -42,7 +43,11 @@ describe("CovenantEscrow — deadline refund path", function () {
 
   it("pays out normally when the worker submits and the client signs", async function () {
     const { taskId } = await fundedTask(2 * HOUR + 120);
-    await escrow.connect(worker).submitWork(taskId, ethers.keccak256(ethers.toUtf8Bytes("work")));
+    await escrow.setVerifier(verifier.address);
+    const deliverable = ethers.keccak256(ethers.toUtf8Bytes("work"));
+    await escrow.connect(worker).submitWork(taskId, deliverable);
+    // A release now also needs a passing verifier verdict for this deliverable.
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash: deliverable, score: 85 });
 
     const message = ethers.solidityPackedKeccak256(
       ["uint256", "uint256", "address"],

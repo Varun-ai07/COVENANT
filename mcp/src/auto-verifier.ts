@@ -18,12 +18,20 @@ import { createPublicClient, createWalletClient, http, type Address, type Hash, 
 import { baseSepolia } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
 import { execFileSync, execSync } from "child_process";
-import { existsSync, readFileSync, rmSync } from "fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
 import { createHash } from "crypto";
 import { CONTRACTS } from "./config.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl } from "./lib/verify.js";
 import { parsePassCount, runIsolated, sandboxAvailable } from "./lib/sandbox.js";
+import {
+  VERDICT_THRESHOLD,
+  VERDICT_TYPES,
+  buildVerdictMessage,
+  classifyScore,
+  nextNonce,
+  verdictDomain,
+} from "./lib/verdict.js";
 
 // ─── Configuration ───────────────────────────────────────────
 
@@ -37,6 +45,15 @@ const ESCROW_ABI = [
   { "name": "completeTask", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "clientSignature", "type": "bytes" }], "outputs": [] },
   { "name": "failTask", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "reason", "type": "bytes32" }], "outputs": [] },
   { "name": "taskCount", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "uint256" }] },
+  // fix/thesis: a release requires a verifier-signed verdict at or above the
+  // on-chain threshold, so the verifier signs and submits one before anyone can
+  // complete the task.
+  { "name": "submitVerdict", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "score", "type": "uint16" }, { "name": "nonce", "type": "uint256" }, { "name": "issuedAt", "type": "uint64" }, { "name": "verifierSignature", "type": "bytes" }], "outputs": [{ "name": "passed", "type": "bool" }] },
+  { "name": "hasPassingVerdict", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "bool" }] },
+  { "name": "verdictNonce", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "uint256" }] },
+  { "name": "verifier", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "address" }] },
+  { "name": "verificationThreshold", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "uint8" }] },
+  { "type": "event", "name": "VerdictSubmitted", "inputs": [{ "name": "taskId", "type": "uint256", "indexed": true }, { "name": "score", "type": "uint8", "indexed": false }, { "name": "nonce", "type": "uint256", "indexed": false }, { "name": "passed", "type": "bool", "indexed": false }, { "name": "deliverableHash", "type": "bytes32", "indexed": false }] },
 ];
 
 const IDENTITY_ABI = [
@@ -106,6 +123,8 @@ export class AutoVerifier {
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private lastProcessedBlock: bigint = 0n;
   private running = false;
+  /** Score a deliverable must reach before this service signs a passing verdict. */
+  private threshold: number = VERDICT_THRESHOLD;
 
   constructor(config: {
     rpcUrl?: string;
@@ -130,6 +149,7 @@ export class AutoVerifier {
       });
     }
 
+    this.threshold = config.scoreThreshold ?? VERDICT_THRESHOLD;
     this.limiter = new ConcurrencyLimiter(config.maxConcurrent || 5);
   }
 
@@ -338,7 +358,7 @@ export class AutoVerifier {
       // Run verification checks
       const checks = await this.runChecks(tmpDir);
       const score = Math.round(checks.reduce((sum, c) => sum + c.score, 0) / checks.length);
-      let verdict: "pass" | "fail" | "partial" = score >= 70 ? "pass" : score >= 40 ? "partial" : "fail";
+      let verdict: "pass" | "fail" | "partial" = classifyScore(score, this.threshold);
       // A score that never executed a passing test cannot auto-approve: the
       // checks are static greps, and the tests check is the only one that runs
       // the worker's code. Without it, "pass" is an opinion, not a result.
@@ -421,6 +441,43 @@ export class AutoVerifier {
   }
 
   /**
+   * Nearest directory (root first, then monorepo workspaces) whose package.json
+   * declares a `test` script.
+   */
+  private findTestRunner(dir: string, depth = 0): string | null {
+    if (depth > 3) return null;
+    try {
+      const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
+      if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim().length > 0) {
+        return dir;
+      }
+    } catch {
+      /* no package.json here */
+    }
+
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return null;
+    }
+
+    const skip = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage"]);
+    const candidates = entries.filter((e) => !skip.has(e) && !e.startsWith("."));
+    for (const entry of candidates) {
+      const full = `${dir}/${entry}`;
+      try {
+        if (!statSync(full).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const hit = this.findTestRunner(full, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /**
    * Runs the deliverable's own test suite in the sandbox and scores it on tests
    * that actually executed and passed.
    *
@@ -429,21 +486,17 @@ export class AutoVerifier {
    * auto-approve bar with no working code.
    */
   private checkTests(dir: string): { name: string; passed: boolean; score: number } {
-    let hasTestScript = false;
-    try {
-      const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
-      hasTestScript = typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim().length > 0;
-    } catch {
-      hasTestScript = false;
-    }
-
-    if (!hasTestScript) {
+    // Look for the nearest package.json that declares a test script, not just the
+    // repository root. COVENANT's 64 contract tests live in contracts/package.json,
+    // so a root-only lookup reported "no tests" for a repo that runs a full suite.
+    const testRoot = this.findTestRunner(dir);
+    if (!testRoot) {
       // No declared test command: nothing was proven. Files named *.test.* are
       // not evidence.
       return { name: "tests", passed: false, score: 0 };
     }
 
-    const run = runIsolated("npm", ["test"], { cwd: dir, timeoutMs: 300000 });
+    const run = runIsolated("npm", ["test"], { cwd: testRoot, timeoutMs: 300000 });
     const passes = parsePassCount(`${run.stdout}\n${run.stderr}`);
 
     if (!run.ok || passes === 0) {
@@ -521,6 +574,75 @@ export class AutoVerifier {
     };
   }
 
+  // ─── Verdict ───────────────────────────────────────────────
+
+  /**
+   * Sign an EIP-712 verdict with the verifier key and submit it to the escrow.
+   *
+   * Returns false when this service is not the escrow's verifier (or no wallet is
+   * configured), in which case nothing can release the task and the client is told.
+   */
+  private async submitVerdictForJob(job: VerificationJob, result: VerificationResult): Promise<boolean> {
+    if (!this.walletClient || !this.walletClient.account) return false;
+    const walletAddr = (this.walletClient.account.address as Address).toLowerCase();
+
+    try {
+      const verifierAddr = (await this.publicClient.readContract({
+        address: COVENANT_ESCROW,
+        abi: ESCROW_ABI,
+        functionName: "verifier",
+      })) as Address;
+      if (!verifierAddr || verifierAddr === "0x0000000000000000000000000000000000000000") {
+        console.error(`[AutoVerifier] Task ${job.taskId}: escrow has no verifier configured.`);
+        return false;
+      }
+      if (verifierAddr.toLowerCase() !== walletAddr) {
+        console.error(`[AutoVerifier] Task ${job.taskId}: wallet ${walletAddr} is not the escrow verifier ${verifierAddr}.`);
+        return false;
+      }
+
+      const previousNonce = (await this.publicClient.readContract({
+        address: COVENANT_ESCROW,
+        abi: ESCROW_ABI,
+        functionName: "verdictNonce",
+        args: [job.taskId],
+      })) as bigint;
+
+      const chainId = await this.publicClient.getChainId();
+      const message = buildVerdictMessage({
+        taskId: job.taskId,
+        worker: job.worker,
+        deliverableHash: job.deliverableHash as `0x${string}`,
+        score: result.score,
+        nonce: nextNonce(previousNonce),
+        issuedAt: BigInt(Math.floor(Date.now() / 1000)),
+      });
+
+      const signature = await this.walletClient.signTypedData({
+        account: this.walletClient.account,
+        domain: verdictDomain(chainId, COVENANT_ESCROW),
+        types: VERDICT_TYPES,
+        primaryType: "Verdict",
+        message,
+      });
+
+      const hash = await this.walletClient.writeContract({
+        address: COVENANT_ESCROW,
+        abi: ESCROW_ABI,
+        functionName: "submitVerdict",
+        args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
+        chain: baseSepolia,
+        account: this.walletClient.account,
+      });
+
+      console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
+      return true;
+    } catch (e) {
+      console.error(`[AutoVerifier] Task ${job.taskId}: verdict submission failed:`, e instanceof Error ? e.message : e);
+      return false;
+    }
+  }
+
   // ─── Auto-Decision ─────────────────────────────────────────
 
   private async autoDecide(job: VerificationJob, result: VerificationResult): Promise<void> {
@@ -540,11 +662,21 @@ export class AutoVerifier {
       const taskClient = task[0] as Address;
       const walletAddr = this.walletClient.account.address as Address;
 
+      // The escrow will not release money on a score alone any more: it needs a
+      // verifier-signed verdict on chain. Sign and submit it first, whatever the
+      // verdict is, so the outcome is recorded either way.
+      const verdictRecorded = await this.submitVerdictForJob(job, result);
+      if (!verdictRecorded && result.verdict === "pass") {
+        console.error(`[AutoVerifier] Task ${job.taskId}: verdict not submitted, cannot release.`);
+        notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS) but no on-chain verdict could be recorded, so payment cannot release. The escrow verifier address must sign the verdict.`, Number(job.taskId));
+        return;
+      }
+
       if (result.verdict === "pass") {
         // Only auto-approve if our wallet IS the task client
         if (walletAddr.toLowerCase() !== taskClient.toLowerCase()) {
           console.error(`[AutoVerifier] Task ${job.taskId}: Score ${result.score}/100 PASS, but wallet ${walletAddr} is not task client ${taskClient}. Cannot auto-approve. Client must approve manually.`);
-          notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS). Auto-approval skipped — your wallet must approve. Call corven_task({ action: 'verify', taskId: ${job.taskId}, confirm: true })`, Number(job.taskId));
+          notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS) and the verdict is on chain. Your wallet must approve the release. Call corven_task({ action: 'verify', taskId: ${job.taskId}, confirm: true })`, Number(job.taskId));
           return;
         }
 

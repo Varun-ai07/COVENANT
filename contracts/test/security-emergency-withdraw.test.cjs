@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
+const { submitVerdict } = require("./helpers/verdict.cjs");
 
 /**
  * S8 regression: emergencyWithdraw() must never be able to reach funds that
@@ -9,12 +10,12 @@ const { ethers, upgrades } = require("hardhat");
  * repeated calls took user escrow, not protocol revenue.
  */
 describe("CovenantEscrow — owner cannot drain escrow", function () {
-  let escrow, owner, client, worker, stranger;
+  let escrow, owner, client, worker, stranger, verifier;
   const HOUR = 60 * 60;
   const AMOUNT = ethers.parseEther("0.01");
 
   beforeEach(async function () {
-    [owner, client, worker, stranger] = await ethers.getSigners();
+    [owner, client, worker, stranger, verifier] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("CovenantEscrow");
     escrow = await upgrades.deployProxy(Factory, [owner.address], { kind: "uups" });
     await escrow.waitForDeployment();
@@ -62,7 +63,9 @@ describe("CovenantEscrow — owner cannot drain escrow", function () {
 
   it("releases the accounting once the task pays out", async function () {
     const taskId = await fundedTask();
+    await escrow.setVerifier(verifier.address);
     await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash: ethers.ZeroHash, score: 90 });
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const message = ethers.solidityPackedKeccak256(
       ["uint256", "uint256", "address"],

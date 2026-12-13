@@ -40,7 +40,15 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     uint96 public minimumStake;
     address public reputationOracle;
 
+    /// @notice The only contract allowed to move an individual agent's score.
+    /// @dev Appended after reputationOracle and carved out of the storage gap, so
+    ///      every pre-existing slot keeps its position for UUPS upgrades.
+    address public reputationAuthority;
+
     uint256 public constant MAX_REPUTATION = 1000;
+    /// @notice Largest score move a single authorised call may make.
+    /// @dev Keeps a compromised or buggy escrow from zeroing an agent in one tx.
+    uint16 public constant MAX_REPUTATION_DELTA = 200;
 
     event AgentRegistered(address indexed agent, uint96 stake);
     event AgentDeactivated(address indexed agent);
@@ -51,6 +59,10 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     event CapabilityGranted(address indexed agent, bytes32 capabilityHash, uint32 expiry);
     event CapabilityRevoked(address indexed agent, bytes32 capabilityHash);
     event EmergencyWithdraw(address indexed to, uint256 amount);
+    event ReputationAuthorityUpdated(address indexed authority);
+    /// @notice Emitted on every score change. `reason` is a protocol code such as
+    ///         keccak256("TASK_COMPLETED") so the history is reconstructable off-chain.
+    event ReputationUpdated(address indexed agent, uint16 previousReputation, uint16 newReputation, int16 delta, bytes32 reason);
 
     error AlreadyRegistered();
     error NotRegistered();
@@ -65,6 +77,8 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     error CapabilityExpired();
     error CapabilityNotFound();
     error ExcessiveWithdraw();
+    error NotReputationAuthority();
+    error ReputationDeltaTooLarge();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -173,6 +187,50 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         if (oracle == address(0)) revert InvalidAddress();
         reputationOracle = oracle;
     }
+
+    /// @notice Point the writable reputation path at one contract (the escrow).
+    /// @dev Deliberately separate from `reputationOracle`, which only publishes the
+    ///      Merkle root. This role can move a single agent's score and nothing else:
+    ///      it cannot register, stake, deactivate, or touch capabilities.
+    function setReputationAuthority(address authority) external onlyOwner {
+        if (authority == address(0)) revert InvalidAddress();
+        reputationAuthority = authority;
+        emit ReputationAuthorityUpdated(authority);
+    }
+
+    /// @notice Move one agent's reputation by `delta`, clamped to [0, MAX_REPUTATION].
+    /// @dev Only the reputation authority may call. Unregistered agents are rejected
+    ///      rather than silently given a score, so a payout to a non-agent address
+    ///      cannot create phantom reputation.
+    function applyReputationDelta(address agent, int16 delta, bytes32 reason)
+        external
+        nonReentrant
+        whenNotPaused
+        returns (uint16 newReputation)
+    {
+        if (msg.sender != reputationAuthority) revert NotReputationAuthority();
+        AgentRecordStorage storage record = _agents[agent];
+        if (!record.active) revert NotRegistered();
+        if (delta > int16(MAX_REPUTATION_DELTA) || delta < -int16(MAX_REPUTATION_DELTA)) {
+            revert ReputationDeltaTooLarge();
+        }
+
+        uint16 previous = record.reputation;
+        int256 next = int256(uint256(previous)) + int256(delta);
+        if (next < 0) next = 0;
+        if (next > int256(MAX_REPUTATION)) next = int256(MAX_REPUTATION);
+
+        newReputation = uint16(uint256(next));
+        record.reputation = newReputation;
+        record.lastActivity = uint32(block.timestamp);
+
+        emit ReputationUpdated(agent, previous, newReputation, delta, reason);
+    }
+
+    /// @notice Current score for `agent` (0 when never registered).
+    function reputationOf(address agent) external view returns (uint16) {
+        return _agents[agent].reputation;
+    }
     function setMinimumStake(uint96 stake) external onlyOwner { minimumStake = stake; }
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }
@@ -180,5 +238,6 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    uint256[50] private __gap;
+    // One slot was taken by reputationAuthority above.
+    uint256[49] private __gap;
 }

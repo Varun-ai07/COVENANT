@@ -24,7 +24,11 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         uint256 taskId;
         address disputant;
         DisputeRuling ruling;
-        uint8 splitBps;
+        /// @dev Worker's share of the award in basis points. Was uint8, which capped
+        ///      every "Split" ruling at 2.55%; widened so 0-10000 is representable.
+        ///      Changing the field width is a storage-layout change: this needs a
+        ///      fresh deploy, not an in-place upgrade.
+        uint16 splitBps;
         uint32 createdAt;
         bytes32 evidenceHash;
         uint96 clientStake;
@@ -50,8 +54,12 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     event DisputeCreated(uint256 indexed disputeId, uint256 indexed taskId, address indexed disputant);
     event DisputeStaked(uint256 indexed disputeId, address indexed staker, uint96 amount);
-    event DisputeRuled(uint256 indexed disputeId, uint8 ruling, uint8 splitBps);
+    event DisputeRuled(uint256 indexed disputeId, uint8 ruling, uint16 splitBps);
     event DisputeSettled(uint256 indexed disputeId, address client, address worker, uint128 clientPayout, uint128 workerPayout);
+    /// @notice Stakes released at settlement. `slashToClient`/`slashToWorker` is the
+    ///         STAKE_SLASH_BPS forfeiture paid by the losing side.
+    event DisputeStakesReleased(uint256 indexed disputeId, uint256 toClient, uint256 toWorker);
+    event DisputeVoided(uint256 indexed disputeId, uint256 toClient, uint256 toWorker);
     event EmergencyWithdraw(address indexed to, uint256 amount);
 
     // ═══════════════════════════════════════════════════════════════
@@ -144,18 +152,19 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     function submitRuling(
         uint256 disputeId,
         uint8 ruling,
-        uint8 splitBps,
+        uint16 splitBps,
         bytes calldata arbiterSignature
     ) external nonReentrant {
         if (msg.sender != arbiter) revert NotArbiter();
         if (ruling < 1 || ruling > 3) revert InvalidRuling();
-        if (splitBps > 10000) revert InvalidSplit();
+        if (splitBps > 10000) revert InvalidSplit(); // reachable now that splitBps is uint16
 
         DisputeStorage storage dispute = _disputes[disputeId];
         if (dispute.taskId == 0) revert DisputeNotFound();
         if (dispute.ruling != DisputeRuling.None) revert AlreadyRuled();
 
         // Verify arbiter signature
+        // splitBps is packed as uint16 so the arbiter can rule any 0-10000 split.
         bytes32 message = keccak256(abi.encodePacked(disputeId, ruling, splitBps, block.chainid, address(this)));
         bytes32 ethSignedHash = message.toEthSignedMessageHash();
         address signer = ethSignedHash.recover(arbiterSignature);
@@ -175,37 +184,71 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         if (dispute.settled) revert AlreadySettled();
 
         // Read task from escrow
-        (address client, address worker, uint128 taskAmount, , , , ) = _getTask(dispute.taskId);
+        (address client, address worker, , , uint8 status, , ) = _getTask(dispute.taskId);
+        if (status != uint8(TaskStatus.Disputed)) revert NotDisputable();
 
-        uint128 clientPayout;
-        uint128 workerPayout;
+        uint16 clientBps = _clientBps(dispute);
+        uint96 clientStake = dispute.clientStake;
+        uint96 workerStake = dispute.workerStake;
 
-        if (dispute.ruling == DisputeRuling.ClientWins) {
-            clientPayout = taskAmount;
-        } else if (dispute.ruling == DisputeRuling.WorkerWins) {
-            workerPayout = taskAmount;
-        } else {
-            clientPayout = uint128((uint256(taskAmount) * (10000 - dispute.splitBps)) / 10000);
-            workerPayout = taskAmount - clientPayout;
-        }
-
-        // CEI: State update BEFORE external calls
+        // CEI: state update BEFORE external calls
         dispute.settled = true;
+        dispute.clientStake = 0;
+        dispute.workerStake = 0;
 
-        // External calls AFTER state update
-        if (clientPayout > 0) {
-            (bool success1, ) = client.call{value: clientPayout}("");
-            require(success1, "client payout failed");
-        }
-        if (workerPayout > 0) {
-            (bool success2, ) = worker.call{value: workerPayout}("");
-            require(success2, "worker payout failed");
-        }
+        // The escrow owns the task money. Arbitration never pays the task amount from
+        // its own balance any more: it hands the split to escrow.settleDisputedTask(),
+        // which debits totalEscrowed, pays both sides and closes the task.
+        (uint128 clientPayout, uint128 workerPayout) = _settleTask(dispute.taskId, clientBps);
 
-        // NOTE: Do NOT call _failTask here — payouts are handled above.
-        // Calling _failTask would trigger a second refund from escrow (double-payout bug).
+        // Stakes this contract is holding go back to the people who staked them.
+        (uint256 toClient, uint256 toWorker) = _stakePayouts(clientBps, clientStake, workerStake);
+
+        if (toClient > 0) {
+            (bool clientOk, ) = client.call{value: toClient}("");
+            require(clientOk, "client stake return failed");
+        }
+        if (toWorker > 0) {
+            (bool workerOk, ) = worker.call{value: toWorker}("");
+            require(workerOk, "worker stake return failed");
+        }
 
         emit DisputeSettled(disputeId, client, worker, clientPayout, workerPayout);
+        emit DisputeStakesReleased(disputeId, toClient, toWorker);
+    }
+
+    /// @notice Release dispute stakes when the underlying task can no longer be
+    ///         settled by ruling (it was completed, cancelled or refunded elsewhere).
+    /// @dev Without this, a dispute filed against a task that later resolved would
+    ///      hold both stakes forever. Pays every stake back in full; no task money
+    ///      moves here.
+    function voidDispute(uint256 disputeId) external nonReentrant {
+        if (msg.sender != arbiter && msg.sender != owner()) revert NotArbiter();
+
+        DisputeStorage storage dispute = _disputes[disputeId];
+        if (dispute.taskId == 0) revert DisputeNotFound();
+        if (dispute.settled) revert AlreadySettled();
+
+        (address client, address worker, , , uint8 status, , ) = _getTask(dispute.taskId);
+        if (status == uint8(TaskStatus.Disputed)) revert NotDisputable();
+
+        uint96 clientStake = dispute.clientStake;
+        uint96 workerStake = dispute.workerStake;
+
+        dispute.settled = true;
+        dispute.clientStake = 0;
+        dispute.workerStake = 0;
+
+        if (clientStake > 0) {
+            (bool clientOk, ) = client.call{value: clientStake}("");
+            require(clientOk, "client stake return failed");
+        }
+        if (workerStake > 0) {
+            (bool workerOk, ) = worker.call{value: workerStake}("");
+            require(workerOk, "worker stake return failed");
+        }
+
+        emit DisputeVoided(disputeId, clientStake, workerStake);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -245,6 +288,50 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         bytes memory data = abi.encodeWithSignature("failTask(uint256,bytes32)", taskId, reason);
         (bool success, ) = escrow.call(data);
         require(success, "failed to fail task");
+    }
+
+    /// @dev The client's share of the award, on the escrow's 0-10000 clientBps scale.
+    ///      `dispute.splitBps` keeps its historical meaning: the WORKER's share.
+    function _clientBps(DisputeStorage storage dispute) internal view returns (uint16) {
+        if (dispute.ruling == DisputeRuling.ClientWins) return 10000;
+        if (dispute.ruling == DisputeRuling.WorkerWins) return 0;
+        return uint16(10000 - uint256(dispute.splitBps));
+    }
+
+    /// @notice The worker's share of a Split award, in basis points.
+    function splitBpsOf(uint256 disputeId) external view returns (uint16) {
+        return _disputes[disputeId].splitBps;
+    }
+
+    /// @dev Hand the split to the escrow, which owns the money and the accounting.
+    function _settleTask(uint256 taskId, uint16 clientBps) internal returns (uint128 clientPayout, uint128 workerPayout) {
+        bytes memory data = abi.encodeWithSignature("settleDisputedTask(uint256,uint16)", taskId, clientBps);
+        (bool success, bytes memory result) = escrow.call(data);
+        require(success, "escrow settlement failed");
+        if (result.length >= 64) {
+            (clientPayout, workerPayout) = abi.decode(result, (uint128, uint128));
+        }
+    }
+
+    /// @dev Stake returns. A clear winner takes STAKE_SLASH_BPS of the loser's stake;
+    ///      a split award returns both stakes untouched.
+    function _stakePayouts(uint16 clientBps, uint96 clientStake, uint96 workerStake)
+        internal
+        pure
+        returns (uint256 toClient, uint256 toWorker)
+    {
+        if (clientBps == 10000) {
+            uint256 slash = (uint256(workerStake) * STAKE_SLASH_BPS) / 10000;
+            toClient = uint256(clientStake) + slash;
+            toWorker = uint256(workerStake) - slash;
+        } else if (clientBps == 0) {
+            uint256 slash = (uint256(clientStake) * STAKE_SLASH_BPS) / 10000;
+            toWorker = uint256(workerStake) + slash;
+            toClient = uint256(clientStake) - slash;
+        } else {
+            toClient = clientStake;
+            toWorker = workerStake;
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════
