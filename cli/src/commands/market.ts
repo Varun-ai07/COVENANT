@@ -24,6 +24,7 @@ import {
   MARKET_STATUS,
   handleError,
 } from "../utils.js";
+import { requireTaskId } from "../lib/clientErrors.js";
 
 const ABI = loadAbi("OpenTaskMarket");
 
@@ -103,8 +104,7 @@ async function bid(
   timeEstimate: string,
   proposal: string
 ): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   const priceWei = parseEther(price);
   const time = parseInt(timeEstimate, 10);
@@ -138,8 +138,7 @@ async function bid(
 // ──────────────────────────────────────────────────────────────
 
 async function select(taskId: string, worker: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
   if (!isAddress(worker)) throw new Error(`Invalid worker address: ${worker}`);
 
   await preWriteGuard(
@@ -166,8 +165,7 @@ async function select(taskId: string, worker: string): Promise<void> {
 // ──────────────────────────────────────────────────────────────
 
 async function getOpenTask(taskId: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   const data = (await readContract(
     CONTRACTS.OpenTaskMarket,

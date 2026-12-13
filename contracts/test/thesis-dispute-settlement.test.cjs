@@ -217,10 +217,13 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
       .to.be.revertedWithCustomError(arbitration, "NotDisputable");
   });
 
-  it("refuses voidDispute from a non-arbiter", async function () {
+  it("refuses voidDispute from a non-arbiter inside the staleness window", async function () {
     const disputeId = await disputedTask();
     await escrow.connect(owner).settleDisputedTask(1, 10000);
+    // A stranger only gets the window path once it has passed; before then the call
+    // is refused. (After the window it succeeds by design; see
+    // adversarial-arbitration.test.cjs.)
     await expect(arbitration.connect(stranger).voidDispute(disputeId))
-      .to.be.revertedWithCustomError(arbitration, "NotArbiter");
+      .to.be.revertedWithCustomError(arbitration, "VoidWindowNotPassed");
   });
 });

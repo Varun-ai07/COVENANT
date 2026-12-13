@@ -40,6 +40,8 @@ function message(error: unknown): string {
  * `context` names what was being done ("reading task 4", "calling corven_task").
  */
 export function describeClientError(error: unknown, context = ""): ClientError {
+  // A request we refused already carries its explanation; do not re-classify it.
+  if (error instanceof ClientInputError) return error.clientError;
   const raw = message(error);
   const where = context ? ` while ${context}` : "";
 

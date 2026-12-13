@@ -72,8 +72,18 @@ describe("covenant CLI", () => {
 
   it("rejects a non-numeric task id before touching the network", async () => {
     const { code, stdout, stderr } = await run(["task", "get", "not-a-number"]);
-    expect(code).toBe(1);
-    expect(stdout + stderr).toContain("Task ID must be a non-negative integer");
+    // A malformed id is an input error: exit 2, so a script can tell it apart from
+    // a failed call (1) and from an unreachable node (3).
+    expect(code).toBe(2);
+    expect(stdout + stderr).toContain("taskId must be a whole number");
+  });
+
+  it("reads an id a double would round instead of reading the wrong task", async () => {
+    // 2^53 + 1 cannot be held in a JS number. The CLI must not reject it as bad
+    // input: it is a valid uint256 and has to reach the node unchanged.
+    const { code, stdout, stderr } = await run(["task", "get", "9007199254740993"]);
+    expect(code).not.toBe(2);
+    expect(stdout + stderr).not.toContain("taskId must be a whole number");
   });
 
   it("rejects an invalid agent address before touching the network", async () => {

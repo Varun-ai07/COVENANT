@@ -5,6 +5,7 @@
  * before every writeContract call. NEVER skip these checks.
  */
 import chalk from "chalk";
+import { describeClientError, exitCodeFor } from "./lib/clientErrors.js";
 import ora, { type Ora } from "ora";
 import { formatEther, parseEther, type Address, type Abi } from "viem";
 import * as readline from "node:readline";
@@ -195,6 +196,13 @@ export function printFormattedError(err: unknown): void {
   } else if (msg.includes("revert") || msg.includes("execution reverted")) {
     reason = "The on-chain transaction was reverted";
     fix = "Verify the transaction parameters and try again";
+  } else {
+    // Nothing CLI-specific matched: say what actually failed (unreachable node,
+    // contract absent at the address, stale ABI, malformed input) instead of
+    // "An unexpected error occurred", which sent people to the wrong layer.
+    const described = describeClientError(err);
+    reason = described.error;
+    fix = described.fix;
   }
 
   console.log(chalk.gray("  Reason   ") + chalk.white(reason));
@@ -653,5 +661,5 @@ export async function printTicker(): Promise<void> {
 
 export function handleError(err: unknown): never {
   printFormattedError(err);
-  process.exit(1);
+  process.exit(exitCodeFor(err));
 }

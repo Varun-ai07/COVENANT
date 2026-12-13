@@ -50,7 +50,15 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     ///      the owner could withdraw staked money through emergencyWithdraw(), whose
     ///      only brake was the 10%-per-call rate limit.
     uint256 public totalStaked;
+    /// @notice How long an unruled dispute must sit before anyone may void it.
+    /// @dev Added so a dispute whose arbiter never rules cannot hold both stakes
+    ///      forever. Zero is read as DEFAULT_VOID_WINDOW, so a proxy upgraded from a
+    ///      version without this field does not start with a zero window.
+    uint256 public disputeVoidWindow;
     uint96 public constant MIN_STAKE = 0.001 ether;
+    uint256 public constant DEFAULT_VOID_WINDOW = 14 days;
+    uint256 public constant MIN_VOID_WINDOW = 1 hours;
+    uint256 public constant MAX_VOID_WINDOW = 90 days;
     uint256 public constant STAKE_SLASH_BPS = 5000;
 
     // ═══════════════════════════════════════════════════════════════
@@ -65,7 +73,11 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     ///         STAKE_SLASH_BPS forfeiture paid by the losing side.
     event DisputeStakesReleased(uint256 indexed disputeId, uint256 toClient, uint256 toWorker);
     event DisputeVoided(uint256 indexed disputeId, uint256 toClient, uint256 toWorker);
+    /// @notice A dispute nobody ruled on was voided by the staleness window.
+    ///         `window` is the value that was in force, so the call is auditable.
+    event DisputeVoidedAfterWindow(uint256 indexed disputeId, uint256 toClient, uint256 toWorker, uint256 window);
     event EmergencyWithdraw(address indexed to, uint256 amount);
+    event DisputeVoidWindowUpdated(uint256 window);
 
     // ═══════════════════════════════════════════════════════════════
     // Errors
@@ -98,6 +110,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         __UUPSUpgradeable_init();
         escrow = _escrow;
         arbiter = _arbiter;
+        disputeVoidWindow = DEFAULT_VOID_WINDOW;
     }
 
     function createDispute(uint256 taskId, bytes32 evidenceHash) external nonReentrant whenNotPaused {
@@ -233,15 +246,37 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     /// @dev Without this, a dispute filed against a task that later resolved would
     ///      hold both stakes forever. Pays every stake back in full; no task money
     ///      moves here.
+    /// @notice Release both stakes of a dispute that will not be settled by a ruling.
+    /// @dev Two callers can reach this:
+    ///      - the arbiter or the owner, once the task has left Disputed by another
+    ///        route (the escrow owner settling it directly);
+    ///      - anyone, once `disputeVoidWindow` has passed since the dispute was
+    ///        created and no ruling was recorded. This is the escape hatch for a
+    ///        dispute whose arbiter never rules: without it both stakes were locked
+    ///        forever, because the only other exit from Disputed needs a ruling.
+    ///      Voiding returns the stakes. The escrow task itself is NOT resolved: it
+    ///      stays Disputed, and the escrow owner settles it through
+    ///      CovenantEscrow.settleDisputedTask(). Nobody should read a void as the
+    ///      task having been decided.
     function voidDispute(uint256 disputeId) external nonReentrant {
-        if (msg.sender != arbiter && msg.sender != owner()) revert NotArbiter();
-
         DisputeStorage storage dispute = _disputes[disputeId];
         if (dispute.taskId == 0) revert DisputeNotFound();
         if (dispute.settled) revert AlreadySettled();
 
-        (address client, address worker, , , uint8 status, , ) = _getTask(dispute.taskId);
-        if (status == uint8(TaskStatus.Disputed)) revert NotDisputable();
+        bool byWindow = false;
+        if (msg.sender == arbiter || msg.sender == owner()) {
+            // Unchanged rule: a live dispute is settled through a ruling, not voided.
+            (, , , , uint8 status, , ) = _getTask(dispute.taskId);
+            if (status == uint8(TaskStatus.Disputed)) revert NotDisputable();
+        } else {
+            // Staleness window. A recorded ruling always wins: the dispute has a
+            // decision, so it must be settled, not voided.
+            if (dispute.ruling != DisputeRuling.None) revert NotArbiter();
+            if (block.timestamp < uint256(dispute.createdAt) + _voidWindow()) revert VoidWindowNotPassed();
+            byWindow = true;
+        }
+
+        (address client, address worker, , , , , ) = _getTask(dispute.taskId);
 
         uint96 clientStake = dispute.clientStake;
         uint96 workerStake = dispute.workerStake;
@@ -261,6 +296,9 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         }
 
         emit DisputeVoided(disputeId, clientStake, workerStake);
+        if (byWindow) {
+            emit DisputeVoidedAfterWindow(disputeId, clientStake, workerStake, _voidWindow());
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -311,6 +349,12 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     /// @dev The client's share of the award, on the escrow's 0-10000 clientBps scale.
     ///      `dispute.splitBps` keeps its historical meaning: the WORKER's share.
+    /// @dev Zero means "never configured", which is what an upgraded proxy holds.
+    function _voidWindow() internal view returns (uint256) {
+        uint256 configured = disputeVoidWindow;
+        return configured == 0 ? DEFAULT_VOID_WINDOW : configured;
+    }
+
     function _clientBps(DisputeStorage storage dispute) internal view returns (uint16) {
         if (dispute.ruling == DisputeRuling.ClientWins) return 10000;
         if (dispute.ruling == DisputeRuling.WorkerWins) return 0;
@@ -368,16 +412,29 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     function setArbiter(address _arbiter) external onlyOwner { if (_arbiter == address(0)) revert InvalidAddress(); arbiter = _arbiter; }
     function setEscrow(address _escrow) external onlyOwner { if (_escrow == address(0)) revert InvalidAddress(); escrow = _escrow; }
 
+    /// @notice How long an unruled dispute must sit before anyone may void it.
+    /// @dev Bounded on both sides: a window below an hour makes a live dispute
+    ///      voidable while the arbiter is still working, and one above 90 days is
+    ///      indistinguishable from the stakes being stuck.
+    function setDisputeVoidWindow(uint256 window) external onlyOwner {
+        if (window < MIN_VOID_WINDOW || window > MAX_VOID_WINDOW) revert InvalidWindow();
+        disputeVoidWindow = window;
+        emit DisputeVoidWindowUpdated(window);
+    }
+
     // Custom errors
     error NotDisputable();
     error ExcessiveWithdraw();
     error NotRuled();
+    error VoidWindowNotPassed();
+    error InvalidWindow();
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }
     receive() external payable {}
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    // One slot was taken above (totalStaked), so the gap shrinks from 50 to 49.
-    uint256[49] private __gap;
+    // Two slots were taken above (totalStaked, disputeVoidWindow), so the gap
+    // shrinks from 50 to 48 and the contract's footprint is unchanged.
+    uint256[48] private __gap;
 }

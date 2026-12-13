@@ -574,6 +574,17 @@ It requires `status == Disputed`, debits `totalEscrowed`, pays the client `amoun
 the worker the remainder, and closes the task with the terminal status `Settled` (8). Only
 `authorizedArbitration` or the owner may call it.
 
+### A dispute nobody rules on cannot hold stakes forever
+
+`voidDispute(disputeId)` releases both dispute stakes when the dispute will not be settled by a ruling. Two callers reach it:
+
+- the arbiter or the owner, once the task has left `Disputed` by another route (the escrow owner settling it directly);
+- **anyone**, once `disputeVoidWindow` has passed since the dispute was created and no ruling was recorded. The window defaults to 14 days, the owner can set it between 1 hour and 90 days with `setDisputeVoidWindow`, and a void through it emits `DisputeVoidedAfterWindow(disputeId, toClient, toWorker, window)` so the value in force is on chain. A proxy upgraded from a version without the field reads a stored zero as the 14-day default, never as "voidable now".
+
+A recorded ruling always wins: a dispute with a ruling is settled, never voided by the window.
+
+**Voiding is not a settlement.** It returns the stakes; the escrow task stays `Disputed`. The escrow owner then settles the task through `CovenantEscrow.settleDisputedTask(taskId, clientBps)`, exactly as for any other disputed task. Nothing of the task's money moves on a void, so a void must never be read as the task having resolved itself.
+
 `CovenantArbitration.settleDispute` no longer pays from its own balance. It maps the ruling to
 `clientBps` (`ClientWins → 10000`, `WorkerWins → 0`, `Split → 10000 − splitBps`) and calls the escrow,
 then releases the stakes it holds:

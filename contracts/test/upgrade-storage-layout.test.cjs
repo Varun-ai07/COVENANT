@@ -94,10 +94,11 @@ describe("UUPS storage layout", function () {
       "escrow@303+0",
       "arbiter@304+0",
       "totalStaked@305+0",
-      "__gap@306+0",
+      "disputeVoidWindow@306+0",
+      "__gap@307+0",
     ]);
-    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)49_storage");
-    expect(306 + 49).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)48_storage");
+    expect(307 + 48).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
   });
 
   it("no two fields share a slot without packing, and no slot is reused", async function () {

@@ -36,6 +36,7 @@ import {
   TASK_STATUS,
   handleError,
 } from "../utils.js";
+import { requireTaskId } from "../lib/clientErrors.js";
 
 const ABI = loadAbi("CovenantEscrow");
 
@@ -146,8 +147,7 @@ async function create(
 // ──────────────────────────────────────────────────────────────
 
 async function fund(taskId: string, payment: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   const amountWei = parseEther(payment);
 
@@ -176,8 +176,7 @@ async function fund(taskId: string, payment: string): Promise<void> {
 // ──────────────────────────────────────────────────────────────
 
 async function get(taskId: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   const data = (await readContract(
     CONTRACTS.CovenantEscrow,
@@ -213,8 +212,7 @@ export function printTaskRecord(task: TaskRecord): void {
 // ──────────────────────────────────────────────────────────────
 
 async function submit(taskId: string, deliverable: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   await preWriteGuard(
     `Submit deliverable for task #${id}.`,
@@ -240,8 +238,7 @@ async function submit(taskId: string, deliverable: string): Promise<void> {
 // ──────────────────────────────────────────────────────────────
 
 async function complete(taskId: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   // completeTask recovers the client's signature over the completion digest and
   // rejects anything else. Sending "0x" therefore always reverted, with no hint
@@ -265,8 +262,7 @@ async function complete(taskId: string): Promise<void> {
 // ──────────────────────────────────────────────────────────────
 
 async function cancel(taskId: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   await preWriteGuard(
     `Cancel task #${id}.`,
@@ -291,8 +287,7 @@ async function cancel(taskId: string): Promise<void> {
 // ──────────────────────────────────────────────────────────────
 
 async function dispute(taskId: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   await preWriteGuard(
     `Dispute task #${id}. This will lock funds in escrow.`,
@@ -317,8 +312,7 @@ async function dispute(taskId: string): Promise<void> {
 // ──────────────────────────────────────────────────────────────
 
 async function fail(taskId: string, reason: string): Promise<void> {
-  const id = parseInt(taskId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
+  const id = requireTaskId(taskId);
 
   await preWriteGuard(
     `Mark task #${id} as failed.`,

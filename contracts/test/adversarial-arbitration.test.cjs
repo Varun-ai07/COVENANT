@@ -151,13 +151,13 @@ describe("Adversarial — CovenantArbitration V5", function () {
       ).to.be.revertedWithCustomError(arbitration, "AlreadyRuled");
     });
 
-    it("voidDispute is arbiter or owner only", async function () {
+    it("a stranger cannot void inside the window; the arbiter can", async function () {
       const { taskId, disputeId } = await disputedTask();
       // The escrow owner can settle a disputed task without going through arbitration,
       // which leaves this dispute record open against a Settled task.
       await escrow.connect(owner).settleDisputedTask(taskId, 5000);
       await expect(arbitration.connect(stranger).voidDispute(disputeId))
-        .to.be.revertedWithCustomError(arbitration, "NotArbiter");
+        .to.be.revertedWithCustomError(arbitration, "VoidWindowNotPassed");
       await arbitration.connect(arbiter).voidDispute(disputeId);
       await expect(arbitration.connect(arbiter).voidDispute(disputeId))
         .to.be.revertedWithCustomError(arbitration, "AlreadySettled");

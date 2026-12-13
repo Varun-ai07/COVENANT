@@ -385,8 +385,7 @@ const invokedDirectly = (() => {
 })();
 
 if (invokedDirectly) {
-  main().catch((err) => {
-    console.error(err);
-    process.exit(1);
-  });
+  // A stack trace tells the user nothing they can act on. Every failure goes
+  // through the same formatter and the same exit codes.
+  main().catch((err) => handleError(err));
 }
