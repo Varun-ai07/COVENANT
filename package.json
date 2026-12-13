@@ -18,7 +18,8 @@
     "check:pack": "node scripts/check-pack.mjs",
     "verify": "npm run check:versions && npm run check:addresses && npm run build && npm run lint && npm test && npm run check:pack",
     "prove": "npm run build && node proof/run.mjs",
-    "calibrate": "node verifier/calibration/run.mjs"
+    "calibrate": "node verifier/calibration/run.mjs",
+    "prove:tools": "node proof/tools-live.mjs"
   },
   "dependencies": {
     "ethers": "^6.17.0"

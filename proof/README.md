@@ -33,6 +33,14 @@ defect fails the line and the section; nothing is skipped.
 | 4. CLI | `agent register` writes the agent; `agent get` prints the values the contract holds; `task get` labels Funded and Completed tasks correctly and prints the right amount; `task create` accepts a date deadline and locks the ETH it promised; `leaderboard` lists registered agents; `stats` counts them. |
 | 5. Python SDK | The SDK imports, connects, decodes a V5 agent record, reads the agent count, decodes a task record, and registers an agent. |
 
+### Beyond the five sections: `npm run prove:tools`
+
+37 further live checks on the tool and SDK surface, in `proof/tools-live.mjs`.
+It is not a section of this runner because it expects a node that is already up
+and deployed to, rather than starting its own: run `npx hardhat node` in
+`contracts/`, `npx hardhat run scripts/deploy-v5.cjs --network localhost`, then
+`npm run prove:tools`. The 56 above stay the number this runner prints.
+
 Section 5 needs `web3` and `eth-account` (`pip install web3 eth-account`). A
 missing install is a failed check with the install command in the message, not
 a skip.

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import unittest
 from typing import Any, Dict, List, Tuple
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from web3 import Web3
 
@@ -49,6 +49,28 @@ def abi_has_signature(abi: List[Dict[str, Any]], signature: str) -> bool:
         ):
             return True
     return False
+
+
+class OfflineChain:
+    """No test in this module may contact a node.
+
+    The SDK's `_base_tx` reads the nonce and the gas price from the node before
+    the stubbed contract builds the calldata. Both are stubbed for the duration
+    of every test here, so the assertions run with no RPC - which is what this
+    module claims, and what lets CI run the suite without starting a chain. The
+    chain id comes from SDKConfig, so it never touches the wire.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        from web3.eth.eth import Eth
+
+        for patcher in (
+            patch.object(Eth, "get_transaction_count", return_value=0),
+            patch.object(Eth, "gas_price", new_callable=PropertyMock, return_value=1_000_000_000),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
 
 class CalldataAssertions:
@@ -104,8 +126,9 @@ class CalldataAssertions:
             self.assertEqual(tuple(decoded), expected)
 
 
-class TestEscrowCalldata(unittest.TestCase, CalldataAssertions):
+class TestEscrowCalldata(OfflineChain, unittest.TestCase, CalldataAssertions):
     def setUp(self) -> None:
+        super().setUp()
         self.sdk = CovenantSDK(SDKConfig(chain_id=31337, private_key=KEY))
         self.abi = self.sdk._covenant_escrow_abi  # noqa: SLF001
 
@@ -155,8 +178,9 @@ class TestEscrowCalldata(unittest.TestCase, CalldataAssertions):
         )
 
 
-class TestIdentityCalldata(unittest.TestCase, CalldataAssertions):
+class TestIdentityCalldata(OfflineChain, unittest.TestCase, CalldataAssertions):
     def setUp(self) -> None:
+        super().setUp()
         self.sdk = CovenantSDK(SDKConfig(chain_id=31337, private_key=KEY))
         self.abi = self.sdk._identity_abi  # noqa: SLF001
 
@@ -233,7 +257,7 @@ class TestV5Records(unittest.TestCase):
         self.assertEqual(verdict.threshold, 70)
 
 
-class TestArbitrationCalldata(unittest.TestCase):
+class TestArbitrationCalldata(OfflineChain, unittest.TestCase):
     def test_void_dispute_takes_the_dispute_id(self) -> None:
         sdk = CovenantSDKV5(SDKConfig(chain_id=31337, private_key=KEY))
         stub = MagicMock()

@@ -78,8 +78,18 @@ jobs:
           npx tsc --noEmit
           npx vitest run
 
+      # Importing the server module starts the event watcher, which keeps two
+      # sockets open, so this process never exits on its own: the step used to
+      # hang until the job timed out. Assert the import, then exit.
       - name: MCP server imports from a clean build
-        run: node -e "import('./mcp/dist/server.js').then(m => { if (!m.createServer && !m.default) process.exit(1); })"
+        run: |
+          timeout 60 node -e "import('./mcp/dist/server.js').then(m => { const ok = typeof m.createServer === 'function' || Boolean(m.default); console.log('server module loaded:', ok); process.exit(ok ? 0 : 1); })"
+
+      # Four tsx suites, 49 checks, covering error classification, timeouts,
+      # match scoring and the verifier's sandbox. They ran only when someone
+      # typed the command; an import check does not exercise any of it.
+      - name: MCP — tool and error-path suites
+        run: npm test --workspace @varun-ai07/covenant-mcp
 
       - name: Publish tarball check (npm pack --dry-run only)
         run: npm run check:pack

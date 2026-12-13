@@ -66,5 +66,17 @@ than one that scores 100 and says nothing.
 - **Test count from `node --test`.** Node counts each test file as a unit when the
   file declares no tests, so the executed count can be inflated by empty files.
   The assertion floor and the empty-file ratio are what catch that, not the count.
+- **A suite whose summary the parser does not recognise.** Executed tests are read
+  from a runner summary, and the reading is matched by family, so a project that
+  runs its own harness and prints something like "3 passing" without being mocha
+  counts as zero executed and fails the gate. That is deliberate: the gate refuses
+  when it cannot see execution rather than guessing, because the alternative is
+  paying a worker for a suite that never ran, and a false negative is visible to
+  the client while a false positive is not. The cost is that an honest worker on
+  an unknown runner is refused. The fix belongs in coverage, not in the gate: parse
+  the summaries that can be parsed exactly (`node --test` TAP, vitest, jest,
+  pytest), have the report name the runner it recognised and the summary line it
+  counted so a client can see why a suite scored zero, and add a good case to this
+  corpus that is an npm project with a real suite and a non-mocha summary.
 - **A determined forger with the verifier's own toolchain.** Everything here raises
   the cost of faking a deliverable; nothing here makes it impossible.
