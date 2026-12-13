@@ -95,8 +95,16 @@ async function main() {
     process.exit(2);
   }
 
+  // PROOF_SECTIONS=1,3 runs only those sections (useful when a full run is
+  // longer than the caller's command timeout).
+  const only = (process.env.PROOF_SECTIONS || "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const selected = only.length ? SECTIONS.filter((s) => only.includes(s.id)) : SECTIONS;
+
   const results = [];
-  for (const section of SECTIONS) {
+  for (const section of selected) {
     banner(`[${section.id}/5] ${section.title}`);
     let outcome;
     try {
