@@ -551,11 +551,21 @@ domain: { name: "CovenantEscrow", version: "5", chainId, verifyingContract: escr
 - `submitVerdict(taskId, score, nonce, issuedAt, signature)` is permissionless: the signature is the authority, so the client, the worker or the verifier's own service can relay it.
 - The nonce must strictly increase per task, so a verdict cannot be replayed. `taskId`, `worker` and `deliverableHash` are inside the digest, so it cannot be reused on another task or another submission.
 - A verdict older than a day is refused at submission time (`VERDICT_MAX_AGE`).
-- `verificationThreshold` (default 70) is read live at release time, so raising it also re-gates verdicts that already passed.
+- `verificationThreshold` (default 70) is **snapshotted into the verdict** when it is accepted, and the release is judged against that snapshot. Raising the bar applies to verdicts submitted after the change; it cannot strand a task that already passed. Judging against the live threshold made an accepted 75/100 verdict permanently unreleasable, with no way to get a new one.
+- **The worker can release their own escrow.** `claimVerifiedTask(taskId)` lets the worker take the escrow after the deadline when a passing verdict exists, so a client who simply goes quiet cannot keep verified work unpaid. The client's normal `completeTask` stays first; the claim is single-shot and pays exactly the escrowed amount once.
 - The escrow is **fail-closed**: until `setVerifier` is called, no task can be released.
 - There is **no client override**. A client who wants to pay despite a failing verdict uses the dispute path: the arbiter settles the task through `settleDisputedTask`, which is documented and visible on chain.
 
 `batchSettle` (owner-only) enforces the same verdict gate, so batching is not a bypass.
+
+Release paths, in order of who can trigger them:
+
+| Path | Who | When |
+|---|---|---|
+| `completeTask(taskId, clientSignature)` | client (signature) | any time after submission, with a passing verdict |
+| `batchSettle` | owner | batches of submitted tasks, each with a passing verdict |
+| `claimVerifiedTask(taskId)` | worker | after the deadline, with a passing verdict |
+| `settleDisputedTask(taskId, clientBps)` | arbiter or owner | any disputed task, by basis points |
 
 ### Disputes settle in one place
 
@@ -582,13 +592,16 @@ Disputed task), the task stayed Disputed forever and the stakes had no exit.
 `fix/thesis` changes storage layout and ABI, so it needs a fresh deploy rather than an in-place upgrade:
 
 - `CovenantEscrow`: new storage (`verifier`, `verificationThreshold`, `_verdicts`, `verdictNonce`), new
-  `TaskStatus.Settled`, new `submitVerdict` / `settleDisputedTask` / `getVerdict` / `hasPassingVerdict` /
+  `TaskStatus.Settled`, new `submitVerdict` / `settleDisputedTask` / `claimVerifiedTask` / `getVerdict` / `hasPassingVerdict` /
   `verdictNonce` / `verifier` / `verificationThreshold` / `setVerifier` / `setVerificationThreshold`,
-  new events `VerdictSubmitted`, `TaskSettled`, `VerifierUpdated`, `VerificationThresholdUpdated`,
-  `ReputationUpdateSkipped`. `batchSettle` now refunds any unpaid remainder to the client instead of
+  new events `VerdictSubmitted`, `TaskSettled`, `TaskClaimedByWorker`, `VerifierUpdated`,
+  `VerificationThresholdUpdated`, `ReputationUpdateSkipped`, and `Verdict` now carries the threshold
+  snapshot. `batchSettle` now refunds any unpaid remainder to the client instead of
   leaving it in escrow as owner-withdrawable surplus.
-- `CovenantIdentity`: new storage (`reputationAuthority`), new `applyReputationDelta` / `reputationOf` /
-  `setReputationAuthority`, new events `ReputationUpdated` / `ReputationAuthorityUpdated`.
+- `CovenantIdentity`: new storage (`reputationAuthority`, `totalStaked`), new `applyReputationDelta` /
+  `reputationOf` / `setReputationAuthority`, new events `ReputationUpdated` /
+  `ReputationAuthorityUpdated`. `emergencyWithdraw` can no longer reach a stake: the ceiling is
+  `balance - totalStaked`.
 - `CovenantArbitration`: `DisputeStorage.splitBps` widened from `uint8` to `uint16` (a `Split` ruling
   used to be capped at 2.55%), so `submitRuling`'s third parameter is now `uint16` and the arbiter
   signature digest packs it as `uint16`. New `voidDispute`, `splitBpsOf`, and the

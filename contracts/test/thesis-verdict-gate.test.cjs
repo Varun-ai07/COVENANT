@@ -203,12 +203,25 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     ).to.be.revertedWithCustomError(escrow, "InvalidScore");
   });
 
-  it("re-gates a stored verdict when the threshold is raised", async function () {
+  it("judges a verdict against the threshold captured when it was accepted", async function () {
+    // Snapshot semantics: a policy change cannot strand a task that already passed.
     const { taskId, deliverableHash } = await submittedTask();
     await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash, score: 75 });
+    expect((await escrow.getVerdict(taskId)).threshold).to.equal(70n);
     expect(await escrow.hasPassingVerdict(taskId)).to.equal(true);
 
     await escrow.connect(owner).setVerificationThreshold(80);
+    // Still releasable: it passed under the bar in force when the verdict landed.
+    expect(await escrow.hasPassingVerdict(taskId)).to.equal(true);
+    const sig = await clientApproval(escrow, client, taskId);
+    await expect(escrow.connect(client).completeTask(taskId, sig)).to.emit(escrow, "TaskCompleted");
+  });
+
+  it("applies the new threshold to verdicts submitted after the change", async function () {
+    await escrow.connect(owner).setVerificationThreshold(80);
+    const { taskId, deliverableHash } = await submittedTask();
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash, score: 75 });
+    expect((await escrow.getVerdict(taskId)).threshold).to.equal(80n);
     expect(await escrow.hasPassingVerdict(taskId)).to.equal(false);
 
     const sig = await clientApproval(escrow, client, taskId);
@@ -244,6 +257,81 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
       escrow.connect(owner).batchSettle([taskId], [AMOUNT], [sig])
     ).to.be.revertedWithCustomError(escrow, "NoPassingVerdict");
     expect(await escrow.totalEscrowed()).to.equal(AMOUNT);
+  });
+
+  it("lets the worker claim the escrow after the deadline when the verdict passed", async function () {
+    // A client who goes quiet must not lock a verified worker's money forever.
+    const now = (await ethers.provider.getBlock("latest")).timestamp;
+    const deadline = now + 2 * HOUR;
+    const deliverable = ethers.keccak256(ethers.toUtf8Bytes("verified work"));
+    await escrow
+      .connect(client)
+      .createTask(worker.address, AMOUNT, deadline, deliverable, { value: AMOUNT });
+    await escrow.connect(worker).submitWork(1, deliverable);
+    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address, deliverableHash: deliverable, score: 100 });
+
+    await ethers.provider.send("evm_setNextBlockTimestamp", [deadline + 1]);
+    const before = await ethers.provider.getBalance(worker.address);
+    const tx = await escrow.connect(worker).claimVerifiedTask(1);
+    const receipt = await tx.wait();
+    const gas = receipt.gasUsed * receipt.gasPrice;
+    const after = await ethers.provider.getBalance(worker.address);
+
+    await expect(tx).to.emit(escrow, "TaskClaimedByWorker").withArgs(1n, worker.address, AMOUNT);
+    // The worker pays its own gas, so net of gas the payout is exactly the escrow.
+    expect(after + gas - before).to.equal(AMOUNT);
+    expect((await escrow.getTask(1)).status).to.equal(5n); // Completed
+    expect(await escrow.totalEscrowed()).to.equal(0n);
+
+    // Single-shot: no second payout.
+    await expect(escrow.connect(worker).claimVerifiedTask(1))
+      .to.be.revertedWithCustomError(escrow, "NotSubmitted");
+    // And the client can no longer release it either.
+    const sig = await clientApproval(escrow, client, 1);
+    await expect(escrow.connect(client).completeTask(1, sig))
+      .to.be.revertedWithCustomError(escrow, "NotSubmitted");
+  });
+
+  it("refuses a worker claim before the deadline", async function () {
+    const { taskId, deliverableHash } = await submittedTask();
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash, score: 100 });
+    await expect(escrow.connect(worker).claimVerifiedTask(taskId))
+      .to.be.revertedWithCustomError(escrow, "DeadlineNotPassed");
+  });
+
+  it("refuses a worker claim without a passing verdict", async function () {
+    const now = (await ethers.provider.getBlock("latest")).timestamp;
+    const deadline = now + 2 * HOUR;
+    await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
+    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await submitVerdict(escrow, verifier, {
+      taskId: 1,
+      worker: worker.address,
+      deliverableHash: ethers.ZeroHash,
+      score: 68,
+    });
+
+    await ethers.provider.send("evm_setNextBlockTimestamp", [deadline + 1]);
+    await expect(escrow.connect(worker).claimVerifiedTask(1))
+      .to.be.revertedWithCustomError(escrow, "NoPassingVerdict");
+    expect(await escrow.totalEscrowed()).to.equal(AMOUNT);
+  });
+
+  it("refuses a claim from anyone but the worker", async function () {
+    const now = (await ethers.provider.getBlock("latest")).timestamp;
+    const deadline = now + 2 * HOUR;
+    await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
+    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await submitVerdict(escrow, verifier, {
+      taskId: 1,
+      worker: worker.address,
+      deliverableHash: ethers.ZeroHash,
+      score: 100,
+    });
+
+    await ethers.provider.send("evm_setNextBlockTimestamp", [deadline + 1]);
+    await expect(escrow.connect(stranger).claimVerifiedTask(1))
+      .to.be.revertedWithCustomError(escrow, "NotWorker");
   });
 
   it("exposes the exact typed-data domain the verifier signs against", async function () {

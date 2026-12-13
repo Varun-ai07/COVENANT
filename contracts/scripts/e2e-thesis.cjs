@@ -161,6 +161,34 @@ async function main() {
   row("post-settlement paths", escapeAttempts.join(" "));
   row("dispute stakes still owed", (await arbitration.getDispute(1)).clientStake.toString());
 
+  // ── 4. the worker can release their own verified work ────────
+  console.log("\n4. WORKER CLAIM — can a quiet client keep verified work unpaid?");
+  const now4 = (await ethers.provider.getBlock("latest")).timestamp;
+  const deadline4 = now4 + 2 * HOUR + 120;
+  const amount4 = ethers.parseEther("0.25");
+  await escrow.connect(client).createTask(worker.address, amount4, deadline4, ethers.ZeroHash, { value: amount4 });
+  const t5 = await escrow.taskCount();
+  await escrow.connect(worker).submitWork(t5, ethers.ZeroHash);
+  await attest(t5, worker.address, ethers.ZeroHash, 100);
+  row("passing verdict at 100/100, client silent", "yes");
+
+  let earlyClaim = "NO";
+  try { await escrow.connect(worker).claimVerifiedTask(t5); } catch { earlyClaim = "yes (DeadlineNotPassed)"; }
+  row("claim before the deadline blocked?", earlyClaim);
+
+  await ethers.provider.send("evm_setNextBlockTimestamp", [deadline4 + 1]);
+  const wb4 = await ethers.provider.getBalance(worker.address);
+  const claimTx = await escrow.connect(worker).claimVerifiedTask(t5);
+  const claimReceipt = await claimTx.wait();
+  const gas4 = claimReceipt.gasUsed * claimReceipt.gasPrice;
+  row("worker payout net of gas (wei)", ((await ethers.provider.getBalance(worker.address)) + gas4 - wb4).toString());
+  row("task status (5 = Completed)", (await escrow.getTask(t5)).status.toString());
+  row("escrow totalEscrowed", (await escrow.totalEscrowed()).toString());
+
+  let secondClaim = "NO";
+  try { await escrow.connect(worker).claimVerifiedTask(t5); } catch { secondClaim = "yes (NotSubmitted)"; }
+  row("second claim blocked?", secondClaim);
+
   console.log("\ndone.");
 }
 

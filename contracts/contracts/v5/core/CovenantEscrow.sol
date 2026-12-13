@@ -37,11 +37,18 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     }
 
     /// @notice The verifier's signed judgement about one submission.
+    /// @dev `threshold` is the escrow's bar at the moment the verdict was accepted.
+    ///      Judging against this snapshot rather than the live threshold means a
+    ///      later policy change cannot strand a task that already passed: raising
+    ///      the bar used to make an accepted 75/100 verdict permanently
+    ///      unreleasable, with no way to obtain a new verdict and no signal to
+    ///      anyone. New submissions are judged against the new bar.
     struct VerdictRecord {
         uint8 score;
         uint64 issuedAt;
         uint256 nonce;
         bytes32 deliverableHash;
+        uint8 threshold;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -130,6 +137,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     /// @dev The payout already happened; a refusal is logged, never fatal.
     event ReputationUpdateSkipped(address indexed agent, int16 delta, bytes32 reason);
     event TaskSettled(uint256 indexed taskId, uint128 clientPayout, uint128 workerPayout, uint16 clientBps);
+    /// @notice The worker released their own escrow because the client did not.
+    event TaskClaimedByWorker(uint256 indexed taskId, address indexed worker, uint128 payout);
 
     // ═══════════════════════════════════════════════════════════════
     // Errors
@@ -358,6 +367,39 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         _applyReputation(task.worker, WORKER_FAILURE_PENALTY, REASON_TASK_EXPIRED);
     }
 
+    /**
+     * @notice Worker claims the escrow once the deadline has passed and the
+     *         submitted deliverable holds a passing verdict.
+     * @dev The verdict gate exists so verified work gets paid. Without this path a
+     *      client who simply goes quiet after a 100/100 verdict keeps the worker's
+     *      money locked forever: completeTask needs the client's signature, and
+     *      refundExpiredTask/failTask only ever pay the client back. The client's
+     *      normal release stays first (they can approve at any time); this is the
+     *      fallback, single-shot because the status moves to Completed, and it pays
+     *      exactly the escrowed amount once.
+     */
+    function claimVerifiedTask(uint256 taskId) external nonReentrant returns (uint128 payout) {
+        TaskStorage storage task = _tasks[taskId];
+        if (task.worker != msg.sender) revert NotWorker();
+        if (task.status != TaskStatus.Submitted) revert NotSubmitted();
+        if (block.timestamp <= task.deadline) revert DeadlineNotPassed();
+        _requirePassingVerdict(taskId, task);
+
+        payout = task.amount;
+
+        // CEI: state update before the external call
+        task.status = TaskStatus.Completed;
+        totalEscrowed -= payout;
+        emit TaskCompleted(taskId, payout);
+        emit TaskClaimedByWorker(taskId, msg.sender, payout);
+
+        (bool success, ) = task.worker.call{value: payout}("");
+        require(success, "payout failed");
+
+        _applyReputation(task.worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+        _applyReputation(task.client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+    }
+
     function disputeTask(uint256 taskId) external nonReentrant {
         TaskStorage storage task = _tasks[taskId];
 
@@ -404,6 +446,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         TaskStorage storage task = _tasks[taskId];
         if (task.status != TaskStatus.Submitted) revert NotSubmitted();
         if (score > MAX_SCORE) revert InvalidScore();
+        // VerdictRecord.score is uint8. MAX_SCORE is 100 today, but a future change
+        // to it must fail here rather than silently truncate the cast below.
+        if (score > type(uint8).max) revert InvalidScore();
         if (nonce <= verdictNonce[taskId]) revert VerdictNonceUsed();
         if (issuedAt > block.timestamp + VERDICT_FUTURE_SKEW) revert VerdictNotFresh();
         if (issuedAt + VERDICT_MAX_AGE < block.timestamp) revert VerdictNotFresh();
@@ -416,15 +461,17 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         if (signer != verifier) revert InvalidVerdictSignature();
 
         // CEI: state update before any external interaction
+        uint8 snapshotThreshold = verificationThreshold;
         verdictNonce[taskId] = nonce;
         _verdicts[taskId] = VerdictRecord({
             score: uint8(score),
             issuedAt: issuedAt,
             nonce: nonce,
-            deliverableHash: task.metaHash
+            deliverableHash: task.metaHash,
+            threshold: snapshotThreshold
         });
 
-        passed = score >= verificationThreshold;
+        passed = score >= snapshotThreshold;
         emit VerdictSubmitted(taskId, uint8(score), nonce, passed, task.metaHash);
     }
 
@@ -439,7 +486,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         VerdictRecord storage verdict = _verdicts[taskId];
         return verdictNonce[taskId] != 0
             && verdict.deliverableHash == task.metaHash
-            && verdict.score >= verificationThreshold;
+            && verdict.score >= verdict.threshold;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -589,7 +636,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         VerdictRecord storage verdict = _verdicts[taskId];
         if (verdictNonce[taskId] == 0) revert NoPassingVerdict();
         if (verdict.deliverableHash != task.metaHash) revert NoPassingVerdict();
-        if (verdict.score < verificationThreshold) revert NoPassingVerdict();
+        // Judged against the bar that was in force when this verdict was accepted.
+        if (verdict.score < verdict.threshold) revert NoPassingVerdict();
     }
 
     /// @dev Reputation bookkeeping must never be able to block a payout. The call is
