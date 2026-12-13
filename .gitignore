@@ -10,6 +10,7 @@ node_modules/
 .openclaude/
 .claude/scheduled_tasks.json
 .claude/scheduled_tasks.lock
+.claude-flow/
 
 # Build outputs
 .next/

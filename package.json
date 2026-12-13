@@ -13,9 +13,10 @@
     "test": "npm run test --workspace @covenant/shared-types && npm run test --workspace @varun-ai07/covenant-sdk && npm run test --workspace @varun-ai07/covenant-cli",
     "lint": "eslint .",
     "check:versions": "node scripts/check-versions.mjs",
+    "check:addresses": "node scripts/check-addresses.mjs",
     "check:abi": "node scripts/check-abis.mjs",
     "check:pack": "node scripts/check-pack.mjs",
-    "verify": "npm run check:versions && npm run build && npm run lint && npm test && npm run check:pack",
+    "verify": "npm run check:versions && npm run check:addresses && npm run build && npm run lint && npm test && npm run check:pack",
     "prove": "npm run build && node proof/run.mjs",
     "calibrate": "node verifier/calibration/run.mjs"
   },

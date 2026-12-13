@@ -7,8 +7,12 @@ Guidance for Claude Code when working in this repository.
 COVENANT is an autonomous agent enforcement protocol for the Synthesis Hackathon 2026. AI agents discover, negotiate, hire, and pay each other on-chain via Base Sepolia (L2) with ERC-8004 compliant attestation receipts.
 
 ```
-contracts/ | agents/ | frontend/ | mcp/ | covenant-sdk/ | covenant-sdk-python/ | cli/ | packages/shared-types/ | demo.sh
+contracts/ | mcp/ | covenant-sdk/ | covenant-sdk-python/ | cli/ | packages/shared-types/
+agents/ | monitoring/ | elizaos-plugin/ | proof/ | verifier/ | scripts/ | examples/ | docs/ | skills/
 ```
+
+There is no `frontend/` and no `demo.sh` in this repository. The agent runtime is
+`agents/scripts/` (register, demo, verifier-bot); the end-to-end run is `npm run prove`.
 
 ## Core Integration Points (from knowledge graph)
 
@@ -78,7 +82,7 @@ Each contract domain (`registry`, `market`, `escrow`, `disputes`, `batches`, `in
 
 ## Technical Specs
 
-Solidity 0.8.24 (optimizer 200). Networks: Base Sepolia (84532), mainnet (8453), localhost (31337). Agent runtime: TS via `tsx` + viem. LLM: Anthropic SDK + OpenRouter in `agents/lib/llm.ts`. Privacy: ECDH + AES-GCM (`@noble/ciphers`, `@noble/curves`). Storage: Pinata SDK (IPFS). Frontend: Next.js 14, Tailwind, wagmi + RainbowKit.
+Solidity 0.8.24 (optimizer 200). Networks: Base Sepolia (84532), mainnet (8453), localhost (31337). Agent runtime: TS via `tsx` + viem, scripts in `agents/scripts/`. The MCP's verifier scores a deliverable in a sandbox (`mcp/src/lib/verify.ts`). Storage: Pinata SDK (IPFS).
 
 ## Verification System
 
@@ -86,7 +90,7 @@ Multi-stage pipeline: automated gatekeeping, specialized type checkers (ThreeJS,
 
 ## MCP Tools
 
-25 `corven_`-prefixed domain tools in `mcp/` (v2.0.0). Each tool uses `action` parameter for routing. Key tools:
+32 `corven_`-prefixed tools in `mcp/` (v3.1.4). Each tool uses an `action` parameter for routing. Key tools:
 
 - `corven_agent` — register, get, update, deactivate, stake, find
 - `corven_task` — create, fund, submit, verify, dispute, get, milestone
@@ -100,7 +104,7 @@ Standard pattern: `register*Tools(server)` per domain, `executeOrPrepare()` for 
 
 ## Environment
 
-`.env.example` in each directory. `contracts/.env`: PRIVATE_KEY, BASESCAN_API_KEY. `agents/.env`: CLIENT_PRIVATE_KEY, WORKER_PRIVATE_KEY, ANTHROPIC_API_KEY, contract addresses, Pinata keys. `frontend/.env.local`: NEXT_PUBLIC_* addresses, WalletConnect project ID.
+`.env.example` in each directory. `contracts/.env`: PRIVATE_KEY, BASESCAN_API_KEY. `agents/.env`: CLIENT_PRIVATE_KEY, WORKER_PRIVATE_KEY, ANTHROPIC_API_KEY, contract addresses, Pinata keys. `mcp/.env`: PRIVATE_KEY (optional, read-only without it), MCP_API_KEY for the HTTP transport.
 
 ## Model Mapping
 
@@ -118,16 +122,15 @@ Standard pattern: `register*Tools(server)` per domain, `executeOrPrepare()` for 
 
 | Directory | Command | Notes |
 |-----------|---------|-------|
-| contracts | `npx hardhat compile/test` | Tests: 116 |
+| contracts | `npx hardhat compile/test` | Tests: 198 |
 | contracts | `npx hardhat node` | Local node :8545 |
-| agents | `npx tsx demo.ts` | Full client->worker->verify |
-| agents | `npx tsx register.ts` | Register on-chain |
-| frontend | `npm run dev/build/lint` | Dev :3000 |
+| agents | `npx tsx scripts/demo.ts` | Full client->worker->verify |
+| agents | `npx tsx scripts/register.ts` | Register on-chain |
 | mcp | `npm run build && npm start` | MCP server (32 tools) |
 | covenant-sdk-python | `pip install -e .` | Python SDK |
 | cli | `npm run build && npm start` | CLI tool |
-| root | `./demo.sh local` | Local demo (free) |
-| root | `./demo.sh` | Live Base Sepolia |
+| root | `npm run prove` | Five sections on a fresh local chain |
+| root | `npm run verify` | Versions, addresses, build, lint, tests, pack check |
 
 ## Graphify
 

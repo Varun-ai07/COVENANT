@@ -46,18 +46,34 @@ const AgentSmartWalletAbi = [
   { type: "function", name: "setPaused", inputs: [{ name: "_paused", type: "bool" }], outputs: [], stateMutability: "nonpayable" },
 ] as const;
 
+/**
+ * AgentSmartWallet is deployed on Base Sepolia, but its source is not in this
+ * repository: it went out with the other V1-only contracts in the V5 cleanup, so
+ * `npx hardhat compile` here can never produce this artifact. The old message
+ * told the caller to compile, which cannot help. Look where a Hardhat build would
+ * put the artifact if the source came back, then say what is actually missing.
+ */
 function loadSmartWalletBytecode(): `0x${string}` {
   const candidates = [
-    path.resolve(process.cwd(), "../contracts/artifacts/contracts/v2/core/AgentSmartWallet.sol/AgentSmartWallet.json"),
-    path.resolve(process.cwd(), "contracts/artifacts/contracts/v2/core/AgentSmartWallet.sol/AgentSmartWallet.json"),
-  ];
+    "contracts/artifacts/contracts/AgentSmartWallet.sol/AgentSmartWallet.json",
+    "contracts/artifacts/contracts/v5/core/AgentSmartWallet.sol/AgentSmartWallet.json",
+    "contracts/artifacts/contracts/v2/core/AgentSmartWallet.sol/AgentSmartWallet.json",
+  ].flatMap((relative) => [
+    path.resolve(process.cwd(), relative),
+    path.resolve(process.cwd(), "..", relative),
+  ]);
+
   for (const artifactPath of candidates) {
-    if (fs.existsSync(artifactPath)) {
-      const artifact = JSON.parse(fs.readFileSync(artifactPath, "utf-8"));
-      return artifact.bytecode;
-    }
+    if (!fs.existsSync(artifactPath)) continue;
+    const artifact = JSON.parse(fs.readFileSync(artifactPath, "utf-8"));
+    if (typeof artifact.bytecode === "string" && artifact.bytecode !== "0x") return artifact.bytecode;
   }
-  throw new Error("AgentSmartWallet artifact not found. Run: cd contracts && npx hardhat compile");
+
+  throw new Error(
+    "AgentSmartWallet.sol is not in this repository, so there is no bytecode to deploy. " +
+      "The wallet this tool reads and drives is the one already deployed (WALLET_ADDRESS, default 0x3c857aADAcFb62F94F121813000E072E788f4d21); " +
+      "use get/set actions against it, or add the AgentSmartWallet source back under contracts/contracts/ and compile."
+  );
 }
 
 async function deploySmartWallet(controller: Address, dailyLimitWei: bigint, perTxLimitWei: bigint): Promise<TxResult> {

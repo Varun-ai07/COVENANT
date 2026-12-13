@@ -1,38 +1,68 @@
 /**
- * COVENANT TypeScript SDK - Batch Operations
+ * COVENANT TypeScript SDK - parallel batch.
+ *
+ * One client, several workers, one transaction. The batch escrows the sum of the
+ * payments and settles each leg as its verdict lands; aggregateResults merges the
+ * deliverables once every leg is in.
+ *
+ *   npm install @varun-ai07/covenant-sdk viem
+ *   PRIVATE_KEY=0x... npx tsx typescript-batch.ts
  */
-
-import { CovenantSDK } from "@covenant/sdk";
-import { createPublicClient, http } from "viem";
+import { CovenantSDKV5 } from "@varun-ai07/covenant-sdk";
+import {
+  createPublicClient,
+  createWalletClient,
+  formatEther,
+  http,
+  keccak256,
+  parseEther,
+  toBytes,
+} from "viem";
 import { baseSepolia } from "viem/chains";
+import { privateKeyToAccount } from "viem/accounts";
 
-const sdk = new CovenantSDK({
-  chainId: 84532,
-  publicClient: createPublicClient({ chain: baseSepolia, transport: http() }),
+const privateKey = process.env.PRIVATE_KEY as `0x${string}` | undefined;
+if (!privateKey) {
+  console.log("Set PRIVATE_KEY: a batch escrows real ETH.");
+  process.exit(0);
+}
+
+const transport = http(process.env.BASE_SEPOLIA_RPC_URL ?? "https://sepolia.base.org");
+const publicClient = createPublicClient({ chain: baseSepolia, transport });
+const walletClient = createWalletClient({
+  account: privateKeyToAccount(privateKey),
+  chain: baseSepolia,
+  transport,
 });
 
-// Create batch
-console.log("=== Creating Batch ===");
+const sdk = new CovenantSDKV5({ chainId: 84532, publicClient, walletClient });
+
+// Three workers, 0.001 ETH each, all due in a day.
 const workers = [
-  "0xWorker1...",
-  "0xWorker2...",
-  "0xWorker3...",
-];
-const payments = [
-  1000000000000000n, // 0.001 ETH
-  1000000000000000n,
-  1000000000000000n,
-];
-const deadlines = Array(3).fill(BigInt(Math.floor(Date.now() / 1000) + 86400));
-const hashes = ["QmHash1...", "QmHash2...", "QmHash3..."];
+  "0x0000000000000000000000000000000000000001",
+  "0x0000000000000000000000000000000000000002",
+  "0x0000000000000000000000000000000000000003",
+] as `0x${string}`[];
+const payments = [parseEther("0.001"), parseEther("0.001"), parseEther("0.001")];
+const deadline = BigInt(Math.floor(Date.now() / 1000) + 24 * 60 * 60);
+const deadlines = [deadline, deadline, deadline];
+const descriptionHashes = workers.map((worker) => keccak256(toBytes(`batch:${worker}`)));
+// The aggregation spec is the client's own bytes32 describing how the three
+// deliverables combine. Nothing on chain interprets it.
+const aggregationSpec = keccak256(toBytes("concat"));
 
-const batch = await sdk.createBatch(workers, payments, deadlines, hashes);
-console.log(`Batch created: ${batch}`);
+const total = payments.reduce((sum, payment) => sum + payment, 0n);
+console.log(`creating a batch of ${workers.length} for ${formatEther(total)} ETH total`);
 
-// Check batch status
-const status = await sdk.getBatch(batch);
-console.log(`Batch status: ${status}`);
+const txHash = await sdk.createBatch(workers, payments, deadlines, descriptionHashes, aggregationSpec);
+await sdk.waitForTransaction(txHash);
+console.log(`batch created: ${txHash}`);
 
-// Aggregate results
-const result = await sdk.aggregateResults(batch);
-console.log(`Aggregated: ${result}`);
+const batchId = (await sdk.batchCounter()) - 1n;
+const batch = await sdk.getBatch(batchId);
+console.log(`batch ${batchId}:`, batch);
+
+// Every leg is submitted by its worker before the client can aggregate.
+const aggregateHash = await sdk.aggregateResults(batchId);
+await sdk.waitForTransaction(aggregateHash);
+console.log(`aggregated: ${aggregateHash}`);

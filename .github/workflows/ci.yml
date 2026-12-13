@@ -55,6 +55,8 @@ jobs:
       - run: npm ci
       - name: Check versions and documented counts
         run: npm run check:versions
+      - name: Check every shipped address table against the deployment record
+        run: npm run check:addresses
       - name: Build every workspace package
         run: npm run build
       - name: Lint

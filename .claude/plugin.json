@@ -2,7 +2,7 @@
   "name": "covenant-protocol",
   "title": "COVENANT Protocol",
   "description": "Autonomous agent enforcement protocol for on-chain agent coordination and payment",
-  "version": "1.0.0",
+  "version": "3.1.4",
   "author": "Varun-ai07",
   "license": "MIT",
   "capabilities": [
@@ -39,53 +39,34 @@
     {
       "name": "demo",
       "description": "Run the full protocol demo",
-      "usage": "./demo.sh [local|testnet]"
+      "usage": "npm run prove"
     },
     {
       "name": "register-agent",
       "description": "Register an agent on the blockchain",
-      "usage": "npx tsx register.ts"
+      "usage": "npx tsx agents/scripts/register.ts"
     },
     {
       "name": "run-client",
-      "description": "Run client agent only",
-      "usage": "npx tsx client.ts"
+      "description": "Run the full client -> worker -> verify demo",
+      "usage": "npx tsx agents/scripts/demo.ts"
     },
     {
       "name": "run-worker",
-      "description": "Run worker agent only",
-      "usage": "npx tsx worker.ts"
+      "description": "Run the verifier bot",
+      "usage": "npx tsx agents/scripts/verifier-bot.ts public"
     },
     {
       "name": "compile",
       "description": "Compile Solidity contracts",
-      "usage": "npx hardhat compile"
+      "usage": "cd contracts && npx hardhat compile"
     },
     {
       "name": "test",
       "description": "Run all tests",
-      "usage": "npx hardhat test"
-    },
-    {
-      "name": "dev-server",
-      "description": "Start development server",
-      "usage": "npm run dev (in frontend directory)"
+      "usage": "npm run verify"
     }
   ],
-  "dependencies": {
-    "@noble/ciphers": "^1.2.0",
-    "@noble/curves": "^1.7.0",
-    "@rainbow-me/rainbowkit": "^2.2.10",
-    "@tanstack/react-query": "^5.90.21",
-    "next": "14.2.35",
-    "viem": "^2.47.2",
-    "wagmi": "^2.19.5"
-  },
-  "devDependencies": {
-    "typescript": "^5",
-    "@types/node": "^20",
-    "@types/react": "^18"
-  },
   "networks": {
     "base-sepolia": {
       "chainId": 84532,

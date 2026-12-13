@@ -6,10 +6,14 @@
   "scripts": {
     "test": "npx hardhat test",
     "compile": "npx hardhat compile",
-    "deploy:local": "npx hardhat run scripts/deploy.js --network localhost",
-    "deploy:sepolia": "npx hardhat run scripts/deploy.js --network baseSepolia",
-    "deploy:mainnet": "npx hardhat run scripts/deploy.js --network base",
-    "verify:all": "npx hardhat run scripts/deploy.js --network baseSepolia",
+    "deploy:local": "npx hardhat run scripts/deploy-v5.cjs --network localhost",
+    "deploy:sepolia": "npx hardhat run scripts/deploy-v5.cjs --network baseSepolia",
+    "deploy:mainnet": "npx hardhat run scripts/deploy-v5.cjs --network base",
+    "deploy:extensions": "npx hardhat run scripts/deploy-extensions.cjs --network baseSepolia",
+    "deploy:v1": "npx hardhat run scripts/deploy.ts --network baseSepolia",
+    "upgrade:v5": "npx hardhat run scripts/upgrade-v5.cjs --network baseSepolia",
+    "sync-abis": "node scripts/sync-abis.cjs",
+    "check-abis": "node ../scripts/check-abis.mjs",
     "node": "npx hardhat node",
     "clean": "npx hardhat clean"
   },

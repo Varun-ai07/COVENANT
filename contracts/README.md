@@ -6,12 +6,17 @@ Solidity 0.8.24 | Base Sepolia L2 | OpenZeppelin Upgradeable | MIT License
 
 ```
 contracts/
-├── V1/           (13 contracts — deployed, MCP uses these)
-├── V5/
-│   ├── core/     (6 contracts)
-│   ├── extensions/ (8 contracts)
-│   └── interfaces/ (6 files)
-└── test/         (2 files)
+├── contracts/            Solidity sources
+│   ├── *.sol             V1 contracts (13 — deployed, the MCP maps their names to V5)
+│   ├── v5/core/          V5 core (6)
+│   ├── v5/extensions/    V5 extensions (8)
+│   ├── v5/interfaces/    V5 interfaces (6)
+│   └── test/             mock ERC-20 and a reentrancy attacker
+├── circuits/             two circom sources; no build step in this repo
+├── scripts/              deploy, upgrade, ABI sync, migration
+├── test/                 hardhat suite (198 tests)
+├── v2/, v5/              deployment records
+└── .openzeppelin/        UUPS upgrade manifests
 ```
 
 ## V5 Contracts (Deployed on Base Sepolia)
@@ -52,9 +57,16 @@ contracts/
 
 ```bash
 npx hardhat compile          # Compile all contracts
-npx hardhat test             # Run all tests (47 passing)
-npx hardhat run scripts/deploy-v5.cjs --network baseSepolia  # Deploy V5
+npx hardhat test             # Run all tests (198 passing)
+npm run deploy:sepolia       # Deploy the ten V5 contracts (scripts/deploy-v5.cjs)
+npm run upgrade:v5           # Upgrade a V5 proxy in place (scripts/upgrade-v5.cjs)
+npm run sync-abis            # Refresh every committed ABI copy after a compile
+npm run check-abis           # Fail when a copy has drifted from the artifact
 ```
+
+`docs/history/` (the V1 contract reference, the contract audit notes, the CLI plan) and the migration scripts
+under `contracts/scripts/migration/` are kept as history of the V1 to V5 move; nothing
+in the build or the clients reads them.
 
 ## Security
 

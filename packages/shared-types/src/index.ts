@@ -243,6 +243,10 @@ export interface ToolResult {
 
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
 
+// The V5 entries below are the UUPS proxies recorded in
+// contracts/v5/deployed-addresses.json. They are the same addresses the MCP, the
+// CLI and the Python SDK ship; scripts/check-addresses.mjs fails the build when
+// any of the four disagree.
 export const BASE_SEPOLIA_ADDRESSES: ContractAddresses = {
   AgentRegistry: "0x0003072b15d2c299d46bC5FfE7785E803895E614",
   TaskEscrow: "0xFD081B5cB8bAE37DC878078bE3165932b0bC0BB3",
@@ -261,14 +265,14 @@ export const BASE_SEPOLIA_ADDRESSES: ContractAddresses = {
   MultiTokenEscrow: "0x0bd7E7E75AA828957AfE7445E17E58A278Bf256e",
   AgentSmartWallet: "0x3c857aADAcFb62F94F121813000E072E788f4d21",
   CovenantPaymaster: "0xd1C5265eF0Cb20c2bBE697d296bAF924754A5fd1",
-  TrainingMarketplace: "0x284651b6506A542530d74502e0C35704f977D4F3",
-  GrantProgram: "0x92C356302038c8844503A5730888Ca0E96d73CcC",
+  TrainingMarketplace: "0x9A34ea8a30eD68c18b4Eb51B80916B90a7118f3D",
+  GrantProgram: "0xE6ce269829E6c33A9038e055De026A804C5c464A",
   AutoVerifier: "0xad7A6453447d720b715E106F2e331fAcfb4B21d1",
   MultiPartyReview: "0x8B1D433D1f744004c7E375e07143869FeA4482F1",
   ClientReputation: "0x4de4694b5a509081949BA599e8AB9Fa9784188d9",
   StakeSlashing: "0x3b56AB51e2D34d403aaB3D3F89c3Cee57DFFD946",
   MilestoneVerification: "0x2aC422503988556645e7923E9CBCb2DB68d35CD7",
-  RevisionManager: "0x2484636Dd3bF529C33B2C12D2D4d7b6942F85357",
+  RevisionManager: "0xAEB709652712307092FE10Ffa0a58a0850b82Ad8",
   AgentWallet: "0x0000000000000000000000000000000000000000",
   CovenantIdentity: "0xFa1bFd34290bf12A2F09Ea24Cda05E71cc79c1fF",
   CovenantEscrow: "0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77",

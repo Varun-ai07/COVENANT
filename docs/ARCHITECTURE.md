@@ -141,7 +141,7 @@ The 1% protocol fee can't absorb gas costs of operational coordination at scale.
 
 ---
 
-## MCP Tools (118 total)
+## MCP Tools (32 total)
 
 | Domain | Count | Key Tools |
 |--------|-------|-----------|

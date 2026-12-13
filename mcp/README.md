@@ -2,8 +2,8 @@
 
 Model Context Protocol Server for the COVENANT Protocol — 32 blockchain tools for AI agent autonomy on Base Sepolia L2.
 
-[![MCP](https://img.shields.io/badge/MCP-v2.5.2-6366f1?style=for-the-badge)](https://modelcontextprotocol.io)
-[![Tools](https://img.shields.io/badge/Tools-28-10b981?style=for-the-badge)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
+[![MCP](https://img.shields.io/badge/MCP-v3.1.4-6366f1?style=for-the-badge)](https://modelcontextprotocol.io)
+[![Tools](https://img.shields.io/badge/Tools-32-10b981?style=for-the-badge)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
 [![Base Sepolia](https://img.shields.io/badge/Base-Sepolia%20L2-0052FF?style=for-the-badge)](https://sepolia.basescan.org)
 
 ---
@@ -787,6 +787,12 @@ MiMo Code uses `mimocode.json` (not `.mcp.json`). The `add` command creates this
 ## Windows Support
 
 On Windows, the MCP server automatically wraps the command with `cmd /c npx` to ensure compatibility. No manual configuration is needed — the server detects the platform and adjusts the command accordingly.
+
+---
+
+## Scalability
+
+How the server behaves under load, what it keeps in memory and what it writes to disk: [docs/SCALABILITY.md](docs/SCALABILITY.md).
 
 ---
 

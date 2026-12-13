@@ -1,6 +1,6 @@
 /**
  * Minimal ABIs for monitoring — events + key view functions only.
- * Extracted from compiled v2 contract artifacts.
+ * Extracted from the compiled V5 core artifacts in contracts/contracts/v5/core.
  */
 
 export const agentRegistryAbi = [
