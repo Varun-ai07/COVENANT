@@ -17,6 +17,7 @@ import { registerBatchTools } from "./tools/corven-batch.js";
 import { registerCollectiveTools } from "./tools/corven-collective.js";
 import { registerInsuranceTools } from "./tools/corven-insurance.js";
 import { registerDisputeTools } from "./tools/disputes.js";
+import { registerArbitrationTools } from "./tools/corven-arbitration.js";
 import { registerAttestTools } from "./tools/corven-attest.js";
 import { registerStreamTools } from "./tools/corven-stream.js";
 import { registerWalletTools } from "./tools/corven-wallet.js";
@@ -74,6 +75,7 @@ export function createServer(): McpServer {
   // ── Protection & Resolution ───────────────────────────────────
   registerInsuranceTools(server);    // corven_insurance: join, premium, claim, vote, get
   registerDisputeTools(server);      // corven_dispute: file, vote, get, claim_reward
+  registerArbitrationTools(server);  // corven_arbitration: create, stake, rule, settle, void, get, split_bps, void_window
 
   // ── Verification & Reputation ─────────────────────────────────
   registerAttestTools(server);       // corven_attest: create, verify, batch, get

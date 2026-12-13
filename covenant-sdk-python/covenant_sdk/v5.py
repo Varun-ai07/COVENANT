@@ -202,6 +202,65 @@ class CovenantSDKV5:
         ).build_transaction(self._base_tx())
         return self._send_transaction(tx)
 
+    def void_dispute(self, dispute_id: int) -> str:
+        """Release both stakes of a dispute that will not be settled by a ruling.
+
+        Two callers reach it: the arbiter or the owner once the task has already
+        left Disputed by another route, or anyone once the void window has
+        elapsed since the dispute was created with no ruling recorded.
+
+        Voiding returns the stakes only. The escrow task stays Disputed and still
+        needs CovenantEscrow.settleDisputedTask. A void is not a decision.
+        """
+        self._require_wallet()
+        tx = self._arbitration.functions.voidDispute(dispute_id).build_transaction(
+            self._base_tx()
+        )
+        return self._send_transaction(tx)
+
+    def split_bps_of(self, dispute_id: int) -> int:
+        """The worker's share of a Split award in basis points.
+
+        The client receives 10000 minus this. Kept separate from
+        ``get_dispute_v5`` because the field is the worker's share while the
+        escrow settles on the client's share.
+        """
+        return int(self._arbitration.functions.splitBpsOf(dispute_id).call())
+
+    def dispute_void_window(self) -> int:
+        """Seconds before anyone may void an unruled dispute.
+
+        The contract reads a stored zero as its default, so the effective value
+        is returned rather than the raw slot.
+        """
+        stored = int(self._arbitration.functions.disputeVoidWindow().call())
+        if stored == 0:
+            stored = int(self._arbitration.functions.DEFAULT_VOID_WINDOW().call())
+        return stored
+
+    def settle_disputed_task(self, task_id: int, client_bps: int) -> str:
+        """Close a disputed task on the escrow, splitting it by clientBps.
+
+        Lives here because the arbiter's settlement path ends in the escrow, not
+        in this contract: CovenantArbitration.settleDispute calls it internally.
+        """
+        self._require_wallet()
+        tx = self._escrow_contract().functions.settleDisputedTask(
+            task_id, client_bps
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def _escrow_contract(self):
+        """CovenantEscrow bound to the V5 ABI, built once on first use."""
+        cached = getattr(self, "_covenant_escrow", None)
+        if cached is None:
+            cached = self._w3.eth.contract(
+                address=Web3.to_checksum_address(self._addresses.CovenantEscrow),
+                abi=_load_abi("CovenantEscrow"),
+            )
+            self._covenant_escrow = cached
+        return cached
+
     def get_dispute_v5(self, dispute_id: int) -> Dict[str, Any]:
         result = self._arbitration.functions.getDispute(dispute_id).call()
         return {

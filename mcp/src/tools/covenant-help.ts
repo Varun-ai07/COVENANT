@@ -1,6 +1,6 @@
 /**
  * Covenant Help Meta-Tool (v3.1)
- * corven_help — Protocol guide for the 32 tools
+ * corven_help — Protocol guide for the 33 tools
  */
 import { z } from "zod";
 import { formatReadResult } from "../handlers/transactions.js";
@@ -56,8 +56,18 @@ export function registerCovenantHelpTools(server: McpServer): void {
           ],
           dispute: [
             "corven_task({ action: 'dispute', taskId: 1 })",
-            "corven_dispute({ action: 'vote', disputeId: 1, inFavorOfWorker: true })",
-            "corven_dispute({ action: 'claim_reward' }) — jurors collect ETH",
+            "corven_arbitration({ action: 'create', taskId: 1, evidenceHash: '0x...' })",
+            "corven_arbitration({ action: 'stake', disputeId: 1, amount: '0.001' }) — each party",
+            "corven_arbitration({ action: 'rule', disputeId: 1, ruling: 3, splitBps: 5000 }) — arbiter only",
+            "corven_arbitration({ action: 'settle', disputeId: 1 }) — pays both sides, task becomes Settled",
+          ],
+          verdict_gate: [
+            "The escrow only releases on a verifier-signed verdict at or above its threshold.",
+            "corven_task({ action: 'verdict', taskId: 1 }) — read the score, the threshold it was judged against and the live threshold",
+            "corven_task({ action: 'submit_verdict', taskId: 1, score: 85, nonce: '1', issuedAt: 1700000000, verifierSignature: '0x...' }) — relay a signed verdict",
+            "corven_task({ action: 'verify', taskId: 1 }) — client releases (needs the passing verdict)",
+            "corven_task({ action: 'claim', taskId: 1 }) — worker releases after the deadline on a passing verdict",
+            "corven_task({ action: 'refund', taskId: 1 }) — client reclaims when the worker never submitted and the deadline passed",
           ],
           streaming: [
             "corven_stream({ action: 'create', payee: '0x...', rate: '100', duration: '3600' })",
@@ -66,14 +76,15 @@ export function registerCovenantHelpTools(server: McpServer): void {
           ],
         },
 
-        all_25_tools: {
-          corven_agent: "register | get | list | update | deactivate | stake | find",
-          corven_task: "create | fund | submit | verify | dispute | get | list | submit_milestone | verify_milestone",
+        all_tools: {
+          corven_agent: "register | get | list | update | deactivate | stake | unstake | reputation | capability_get | capability_grant | capability_revoke | find | search | check",
+          corven_task: "create | fund | submit | verify | claim | refund | verdict | submit_verdict | settle_dispute | dispute | cancel | get | list | submit_milestone | verify_milestone",
+          corven_arbitration: "create | stake | rule | settle | void | get | split_bps | void_window",
           corven_market: "post | bid | select | cancel | get | list",
           corven_batch: "create | submit | verify | get | check",
           corven_collective: "create | join | launch | propose | get",
           corven_insurance: "join | premium | claim | vote | get",
-          corven_dispute: "file | vote | get | claim_reward",
+          corven_dispute: "file | vote | get | claim_reward (legacy juror-voting contract; V5 uses corven_arbitration)",
           corven_attest: "create | verify | batch | get",
           corven_stream: "create | withdraw | cancel | get",
           corven_wallet: "create | get | limit | recipient | pause",

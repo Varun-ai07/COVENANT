@@ -267,8 +267,11 @@ class TestMethodSurface(unittest.TestCase):
         public = [n for n in dir(CovenantSDK) if not n.startswith("_")]
         methods = [n for n in public if callable(getattr(CovenantSDK, n))]
         properties = [n for n in public if not callable(getattr(CovenantSDK, n))]
-        # 53 methods + the addresses/w3 properties = 55 public members
-        self.assertEqual(len(methods), 53, methods)
+        # 74 methods + the addresses/w3 properties = 76 public members.
+        # Grew from 53 with the V5 escrow lifecycle (create/fund/submit/complete,
+        # claim, refund, verdict read/relay, arbiter settlement), the identity
+        # stake and capability paths, and reputation_of.
+        self.assertEqual(len(methods), 74, methods)
         self.assertEqual(sorted(properties), ["addresses", "w3"])
 
     def test_v5_public_method_count(self):
@@ -277,7 +280,8 @@ class TestMethodSurface(unittest.TestCase):
             for name in dir(CovenantSDKV5)
             if not name.startswith("_") and callable(getattr(CovenantSDKV5, name))
         ]
-        self.assertEqual(len(public), 62, public)
+        # 62 -> 66: void_dispute, split_bps_of, dispute_void_window, settle_disputed_task
+        self.assertEqual(len(public), 66, public)
 
     def test_v5_client_builds_offline(self):
         # every V5 ABI must load as a list, or web3 refuses the contract

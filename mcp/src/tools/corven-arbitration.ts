@@ -1,0 +1,339 @@
+/**
+ * corven_arbitration — CovenantArbitration V5: disputes, rulings, settlement and
+ * the void window.
+ *
+ * Why this exists as its own tool: the older corven_file_dispute / corven_cast_vote
+ * / corven_get_dispute / corven_claim_reward tools describe a juror-voting
+ * DisputeArbitration contract that V5 does not have. V5 has a single arbiter, an
+ * evidence hash, per-party stakes, a signature-checked ruling and an escrow
+ * settlement. None of that was reachable from a tool.
+ */
+import { z } from "zod";
+import { formatEther, parseEther, type Address } from "viem";
+import { getAccount, getPublicClient, getWalletClient, loadAbi, CONTRACTS, CHAIN } from "../config.js";
+import { formatTxResult, formatReadResult, formatError } from "../handlers/transactions.js";
+import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
+import { readContract } from "../handlers/wallet.js";
+import type { TxResult } from "../types.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+
+const ABI = loadAbi("CovenantArbitration");
+
+// DisputeRuling, in declaration order.
+const RULING = ["None", "ClientWins", "WorkerWins", "Split"];
+
+async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
+  const client = getPublicClient();
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  return { status: "success", txHash: hash, blockNumber: receipt.blockNumber, gasUsed: receipt.gasUsed };
+}
+
+const schema = z.object({
+  action: z.enum(["create", "stake", "rule", "settle", "void", "get", "split_bps", "void_window"]),
+  taskId: z.number().optional().describe("Escrow task id (action: create)"),
+  disputeId: z.number().optional().describe("Dispute id (stake, rule, settle, void, get, split_bps)"),
+  evidenceHash: z.string().optional().describe("bytes32 hash of the evidence bundle (action: create)"),
+  amount: z.string().optional().describe("ETH to stake (action: stake, minimum 0.001)"),
+  ruling: z.number().optional().describe("1 ClientWins, 2 WorkerWins, 3 Split (action: rule)"),
+  splitBps: z.number().optional().describe("Worker's share in basis points, 0-10000 (action: rule with Split)"),
+  arbiterSignature: z.string().optional().describe("Optional pre-signed ruling (action: rule); omit to have the connected arbiter wallet sign"),
+  confirm: z.boolean().optional().default(false).describe("NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes."),
+});
+
+export function registerArbitrationTools(server: McpServer): void {
+  server.registerTool(
+    "corven_arbitration",
+    {
+      title: "Arbitration",
+      description:
+        "Disputes on COVENANT V5: file, stake, rule, settle, and void. One arbiter per dispute, signature-checked rulings, escrow settlement, and a staleness window for disputes nobody rules.\n\n" +
+        "ACTIONS:\n" +
+        "  create — File a dispute on an escrow task (needs taskId, evidenceHash). Caller must be the task's client or worker. Free apart from gas. The task moves to Disputed, which freezes release until it is settled. Reverts NotParty for anyone else and NotDisputable unless the task is Funded, Submitted or already Disputed.\n" +
+        "  stake — Stake ETH on the dispute (needs disputeId, amount >= 0.001). Costs the amount, held by the arbitration contract until settlement. The losing side of a clear ruling forfeits 10% of its stake to the winner; a Split award returns both stakes untouched. Reverts InsufficientStake below the minimum.\n" +
+        "  rule — Record the arbiter's ruling (needs disputeId, ruling 1/2/3, splitBps). Gas only. Only the arbiter address may call it, and the ruling must carry the arbiter's own signature; the connected wallet signs it when the caller is the arbiter. For Split, splitBps is the WORKER's share (0-10000); ClientWins is 10000 client basis points and WorkerWins is 0. Reverts AlreadyRuled, AlreadySettled or InvalidSplit.\n" +
+        "  settle — Execute a recorded ruling (needs disputeId). Anyone may call it once a ruling exists. It hands the split to the escrow, which pays the client and the worker and closes the task as Settled, then returns both stakes. Reverts NotRuled, AlreadySettled, or NotDisputable if the task already left Disputed.\n" +
+        "  void — Release both stakes from a dispute that will not be settled by a ruling (needs disputeId). Two ways in: the arbiter or owner, once the task has already left Disputed by another route; or anyone, once the void window has passed since the dispute was created and no ruling was recorded. IMPORTANT: voiding returns the stakes only. The escrow task stays Disputed and still has to be settled separately (corven_task action 'settle_dispute'). A void is not a decision.\n" +
+        "  get — Read a dispute: task id, disputant, ruling, split in basis points, when it was created, the evidence hash, both stakes and whether it is settled. Costs nothing.\n" +
+        "  split_bps — Read the worker's share of a Split award in basis points. Costs nothing.\n" +
+        "  void_window — Read the staleness window, in seconds, that has to pass before an unruled dispute can be voided by anyone, plus the contract's minimum and default. Costs nothing.\n\n" +
+        "WORKFLOW: create -> stake (both parties) -> rule (arbiter) -> settle. If no ruling ever comes, anyone can void after the window, then the escrow owner settles the task.\n\n" +
+        "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
+        "OUTPUT RULES:\n" +
+        "- Present results as clean, readable text. Never show raw JSON.\n" +
+        "- On error: Explain in plain language what went wrong and suggest next step.\n" +
+        "- Always recommend a logical follow-up action.\n" +
+        "- Never show stack traces, technical errors, or raw data.",
+      inputSchema: schema.shape,
+    },
+    async (args) => {
+      try {
+        const { action } = args;
+        const arbAddress = (CONTRACTS as unknown as Record<string, Address>).CovenantArbitration;
+
+        if (action === "create") {
+          if (args.taskId === undefined) {
+            return formatStructuredError(
+              "create needs taskId.",
+              "A dispute is always filed against an escrow task.",
+              "Find the task id with corven_task({ action: 'list' }).",
+              false
+            );
+          }
+          if (!args.evidenceHash) {
+            return formatStructuredError(
+              "create needs evidenceHash.",
+              "CovenantArbitration.createDispute stores a bytes32 evidence hash so the arbiter has something to rule on.",
+              "Hash your evidence bundle (or an IPFS CID) to 32 bytes and pass it.",
+              false
+            );
+          }
+          const evidence = args.evidenceHash as `0x${string}`;
+          if (!/^0x[0-9a-fA-F]{64}$/.test(evidence)) {
+            return formatStructuredError(
+              "evidenceHash must be a 32-byte hex value.",
+              `Got ${args.evidenceHash}, which is not 0x + 64 hex characters.`,
+              "Pass the bytes32 hash, not the raw text or a CID.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "File a dispute on task #" + args.taskId,
+              cost: "0 ETH (gas only)",
+              reason: "The task moves to Disputed and stays frozen until a ruling is settled. Filing is permanent; the dispute cannot be withdrawn, only settled or voided.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "createDispute", [BigInt(args.taskId), evidence]);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "stake") {
+          const disputeId = requireId(args.disputeId, "stake");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          const amountWei = parseEther(args.amount || "0.001");
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Stake on dispute #" + args.disputeId,
+              cost: formatEther(amountWei) + " ETH",
+              reason: "Held by the arbitration contract until the dispute settles. A clear loss forfeits 10% of the stake to the other side.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "stakeForDispute", [disputeId], amountWei);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "rule") {
+          const disputeId = requireId(args.disputeId, "rule");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          if (args.ruling === undefined || args.ruling < 1 || args.ruling > 3) {
+            return formatStructuredError(
+              "rule needs a ruling of 1 (ClientWins), 2 (WorkerWins) or 3 (Split).",
+              "The contract reverts InvalidRuling for anything outside 1-3.",
+              "Pass ruling, and splitBps when ruling is 3.",
+              false
+            );
+          }
+          const splitBps = args.splitBps ?? 0;
+          if (splitBps < 0 || splitBps > 10000) {
+            return formatStructuredError(
+              "splitBps must be 0-10000.",
+              "splitBps is the worker's share in basis points; the contract reverts InvalidSplit outside that range.",
+              "5000 splits the escrow evenly.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Record ruling " + RULING[args.ruling] + " on dispute #" + args.disputeId,
+              splitBps,
+              reason: "Only the arbiter can rule, and the ruling carries the arbiter's signature. Once recorded it cannot be changed; settle it to move money.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const signature = args.arbiterSignature
+            ? (args.arbiterSignature as `0x${string}`)
+            : await signRuling(arbAddress, disputeId, args.ruling, splitBps);
+          const hash = await write(arbAddress, "submitRuling", [
+            disputeId,
+            args.ruling,
+            splitBps,
+            signature,
+          ]);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "settle") {
+          const disputeId = requireId(args.disputeId, "settle");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          const dispute = await readDispute(arbAddress, disputeId);
+          if (Number(dispute.ruling) === 0) {
+            return formatStructuredError(
+              `Dispute #${args.disputeId} has no ruling yet.`,
+              "settleDispute reverts NotRuled until the arbiter records one.",
+              "Ask the arbiter to rule (corven_arbitration action 'rule'), or void the dispute after the void window.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Settle dispute #" + args.disputeId,
+              ruling: RULING[Number(dispute.ruling)] ?? String(dispute.ruling),
+              splitBps: Number(dispute.splitBps),
+              reason: "Pays the escrow split to the client and the worker, closes the task as Settled, and returns both stakes.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "settleDispute", [disputeId]);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "void") {
+          const disputeId = requireId(args.disputeId, "void");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Void dispute #" + args.disputeId,
+              cost: "0 ETH (gas only)",
+              reason: "Returns both stakes to the people who staked them. It does NOT resolve the escrow task, which stays Disputed and still needs corven_task action 'settle_dispute'.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "voidDispute", [disputeId]);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "get") {
+          const disputeId = requireId(args.disputeId, "get");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          const d = await readDispute(arbAddress, disputeId);
+          if (BigInt(d.taskId) === 0n) {
+            return formatStructuredError(
+              `No dispute with id ${args.disputeId}.`,
+              "getDispute returns an empty record for an unknown id.",
+              "Read the dispute count or the transaction that created it.",
+              false
+            );
+          }
+          return formatReadResult({
+            disputeId: String(disputeId),
+            taskId: String(d.taskId),
+            disputant: d.disputant,
+            ruling: RULING[Number(d.ruling)] ?? String(d.ruling),
+            workerSplitBps: Number(d.splitBps),
+            clientBpsIfSettled:
+              Number(d.ruling) === 1 ? 10000 : Number(d.ruling) === 2 ? 0 : 10000 - Number(d.splitBps),
+            createdAt: Number(d.createdAt),
+            evidenceHash: d.evidenceHash,
+            clientStakeEth: formatEther(BigInt(d.clientStake)),
+            workerStakeEth: formatEther(BigInt(d.workerStake)),
+            settled: Boolean(d.settled),
+          }, `Dispute #${disputeId}`);
+        }
+
+        if (action === "split_bps") {
+          const disputeId = requireId(args.disputeId, "split_bps");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          const bps = await readContract(arbAddress, ABI, "splitBpsOf", [disputeId]);
+          return formatReadResult({
+            disputeId: String(disputeId),
+            workerSplitBps: Number(bps),
+            note: "Worker's share of a Split award. The client receives 10000 minus this.",
+          }, "Split");
+        }
+
+        if (action === "void_window") {
+          const [window, min, def] = await Promise.all([
+            readContract(arbAddress, ABI, "disputeVoidWindow", [], { skipCache: true }),
+            readContract(arbAddress, ABI, "MIN_VOID_WINDOW", []),
+            readContract(arbAddress, ABI, "DEFAULT_VOID_WINDOW", []),
+          ]);
+          // The contract reads a stored zero as the default, so report the effective value.
+          const effective = BigInt(window) === 0n ? BigInt(def) : BigInt(window);
+          return formatReadResult({
+            disputeVoidWindowSeconds: Number(effective),
+            disputeVoidWindowDays: Number(effective) / 86400,
+            storedValue: String(window),
+            minimumSeconds: Number(min),
+            defaultSeconds: Number(def),
+            note: "After this long with no ruling, anyone may void the dispute and reclaim both stakes. A recorded ruling always wins: a ruled dispute must be settled, not voided.",
+          }, "Void window");
+        }
+
+        return formatReadResult({ error: "Unknown action" }, "Error");
+      } catch (e) {
+        const parsed = parseContractError(e);
+        return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+      }
+    }
+  );
+}
+
+function requireId(value: number | undefined, action: string): bigint | Error {
+  if (value === undefined || value === null || Number.isNaN(value)) {
+    return new Error(`${action} needs disputeId.`);
+  }
+  return BigInt(value);
+}
+
+async function write(
+  address: Address,
+  functionName: string,
+  args: readonly unknown[],
+  value?: bigint
+): Promise<`0x${string}`> {
+  const walletClient = getWalletClient();
+  const account = getAccount();
+  if (!walletClient || !account) {
+    throw new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json");
+  }
+  return await walletClient.writeContract({
+    address,
+    abi: ABI,
+    functionName: functionName as never,
+    args: args as never,
+    value,
+    chain: CHAIN,
+    account,
+  });
+}
+
+async function readDispute(address: Address, disputeId: bigint) {
+  return await readContract(address, ABI, "getDispute", [disputeId], { skipCache: true });
+}
+
+/**
+ * The arbiter's ruling signature: keccak256(abi.encodePacked(disputeId, ruling,
+ * splitBps, chainId, arbitrationAddress)) under the EIP-191 personal prefix,
+ * exactly what CovenantArbitration.submitRuling recovers.
+ */
+async function signRuling(
+  address: Address,
+  disputeId: bigint,
+  ruling: number,
+  splitBps: number
+): Promise<`0x${string}`> {
+  const walletClient = getWalletClient();
+  const account = getAccount();
+  if (!walletClient || !account) {
+    throw new Error("Wallet required to sign a ruling. Set PRIVATE_KEY in ~/.covenant/config.json");
+  }
+  const chainId = BigInt(await getPublicClient().getChainId());
+  const { keccak256, encodePacked } = await import("viem");
+  const packed = keccak256(
+    encodePacked(
+      ["uint256", "uint8", "uint16", "uint256", "address"],
+      [disputeId, ruling, splitBps, chainId, address]
+    )
+  );
+  return await walletClient.signMessage({
+    account: account.address,
+    message: { raw: packed },
+  });
+}

@@ -228,6 +228,7 @@ export class CovenantSDK {
     issuedAt: bigint;
     nonce: bigint;
     deliverableHash: `0x${string}`;
+    threshold: number;
   }> {
     const r = (await this.publicClient.readContract({
       address: this.addresses.CovenantEscrow,
@@ -240,6 +241,8 @@ export class CovenantSDK {
       issuedAt: BigInt(r.issuedAt ?? r[1] ?? 0),
       nonce: BigInt(r.nonce ?? r[2] ?? 0),
       deliverableHash: (r.deliverableHash ?? r[3]) as `0x${string}`,
+      // The bar that was in force when the verdict was accepted, not the live one.
+      threshold: Number(r.threshold ?? r[4] ?? 0),
     };
   }
 
@@ -302,6 +305,137 @@ export class CovenantSDK {
       abi: CovenantEscrowABI.abi,
       functionName: "fundTask", args: [taskId],
       value: amount, chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  /**
+   * Worker path: after the deadline, release the escrow on the strength of a
+   * passing verdict. Reverts NotWorker, NotSubmitted, DeadlineNotPassed or
+   * NoPassingVerdict.
+   */
+  async claimVerifiedTask(taskId: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "claimVerifiedTask", args: [taskId],
+      chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  /**
+   * Client path: reclaim the escrow when the worker missed the deadline without
+   * submitting. Reverts NotClient, NotActionable or DeadlineNotPassed.
+   */
+  async refundExpiredTask(taskId: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "refundExpiredTask", args: [taskId],
+      chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  /** The escrow's live release bar, in points out of 100. */
+  async verificationThreshold(): Promise<number> {
+    const v = await this.publicClient.readContract({
+      address: this.addresses.CovenantEscrow,
+      abi: CovenantEscrowABI.abi,
+      functionName: "verificationThreshold", args: [],
+    });
+    return Number(v as number | bigint);
+  }
+
+  // ── Identity methods beyond register/get ──
+
+  async reputationOf(address: Address): Promise<number> {
+    const v = await this.publicClient.readContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "reputationOf", args: [address],
+    });
+    return Number(v as number | bigint);
+  }
+
+  async increaseStake(amount: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "increaseStake", args: [],
+      value: amount, chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  async withdrawStake(amount: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "withdrawStake", args: [amount],
+      chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  async updateMetadata(newRoot: `0x${string}`): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "updateMetadata", args: [newRoot],
+      chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  async deactivate(): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "deactivate", args: [],
+      chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  async getCapability(agent: Address, capabilityHash: `0x${string}`): Promise<{
+    capabilityHash: `0x${string}`; expiry: number; valueLimit: bigint; revoked: boolean;
+  }> {
+    const r = await this.publicClient.readContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "getCapability", args: [agent, capabilityHash],
+    }) as any;
+    return {
+      capabilityHash: (r.capabilityHash ?? r[0]) as `0x${string}`,
+      expiry: Number(r.expiry ?? r[1] ?? 0),
+      valueLimit: BigInt(r.valueLimit ?? r[2] ?? 0),
+      revoked: Boolean(r.revoked ?? r[3]),
+    };
+  }
+
+  async grantCapability(
+    agent: Address,
+    capabilityHash: `0x${string}`,
+    expiry: number,
+    valueLimit: bigint,
+  ): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "grantCapability", args: [agent, capabilityHash, expiry, valueLimit],
+      chain: await this.getChain(), account: this.account!,
+    });
+  }
+
+  async revokeCapability(agent: Address, capabilityHash: `0x${string}`): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantIdentity,
+      abi: CovenantIdentityABI.abi,
+      functionName: "revokeCapability", args: [agent, capabilityHash],
+      chain: await this.getChain(), account: this.account!,
     });
   }
 

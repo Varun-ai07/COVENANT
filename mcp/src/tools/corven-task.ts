@@ -67,17 +67,28 @@ async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
 }
 
 // CovenantEscrow V5 TaskStatus, in declaration order:
-// None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled.
-const TASK_STATUS = ["None", "Created", "Funded", "Submitted", "Disputed", "Completed", "Failed", "Cancelled"];
+// None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.
+// Settled is appended by the contract so the older slots keep their values; a
+// disputed task closed by the arbiter lands here, not on Completed or Failed.
+const TASK_STATUS = ["None", "Created", "Funded", "Submitted", "Disputed", "Completed", "Failed", "Cancelled", "Settled"];
 
 const schema = z.object({
-  action: z.enum(["create", "fund", "submit", "verify", "dispute", "get", "list", "submit_milestone", "verify_milestone", "cancel"]),
+  action: z.enum(["create", "fund", "submit", "verify", "dispute", "get", "list", "submit_milestone", "verify_milestone", "cancel", "claim", "refund", "verdict", "submit_verdict", "settle_dispute"]),
   taskId: z.number().optional(),
   worker: z.string().optional(),
   payment: z.string().optional(),
   deadline: z.string().optional(),
   descriptionHash: z.string().optional(),
   deliverableHash: z.string().optional(),
+  // Verdict relay (action: submit_verdict). The signature is produced off-chain by
+  // the escrow's verifier over the EIP-712 Verdict struct; the escrow only checks
+  // that signature, so anyone may relay it.
+  score: z.number().optional(),
+  nonce: z.string().optional(),
+  issuedAt: z.number().optional(),
+  verifierSignature: z.string().optional(),
+  // Dispute settlement (action: settle_dispute): the client's share in basis points.
+  clientBps: z.number().optional(),
   success: z.boolean().optional(),
   milestoneIndex: z.number().optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional().default("medium"),
@@ -95,17 +106,24 @@ export function registerTaskTools(server: McpServer): void {
       description:
         "Manage the full task lifecycle on COVENANT — create, fund, submit, verify, and dispute tasks.\n\n" +
         "ACTIONS:\n" +
-        "  create — Post a new task with worker, payment, and deadline\n" +
-        "  fund — Fund a created task with ETH\n" +
-        "  submit — Worker submits deliverable IPFS CID or GitHub URL\n" +
-        "  verify — Client approves or rejects completed work\n" +
-        "  dispute — File a dispute on a task\n" +
-        "  cancel — Cancel a task and refund escrowed funds\n" +
-        "  get — Get task details by ID\n" +
-        "  list — List all tasks\n" +
-        "  submit_milestone — Worker submits a milestone\n" +
-        "  verify_milestone — Client approves/rejects a milestone\n\n" +
-        "WORKFLOW: create → fund → submit → verify\n" +
+        "  create — Post a new task with worker, payment, and deadline. Costs the payment amount, locked in escrow.\n" +
+        "  fund — Add ETH to a created task's escrow. Costs the amount sent.\n" +
+        "  submit — Worker submits the deliverable (GitHub URL). Gas only. One submission per task; a task past its deadline cannot be submitted.\n" +
+        "  verify — Client releases the escrow to the worker. Needs a passing verdict on chain and the client's own signature; without a verdict the escrow reverts NoPassingVerdict.\n" +
+        "  claim — Worker releases the escrow after the deadline has passed. Needs a passing verdict, the caller to be the worker, and status Submitted. Fails otherwise with NotWorker, NotSubmitted, DeadlineNotPassed or NoPassingVerdict.\n" +
+        "  refund — Client reclaims the escrow when the worker missed the deadline without submitting. Needs the caller to be the client and a Funded task past its deadline. The worker loses reputation for the expiry.\n" +
+        "  verdict — Read the verdict on record: score, the threshold it was judged against, the live threshold, its nonce, and whether it passes. Costs nothing.\n" +
+        "  submit_verdict — Relay a verifier-signed verdict (score, nonce, issuedAt, verifierSignature). Gas only. The signature is the only authority, so any wallet may relay it; the nonce must exceed the stored one and issuedAt must be fresh, or the escrow reverts VerdictNonceUsed / VerdictNotFresh.\n" +
+        "  settle_dispute — Escrow owner or the authorized arbitration contract closes a Disputed task, splitting the escrow by clientBps (0-10000). Pays both sides; the task ends as Settled. A party to the task can never call it.\n" +
+        "  dispute — File a dispute on a task. Moves the task to Disputed and freezes release until it is settled.\n" +
+        "  cancel — Cancel a task and refund escrowed funds to the client. Refused once a worker is assigned.\n" +
+        "  get — Get task details by ID.\n" +
+        "  list — List all tasks.\n" +
+        "  submit_milestone — Legacy milestone submission (no V5 escrow equivalent; reverts on CovenantEscrow).\n" +
+        "  verify_milestone — Legacy milestone approval (no V5 escrow equivalent; reverts on CovenantEscrow).\n\n" +
+        "VERDICT GATE: CovenantEscrow will not release money for a task until a verifier-signed verdict whose score clears the escrow threshold is recorded for it. 'verify' and 'claim' both check this first and explain the gap instead of letting the call revert. Read the current state with action 'verdict'.\n\n" +
+        "WORKFLOW: create -> fund -> submit -> (verdict recorded) -> verify (client) or claim (worker, after deadline)\n" +
+        "STATUS VALUES: None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.\n" +
         "FEE: 1% protocol fee + priority fee deducted from payment\n\n" +
         "WORKER SUBMISSION WORKFLOW:\n" +
         "1. Create a GitHub repo for your deliverable\n" +
@@ -254,7 +272,9 @@ export function registerTaskTools(server: McpServer): void {
 
           const hash = await walletClient.writeContract({
             address: escrowAddr,
-            abi: loadAbi("TaskEscrow"),
+            // completeTask exists on CovenantEscrow only; the legacy TaskEscrow ABI
+            // has no such function, so encoding against it threw before any call.
+            abi: loadAbi("CovenantEscrow"),
             functionName: "completeTask",
             args: [taskIdBig, signature],
             chain: (await import("../config.js")).CHAIN,
@@ -341,6 +361,167 @@ export function registerTaskTools(server: McpServer): void {
             }, "CONFIRMATION REQUIRED");
           }
           const hash = await sdk.cancelTask(requireTaskId(args.taskId));
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "claim") {
+          // Worker's fallback when the client goes quiet after a passing verdict.
+          const taskIdBig = requireTaskId(args.taskId);
+          const taskData = await sdk.getTask(taskIdBig);
+          const acct = (await import("../config.js")).getAccount();
+          if (!acct) return formatError(new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json"));
+          if (String(taskData.worker).toLowerCase() !== acct.address.toLowerCase()) {
+            return formatStructuredError(
+              `Only the task worker (${taskData.worker}) can claim this task.`,
+              "CovenantEscrow.claimVerifiedTask reverts NotWorker for anyone else.",
+              "Connect the worker wallet, or have the client release with action 'verify'.",
+              false
+            );
+          }
+          const passing = await sdk.hasPassingVerdict(taskIdBig);
+          if (!passing) {
+            const verdict = await sdk.getVerdict(taskIdBig);
+            return formatStructuredError(
+              verdict.nonce === 0n
+                ? `Task #${args.taskId} has no verdict on chain, so the escrow will not pay out.`
+                : `Task #${args.taskId} scored ${verdict.score}/100 against a threshold of ${verdict.threshold}, so it does not pass.`,
+              "claimVerifiedTask requires a passing verdict (escrow error NoPassingVerdict).",
+              "Get a verdict recorded first (action 'submit_verdict'), or ask the client to release.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Claim escrow for task #" + args.taskId,
+              amount: formatEther(taskData.payment) + " ETH",
+              reason: "Pays the full escrowed amount to the worker. Allowed only after the deadline has passed and with a passing verdict on chain.",
+              toProceed: "Call corven_task again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.claimVerifiedTask(taskIdBig);
+          const result = await waitAndFormat(hash);
+          if (result.status === "success") {
+            notifyAgent(String(taskData.client), "task_claimed", `Worker claimed task #${args.taskId} after the deadline on a passing verdict`, Number(args.taskId));
+          }
+          return formatTxResult(result);
+        }
+
+        if (action === "refund") {
+          // Client's exit when an assigned worker never submits and the deadline passes.
+          const taskIdBig = requireTaskId(args.taskId);
+          const taskData = await sdk.getTask(taskIdBig);
+          const acct = (await import("../config.js")).getAccount();
+          if (!acct) return formatError(new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json"));
+          if (String(taskData.client).toLowerCase() !== acct.address.toLowerCase()) {
+            return formatStructuredError(
+              `Only the task client (${taskData.client}) can reclaim this escrow.`,
+              "CovenantEscrow.refundExpiredTask reverts NotClient for anyone else.",
+              "Connect the client wallet. A worker who did submit should use action 'claim' instead.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Reclaim escrow for task #" + args.taskId,
+              amount: formatEther(taskData.payment) + " ETH",
+              reason: "Returns the escrow to the client. Requires a funded task whose deadline has passed with no submission. The assigned worker loses reputation for the expiry.",
+              toProceed: "Call corven_task again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.refundExpiredTask(taskIdBig);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "verdict") {
+          // Read path: the record, whether it passes, its nonce, and the live bar.
+          const taskIdBig = requireTaskId(args.taskId);
+          const [verdict, passing, liveThreshold] = await Promise.all([
+            sdk.getVerdict(taskIdBig),
+            sdk.hasPassingVerdict(taskIdBig),
+            sdk.verificationThreshold(),
+          ]);
+          return formatReadResult({
+            taskId: String(taskIdBig),
+            hasVerdict: verdict.nonce !== 0n,
+            score: verdict.score,
+            thresholdWhenAccepted: verdict.threshold,
+            thresholdNow: liveThreshold,
+            passes: passing,
+            nonce: verdict.nonce.toString(),
+            issuedAt: verdict.issuedAt.toString(),
+            deliverableHash: verdict.deliverableHash,
+            note: "thresholdWhenAccepted is the bar the verdict was judged against; thresholdNow only gates verdicts submitted from now on.",
+          }, `Verdict for task #${taskIdBig}`);
+        }
+
+        if (action === "submit_verdict") {
+          // Permissionless relay of a verifier-signed verdict. The caller does not
+          // need to be the verifier; the EIP-712 signature is the authority.
+          const taskIdBig = requireTaskId(args.taskId);
+          if (args.score === undefined || !args.nonce || args.issuedAt === undefined || !args.verifierSignature) {
+            return formatStructuredError(
+              "submit_verdict needs score, nonce, issuedAt and verifierSignature.",
+              "The escrow recovers the signer from the signature and rejects it unless it is the configured verifier.",
+              "Have the verifier sign the Verdict struct (taskId, worker, deliverableHash, score, nonce, issuedAt), then pass all five fields.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Record verdict for task #" + args.taskId,
+              cost: "0 ETH (gas only)",
+              reason: "A verdict at or above the escrow threshold unlocks release. A nonce that is not greater than the stored one reverts VerdictNonceUsed, and a stale or future issuedAt reverts VerdictNotFresh.",
+              toProceed: "Call corven_task again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.submitVerdict(
+            taskIdBig,
+            args.score,
+            BigInt(args.nonce),
+            BigInt(args.issuedAt),
+            args.verifierSignature as `0x${string}`
+          );
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "settle_dispute") {
+          // Escrow owner or the authorized arbitration contract only.
+          const taskIdBig = requireTaskId(args.taskId);
+          const bps = args.clientBps;
+          if (bps === undefined || bps < 0 || bps > 10000) {
+            return formatStructuredError(
+              "settle_dispute needs clientBps between 0 and 10000.",
+              "The contract splits the escrow by basis points and reverts InvalidBps outside that range.",
+              "10000 pays the client everything, 0 pays the worker everything.",
+              false
+            );
+          }
+          const taskData = await sdk.getTask(taskIdBig);
+          if (Number(taskData.status) !== 4) {
+            return formatStructuredError(
+              `Task #${args.taskId} is not disputed (status ${TASK_STATUS[Number(taskData.status)] ?? taskData.status}).`,
+              "settleDisputedTask reverts NotDisputed unless the task is in Disputed status.",
+              "Dispute the task first with action 'dispute'.",
+              false
+            );
+          }
+          const amount = taskData.payment;
+          const clientPayout = (amount * BigInt(bps)) / 10000n;
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Settle disputed task #" + args.taskId,
+              clientBps: bps,
+              clientPayoutEth: formatEther(clientPayout) + " ETH",
+              workerPayoutEth: formatEther(amount - clientPayout) + " ETH",
+              reason: "Closes the task as Settled and pays both sides. Only the escrow owner or the authorized arbitration contract can call it, and never a party to the task.",
+              toProceed: "Call corven_task again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await sdk.settleDisputedTask(taskIdBig, bps);
           return formatTxResult(await waitAndFormat(hash));
         }
 

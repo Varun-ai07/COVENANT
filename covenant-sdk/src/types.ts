@@ -14,6 +14,113 @@ export type {
   TaskStatus,
 } from "@covenant/shared-types";
 
+// ============================================================================
+// V5 on-chain enums and records
+// ============================================================================
+
+/**
+ * CovenantEscrow.TaskStatus, by the value the contract actually stores.
+ *
+ * `Settled` was appended by the contract so every older slot keeps its number.
+ * Anything that switches on a status has to handle it: a disputed task closed by
+ * the arbiter ends there, not on Completed or Failed.
+ */
+export enum TaskStatusEnum {
+  None = 0,
+  Created = 1,
+  Funded = 2,
+  Submitted = 3,
+  Disputed = 4,
+  Completed = 5,
+  Failed = 6,
+  Cancelled = 7,
+  Settled = 8,
+}
+
+/** Human names, indexed by the stored enum value. */
+export const TASK_STATUS_V5 = [
+  "None",
+  "Created",
+  "Funded",
+  "Submitted",
+  "Disputed",
+  "Completed",
+  "Failed",
+  "Cancelled",
+  "Settled",
+] as const;
+
+export type TaskStatusNameV5 = (typeof TASK_STATUS_V5)[number];
+
+/** CovenantArbitration.DisputeRuling, by the value the contract stores. */
+export enum DisputeRuling {
+  None = 0,
+  ClientWins = 1,
+  WorkerWins = 2,
+  Split = 3,
+}
+
+export const DISPUTE_RULING = ["None", "ClientWins", "WorkerWins", "Split"] as const;
+
+/**
+ * CovenantEscrow.VerdictRecord as the contract returns it.
+ *
+ * `threshold` is the release bar that was in force when the verdict was
+ * accepted, not the live one: raising the bar later cannot strand a task that
+ * already passed, so a caller comparing a score must compare it to this.
+ */
+export interface VerdictRecord {
+  score: number;
+  issuedAt: bigint;
+  nonce: bigint;
+  deliverableHash: `0x${string}`;
+  threshold: number;
+}
+
+/** CovenantArbitration.DisputeStorage as the contract returns it. */
+export interface DisputeRecord {
+  taskId: bigint;
+  disputant: Address;
+  ruling: DisputeRuling;
+  /** The worker's share of a Split award. The client receives 10000 - splitBps. */
+  workerSplitBps: number;
+  createdAt: number;
+  evidenceHash: `0x${string}`;
+  clientStake: bigint;
+  workerStake: bigint;
+  settled: boolean;
+}
+
+/** CovenantIdentity.AgentRecordStorage as the contract returns it. */
+export interface AgentRecord {
+  wallet: Address;
+  stake: bigint;
+  reputation: number;
+  registeredAt: number;
+  lastActivity: number;
+  active: boolean;
+}
+
+/** CovenantIdentity.CapabilityStorage as the contract returns it. */
+export interface CapabilityRecord {
+  capabilityHash: `0x${string}`;
+  expiry: number;
+  valueLimit: bigint;
+  revoked: boolean;
+}
+
+/** CovenantSettlement.StreamStorage as the contract returns it. */
+export interface StreamRecord {
+  payer: Address;
+  payee: Address;
+  ratePerSecond: bigint;
+  startTime: number;
+  endTime: number;
+  deposited: bigint;
+  streamed: bigint;
+  active: boolean;
+}
+
 export {
   TASK_STATUS,
   PRIORITY_LEVEL,

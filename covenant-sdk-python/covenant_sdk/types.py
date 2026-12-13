@@ -11,9 +11,15 @@ class TaskStatus(IntEnum):
     """Task lifecycle status, in the order CovenantEscrow V5 declares it.
 
     The contract enum is
-    ``None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled``.
+    ``None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled,
+    Settled``.
     Slot 0 has no Python name (``None`` is a keyword), so it is ``Unset`` here;
     no task is ever created in it.
+
+    ``Settled`` was appended by the contract so every older slot keeps its
+    number: a disputed task closed by the arbiter lands there, not on Completed
+    or Failed. Decoding it as ``Unset`` (the old behaviour for slot 8) made a
+    settled task look like one that had never been created.
 
     The previous values were the legacy V1 order (Funded at 1, Completed at 4),
     so a V5 record decoded through them reported a Funded task as InProgress and
@@ -28,6 +34,7 @@ class TaskStatus(IntEnum):
     Completed = 5
     Failed = 6
     Cancelled = 7
+    Settled = 8
 
     @classmethod
     def from_int(cls, value: int) -> "TaskStatus":
@@ -35,6 +42,44 @@ class TaskStatus(IntEnum):
             return cls(value)
         except ValueError:
             return cls.Unset
+
+
+class DisputeRuling(IntEnum):
+    """CovenantArbitration.DisputeRuling, by the value the contract stores."""
+
+    None_ = 0
+    ClientWins = 1
+    WorkerWins = 2
+    Split = 3
+
+    @classmethod
+    def from_int(cls, value: int) -> "DisputeRuling":
+        try:
+            return cls(value)
+        except ValueError:
+            return cls.None_
+
+
+@dataclass
+class VerdictRecord:
+    """CovenantEscrow.VerdictRecord as the contract returns it.
+
+    ``threshold`` is the release bar in force when the verdict was accepted, not
+    the live one: raising the bar later cannot strand a task that already passed,
+    so compare ``score`` against this, and use ``has_passing_verdict`` for the
+    release question.
+    """
+
+    score: int
+    issued_at: int
+    nonce: int
+    deliverable_hash: str
+    threshold: int
+
+    @property
+    def present(self) -> bool:
+        """False when no verdict has ever been recorded for the task."""
+        return self.nonce != 0
 
 
 class BatchStatus(IntEnum):
