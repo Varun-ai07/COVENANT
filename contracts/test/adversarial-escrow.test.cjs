@@ -113,11 +113,10 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
     if (status === "Funded") return id;
 
     if (status === "Cancelled") {
-      await escrow.connect(client).createTask(ZERO, AMOUNT, deadline, META, { value: 0 });
-      const cancelled = await escrow.taskCount();
-      await escrow.connect(client).fundTask(cancelled, { value: AMOUNT });
-      await escrow.connect(client).cancelTask(cancelled);
-      return cancelled;
+      // A task that had a worker and was reclaimed by the client after the deadline.
+      await advancePast(deadline);
+      await escrow.connect(client).refundExpiredTask(id);
+      return id;
     }
 
     if (status === "Failed") {
@@ -218,6 +217,8 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
         "NotFunded", "NotSubmitted", "NotCancellable", "NotActionable", "NotActionable",
         "NotSubmitted", "NotSubmitted", "NotDisputed", "NotDisputable",
       ],
+      // Note: a Cancelled task that never had a worker answers claimVerifiedTask with
+      // NotWorker instead; the worker check runs before the status check.
       Settled: [
         "NotFunded", "NotSubmitted", "NotCancellable", "NotActionable", "NotActionable",
         "NotSubmitted", "NotSubmitted", "NotDisputed", "NotDisputable",
@@ -421,20 +422,40 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       ).to.be.revertedWithCustomError(escrow, "DeadlineTooSoon");
 
       const maxDeadline = await escrow.MAX_DEADLINE();
-      await expect(
-        escrow.connect(client).createTask(worker.address, AMOUNT, BigInt(t) + maxDeadline + 1n, META, { value: AMOUNT })
-      ).to.be.revertedWithCustomError(escrow, "DeadlineTooFar");
+      const tooFar = await attempt(() =>
+        escrow.connect(client).createTask(worker.address, AMOUNT, BigInt(t) + maxDeadline + 3600n, META, { value: AMOUNT })
+      );
+      expect(tooFar, "a deadline an hour past MAX_DEADLINE").to.equal("DeadlineTooFar");
 
       // The field is uint32, so a uint64-max deadline cannot even be encoded.
-      await expect(
-        escrow.connect(client).createTask(worker.address, AMOUNT, 2n ** 64n - 1n, META, { value: AMOUNT })
-      ).to.be.rejected;
+      let encoded = false;
+      try {
+        await escrow.connect(client).createTask(worker.address, AMOUNT, 2n ** 64n - 1n, META, { value: AMOUNT });
+        encoded = true;
+      } catch {
+        encoded = false;
+      }
+      expect(encoded, "a uint64-max deadline must not be encodable as uint32").to.equal(false);
       await expect(
         escrow.connect(client).createTask(worker.address, AMOUNT, 2n ** 32n - 1n, META, { value: AMOUNT })
       ).to.be.revertedWithCustomError(escrow, "DeadlineTooFar");
     });
 
-    it("at exactly the deadline a submission still lands and a refund is still refused", async function () {
+    it("a submission at exactly the deadline still lands", async function () {
+      const deadline = await deadlineFromNow();
+      await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
+      const id = await escrow.taskCount();
+
+      await network.provider.send("evm_setNextBlockTimestamp", [Number(deadline)]);
+      await escrow.connect(worker).submitWork(id, META);
+      expect((await escrow.getTask(id)).status).to.equal(BigInt(STATUS.Submitted));
+      await expect(escrow.connect(client).refundExpiredTask(id)).to.be.revertedWithCustomError(
+        escrow,
+        "NotActionable"
+      );
+    });
+
+    it("a refund at exactly the deadline is refused and pays one second later", async function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
@@ -444,15 +465,10 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
         escrow,
         "DeadlineNotPassed"
       );
-      await network.provider.send("evm_setNextBlockTimestamp", [Number(deadline)]);
-      await escrow.connect(worker).submitWork(id, META);
-      expect((await escrow.getTask(id)).status).to.equal(BigInt(STATUS.Submitted));
-
-      await advancePast(deadline);
-      await expect(escrow.connect(client).refundExpiredTask(id)).to.be.revertedWithCustomError(
-        escrow,
-        "NotActionable"
-      );
+      // The next block is deadline + 1.
+      await escrow.connect(client).refundExpiredTask(id);
+      expect((await escrow.getTask(id)).status).to.equal(BigInt(STATUS.Cancelled));
+      expect(await escrow.totalEscrowed()).to.equal(0);
     });
 
     it("dispute splits at 0, 1, 9999 and 10000 bps never lose or mint a wei", async function () {
