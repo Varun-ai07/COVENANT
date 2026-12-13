@@ -141,7 +141,7 @@ The release threshold is 70 and a repository that clears every gate scores from 
 - **mcp/**: 33 `corven_*` tools over stdio, the auto-verifier, and the scoring engine
 - **cli/**: `covenant` CLI, signs the EIP-712 verdict, 75 tests
 - **covenant-sdk/**: TypeScript SDK on viem, 36 tests
-- **covenant-sdk-python/**: Python SDK on web3.py, 55 tests
+- **covenant-sdk-python/**: Python SDK on web3.py, 55 tests (9 of them sign a transaction and need an RPC on 8545; the other 46 need no chain)
 - **packages/shared-types**: shared types, 9 tests
 - **proof/**: the 56-check harness behind `npm run prove`, and the five recordings above in `proof/recordings/`
 - **verifier/calibration/**: the labelled corpus and its runner

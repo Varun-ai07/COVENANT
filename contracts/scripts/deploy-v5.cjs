@@ -227,13 +227,20 @@ async function main() {
   // SAVE ADDRESSES
   // ═══════════════════════════════════════════════════════════════
 
-  const v5Path = path.join(__dirname, "../v5/deployed-addresses.json");
+  // The record documents the Base Sepolia deployment, so only a Base Sepolia run
+  // may write it. A localhost run used to overwrite it with the local chain's
+  // addresses under a "base-sepolia" label, which is how `npm run prove` and
+  // proof/tools-live.mjs left a dirty tree behind fake production addresses.
+  const { chainId } = await ethers.provider.getNetwork();
+  const isBaseSepolia = Number(chainId) === 84532;
+  const recordName = isBaseSepolia ? "deployed-addresses.json" : `deployed-addresses.${hre.network.name}.json`;
+  const v5Path = path.join(__dirname, "..", "v5", recordName);
   const v5Dir = path.dirname(v5Path);
   if (!fs.existsSync(v5Dir)) fs.mkdirSync(v5Dir, { recursive: true });
 
   const v5Data = {
-    network: "base-sepolia",
-    chainId: 84532,
+    network: isBaseSepolia ? "base-sepolia" : hre.network.name,
+    chainId: Number(chainId),
     deployer: deployer.address,
     deployedAt: new Date().toISOString(),
     deploymentType: "UUPS Proxy",
@@ -250,7 +257,7 @@ async function main() {
   fs.writeFileSync(v5Path, JSON.stringify(v5Data, null, 2));
 
   console.log("\n✅ All V5 UUPS Proxies deployed!");
-  console.log("Saved to v5/deployed-addresses.json");
+  console.log(`Saved to v5/${recordName}${isBaseSepolia ? "" : " (local record, not the deployment record)"}`);
 
   console.log("\n=== DEPLOYED PROXY ADDRESSES (PERMANENT) ===");
   for (const [name, addr] of Object.entries(deployed)) {

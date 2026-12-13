@@ -22,6 +22,8 @@ typechain-types/
 
 # Hardhat
 deployments/
+# Local deploy records (the tracked one is the Base Sepolia deployment)
+contracts/v5/deployed-addresses.*.json
 
 # Demo state files (do not commit)
 .registered.json
