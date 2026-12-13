@@ -1,0 +1,27 @@
+# Secret scan configuration for COVENANT.
+#
+# Extends the gitleaks default ruleset. Everything in the allowlist is a
+# reviewed false positive: public contract addresses that trip the
+# generic-api-key heuristic because of their length and character mix, plus the
+# literal "..." placeholders in the agent env example. No credential shape is
+# suppressed here; a real key, JWT or 64-hex private key still fails the scan.
+title = "COVENANT secret scan"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed false positives"
+
+# Allowlist entries match the detected value itself.
+regexes = [
+  # MultiTokenEscrow deployment (Base Sepolia), repeated in every address book,
+  # ABI copy and build output.
+  '''^0x0bd7E7E75AA828957AfE7445E17E58A278Bf256e$''',
+  # MultiTokenEscrow address in the deployed-addresses records.
+  '''^0x1930240Ab0c6D6a2d42733a4715067F355761DC1$''',
+  # USDC (Base Sepolia) used by the multi-token escrow tests and config.
+  '''^0xF55EFfBa88022Fb9C251B69e1934C4203c13b0e9$''',
+  # Literal placeholders: the value is the string "...", not a credential.
+  '''^(PINATA_API_KEY|PINATA_SECRET_KEY|ANTHROPIC_API_KEY|CLIENT_PRIVATE_KEY|WORKER_PRIVATE_KEY)=\.\.\.$''',
+]

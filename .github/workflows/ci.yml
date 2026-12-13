@@ -77,6 +77,26 @@ jobs:
       - name: Publish tarball check (npm pack --dry-run only)
         run: npm run check:pack
 
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks (pinned)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      # Working tree only: the point is that no commit can republish a secret.
+      # .gitleaks.toml holds the reviewed false positives (public contract
+      # addresses and the literal "..." placeholders in agents/.env.example).
+      - name: Scan the working tree
+        run: gitleaks detect --source . --no-git --config .gitleaks.toml --redact --verbose --exit-code 1
+
   python:
     name: Python SDK — install and tests
     runs-on: ubuntu-latest

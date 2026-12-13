@@ -20,6 +20,7 @@ import { VERSION } from "./version.js";
 import { CHAIN_NAME, CHAIN, CONTRACTS, SPENDING_LIMIT, getAccount, getPublicClient, loadAbi } from "./config.js";
 import {
   type DecodedContractReturn,
+  agentReputation,
   printBanner,
   shortAddr,
   getTotalSpent,
@@ -163,7 +164,7 @@ async function showStatus(): Promise<void> {
         functionName: "getAgent",
         args: [account.address],
       })) as DecodedContractReturn;
-      reputation = Number(Array.isArray(data) ? data[1] : data.reputation ?? 0);
+      reputation = agentReputation(data);
     } catch { /* ok */ }
 
     console.log();

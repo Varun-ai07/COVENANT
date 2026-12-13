@@ -10,7 +10,7 @@ import {
   loadAbi,
   CHAIN_NAME,
 } from "./config.js";
-import { type DecodedContractReturn, toEth, TASK_STATUS, printTicker, isJsonMode, isQuietMode, preWriteGuard, printError } from "./utils.js";
+import { type DecodedContractReturn, decodeAgentRecord, toEth, TASK_STATUS, printTicker, isJsonMode, isQuietMode, preWriteGuard, printError } from "./utils.js";
 
 const MAX_TOOL_ITERATIONS = 5;
 
@@ -174,23 +174,20 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
         functionName: "getAgent",
         args: [addr as Address],
       })) as Decoded;
-      if (Array.isArray(data)) {
-        return JSON.stringify({
-          stake: toEth(data[0] as bigint | undefined),
-          reputation: Number(data[1]),
-          registered: data[2] ? new Date(Number(data[2]) * 1000).toISOString() : "N/A",
-          metadata: data[3],
-          active: data[4],
-          tasksCompleted: Number(data[5]),
-          tasksFailed: Number(data[6]),
-        });
-      }
+      const agent = decodeAgentRecord(data);
+      if (!agent) return `Error: no agent registered at ${addr}`;
       return JSON.stringify({
-        stake: toEth((data.stakedAmount ?? data.stake) as bigint | undefined),
-        reputation: data.reputation ?? 0,
-        active: data.isActive ?? data.active,
-        tasksCompleted: data.tasksCompleted ?? 0,
-        tasksFailed: data.tasksFailed ?? 0,
+        owner: agent.owner,
+        stake: toEth(agent.stake),
+        reputation: agent.reputation,
+        registered: agent.registeredAt
+          ? new Date(agent.registeredAt * 1000).toISOString()
+          : "N/A",
+        lastActivity: agent.lastActivity
+          ? new Date(agent.lastActivity * 1000).toISOString()
+          : "N/A",
+        active: agent.active,
+        metadataRoot: agent.metadataRoot,
       });
     }
 

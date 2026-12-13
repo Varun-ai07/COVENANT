@@ -19,7 +19,9 @@ import {
   printSuccess,
   printInfo,
   shortAddr,
+  toEth,
   handleError,
+  decodeBatchRecord,
 } from "../utils.js";
 
 const ABI = loadAbi("ParallelTaskBatch");
@@ -112,18 +114,21 @@ async function get(batchId: string): Promise<void> {
     [BigInt(id)]
   ));
 
-  const isTuple = Array.isArray(data);
-  const client = isTuple ? data[0] : data.client;
-  const taskIds = isTuple ? data[1] : data.taskIds;
-  const aggregationSpec = isTuple ? data[2] : data.aggregationSpec;
-  const status = isTuple ? data[3] : data.status;
-  const aggregatedResult = isTuple ? data[4] : data.aggregatedResult;
+  const batch = decodeBatchRecord(data);
+  if (!batch) {
+    printField("Result", "No batch with that id");
+    return;
+  }
 
   printHeader(`Batch #${id}`);
-  printField("Client", client ? shortAddr(client) : "—");
-  printField("Task Count", Array.isArray(taskIds) ? String(taskIds.length) : "—");
-  printField("Aggregation Spec", aggregationSpec ?? "—");
-  printField("Status", String(status ?? "—"));
+  printField("Client", batch.client ? shortAddr(batch.client) : "—");
+  printField("Budget", toEth(batch.totalBudget));
+  printField("Task Count", String(batch.taskIds.length));
+  printField("Aggregation Spec", batch.aggregationSpec || "—");
+  printField("Status", String(batch.status));
+
+  const taskIds = batch.taskIds;
+  const aggregatedResult = batch.aggregatedResultHash;
 
   if (Array.isArray(taskIds) && taskIds.length > 0) {
     console.log(chalk.gray("  Task IDs:"));

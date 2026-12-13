@@ -18,6 +18,8 @@ import {
   readContract,
   writeContract,
   preWriteGuard,
+  decodeTaskRecord,
+  type TaskRecord,
   printHeader,
   printField,
   printSuccess,
@@ -149,31 +151,26 @@ async function get(taskId: string): Promise<void> {
     [BigInt(id)]
   ));
 
-  const statusNum = Number(data.status ?? data[5]);
-
   printHeader(`Task #${id}`);
 
-  if (Array.isArray(data)) {
-    printField("Client", data[0] ? shortAddr(data[0]) : "—");
-    printField("Worker", data[1] ? shortAddr(data[1]) : "—");
-    printField("Amount", toEth(data[2]));
-    printField("Deadline", toDate(data[3]));
-    printField("Meta Hash", data[4] ?? "—");
-    printField("Status", TASK_STATUS[statusNum] ?? `Unknown(${statusNum})`);
-    printField("Deliverable", data[6] ?? "—");
-    printField("Created", toDate(data[7]));
-    printField("Completed", toDate(data[8]));
-  } else {
-    printField("Client", data.client ? shortAddr(data.client) : "—");
-    printField("Worker", data.worker ? shortAddr(data.worker) : "—");
-    printField("Amount", toEth(data.amount ?? data.payment));
-    printField("Deadline", toDate(data.deadline));
-    printField("Meta Hash", data.metaHash ?? data.descriptionHash ?? "—");
-    printField("Status", TASK_STATUS[statusNum] ?? `Unknown(${statusNum})`);
-    printField("Deliverable", data.deliverableHash ?? "—");
-    printField("Created", toDate(data.createdAt));
-    printField("Completed", toDate(data.completedAt));
+  const task = decodeTaskRecord(data);
+  if (!task) {
+    printField("Result", "No task with that id");
+    return;
   }
+
+  printTaskRecord(task);
+}
+
+/** Print a task record. Exported so tests can assert the values shown. */
+export function printTaskRecord(task: TaskRecord): void {
+  printField("Client", task.client ? shortAddr(task.client) : "—");
+  printField("Worker", task.worker ? shortAddr(task.worker) : "—");
+  printField("Amount", toEth(task.amount));
+  printField("Deadline", toDate(task.deadline));
+  printField("Status", TASK_STATUS[task.status] ?? `Unknown(${task.status})`);
+  printField("Disputes", String(task.disputeCount));
+  printField("Meta Hash", task.metaHash || "—");
 }
 
 // ──────────────────────────────────────────────────────────────
