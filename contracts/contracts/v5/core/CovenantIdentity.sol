@@ -67,7 +67,11 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     error ExcessiveWithdraw();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize(uint96 _minimumStake, address _reputationOracle) public initializer {
         __Ownable_init();

@@ -39,6 +39,12 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     address public identity;
     address public authorizedSettlement;
     address public authorizedArbitration;
+
+    /// @notice Sum of every task amount still held for a client or worker.
+    /// @dev The owner may never withdraw into this amount; see emergencyWithdraw().
+    ///      Added in slot 5, so the storage gap below shrinks by one slot.
+    uint256 public totalEscrowed;
+
     uint256 public constant MIN_DEADLINE = 1 hours;
     uint256 public constant MAX_DEADLINE = 365 days;
     uint256 public constant MAX_BATCH_SIZE = 20;
@@ -82,7 +88,11 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error InvalidAddress();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize(address _identity) public initializer {
         if (_identity == address(0)) revert InvalidAddress();
@@ -119,6 +129,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             metaHash: metaHash
         });
 
+        totalEscrowed += amount;
+
         emit TaskCreated(taskId, msg.sender, metaHash);
 
         if (worker != address(0)) {
@@ -141,6 +153,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         // CEI: State update before external call
         task.status = TaskStatus.Funded;
+        totalEscrowed += task.amount;
         emit TaskFunded(taskId, task.amount);
 
         if (msg.value > task.amount) {
@@ -174,6 +187,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         // CEI: State update before external call
         task.status = TaskStatus.Completed;
         uint128 payout = task.amount;
+        totalEscrowed -= payout;
 
         emit TaskCompleted(taskId, payout);
 
@@ -194,6 +208,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         // CEI: State update before external call
         task.status = TaskStatus.Failed;
+        totalEscrowed -= task.amount;
         emit TaskFailed(taskId, reason);
 
         // External call AFTER state update
@@ -213,6 +228,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         // CEI: State update before external call
         task.status = TaskStatus.Cancelled;
+        totalEscrowed -= task.amount;
         emit TaskCancelled(taskId);
 
         // External call AFTER state update
@@ -241,6 +257,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         // CEI: state update before the external call
         task.status = TaskStatus.Cancelled;
+        totalEscrowed -= refunded;
         emit TaskCancelled(taskId);
 
         (bool success, ) = msg.sender.call{value: refunded}("");
@@ -301,6 +318,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
             // CEI: State update before external call
             task.status = TaskStatus.Completed;
+            totalEscrowed -= task.amount;
 
             // External call AFTER state update
             (bool success, ) = task.worker.call{value: amounts[i]}("");
@@ -316,9 +334,17 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     // Emergency (V5 addition)
     // ═══════════════════════════════════════════════════════════════
 
+    /// @notice Owner can only ever take the surplus that is not owed to a task.
+    /// @dev Previously the only limit was 10% of the current balance per call, so
+    ///      repeated calls drained user escrow. Now the ceiling is
+    ///      balance - totalEscrowed, which is zero while tasks are outstanding.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
-        if (amount > address(this).balance / 10) revert ExcessiveWithdraw();
+        uint256 balance = address(this).balance;
+        uint256 escrowed = totalEscrowed > balance ? balance : totalEscrowed;
+        uint256 surplus = balance - escrowed;
+        if (amount > surplus) revert ExcessiveWithdraw();
+        if (amount > balance / 10) revert ExcessiveWithdraw();
         (bool success, ) = to.call{value: amount}("");
         require(success, "emergency withdraw failed");
         emit EmergencyWithdraw(to, amount);
@@ -350,5 +376,5 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    uint256[50] private __gap;
+    uint256[49] private __gap;
 }

@@ -32,7 +32,11 @@ contract TrainingMarketplace is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     error ExcessiveWithdraw();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize(address _feeRecipient) public initializer {
         if (_feeRecipient == address(0)) revert InvalidAddress();

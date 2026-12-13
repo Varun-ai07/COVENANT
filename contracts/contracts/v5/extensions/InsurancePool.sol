@@ -56,7 +56,11 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
     }
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize() public initializer { __Ownable_init(); __ReentrancyGuard_init(); __UUPSUpgradeable_init(); }
 

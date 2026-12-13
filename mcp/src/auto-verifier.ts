@@ -23,6 +23,7 @@ import { createHash } from "crypto";
 import { CONTRACTS } from "./config.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl } from "./lib/verify.js";
+import { parsePassCount, runIsolated, sandboxAvailable } from "./lib/sandbox.js";
 
 // ─── Configuration ───────────────────────────────────────────
 
@@ -337,7 +338,14 @@ export class AutoVerifier {
       // Run verification checks
       const checks = await this.runChecks(tmpDir);
       const score = Math.round(checks.reduce((sum, c) => sum + c.score, 0) / checks.length);
-      const verdict: "pass" | "fail" | "partial" = score >= 70 ? "pass" : score >= 40 ? "partial" : "fail";
+      let verdict: "pass" | "fail" | "partial" = score >= 70 ? "pass" : score >= 40 ? "partial" : "fail";
+      // A score that never executed a passing test cannot auto-approve: the
+      // checks are static greps, and the tests check is the only one that runs
+      // the worker's code. Without it, "pass" is an opinion, not a result.
+      const testsCheck = checks.find((c) => c.name === "tests");
+      if (verdict === "pass" && !testsCheck?.passed) {
+        verdict = "partial";
+      }
 
       const evidenceHash = createHash("sha256")
         .update(JSON.stringify({ taskId: taskId.toString(), score, checks, timestamp: Date.now() }))
@@ -398,12 +406,9 @@ export class AutoVerifier {
 
     let buildPassed = false;
     if (hasBuildScript) {
-      try {
-        execFileSync("npm", ["run", "build"], { cwd: dir, timeout: 120000, stdio: "pipe" });
-        buildPassed = true;
-      } catch {
-        buildPassed = false;
-      }
+      // Worker code never runs in this process: see lib/sandbox.ts.
+      const build = runIsolated("npm", ["run", "build"], { cwd: dir, timeoutMs: 180000 });
+      buildPassed = build.ok;
     }
 
     return {
@@ -415,18 +420,37 @@ export class AutoVerifier {
     };
   }
 
+  /**
+   * Runs the deliverable's own test suite in the sandbox and scores it on tests
+   * that actually executed and passed.
+   *
+   * The old version counted files named *.test.* and scored `min(100, n*20+20)`,
+   * so four empty files scored 100 and a worker could clear the 70-point
+   * auto-approve bar with no working code.
+   */
   private checkTests(dir: string): { name: string; passed: boolean; score: number } {
-    let testCount = 0;
+    let hasTestScript = false;
     try {
-      const output = execSync(`find "${dir}" -name "*.test.*" -o -name "*.spec.*" 2>/dev/null | wc -l`, { stdio: "pipe" }).toString().trim();
-      testCount = parseInt(output) || 0;
-    } catch {}
+      const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
+      hasTestScript = typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim().length > 0;
+    } catch {
+      hasTestScript = false;
+    }
 
-    return {
-      name: "tests",
-      passed: testCount > 0,
-      score: Math.min(100, testCount * 20 + 20),
-    };
+    if (!hasTestScript) {
+      // No declared test command: nothing was proven. Files named *.test.* are
+      // not evidence.
+      return { name: "tests", passed: false, score: 0 };
+    }
+
+    const run = runIsolated("npm", ["test"], { cwd: dir, timeoutMs: 300000 });
+    const passes = parsePassCount(`${run.stdout}\n${run.stderr}`);
+
+    if (!run.ok || passes === 0) {
+      return { name: "tests", passed: false, score: 0 };
+    }
+
+    return { name: "tests", passed: true, score: Math.min(100, 40 + passes * 5) };
   }
 
   private checkSecurity(dir: string): { name: string; passed: boolean; score: number } {

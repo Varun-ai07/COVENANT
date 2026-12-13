@@ -1,0 +1,121 @@
+/**
+ * S6 + S9 regression tests.
+ *
+ * S6: worker code must never run in the process that holds the approval key.
+ * S9: the score must not be moveable by files that merely look like tests.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parsePassCount, runIsolated, sandboxAvailable } from "../src/lib/sandbox.js";
+import { AutoVerifier } from "../src/auto-verifier.js";
+
+const tests: Array<[string, () => Promise<void> | void]> = [];
+const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+const namespaced = sandboxAvailable();
+
+function tmpRepo(pkg: object): string {
+  const dir = mkdtempSync(join(tmpdir(), "covenant-repo-"));
+  writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+  return dir;
+}
+
+function verifier() {
+  return new AutoVerifier({ rpcUrl: "http://127.0.0.1:1", pollIntervalMs: 60000, maxConcurrent: 1 });
+}
+
+test("a sandboxed command cannot see the parent's secrets", () => {
+  process.env.PRIVATE_KEY = "0xdeadbeefdeadbeefdeadbeefdeadbeef";
+  process.env.PINATA_SECRET_KEY = "super-secret";
+  const res = runIsolated("node", ["-e", "console.log('KEY=' + (process.env.PRIVATE_KEY || 'EMPTY'))"], {
+    cwd: tmpdir(),
+    timeoutMs: 20000,
+  });
+  assert.ok(res.stdout.includes("KEY=EMPTY"), `child saw the key: ${res.stdout} ${res.stderr}`);
+  delete process.env.PRIVATE_KEY;
+  delete process.env.PINATA_SECRET_KEY;
+});
+
+test("a sandboxed command is killed on the wall clock", () => {
+  const started = Date.now();
+  const res = runIsolated("node", ["-e", "setTimeout(() => {}, 60000)"], { cwd: tmpdir(), timeoutMs: 1500 });
+  const elapsed = Date.now() - started;
+  assert.equal(res.ok, false);
+  assert.equal(res.timedOut, true);
+  assert.ok(elapsed < 15000, `took ${elapsed}ms`);
+});
+
+test("a sandboxed command cannot read the verifier home directory", () => {
+  const res = runIsolated("sh", ["-c", "ls /home 2>&1; ls ~/.covenant 2>&1"], { cwd: tmpdir(), timeoutMs: 15000 });
+  const out = `${res.stdout}${res.stderr}`;
+  assert.ok(!/config\.json/.test(out), `child reached the config file: ${out}`);
+});
+
+test("a sandboxed command has no network", () => {
+  if (!namespaced) {
+    // without bubblewrap there is no namespace to isolate the network in; the
+    // deployment requirement in the report covers this case
+    return;
+  }
+  const res = runIsolated(
+    "node",
+    ["-e", "const n=require('net');const s=n.connect(80,'1.1.1.1');s.setTimeout(2000);s.on('connect',()=>{console.log('CONNECTED');process.exit(0)});s.on('timeout',()=>{console.log('TIMEOUT');process.exit(1)});s.on('error',()=>{console.log('BLOCKED');process.exit(1)})"],
+    { cwd: tmpdir(), timeoutMs: 20000 }
+  );
+  assert.ok(!res.stdout.includes("CONNECTED"), `child reached the network: ${res.stdout}${res.stderr}`);
+});
+
+test("parsePassCount reads the usual runner formats", () => {
+  assert.equal(parsePassCount("  47 passing (2s)"), 47);
+  assert.equal(parsePassCount("Tests:       12 passed, 12 total"), 12);
+  assert.equal(parsePassCount("  Tests  8 passed (8)"), 8);
+  assert.equal(parsePassCount("nothing to report"), 0);
+});
+
+test("four empty test files score zero when no test command is declared", () => {
+  const dir = tmpRepo({ name: "stub", scripts: {} });
+  try {
+    for (let i = 0; i < 4; i++) writeFileSync(join(dir, `empty${i}.test.js`), "");
+    const res = (verifier() as unknown as { checkTests: (d: string) => { passed: boolean; score: number } }).checkTests(dir);
+    assert.equal(res.score, 0, `stub repo scored ${res.score}`);
+    assert.equal(res.passed, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failing test command scores zero", () => {
+  const dir = tmpRepo({ name: "failing", scripts: { test: "node -e \"process.exit(1)\"" } });
+  try {
+    const res = (verifier() as unknown as { checkTests: (d: string) => { passed: boolean; score: number } }).checkTests(dir);
+    assert.equal(res.score, 0);
+    assert.equal(res.passed, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a real passing suite scores on the passes that actually ran", () => {
+  const dir = tmpRepo({ name: "real", scripts: { test: "node -e \"console.log('3 passing (10ms)')\"" } });
+  try {
+    const res = (verifier() as unknown as { checkTests: (d: string) => { passed: boolean; score: number } }).checkTests(dir);
+    assert.equal(res.passed, true);
+    assert.ok(res.score >= 40, `score was ${res.score}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+let failed = 0;
+for (const [name, fn] of tests) {
+  try {
+    await fn();
+    console.log(`PASS  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`FAIL  ${name}\n      ${(err as Error).message}`);
+  }
+}
+console.log(`\n${tests.length - failed}/${tests.length} checks passed (sandbox namespaced: ${namespaced})`);
+if (failed > 0) process.exit(1);

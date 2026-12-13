@@ -70,7 +70,11 @@ contract CovenantGovernance is OwnableUpgradeable, PausableUpgradeable, Reentran
     error ExecutionFailed();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize(address _guardian, address _vetoer, uint256 initialQuorum) public initializer {
         if (_guardian == address(0) || _vetoer == address(0)) revert InvalidAddress();

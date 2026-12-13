@@ -71,7 +71,11 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     error InvalidAddress();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize(address _escrow, address _arbiter) public initializer {
         if (_escrow == address(0) || _arbiter == address(0)) revert InvalidAddress();

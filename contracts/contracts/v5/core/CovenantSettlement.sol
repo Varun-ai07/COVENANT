@@ -86,7 +86,11 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
     error ExcessiveWithdraw();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {}
+    constructor() {
+        // The implementation contract must never be initializable: an attacker who
+        // initializes it directly can take ownership of the logic contract.
+        _disableInitializers();
+    }
 
     function initialize(address _identity) public initializer {
         if (_identity == address(0)) revert InvalidAddress();
