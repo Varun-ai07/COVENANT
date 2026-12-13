@@ -6,7 +6,7 @@
  */
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
-import { contracts, wallets, taskRecord, STATUS, eth, chainId } from "../lib/seed.mjs";
+import { contracts, wallets, taskRecord, submitVerdict, STATUS, eth, chainId } from "../lib/seed.mjs";
 import { artifact } from "../lib/chain.mjs";
 
 const STAKE = ethers.parseEther("0.01");
@@ -109,6 +109,40 @@ await runSection("1. full happy path", async () => {
     [taskId, await chainId(), escrowAddress]
   );
   const signature = await client.signMessage(ethers.getBytes(message));
+
+  // The client's signature alone must no longer release money: the escrow needs
+  // a verifier verdict for the submitted deliverable.
+  let bareRelease = { reverted: false };
+  try {
+    const tx = await escrow.connect(client).completeTask(taskId, signature);
+    await tx.wait();
+  } catch (e) {
+    bareRelease = { reverted: true, error: (e.shortMessage || e.reason || e.message || "").slice(0, 160) };
+  }
+  check(
+    "the escrow refuses to release without a verifier verdict",
+    bareRelease.reverted,
+    "completeTask reverts on a client signature alone",
+    bareRelease.reverted ? bareRelease.error : "released without a verdict"
+  );
+
+  // The verifier attests the score the real verifier produced.
+  const verdictScore = verification ? verification.score : 85;
+  const verdict = await submitVerdict(wallets().deployer, {
+    taskId,
+    worker: worker.address,
+    deliverableHash: ethers.id(REPO),
+    score: verdictScore,
+  });
+  console.log(`  [tx] escrow.submitVerdict -> ${verdict.hash}`);
+
+  check(
+    "the verdict on record clears the threshold",
+    await escrow.hasPassingVerdict(taskId),
+    "hasPassingVerdict true for a score at or above 70",
+    `score ${verdictScore}, hasPassingVerdict ${await escrow.hasPassingVerdict(taskId)}`
+  );
+
   await send("escrow.completeTask", escrow.connect(client).completeTask(taskId, signature));
 
   const final = await taskRecord(taskId);

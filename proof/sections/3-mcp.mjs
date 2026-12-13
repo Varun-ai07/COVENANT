@@ -99,16 +99,13 @@ await runSection("3. MCP server over stdio", async () => {
     `${read.text.replace(/\s+/g, " ").slice(0, 200)}`
   );
 
-  const failures = [
-    ["corven_agent get", agent],
-    ["corven_task create", created],
-    ["corven_task get", read],
-  ].filter(([, r]) => /failed|no data|error/i.test(r.text));
+  // A call that must fail: task 999999 does not exist.
+  const missing = await call("corven_task", { action: "get", taskId: 999999 });
   check(
     "a failed tool call is reported as an error to the client",
-    failures.every(([, r]) => r.isError),
-    "isError: true on every failed call",
-    `${failures.filter(([, r]) => r.isError).length} of ${failures.length} failing calls set isError`
+    missing.isError,
+    "isError: true when the task does not exist",
+    `isError ${missing.isError} | ${missing.text.replace(/\s+/g, " ").slice(0, 160)}`
   );
 
   if (record) observe(`task ${taskId} status after the MCP write: ${STATUS[record.status]}`);

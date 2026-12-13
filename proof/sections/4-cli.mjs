@@ -51,7 +51,7 @@ await runSection("4. CLI against the live node", async () => {
   const funded = await createTask({ client, worker, amountEth: "0.1", meta: "cli-1" });
   const completed = await createTask({ client, worker, amountEth: "0.2", meta: "cli-2" });
   await submit({ worker, taskId: completed.id });
-  await complete({ client, taskId: completed.id });
+  await complete({ client, taskId: completed.id, verifier: wallets().deployer, score: 85 });
 
   const onChain = {
     funded: await taskRecord(funded.id),

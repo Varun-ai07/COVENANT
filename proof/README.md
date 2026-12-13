@@ -27,8 +27,8 @@ defect fails the line and the section; nothing is skipped.
 
 | Section | Asserts |
 |---|---|
-| 1. full happy path | Agents register with stake; a funded task holds the ETH; submit moves the task to Submitted; the real verifier in `mcp/` returns a score; the client's signature completes the task; escrow and `totalEscrowed` return to zero; the client paid exactly escrow + stake and the worker received exactly escrow (gas separated); `TaskCreated`/`TaskFunded`/`TaskSubmitted`/`TaskCompleted` are emitted; worker reputation moves. |
-| 2. failure paths | The verifier rejects a repository with no code and separates it from real work; a worker cannot release its own payment; escrow holds the money while the client withholds approval; a late submission reverts; the deadline refund returns the full amount and releases the accounting; `settleDispute` pays from the escrow, debits `totalEscrowed`, closes the task and leaves no stuck funds; the owner can never withdraw escrowed funds or staked agent funds. |
+| 1. full happy path | Agents register with stake; a funded task holds the ETH; submit moves the task to Submitted; the real verifier in `mcp/` returns a score; the escrow refuses a release on the client's signature alone; the verifier's verdict is submitted and clears the threshold; the client's signature then completes the task; escrow and `totalEscrowed` return to zero; the client paid exactly escrow + stake and the worker received exactly escrow minus its own stake (gas separated); `TaskCreated`/`TaskFunded`/`TaskSubmitted`/`TaskCompleted` are emitted; worker and client reputation move. |
+| 2. failure paths | The verifier does not pass a repository with no code and keeps it below the 70 gate; a below-threshold verdict is recorded but does not count as passing and the escrow refuses to release on it; escrow holds the money; a late submission reverts; the deadline refund returns the full amount and releases the accounting; `settleDispute` settles with only the dispute stakes present, debits escrow and `totalEscrowed`, reaches status 8 Settled, returns the stakes, pays the client from the escrow, strands nothing, and refuses a second payout; the owner can never withdraw escrowed funds or staked agent funds. |
 | 3. MCP over stdio | The server lists its tools; `corven_agent` reads a registered agent from the chain; `corven_match find` discovers it; `corven_task create` writes a task; `corven_task get` reads it back; a failed call is reported as `isError: true`. |
 | 4. CLI | `agent register` writes the agent; `agent get` prints the values the contract holds; `task get` labels Funded and Completed tasks correctly and prints the right amount; `task create` accepts a date deadline and locks the ETH it promised; `leaderboard` lists registered agents; `stats` counts them. |
 | 5. Python SDK | The SDK imports, connects, decodes a V5 agent record, reads the agent count, decodes a task record, and registers an agent. |
@@ -36,6 +36,15 @@ defect fails the line and the section; nothing is skipped.
 Section 5 needs `web3` and `eth-account` (`pip install web3 eth-account`). A
 missing install is a failed check with the install command in the message, not
 a skip.
+
+## Deployment wiring the harness has to do
+
+`CovenantEscrow` is fail-closed until a verifier is set, and `CovenantIdentity`
+only accepts reputation writes from its `reputationAuthority`. The repo's
+`contracts/scripts/deploy-v5.cjs` sets neither (only `contracts/scripts/e2e-thesis.cjs`
+does), so the runner calls `setVerifier` and `setReputationAuthority` after the
+deploy. Without them every release reverts `NoPassingVerdict` and every
+reputation write is swallowed as `ReputationUpdateSkipped`.
 
 ## Requirements
 

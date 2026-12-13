@@ -67,8 +67,19 @@ export async function clientApproval(client, taskId) {
   return client.signMessage(ethers.getBytes(message));
 }
 
-export async function complete({ client, taskId }) {
+/**
+ * Release a task the way the contract now requires: a verifier verdict at or
+ * above the threshold, then the client's approval signature.
+ */
+export async function complete({ client, taskId, verifier, score = 85 }) {
   const { escrow } = contracts();
+  const task = await taskRecord(taskId);
+  await submitVerdict(verifier, {
+    taskId,
+    worker: task.worker,
+    deliverableHash: task.metaHash,
+    score,
+  });
   const sig = await clientApproval(client, taskId);
   const tx = await escrow.connect(client).completeTask(taskId, sig);
   await tx.wait();
@@ -98,7 +109,67 @@ export const STATUS = [
   "Completed",
   "Failed",
   "Cancelled",
+  "Settled",
 ];
+
+/**
+ * The escrow releases money only on a verdict signed by its `verifier` address.
+ * Mirrors CovenantEscrow.VERDICT_TYPEHASH and the domain the contract builds.
+ */
+export const VERDICT_TYPES = {
+  Verdict: [
+    { name: "taskId", type: "uint256" },
+    { name: "worker", type: "address" },
+    { name: "deliverableHash", type: "bytes32" },
+    { name: "score", type: "uint16" },
+    { name: "nonce", type: "uint256" },
+    { name: "issuedAt", type: "uint64" },
+  ],
+};
+
+export async function verdictDomain(escrowAddress) {
+  return {
+    name: "CovenantEscrow",
+    version: "5",
+    chainId: await chainId(),
+    verifyingContract: escrowAddress,
+  };
+}
+
+export async function setVerifier(signer) {
+  const { escrow } = contracts();
+  const tx = await escrow.connect(signer).setVerifier(signer.address);
+  await tx.wait();
+  return tx.hash;
+}
+
+/** The identity only accepts reputation writes from its reputationAuthority. */
+export async function setReputationAuthority(signer) {
+  const { identity } = contracts();
+  const { escrow } = contracts();
+  const tx = await identity.connect(signer).setReputationAuthority(await escrow.getAddress());
+  await tx.wait();
+  return tx.hash;
+}
+
+export async function submitVerdict(verifier, { taskId, worker, deliverableHash, score, nonce = 1 }) {
+  const { p, escrow } = contracts();
+  const issuedAt = BigInt(Number((await p.getBlock("latest")).timestamp));
+  const value = {
+    taskId: BigInt(taskId),
+    worker,
+    deliverableHash,
+    score,
+    nonce: BigInt(nonce),
+    issuedAt,
+  };
+  const signature = await verifier.signTypedData(await verdictDomain(await escrow.getAddress()), VERDICT_TYPES, value);
+  const tx = await escrow
+    .connect(verifier)
+    .submitVerdict(value.taskId, value.score, value.nonce, value.issuedAt, signature);
+  await tx.wait();
+  return { ...value, signature, hash: tx.hash };
+}
 
 export function eth(v) {
   return `${ethers.formatEther(v)} ETH`;

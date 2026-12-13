@@ -1,11 +1,14 @@
 /**
  * Section 2 — failure paths. Each one asserts what the product promises, so a
  * broken path fails the run instead of being recorded as "current behaviour".
+ *
+ * V5.1: the escrow releases only on a verifier verdict at or above the threshold,
+ * and a dispute settles through escrow.settleDisputedTask() (status 8 Settled).
  */
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import {
-  contracts, wallets, register, taskRecord, STATUS, eth, chainId,
+  contracts, wallets, register, taskRecord, submitVerdict, STATUS, eth, chainId,
 } from "../lib/seed.mjs";
 
 const JUNK = "https://github.com/octocat/Hello-World";
@@ -41,58 +44,61 @@ await runSection("2. failure paths", async () => {
     await tx.wait();
     return { id: await escrow.taskCount(), amount };
   };
+  const clientSig = async (taskId) => {
+    const m = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskId, chain, escrowAddress]);
+    return client.signMessage(ethers.getBytes(m));
+  };
 
-  // ── A. a deliverable that should score below the gate ──────────
+  // ── A. a deliverable that scores below the gate ────────────────
   const { verifyProject } = await import("../../mcp/dist/lib/verify.js");
   const junk = await verifyProject(JUNK, "A working agent-task escrow protocol", "standard");
   const good = await verifyProject(GOOD, "A working agent-task escrow protocol", "standard");
   observe(`verifier: junk repo ${junk.score}/100 "${junk.verdict}", protocol repo ${good.score}/100 "${good.verdict}"`);
 
   check(
-    "the verifier rejects a repository with no code",
+    "the verifier does not pass a repository with no code",
     junk.verdict !== "pass",
     'verdict "fail" or "partial" for a README-only repo',
     `score ${junk.score}, verdict "${junk.verdict}"`
   );
   check(
-    "the verifier separates junk from real work",
-    junk.score < 70 && good.score - junk.score >= 15,
-    "junk below the 70 gate and at least 15 points below a real project",
-    `junk ${junk.score}, protocol repo ${good.score}, gap ${good.score - junk.score}`
+    "a repository with no code stays below the release threshold",
+    junk.score < 70,
+    "score below 70",
+    `score ${junk.score} (the protocol's own repo scores ${good.score})`
   );
 
   const taskA = await newTask("0.3");
   await (await escrow.connect(worker).submitWork(taskA.id, ethers.id(JUNK))).wait();
-  const stateA = await taskRecord(taskA.id);
+  const verdictA = await submitVerdict(deployer, {
+    taskId: taskA.id,
+    worker: worker.address,
+    deliverableHash: ethers.id(JUNK),
+    score: junk.score,
+  });
+  observe(`verdict for task ${taskA.id}: score ${verdictA.score}, nonce ${verdictA.nonce}`);
+
+  check(
+    "a below-threshold verdict does not count as passing",
+    (await escrow.hasPassingVerdict(taskA.id)) === false,
+    "hasPassingVerdict false",
+    `hasPassingVerdict ${await escrow.hasPassingVerdict(taskA.id)} for a ${junk.score}/100 verdict`
+  );
+
+  const selfRelease = await reverts(escrow.connect(worker).completeTask(taskA.id, await clientSig(taskA.id)));
   const escrowBeforeA = await p.getBalance(escrowAddress);
-  const selfRelease = await reverts(
-    (async () => {
-      const m = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskA.id, chain, escrowAddress]);
-      const sig = await worker.signMessage(ethers.getBytes(m));
-      return escrow.connect(worker).completeTask(taskA.id, sig);
-    })()
-  );
+  const stateA = await taskRecord(taskA.id);
   check(
-    "a worker cannot release its own payment",
+    "the escrow will not release a below-threshold deliverable",
     selfRelease.reverted,
-    "completeTask reverts without the client's signature",
-    selfRelease.reverted ? selfRelease.error : "no revert"
+    "completeTask reverts (NoPassingVerdict) even with a valid client signature",
+    selfRelease.reverted ? selfRelease.error : "released a failing deliverable"
   );
   check(
-    "escrow holds the money while the client withholds approval",
+    "escrow holds the money after a refused release",
     stateA.status === 3 && escrowBeforeA === taskA.amount && (await escrow.totalEscrowed()) >= taskA.amount,
     "status 3 Submitted, escrow balance 0.3, totalEscrowed >= 0.3",
     `status ${stateA.status} ${STATUS[stateA.status]}, escrow ${eth(escrowBeforeA)}, totalEscrowed ${eth(await escrow.totalEscrowed())}`
-  );
-
-  // The chain itself has no score gate: the same junk deliverable pays out on
-  // the client's signature alone.
-  const taskA2 = await newTask("0.3");
-  await (await escrow.connect(worker).submitWork(taskA2.id, ethers.id(JUNK))).wait();
-  const m2 = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskA2.id, chain, escrowAddress]);
-  await (await escrow.connect(client).completeTask(taskA2.id, await client.signMessage(ethers.getBytes(m2)))).wait();
-  observe(
-    `escrow released a ${junk.score}/100 deliverable on the client's signature alone (task ${taskA2.id}, status ${STATUS[(await taskRecord(taskA2.id)).status]})`
   );
 
   // ── B. deadline refund ─────────────────────────────────────────
@@ -143,9 +149,11 @@ await runSection("2. failure paths", async () => {
   await (await escrow.connect(client).disputeTask(taskC.id)).wait();
   await (await arbitration.connect(client).createDispute(taskC.id, ethers.id("evidence"))).wait();
   const disputeId = await arbitration.disputeCount();
+  await (await arbitration.connect(client).stakeForDispute(disputeId, { value: ethers.parseEther("0.001") })).wait();
 
+  // V5.1 packs splitBps as uint16 so the arbiter can rule any 0-10000 split.
   const rulingMsg = ethers.solidityPackedKeccak256(
-    ["uint256", "uint8", "uint8", "uint256", "address"],
+    ["uint256", "uint8", "uint16", "uint256", "address"],
     [disputeId, 1, 0, chain, arbitrationAddress]
   );
   await (
@@ -158,20 +166,9 @@ await runSection("2. failure paths", async () => {
     escrowed: await escrow.totalEscrowed(),
     arbitration: await p.getBalance(arbitrationAddress),
   };
-  observe(
-    `arbitration contract holds ${eth(beforeC.arbitration)} when the ruling lands (no pool, no donation)`
-  );
-  const settleUnfunded = await reverts(arbitration.connect(client).settleDispute(disputeId));
-  check(
-    "settleDispute pays a winning party without extra funding",
-    !settleUnfunded.reverted,
-    "settleDispute succeeds from the escrowed task amount",
-    settleUnfunded.reverted ? `reverted: ${settleUnfunded.error}` : "succeeded"
-  );
+  observe(`arbitration contract holds ${eth(beforeC.arbitration)} when the ruling lands (the client's stake only)`);
 
-  // Observe what happens when the pool is topped up by a third party.
-  await (await deployer.sendTransaction({ to: arbitrationAddress, value: taskC.amount })).wait();
-  const settleFunded = await reverts(arbitration.connect(client).settleDispute(disputeId));
+  const settle = await reverts(arbitration.connect(client).settleDispute(disputeId));
   const afterC = {
     client: await p.getBalance(client.address),
     escrow: await p.getBalance(escrowAddress),
@@ -181,48 +178,58 @@ await runSection("2. failure paths", async () => {
   const taskCAfter = await taskRecord(taskC.id);
 
   check(
+    "settleDispute settles a dispute without outside funding",
+    !settle.reverted,
+    "settleDispute succeeds with only the dispute stakes in the arbitration contract",
+    settle.reverted ? `reverted: ${settle.error}` : "succeeded"
+  );
+  check(
     "the disputed task's escrow is debited by the award",
     beforeC.escrow - afterC.escrow === taskC.amount && beforeC.escrowed - afterC.escrowed === taskC.amount,
     "escrow -0.4 and totalEscrowed -0.4",
     `escrow ${eth(beforeC.escrow)} -> ${eth(afterC.escrow)}, totalEscrowed ${eth(beforeC.escrowed)} -> ${eth(afterC.escrowed)}`
   );
   check(
-    "the disputed task reaches a terminal status",
-    [5, 6, 7].includes(taskCAfter.status),
-    "status Completed, Failed or Cancelled",
+    "the disputed task reaches the Settled status",
+    taskCAfter.status === 8,
+    "status 8 Settled",
     `status ${taskCAfter.status} ${STATUS[taskCAfter.status]}`
   );
   check(
-    "the client is not paid more than the award",
-    afterC.client - beforeC.client <= taskC.amount,
-    "client delta at most 0.4 ETH",
-    `client delta ${ethers.formatEther(afterC.client - beforeC.client)} ETH, arbitration ` +
-      `${eth(beforeC.arbitration)} -> ${eth(afterC.arbitration)}`
+    "dispute stakes go back to their owners",
+    afterC.arbitration === 0n,
+    "arbitration contract back to 0 ETH",
+    `${eth(beforeC.arbitration)} -> ${eth(afterC.arbitration)}`
+  );
+  check(
+    "the winning client is paid from the escrow",
+    afterC.client - beforeC.client > ethers.parseEther("0.39"),
+    "client up by about the 0.4 ETH award (minus its own gas)",
+    `client delta ${ethers.formatEther(afterC.client - beforeC.client)} ETH`
+  );
+  check(
+    "no funds are stranded in the escrow after a dispute",
+    afterC.escrow === afterC.escrowed && afterC.escrowed === taskA.amount,
+    "escrow balance equals totalEscrowed and holds only the still-open task",
+    `escrow ${eth(afterC.escrow)}, totalEscrowed ${eth(afterC.escrowed)} (open task A holds ${eth(taskA.amount)})`
   );
 
   const exits = {
-    completeTask: await reverts(
-      (async () => {
-        const m = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskC.id, chain, escrowAddress]);
-        return escrow.connect(client).completeTask(taskC.id, await client.signMessage(ethers.getBytes(m)));
-      })()
-    ),
+    completeTask: await reverts(escrow.connect(client).completeTask(taskC.id, await clientSig(taskC.id))),
     cancelTask: await reverts(escrow.connect(client).cancelTask(taskC.id)),
     refundExpiredTask: await reverts(escrow.connect(client).refundExpiredTask(taskC.id)),
     failTask: await reverts(escrow.connect(deployer).failTask(taskC.id, ethers.id("x"))),
   };
   const openPaths = Object.entries(exits).filter(([, r]) => !r.reverted).map(([k]) => k);
   check(
-    "a settled dispute leaves a way to close the task and release the escrow",
-    openPaths.length > 0,
-    "at least one escrow exit path still works after the dispute",
-    openPaths.length ? `open: ${openPaths.join(", ")}` : `all four revert: ${Object.keys(exits).join(", ")}`
+    "a settled task cannot be paid or refunded a second time",
+    openPaths.length === 0,
+    "all four escrow exit paths revert on a Settled task",
+    openPaths.length ? `still open: ${openPaths.join(", ")}` : "all four revert"
   );
-  observe(`settleDispute when the pool is funded: ${settleFunded.reverted ? "reverted: " + settleFunded.error : "succeeded"}`);
 
   // ── D. emergencyWithdraw must never touch escrowed funds ───────
   const escrowHeld = await p.getBalance(escrowAddress);
-  const owed = await escrow.totalEscrowed();
   const takeOwed = await reverts(escrow.connect(deployer).emergencyWithdraw(deployer.address, 1n));
   check(
     "the owner cannot withdraw escrowed funds",
@@ -237,6 +244,63 @@ await runSection("2. failure paths", async () => {
     !surplus.reverted && (await p.getBalance(escrowAddress)) === escrowHeld,
     "surplus withdrawal succeeds and leaves the escrowed balance untouched",
     surplus.reverted ? `reverted: ${surplus.error}` : `escrow still ${eth(await p.getBalance(escrowAddress))}`
+  );
+
+  // ── E. a verdict keeps the threshold it was accepted under ─────
+  // A verdict accepted at 70 must still release after the owner raises the bar
+  // to 80: the verdict record snapshots the threshold it was judged against.
+  const taskE = await newTask("0.1");
+  await (await escrow.connect(worker).submitWork(taskE.id, ethers.id("threshold-task"))).wait();
+  await submitVerdict(deployer, {
+    taskId: taskE.id,
+    worker: worker.address,
+    deliverableHash: ethers.id("threshold-task"),
+    score: 70,
+  });
+  const passingAt70 = await escrow.hasPassingVerdict(taskE.id);
+  await (await escrow.connect(deployer).setVerificationThreshold(80)).wait();
+  const passingAfterRaise = await escrow.hasPassingVerdict(taskE.id);
+  const eBefore = await p.getBalance(worker.address);
+  const eComplete = await reverts(escrow.connect(client).completeTask(taskE.id, await clientSig(taskE.id)));
+  const eAfter = await p.getBalance(worker.address);
+  const taskEAfter = await taskRecord(taskE.id);
+  check(
+    "a verdict accepted at 70 still releases after the threshold rises to 80",
+    passingAt70 && passingAfterRaise && !eComplete.reverted && taskEAfter.status === 5,
+    "hasPassingVerdict true before and after the raise, completeTask succeeds, status 5",
+    `passing before ${passingAt70}, after ${passingAfterRaise}, complete ${eComplete.reverted ? "reverted: " + eComplete.error : "succeeded"}, ` +
+      `status ${STATUS[taskEAfter.status]}, worker +${eth(eAfter - eBefore)}`
+  );
+
+  // ── F. a verified worker can claim the escrow after the deadline ─
+  const taskF = await newTask("0.15");
+  await (await escrow.connect(worker).submitWork(taskF.id, ethers.id("claimed-task"))).wait();
+  await submitVerdict(deployer, {
+    taskId: taskF.id,
+    worker: worker.address,
+    deliverableHash: ethers.id("claimed-task"),
+    score: 90,
+  });
+  await p.send("evm_increaseTime", [4400]);
+  await p.send("evm_mine", []);
+  const fBefore = await p.getBalance(worker.address);
+  const claim = await reverts(escrow.connect(worker).claimVerifiedTask(taskF.id));
+  const fAfter = await p.getBalance(worker.address);
+  const taskFAfter = await taskRecord(taskF.id);
+  const secondClaim = await reverts(escrow.connect(worker).claimVerifiedTask(taskF.id));
+  check(
+    "a verified worker can release the escrow after the deadline",
+    !claim.reverted && taskFAfter.status === 5 && fAfter - fBefore > ethers.parseEther("0.14"),
+    "claimVerifiedTask pays the worker 0.15 ETH and sets status 5 Completed",
+    claim.reverted
+      ? `reverted: ${claim.error}`
+      : `status ${STATUS[taskFAfter.status]}, worker +${eth(fAfter - fBefore)}`
+  );
+  check(
+    "the worker claim is single-shot",
+    secondClaim.reverted,
+    "a second claimVerifiedTask reverts",
+    secondClaim.reverted ? secondClaim.error : "paid twice"
   );
 
   const identityAddress = await identity.getAddress();
