@@ -85,3 +85,65 @@ Anyone can execute once the delay has passed. Nobody can execute early. That is 
 ## 6. Ordering, if you only do part of this
 
 If you cannot do all of it at once, do it in this order: (1) deploy the Safe, (2) deploy the timelock, (3) transfer `CovenantEscrow` and `CovenantIdentity` first, because those are the ones that hold money and reputation, (4) the other eight. A half-migrated protocol is still better than one key holding everything, but do not stop half way through the list and leave it for a month.
+
+---
+
+# Runbook: deploy V5.1 (fix/thesis) and wire the new authorities
+
+The `fix/thesis` changes alter storage layout and ABI on `CovenantEscrow`, `CovenantIdentity` and
+`CovenantArbitration`. They are **not** in-place upgradeable: `CovenantEscrow` gains four storage
+slots and `DisputeStorage.splitBps` changes width. Deploy fresh proxies and migrate.
+
+## 1. Deploy
+
+```bash
+cd contracts
+npx hardhat compile
+node scripts/sync-abis.cjs          # refresh every shipped ABI copy
+node ../scripts/check-abis.mjs      # fails if any copy drifted from the artifact
+npx hardhat run scripts/deploy-v5.cjs --network <target>
+```
+
+`deploy-v5.cjs` already sets `authorizedSettlement` and `authorizedArbitration` on the escrow. It does
+not set the verifier or the reputation authority, because both are operator decisions.
+
+## 2. Wire the three new authorities
+
+```bash
+escrow.setVerifier(<verifier address>)            # fail-closed: no release until this is set
+identity.setReputationAuthority(<escrow address>) # reputation moves only from the escrow
+escrow.setAuthorizedArbitration(<arbitration>)    # required for settleDisputedTask
+```
+
+Order matters for one case only: until `setVerifier` runs, every `completeTask` reverts with
+`NoPassingVerdict`. That is the intended fail-closed default, but do not leave it unset on a live
+deployment where workers are expecting payment.
+
+## 3. Verify the wiring
+
+```bash
+escrow.verifier()                 # == the verifier key the auto-verifier runs with
+escrow.verificationThreshold()    # 70 unless you deliberately moved it
+identity.reputationAuthority()    # == escrow proxy
+escrow.hasPassingVerdict(1)       # false for a fresh task, true after a passing verdict
+```
+
+If `identity.reputationAuthority()` is not the escrow, payouts still work but scores never move:
+the escrow logs `ReputationUpdateSkipped` and swallows the failure by design.
+
+## 4. Migrate open tasks
+
+Tasks in `Submitted` need a verdict before they can be released. Either let the verifier service
+attest them (`submitVerdict`), or settle them through the dispute path if the work is in question.
+Tasks in `Disputed` on the old deployment cannot be migrated; settle them on the old escrow before
+cutting over, using the old flow, and record the outcome.
+
+## 5. What the verifier key is now
+
+The verifier key can release money by signing a verdict. Treat it like a payment key:
+
+- run it in the auto-verifier service only,
+- never reuse the deployer key,
+- rotate with `setVerifier` (through the timelock once ownership has moved) if it is exposed,
+- a leaked verifier key cannot steal escrow (it still needs the client's approval signature) but it
+  can approve junk work, so rotate immediately if you suspect exposure.

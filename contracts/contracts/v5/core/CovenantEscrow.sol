@@ -5,19 +5,26 @@ import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/security/ReentrancyGuardUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/utils/cryptography/ECDSAUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/utils/cryptography/EIP712Upgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import "../interfaces/ICovenantIdentity.sol";
 
 /// @title CovenantEscrow V5 — Core trust primitive with CEI fixes and batch support
 /// @notice ~40K gas for create+fund, 96 bytes per task, batch settlement with limits
 /// @dev Fixes V4: CEI pattern, batch size limits, emergency withdrawal, proper access control
-contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable, UUPSUpgradeable {
+/// @dev V5.1 (fix/thesis): release requires a verifier-signed quality verdict, task
+///      completion moves reputation in CovenantIdentity, and disputes settle through
+///      settleDisputedTask() instead of paying from the arbitration contract's balance.
+contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable, EIP712Upgradeable, UUPSUpgradeable {
     using ECDSAUpgradeable for bytes32;
 
     // ═══════════════════════════════════════════════════════════════
     // Types
     // ═══════════════════════════════════════════════════════════════
 
-    enum TaskStatus { None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled }
+    /// @dev `Settled` is appended so every pre-existing status keeps its numeric
+    ///      value; off-chain clients that switch on the old set keep working.
+    enum TaskStatus { None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled }
 
     struct TaskStorage {
         address client;
@@ -27,6 +34,14 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         TaskStatus status;
         uint8 disputeCount;
         bytes32 metaHash;
+    }
+
+    /// @notice The verifier's signed judgement about one submission.
+    struct VerdictRecord {
+        uint8 score;
+        uint64 issuedAt;
+        uint256 nonce;
+        bytes32 deliverableHash;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -45,9 +60,54 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     ///      Added in slot 5, so the storage gap below shrinks by one slot.
     uint256 public totalEscrowed;
 
+    /// @notice Address whose EIP-712 signature makes a verdict authoritative.
+    /// @dev Fail-closed: while this is zero no task can be released.
+    address public verifier;
+
+    /// @notice Minimum verdict score (0-100) that allows a release. Default 70.
+    uint8 public verificationThreshold;
+
+    /// @dev Latest accepted verdict per task. Only the highest nonce counts, so a
+    ///      verdict cannot be replayed, and the digest binds taskId + deliverable.
+    mapping(uint256 => VerdictRecord) private _verdicts;
+    /// @dev Highest verdict nonce consumed per task.
+    mapping(uint256 => uint256) public verdictNonce;
+
     uint256 public constant MIN_DEADLINE = 1 hours;
     uint256 public constant MAX_DEADLINE = 365 days;
     uint256 public constant MAX_BATCH_SIZE = 20;
+
+    /// @notice A verdict older than this is refused at submission time.
+    uint256 public constant VERDICT_MAX_AGE = 1 days;
+    /// @notice Tolerated clock skew for a verdict stamped in the future.
+    uint256 public constant VERDICT_FUTURE_SKEW = 5 minutes;
+    /// @notice Highest score a verifier may report.
+    uint16 public constant MAX_SCORE = 100;
+    /// @notice Default quality bar. Mirrors the client-side convention of 70/100.
+    uint8 public constant DEFAULT_VERIFICATION_THRESHOLD = 70;
+
+    // ── Reputation deltas (see README "Reputation") ────────────────
+    int16 public constant WORKER_COMPLETION_BONUS = 50;
+    int16 public constant CLIENT_COMPLETION_BONUS = 10;
+    int16 public constant WORKER_FAILURE_PENALTY = -100;
+    /// @dev Dispute deltas interpolate linearly on the worker's share of the award:
+    ///      workerBps = 0    → worker -100, client +10
+    ///      workerBps = 10000 → worker +50, client -50
+    int16 public constant WORKER_DISPUTE_BONUS = 50;
+    int16 public constant WORKER_DISPUTE_PENALTY = 100;
+    int16 public constant CLIENT_DISPUTE_BONUS = 10;
+    int16 public constant CLIENT_DISPUTE_PENALTY = 50;
+
+    bytes32 public constant REASON_TASK_COMPLETED = keccak256("TASK_COMPLETED");
+    bytes32 public constant REASON_TASK_FAILED = keccak256("TASK_FAILED");
+    bytes32 public constant REASON_TASK_EXPIRED = keccak256("TASK_EXPIRED");
+    bytes32 public constant REASON_DISPUTE_SETTLED = keccak256("DISPUTE_SETTLED");
+
+    /// @notice EIP-712 type of a verdict. `deliverableHash` is the task's metaHash,
+    ///         so a verdict for one submission can never release a different one.
+    bytes32 public constant VERDICT_TYPEHASH = keccak256(
+        "Verdict(uint256 taskId,address worker,bytes32 deliverableHash,uint16 score,uint256 nonce,uint64 issuedAt)"
+    );
 
     // ═══════════════════════════════════════════════════════════════
     // Events
@@ -63,6 +123,13 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     event BatchSettled(uint256 totalSettled, uint256 count);
     event RefundIssued(address indexed to, uint256 amount);
     event EmergencyWithdraw(address indexed to, uint256 amount);
+    event VerdictSubmitted(uint256 indexed taskId, uint8 score, uint256 nonce, bool passed, bytes32 deliverableHash);
+    event VerifierUpdated(address indexed verifier);
+    event VerificationThresholdUpdated(uint8 threshold);
+    /// @notice Emitted when the identity contract refused a reputation write.
+    /// @dev The payout already happened; a refusal is logged, never fatal.
+    event ReputationUpdateSkipped(address indexed agent, int16 delta, bytes32 reason);
+    event TaskSettled(uint256 indexed taskId, uint128 clientPayout, uint128 workerPayout, uint16 clientBps);
 
     // ═══════════════════════════════════════════════════════════════
     // Errors
@@ -86,6 +153,14 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error BatchLengthMismatch();
     error Overpayment();
     error InvalidAddress();
+    error NoPassingVerdict();
+    error InvalidVerdictSignature();
+    error VerdictNonceUsed();
+    error InvalidScore();
+    error VerdictNotFresh();
+    error NotVerifier();
+    error InvalidBps();
+    error NotDisputed();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -99,7 +174,10 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         __Ownable_init();
         __ReentrancyGuard_init();
         __Pausable_init();
-        __UUPSUpgradeable_init();        identity = _identity;
+        __UUPSUpgradeable_init();
+        __EIP712_init("CovenantEscrow", "5");
+        identity = _identity;
+        verificationThreshold = DEFAULT_VERIFICATION_THRESHOLD;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -174,9 +252,16 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         emit TaskSubmitted(taskId, msg.sender, deliverableHash);
     }
 
+    /// @notice Release escrow to the worker.
+    /// @dev Requires a verifier verdict at or above `verificationThreshold` for the
+    ///      deliverable that is currently submitted. Without one this reverts: the
+    ///      client's signature alone used to be enough, which is how a 68/100 repo
+    ///      got paid. There is no client override; a client who wants to pay despite
+    ///      a failing verdict must settle through arbitration (settleDisputedTask).
     function completeTask(uint256 taskId, bytes calldata clientSignature) external nonReentrant {
         TaskStorage storage task = _tasks[taskId];
         if (task.status != TaskStatus.Submitted) revert NotSubmitted();
+        _requirePassingVerdict(taskId, task);
 
         // Verify client signature (off-chain approval)
         bytes32 message = keccak256(abi.encodePacked(taskId, block.chainid, address(this)));
@@ -194,6 +279,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         // External call AFTER state update
         (bool success, ) = task.worker.call{value: payout}("");
         require(success, "payout failed");
+
+        _applyReputation(task.worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+        _applyReputation(task.client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
     }
 
     function failTask(uint256 taskId, bytes32 reason) external nonReentrant {
@@ -214,6 +302,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         // External call AFTER state update
         (bool success, ) = task.client.call{value: task.amount}("");
         require(success, "refund failed");
+
+        _applyReputation(task.worker, WORKER_FAILURE_PENALTY, REASON_TASK_FAILED);
     }
 
     function cancelTask(uint256 taskId) external nonReentrant {
@@ -262,6 +352,10 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         (bool success, ) = msg.sender.call{value: refunded}("");
         require(success, "refund failed");
+
+        // An assigned worker who never submitted is the same failure class as an
+        // arbiter-declared failure, so it carries the same penalty.
+        _applyReputation(task.worker, WORKER_FAILURE_PENALTY, REASON_TASK_EXPIRED);
     }
 
     function disputeTask(uint256 taskId) external nonReentrant {
@@ -290,6 +384,113 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     }
 
     // ═══════════════════════════════════════════════════════════════
+    // Verification verdicts
+    // ═══════════════════════════════════════════════════════════════
+
+    /// @notice Record a verifier-signed quality verdict for a submitted task.
+    /// @dev Permissionless relay: the EIP-712 signature by `verifier` is the only
+    ///      authority, so the client, the worker or the verifier's own service can
+    ///      submit it. The digest binds chain, this contract, taskId, worker,
+    ///      deliverable hash, score, nonce and timestamp, so a verdict cannot be
+    ///      replayed on this task (nonce must increase) or reused on another one.
+    /// @return passed whether the score clears the current threshold
+    function submitVerdict(
+        uint256 taskId,
+        uint16 score,
+        uint256 nonce,
+        uint64 issuedAt,
+        bytes calldata verifierSignature
+    ) external nonReentrant whenNotPaused returns (bool passed) {
+        TaskStorage storage task = _tasks[taskId];
+        if (task.status != TaskStatus.Submitted) revert NotSubmitted();
+        if (score > MAX_SCORE) revert InvalidScore();
+        if (nonce <= verdictNonce[taskId]) revert VerdictNonceUsed();
+        if (issuedAt > block.timestamp + VERDICT_FUTURE_SKEW) revert VerdictNotFresh();
+        if (issuedAt + VERDICT_MAX_AGE < block.timestamp) revert VerdictNotFresh();
+        if (verifier == address(0)) revert NotVerifier();
+
+        bytes32 structHash = keccak256(
+            abi.encode(VERDICT_TYPEHASH, taskId, task.worker, task.metaHash, score, nonce, issuedAt)
+        );
+        address signer = ECDSAUpgradeable.recover(_hashTypedDataV4(structHash), verifierSignature);
+        if (signer != verifier) revert InvalidVerdictSignature();
+
+        // CEI: state update before any external interaction
+        verdictNonce[taskId] = nonce;
+        _verdicts[taskId] = VerdictRecord({
+            score: uint8(score),
+            issuedAt: issuedAt,
+            nonce: nonce,
+            deliverableHash: task.metaHash
+        });
+
+        passed = score >= verificationThreshold;
+        emit VerdictSubmitted(taskId, uint8(score), nonce, passed, task.metaHash);
+    }
+
+    /// @notice The verdict currently on record for a task (all-zero when none).
+    function getVerdict(uint256 taskId) external view returns (VerdictRecord memory) {
+        return _verdicts[taskId];
+    }
+
+    /// @notice Whether `taskId` currently holds a verdict that allows release.
+    function hasPassingVerdict(uint256 taskId) external view returns (bool) {
+        TaskStorage storage task = _tasks[taskId];
+        VerdictRecord storage verdict = _verdicts[taskId];
+        return verdictNonce[taskId] != 0
+            && verdict.deliverableHash == task.metaHash
+            && verdict.score >= verificationThreshold;
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Dispute settlement (V5.1)
+    // ═══════════════════════════════════════════════════════════════
+
+    /// @notice Settle a disputed task in one move: split the escrow by basis points,
+    ///         close the task with a terminal status, and release the record.
+    /// @dev The single entry point the arbiter uses. Before this, CovenantArbitration
+    ///      paid the client and the worker from its own balance while the escrow kept
+    ///      the funds and the task stayed Disputed forever, so the client was paid
+    ///      twice, the escrow balance could never be withdrawn (completeTask,
+    ///      cancelTask, refundExpiredTask and failTask all revert on Disputed), and
+    ///      the dispute stakes had no way out.
+    /// @param taskId the disputed task
+    /// @param clientBps the client's share of the escrowed amount, 0-10000
+    function settleDisputedTask(uint256 taskId, uint16 clientBps)
+        external
+        nonReentrant
+        whenNotPaused
+        returns (uint128 clientPayout, uint128 workerPayout)
+    {
+        if (msg.sender != authorizedArbitration && msg.sender != owner()) revert Unauthorized();
+        if (clientBps > 10000) revert InvalidBps();
+
+        TaskStorage storage task = _tasks[taskId];
+        if (task.status != TaskStatus.Disputed) revert NotDisputed();
+
+        uint128 amount = task.amount;
+        clientPayout = uint128((uint256(amount) * clientBps) / 10000);
+        workerPayout = amount - clientPayout;
+
+        // CEI: terminal state and accounting before any transfer
+        task.status = TaskStatus.Settled;
+        totalEscrowed -= amount;
+
+        emit TaskSettled(taskId, clientPayout, workerPayout, clientBps);
+
+        if (clientPayout > 0) {
+            (bool clientOk, ) = task.client.call{value: clientPayout}("");
+            require(clientOk, "client payout failed");
+        }
+        if (workerPayout > 0) {
+            (bool workerOk, ) = task.worker.call{value: workerPayout}("");
+            require(workerOk, "worker payout failed");
+        }
+
+        _applyDisputeReputation(task.worker, task.client, workerPayout, amount);
+    }
+
+    // ═══════════════════════════════════════════════════════════════
     // Batch operations (V5 addition)
     // ═══════════════════════════════════════════════════════════════
 
@@ -307,6 +508,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         for (uint256 i = 0; i < taskIds.length; i++) {
             TaskStorage storage task = _tasks[taskIds[i]];
             if (task.status != TaskStatus.Submitted) revert NotSubmitted();
+            // Same gate as completeTask: an owner batch is not a bypass.
+            _requirePassingVerdict(taskIds[i], task);
 
             bytes32 message = keccak256(abi.encodePacked(taskIds[i], block.chainid, address(this)));
             bytes32 ethSignedHash = message.toEthSignedMessageHash();
@@ -316,15 +519,29 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             // Validate payout does not exceed escrowed amount
             if (amounts[i] > task.amount) revert Overpayment();
 
-            // CEI: State update before external call
+            // CEI: State update before external call. The full escrowed amount leaves
+            // totalEscrowed; anything not paid to the worker goes back to the client so
+            // no part of a task's escrow can silently become owner-withdrawable surplus.
+            uint128 taskAmount = task.amount;
+            uint128 clientRefund = taskAmount - amounts[i];
             task.status = TaskStatus.Completed;
-            totalEscrowed -= task.amount;
+            totalEscrowed -= taskAmount;
 
-            // External call AFTER state update
-            (bool success, ) = task.worker.call{value: amounts[i]}("");
-            require(success, "payout failed");
+            // External calls AFTER state update
+            if (amounts[i] > 0) {
+                (bool success, ) = task.worker.call{value: amounts[i]}("");
+                require(success, "payout failed");
+            }
+            if (clientRefund > 0) {
+                (bool refundOk, ) = task.client.call{value: clientRefund}("");
+                require(refundOk, "refund failed");
+                emit RefundIssued(task.client, clientRefund);
+            }
 
             totalSettled += amounts[i];
+
+            _applyReputation(task.worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+            _applyReputation(task.client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
         }
 
         emit BatchSettled(totalSettled, taskIds.length);
@@ -359,11 +576,73 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     }
 
     // ═══════════════════════════════════════════════════════════════
+    // Internal helpers
+    // ═══════════════════════════════════════════════════════════════
+
+    /// @dev Reverts unless the stored verdict matches the submitted deliverable and
+    ///      clears the current threshold. Threshold is read live, so raising it
+    ///      also invalidates verdicts that were passing when they were recorded.
+    ///      `verdictNonce` is the existence marker: nonce 0 is never accepted, so a
+    ///      non-zero entry means a verdict was recorded. A task whose deliverable
+    ///      hash happens to be zero still gets gated.
+    function _requirePassingVerdict(uint256 taskId, TaskStorage storage task) internal view {
+        VerdictRecord storage verdict = _verdicts[taskId];
+        if (verdictNonce[taskId] == 0) revert NoPassingVerdict();
+        if (verdict.deliverableHash != task.metaHash) revert NoPassingVerdict();
+        if (verdict.score < verificationThreshold) revert NoPassingVerdict();
+    }
+
+    /// @dev Reputation bookkeeping must never be able to block a payout. The call is
+    ///      deliberately low-level with no return decoding, so a refusal, an
+    ///      unconfigured identity address or a non-contract address is logged and
+    ///      swallowed instead of reverting the settlement.
+    function _applyReputation(address agent, int16 delta, bytes32 reason) internal {
+        if (agent == address(0) || identity == address(0)) return;
+        (bool ok, ) = identity.call(
+            abi.encodeWithSelector(ICovenantIdentity.applyReputationDelta.selector, agent, delta, reason)
+        );
+        if (!ok) emit ReputationUpdateSkipped(agent, delta, reason);
+    }
+
+    /// @dev Dispute deltas are linear in the worker's share of the award.
+    function _applyDisputeReputation(address worker, address client, uint128 workerPayout, uint128 amount) internal {
+        if (amount == 0) return;
+        uint256 workerBps = (uint256(workerPayout) * 10000) / uint256(amount);
+
+        int16 workerDelta = int16(
+            -int256(WORKER_DISPUTE_PENALTY)
+            + (int256(WORKER_DISPUTE_BONUS) + int256(WORKER_DISPUTE_PENALTY)) * int256(workerBps) / 10000
+        );
+        int16 clientDelta = int16(
+            int256(CLIENT_DISPUTE_BONUS)
+            - (int256(CLIENT_DISPUTE_BONUS) + int256(CLIENT_DISPUTE_PENALTY)) * int256(workerBps) / 10000
+        );
+
+        _applyReputation(worker, workerDelta, REASON_DISPUTE_SETTLED);
+        _applyReputation(client, clientDelta, REASON_DISPUTE_SETTLED);
+    }
+
+    // ═══════════════════════════════════════════════════════════════
     // Admin functions
     // ═══════════════════════════════════════════════════════════════
 
     function setAuthorizedSettlement(address addr) external onlyOwner { if (addr == address(0)) revert InvalidAddress(); authorizedSettlement = addr; }
     function setAuthorizedArbitration(address addr) external onlyOwner { if (addr == address(0)) revert InvalidAddress(); authorizedArbitration = addr; }
+
+    /// @notice Set the address whose EIP-712 verdict signature releases escrow.
+    function setVerifier(address addr) external onlyOwner {
+        if (addr == address(0)) revert InvalidAddress();
+        verifier = addr;
+        emit VerifierUpdated(addr);
+    }
+
+    /// @notice Move the quality bar. Raising it re-gates every unspent verdict.
+    function setVerificationThreshold(uint8 threshold) external onlyOwner {
+        if (threshold == 0 || threshold > MAX_SCORE) revert InvalidScore();
+        verificationThreshold = threshold;
+        emit VerificationThresholdUpdated(threshold);
+    }
+
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }
 
@@ -376,5 +655,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    uint256[49] private __gap;
+    // Four slots were taken above (verifier, verificationThreshold, _verdicts,
+    // verdictNonce), so the gap shrinks from 49 to 45.
+    uint256[45] private __gap;
 }

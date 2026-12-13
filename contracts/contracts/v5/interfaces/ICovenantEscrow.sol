@@ -10,6 +10,8 @@ interface ICovenantEscrow {
     event TaskCancelled(uint256 indexed taskId);
     event TaskDisputed(uint256 indexed taskId, address indexed disputant);
     event BatchSettled(uint256 indexed settlementId, uint256 taskCount);
+    event VerdictSubmitted(uint256 indexed taskId, uint8 score, uint256 nonce, bool passed, bytes32 deliverableHash);
+    event TaskSettled(uint256 indexed taskId, uint128 clientPayout, uint128 workerPayout, uint16 clientBps);
 
     function createTask(
         address worker,
@@ -29,9 +31,32 @@ interface ICovenantEscrow {
         uint128[] calldata amounts,
         bytes[] calldata signatures
     ) external;
+    /// @notice Record a verifier-signed EIP-712 verdict for a submitted task.
+    function submitVerdict(
+        uint256 taskId,
+        uint16 score,
+        uint256 nonce,
+        uint64 issuedAt,
+        bytes calldata verifierSignature
+    ) external returns (bool passed);
+    /// @notice Arbiter entry point: split the escrow, close the task, release funds.
+    function settleDisputedTask(uint256 taskId, uint16 clientBps)
+        external
+        returns (uint128 clientPayout, uint128 workerPayout);
     function getTask(uint256 taskId) external view returns (Task memory);
+    function getVerdict(uint256 taskId) external view returns (Verdict memory);
+    function hasPassingVerdict(uint256 taskId) external view returns (bool);
     function taskCount() external view returns (uint256);
 
+    struct Verdict {
+        uint8 score;
+        uint64 issuedAt;
+        uint256 nonce;
+        bytes32 deliverableHash;
+    }
+
+    /// @dev Status values: None 0, Created 1, Funded 2, Submitted 3, Disputed 4,
+    ///      Completed 5, Failed 6, Cancelled 7, Settled 8.
     struct Task {
         address client;
         address worker;

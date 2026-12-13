@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
+const { submitVerdict } = require("./helpers/verdict.cjs");
 
 describe("V5 CovenantIdentity", function () {
   let identity, owner, agent1, agent2, oracle;
@@ -106,10 +107,10 @@ describe("V5 CovenantIdentity", function () {
 });
 
 describe("V5 CovenantEscrow", function () {
-  let escrow, identity, owner, client, worker;
+  let escrow, identity, owner, client, worker, verifier;
 
   beforeEach(async function () {
-    [owner, client, worker] = await ethers.getSigners();
+    [owner, client, worker, verifier] = await ethers.getSigners();
     const IdentityFactory = await ethers.getContractFactory("CovenantIdentity");
     identity = await upgrades.deployProxy(IdentityFactory, [ethers.parseEther("0.001"), owner.address], { kind: "uups" });
     await identity.waitForDeployment();
@@ -117,6 +118,7 @@ describe("V5 CovenantEscrow", function () {
     const EscrowFactory = await ethers.getContractFactory("CovenantEscrow");
     escrow = await upgrades.deployProxy(EscrowFactory, [identity.target], { kind: "uups" });
     await escrow.waitForDeployment();
+    await escrow.setVerifier(verifier.address);
   });
 
   it("should create task with ETH", async function () {
@@ -163,6 +165,8 @@ describe("V5 CovenantEscrow", function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
     await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    // Since fix/thesis a release also needs a passing verifier verdict.
+    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address, deliverableHash: ethers.ZeroHash, score: 90 });
 
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const message = ethers.solidityPacked(["uint256", "uint256", "address"], [1, chainId, await escrow.getAddress()]);
@@ -296,7 +300,7 @@ describe("V5 CovenantArbitration", function () {
     await arbitration.connect(client).createDispute(1, ethers.ZeroHash);
 
     const chainId = (await ethers.provider.getNetwork()).chainId;
-    const message = ethers.solidityPacked(["uint256", "uint8", "uint8", "uint256", "address"], [1, 2, 0, chainId, await arbitration.getAddress()]);
+    const message = ethers.solidityPacked(["uint256", "uint8", "uint16", "uint256", "address"], [1, 2, 0, chainId, await arbitration.getAddress()]);
     const hash = ethers.keccak256(message);
     const signature = await arbiter.signMessage(ethers.getBytes(hash));
     await arbitration.connect(arbiter).submitRuling(1, 2, 0, signature);
