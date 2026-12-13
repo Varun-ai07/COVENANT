@@ -16,7 +16,8 @@
     "check:abi": "node scripts/check-abis.mjs",
     "check:pack": "node scripts/check-pack.mjs",
     "verify": "npm run check:versions && npm run build && npm run lint && npm test && npm run check:pack",
-    "prove": "npm run build && node proof/run.mjs"
+    "prove": "npm run build && node proof/run.mjs",
+    "calibrate": "node verifier/calibration/run.mjs"
   },
   "dependencies": {
     "ethers": "^6.17.0"

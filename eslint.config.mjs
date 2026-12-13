@@ -31,6 +31,8 @@ export default tseslint.config(
       "scripts/**",
       // The proof harness is plain ESM run by node, not part of the TS packages.
       "proof/**",
+      // The calibration runner is plain ESM run by node as well.
+      "verifier/**",
     ],
   },
   js.configs.recommended,
