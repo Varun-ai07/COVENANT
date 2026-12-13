@@ -1,5 +1,4 @@
 const { expect } = require("chai");
-const fs = require("fs");
 const path = require("path");
 
 /**
@@ -17,17 +16,19 @@ const path = require("path");
  * their first own slot, and both totals are unchanged below.
  */
 
-function storageLayout(contractName) {
-  const dir = path.join(__dirname, "..", "artifacts", "build-info");
-  for (const file of fs.readdirSync(dir)) {
-    if (!file.endsWith(".json")) continue;
-    const info = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
-    for (const source of Object.keys(info.output.contracts || {})) {
-      const found = info.output.contracts[source][contractName];
-      if (found && found.storageLayout) return found.storageLayout.storage;
-    }
-  }
-  throw new Error(`no storage layout for ${contractName} — run hardhat compile`);
+const hre = require("hardhat");
+
+/**
+ * The layout of the contract the current artifact was built from. `getBuildInfo`
+ * resolves through the artifact itself, so a stale build-info file left behind by
+ * an earlier compile cannot be mistaken for the current layout.
+ */
+async function storageLayout(fqName) {
+  const info = await hre.artifacts.getBuildInfo(fqName);
+  if (!info) throw new Error(`no build info for ${fqName} — run hardhat compile`);
+  const found = info.output.contracts[fqName.split(":")[0]][fqName.split(":")[1]];
+  if (!found || !found.storageLayout) throw new Error(`no storage layout for ${fqName}`);
+  return found.storageLayout.storage;
 }
 
 function summarise(storage) {
@@ -35,8 +36,8 @@ function summarise(storage) {
 }
 
 describe("UUPS storage layout", function () {
-  it("CovenantEscrow keeps every pre-existing slot and fits the new fields in the gap", function () {
-    const storage = storageLayout("CovenantEscrow");
+  it("CovenantEscrow keeps every pre-existing slot and fits the new fields in the gap", async function () {
+    const storage = await storageLayout("contracts/v5/core/CovenantEscrow.sol:CovenantEscrow");
     const own = storage.filter((entry) => Number(entry.slot) >= 353);
 
     expect(summarise(own)).to.deep.equal([
@@ -61,8 +62,8 @@ describe("UUPS storage layout", function () {
     expect(362 + 45).to.equal(353 + 54); // old footprint: 5 fields + a 49-slot gap
   });
 
-  it("CovenantIdentity keeps every pre-existing slot and fits the new fields in the gap", function () {
-    const storage = storageLayout("CovenantIdentity");
+  it("CovenantIdentity keeps every pre-existing slot and fits the new fields in the gap", async function () {
+    const storage = await storageLayout("contracts/v5/core/CovenantIdentity.sol:CovenantIdentity");
     const own = storage.filter((entry) => Number(entry.slot) >= 301);
 
     expect(summarise(own)).to.deep.equal([
@@ -84,10 +85,29 @@ describe("UUPS storage layout", function () {
     expect(310 + 48).to.equal(301 + 57); // old footprint: 7 fields + a 50-slot gap
   });
 
-  it("no two fields share a slot without packing, and no slot is reused", function () {
-    for (const name of ["CovenantEscrow", "CovenantIdentity"]) {
+  it("CovenantArbitration fits its new stake accounting in the gap", async function () {
+    const storage = await storageLayout("contracts/v5/core/CovenantArbitration.sol:CovenantArbitration");
+    const own = storage.filter((entry) => Number(entry.slot) >= 301);
+    expect(summarise(own)).to.deep.equal([
+      "_disputes@301+0",
+      "disputeCount@302+0",
+      "escrow@303+0",
+      "arbiter@304+0",
+      "totalStaked@305+0",
+      "__gap@306+0",
+    ]);
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)49_storage");
+    expect(306 + 49).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
+  });
+
+  it("no two fields share a slot without packing, and no slot is reused", async function () {
+    for (const name of [
+      "contracts/v5/core/CovenantEscrow.sol:CovenantEscrow",
+      "contracts/v5/core/CovenantIdentity.sol:CovenantIdentity",
+      "contracts/v5/core/CovenantArbitration.sol:CovenantArbitration",
+    ]) {
       const seen = new Map();
-      for (const entry of storageLayout(name)) {
+      for (const entry of await storageLayout(name)) {
         const key = `${entry.slot}`;
         const occupants = seen.get(key) || [];
         occupants.push(entry.label);

@@ -45,6 +45,11 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     address public escrow;
     address public arbiter;
+    /// @notice Sum of every dispute stake this contract is holding.
+    /// @dev Appended after `arbiter` and carved out of the storage gap. Without it
+    ///      the owner could withdraw staked money through emergencyWithdraw(), whose
+    ///      only brake was the 10%-per-call rate limit.
+    uint256 public totalStaked;
     uint96 public constant MIN_STAKE = 0.001 ether;
     uint256 public constant STAKE_SLASH_BPS = 5000;
 
@@ -145,6 +150,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         } else {
             revert NotParty();
         }
+        totalStaked += msg.value;
 
         emit DisputeStaked(disputeId, msg.sender, uint96(msg.value));
     }
@@ -162,6 +168,10 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         DisputeStorage storage dispute = _disputes[disputeId];
         if (dispute.taskId == 0) revert DisputeNotFound();
         if (dispute.ruling != DisputeRuling.None) revert AlreadyRuled();
+        // A closed dispute must not accept a new ruling: the stakes are already back
+        // with their owners and a late ruling would describe a settlement that never
+        // happened.
+        if (dispute.settled) revert AlreadySettled();
 
         // Verify arbiter signature
         // splitBps is packed as uint16 so the arbiter can rule any 0-10000 split.
@@ -195,6 +205,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         dispute.settled = true;
         dispute.clientStake = 0;
         dispute.workerStake = 0;
+        totalStaked -= uint256(clientStake) + uint256(workerStake);
 
         // The escrow owns the task money. Arbitration never pays the task amount from
         // its own balance any more: it hands the split to escrow.settleDisputedTask(),
@@ -238,6 +249,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         dispute.settled = true;
         dispute.clientStake = 0;
         dispute.workerStake = 0;
+        totalStaked -= uint256(clientStake) + uint256(workerStake);
 
         if (clientStake > 0) {
             (bool clientOk, ) = client.call{value: clientStake}("");
@@ -255,9 +267,16 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     // Emergency (V5 addition)
     // ═══════════════════════════════════════════════════════════════
 
+    /// @notice Owner can only ever take the surplus that is not owed to a stake.
+    /// @dev Same rule the escrow and the identity already enforce: the ceiling is
+    ///      balance - totalStaked, which is zero while dispute money is held here.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
-        if (amount > address(this).balance / 10) revert ExcessiveWithdraw();
+        uint256 balance = address(this).balance;
+        uint256 staked = totalStaked > balance ? balance : totalStaked;
+        uint256 surplus = balance - staked;
+        if (amount > surplus) revert ExcessiveWithdraw();
+        if (amount > balance / 10) revert ExcessiveWithdraw();
         (bool success, ) = to.call{value: amount}("");
         require(success, "emergency withdraw failed");
         emit EmergencyWithdraw(to, amount);
@@ -359,5 +378,6 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    uint256[50] private __gap;
+    // One slot was taken above (totalStaked), so the gap shrinks from 50 to 49.
+    uint256[49] private __gap;
 }

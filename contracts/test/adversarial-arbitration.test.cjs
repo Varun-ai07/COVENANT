@@ -1,0 +1,331 @@
+const { expect } = require("chai");
+const { ethers, upgrades, network } = require("hardhat");
+
+/**
+ * Adversarial sweep of CovenantArbitration V5.
+ *
+ * Same shape as the escrow sweep: every privileged call from the wrong caller, the
+ * sequences a careless arbiter or a hostile party actually produces (a second
+ * dispute, a ruling after the dispute was voided, a ruling on a task that already
+ * resolved, a second settle), and the stake arithmetic at wei granularity.
+ */
+
+const HOUR = 60 * 60;
+const AMOUNT = ethers.parseEther("0.5");
+const MIN_STAKE = ethers.parseEther("0.001");
+
+const RULING = { None: 0, ClientWins: 1, WorkerWins: 2, Split: 3 };
+const STATUS = { Funded: 2, Submitted: 3, Disputed: 4, Completed: 5, Cancelled: 7, Settled: 8 };
+
+function errName(error) {
+  const message = String((error && error.message) || "");
+  const custom = /reverted with custom error '(?:[^']*\.)?(\w+)\(/.exec(message);
+  if (custom) return custom[1];
+  const reason = /reverted with reason string '([^']*)'/.exec(message);
+  if (reason) return reason[1];
+  return "unexpected:" + message.slice(0, 90);
+}
+
+async function attempt(call) {
+  try {
+    await call();
+    return "ok";
+  } catch (error) {
+    return errName(error);
+  }
+}
+
+describe("Adversarial — CovenantArbitration V5", function () {
+  let identity, escrow, arbitration;
+  let owner, client, worker, verifier, arbiter, stranger;
+
+  beforeEach(async function () {
+    [owner, client, worker, verifier, arbiter, stranger] = await ethers.getSigners();
+
+    const Identity = await ethers.getContractFactory("CovenantIdentity");
+    identity = await upgrades.deployProxy(Identity, [MIN_STAKE, owner.address], { kind: "uups" });
+
+    const Escrow = await ethers.getContractFactory("CovenantEscrow");
+    escrow = await upgrades.deployProxy(Escrow, [await identity.getAddress()], { kind: "uups" });
+    await escrow.setVerifier(verifier.address);
+
+    const Arbitration = await ethers.getContractFactory("CovenantArbitration");
+    arbitration = await upgrades.deployProxy(
+      Arbitration,
+      [await escrow.getAddress(), arbiter.address],
+      { kind: "uups" }
+    );
+    await escrow.setAuthorizedArbitration(await arbitration.getAddress());
+  });
+
+  async function now() {
+    return (await ethers.provider.getBlock("latest")).timestamp;
+  }
+
+  /** A funded task, disputed by the client, with a dispute record open. */
+  async function disputedTask({ submitted = false } = {}) {
+    const deadline = (await now()) + HOUR + 120;
+    await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
+    const taskId = await escrow.taskCount();
+    if (submitted) await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await arbitration.connect(client).createDispute(taskId, ethers.ZeroHash);
+    const disputeId = await arbitration.disputeCount();
+    return { taskId, disputeId, deadline };
+  }
+
+  async function signRuling(disputeId, ruling, splitBps) {
+    const { chainId } = await ethers.provider.getNetwork();
+    const message = ethers.solidityPackedKeccak256(
+      ["uint256", "uint8", "uint16", "uint256", "address"],
+      [disputeId, ruling, splitBps, chainId, await arbitration.getAddress()]
+    );
+    return arbiter.signMessage(ethers.getBytes(message));
+  }
+
+  async function rule(disputeId, ruling, splitBps) {
+    await arbitration.connect(arbiter).submitRuling(disputeId, ruling, splitBps, await signRuling(disputeId, ruling, splitBps));
+  }
+
+  // ── 1. party authorisation ─────────────────────────────────────────────────
+
+  describe("1. who may call what", function () {
+    it("createDispute is party-only and refuses a task that cannot be disputed", async function () {
+      const { taskId } = await disputedTask();
+      // A stranger cannot open a dispute on someone else's task.
+      await expect(arbitration.connect(stranger).createDispute(taskId, ethers.ZeroHash))
+        .to.be.revertedWithCustomError(arbitration, "NotParty");
+
+      // Neither can anyone open one on a task id that does not exist.
+      await expect(arbitration.connect(client).createDispute(9999, ethers.ZeroHash))
+        .to.be.revertedWithCustomError(arbitration, "NotDisputable");
+
+      // Nor on a task that already finished.
+      const deadline = (await now()) + HOUR + 120;
+      await escrow.connect(client).createTask(ethers.ZeroAddress, AMOUNT, deadline, ethers.ZeroHash, { value: 0 });
+      const fresh = await escrow.taskCount();
+      await escrow.connect(client).fundTask(fresh, { value: AMOUNT });
+      await escrow.connect(client).cancelTask(fresh);
+      await expect(arbitration.connect(client).createDispute(fresh, ethers.ZeroHash))
+        .to.be.revertedWithCustomError(arbitration, "NotDisputable");
+    });
+
+    it("stakeForDispute is party-only, needs the minimum, and needs a dispute", async function () {
+      const { disputeId } = await disputedTask();
+      await expect(
+        arbitration.connect(stranger).stakeForDispute(disputeId, { value: MIN_STAKE })
+      ).to.be.revertedWithCustomError(arbitration, "NotParty");
+      await expect(
+        arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE - 1n })
+      ).to.be.revertedWithCustomError(arbitration, "InsufficientStake");
+      await expect(
+        arbitration.connect(client).stakeForDispute(9999, { value: MIN_STAKE })
+      ).to.be.revertedWithCustomError(arbitration, "DisputeNotFound");
+
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
+      const dispute = await arbitration.getDispute(disputeId);
+      expect(dispute.clientStake).to.equal(MIN_STAKE);
+      expect(dispute.workerStake).to.equal(MIN_STAKE);
+    });
+
+    it("submitRuling is arbiter-only, bounded, and one-shot", async function () {
+      const { disputeId } = await disputedTask();
+      const good = await signRuling(disputeId, RULING.Split, 5000);
+
+      await expect(arbitration.connect(stranger).submitRuling(disputeId, RULING.Split, 5000, good))
+        .to.be.revertedWithCustomError(arbitration, "NotArbiter");
+      await expect(arbitration.connect(arbiter).submitRuling(disputeId, 0, 5000, good))
+        .to.be.revertedWithCustomError(arbitration, "InvalidRuling");
+      await expect(arbitration.connect(arbiter).submitRuling(disputeId, 4, 5000, good))
+        .to.be.revertedWithCustomError(arbitration, "InvalidRuling");
+      await expect(arbitration.connect(arbiter).submitRuling(disputeId, RULING.Split, 10001, good))
+        .to.be.revertedWithCustomError(arbitration, "InvalidSplit");
+      await expect(arbitration.connect(arbiter).submitRuling(9999, RULING.Split, 5000, good))
+        .to.be.revertedWithCustomError(arbitration, "DisputeNotFound");
+      await expect(arbitration.connect(arbiter).submitRuling(disputeId, RULING.Split, 5000, await signRuling(disputeId, RULING.Split, 4000)))
+        .to.be.revertedWithCustomError(arbitration, "InvalidArbiterSignature");
+
+      await arbitration.connect(arbiter).submitRuling(disputeId, RULING.Split, 5000, good);
+      await expect(
+        arbitration.connect(arbiter).submitRuling(disputeId, RULING.ClientWins, 0, await signRuling(disputeId, RULING.ClientWins, 0))
+      ).to.be.revertedWithCustomError(arbitration, "AlreadyRuled");
+    });
+
+    it("voidDispute is arbiter or owner only", async function () {
+      const { taskId, disputeId } = await disputedTask();
+      // The escrow owner can settle a disputed task without going through arbitration,
+      // which leaves this dispute record open against a Settled task.
+      await escrow.connect(owner).settleDisputedTask(taskId, 5000);
+      await expect(arbitration.connect(stranger).voidDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "NotArbiter");
+      await arbitration.connect(arbiter).voidDispute(disputeId);
+      await expect(arbitration.connect(arbiter).voidDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "AlreadySettled");
+    });
+
+    it("admin calls are owner-only", async function () {
+      for (const [fn, args] of [
+        ["setArbiter", [stranger.address]],
+        ["setEscrow", [stranger.address]],
+        ["pause", []],
+        ["unpause", []],
+        ["emergencyWithdraw", [stranger.address, 1]],
+      ]) {
+        await expect(arbitration.connect(stranger)[fn](...args))
+          .to.be.revertedWith("Ownable: caller is not the owner");
+      }
+    });
+  });
+
+  // ── 2. sequences that should not pay twice or strand money ─────────────────
+
+  describe("2. settle, void and ruling sequences", function () {
+    it("a ruling cannot land on a dispute that was already voided", async function () {
+      const { taskId, disputeId } = await disputedTask();
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await escrow.connect(owner).settleDisputedTask(taskId, 5000);
+      await arbitration.connect(arbiter).voidDispute(disputeId);
+
+      // The dispute is closed: a late ruling must not reopen it.
+      const late = await attempt(() => rule(disputeId, RULING.ClientWins, 0));
+      expect(late, "a ruling after void").to.equal("AlreadySettled");
+    });
+
+    it("a ruling on a task that resolved elsewhere cannot be settled, and the stakes still come back", async function () {
+      const { taskId, disputeId } = await disputedTask();
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
+
+      // The arbiter rules, but the escrow is settled directly before arbitration lands.
+      await rule(disputeId, RULING.ClientWins, 0);
+      await escrow.connect(owner).settleDisputedTask(taskId, 5000);
+
+      await expect(arbitration.connect(stranger).settleDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "NotDisputable");
+
+      const before = await ethers.provider.getBalance(await arbitration.getAddress());
+      expect(before).to.equal(2n * MIN_STAKE);
+
+      await arbitration.connect(arbiter).voidDispute(disputeId);
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      expect(await arbitration.totalStaked()).to.equal(0);
+    });
+
+    it("settling twice pays once and the second call is refused", async function () {
+      const { disputeId } = await disputedTask();
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await rule(disputeId, RULING.WorkerWins, 0);
+
+      await arbitration.connect(stranger).settleDispute(disputeId);
+      await expect(arbitration.connect(stranger).settleDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "AlreadySettled");
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      expect(await arbitration.totalStaked()).to.equal(0);
+    });
+
+    it("settle before a ruling is refused", async function () {
+      const { disputeId } = await disputedTask();
+      await expect(arbitration.connect(stranger).settleDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "NotRuled");
+    });
+
+    it("a second dispute on the same task can be opened and is closed cleanly", async function () {
+      const { taskId, disputeId } = await disputedTask();
+      await arbitration.connect(worker).createDispute(taskId, ethers.ZeroHash);
+      const second = await arbitration.disputeCount();
+      expect(second).to.equal(disputeId + 1n);
+
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(second, { value: MIN_STAKE });
+      await rule(disputeId, RULING.ClientWins, 0);
+      await arbitration.connect(stranger).settleDispute(disputeId);
+
+      // The second dispute's stakes are not stranded: the task is Settled, so the
+      // duplicate can be voided and its stake returns.
+      await arbitration.connect(arbiter).voidDispute(second);
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      expect(await arbitration.totalStaked()).to.equal(0);
+      expect((await escrow.getTask(taskId)).status).to.equal(BigInt(STATUS.Settled));
+    });
+  });
+
+  // ── 3. stake arithmetic ───────────────────────────────────────────────────
+
+  describe("3. stake arithmetic", function () {
+    it("slashing at odd wei never loses or mints a wei", async function () {
+      const { disputeId } = await disputedTask();
+      const clientStake = MIN_STAKE + 1n; // odd wei
+      const workerStake = MIN_STAKE + 3n;
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: clientStake });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: workerStake });
+      await rule(disputeId, RULING.ClientWins, 0);
+
+      const clientBefore = await ethers.provider.getBalance(client.address);
+      const workerBefore = await ethers.provider.getBalance(worker.address);
+      const tx = await arbitration.connect(stranger).settleDispute(disputeId);
+      const receipt = await tx.wait();
+      void receipt;
+
+      const slash = (workerStake * 5000n) / 10000n; // floor
+      const clientGain = (await ethers.provider.getBalance(client.address)) - clientBefore;
+      const workerGain = (await ethers.provider.getBalance(worker.address)) - workerBefore;
+      // ClientWins: the client also takes the whole escrow, not just the stakes.
+      expect(clientGain, "client takes the escrow, its stake and the floored slash")
+        .to.equal(AMOUNT + clientStake + slash);
+      expect(workerGain, "worker keeps the remainder of its stake").to.equal(workerStake - slash);
+      // Every wei in the escrow and in both stakes lands somewhere.
+      expect(clientGain + workerGain).to.equal(AMOUNT + clientStake + workerStake);
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+    });
+
+    it("a split award returns both stakes untouched", async function () {
+      const { disputeId } = await disputedTask();
+      const clientStake = MIN_STAKE + 7n;
+      const workerStake = MIN_STAKE + 11n;
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: clientStake });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: workerStake });
+      await rule(disputeId, RULING.Split, 6000);
+
+      const clientBefore = await ethers.provider.getBalance(client.address);
+      const workerBefore = await ethers.provider.getBalance(worker.address);
+      await arbitration.connect(stranger).settleDispute(disputeId);
+      // A 6000 bps worker split means the client takes 4000 bps of the escrow.
+      const clientEscrow = (AMOUNT * 4000n) / 10000n;
+      expect((await ethers.provider.getBalance(client.address)) - clientBefore)
+        .to.equal(clientEscrow + clientStake);
+      expect((await ethers.provider.getBalance(worker.address)) - workerBefore)
+        .to.equal(AMOUNT - clientEscrow + workerStake);
+    });
+
+    it("worker wins slashes the client's stake, client wins slashes the worker's", async function () {
+      const { disputeId } = await disputedTask();
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await rule(disputeId, RULING.WorkerWins, 0);
+
+      const workerBefore = await ethers.provider.getBalance(worker.address);
+      await arbitration.connect(stranger).settleDispute(disputeId);
+      const slash = (MIN_STAKE * 5000n) / 10000n;
+      // The worker also receives the escrow itself, so only the stake part is checked.
+      expect((await ethers.provider.getBalance(worker.address)) - workerBefore).to.equal(AMOUNT + MIN_STAKE + slash);
+    });
+
+    it("the owner can never withdraw money staked for a dispute", async function () {
+      const { disputeId } = await disputedTask();
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
+
+      expect(await arbitration.totalStaked()).to.equal(2n * MIN_STAKE);
+      await expect(arbitration.connect(owner).emergencyWithdraw(owner.address, 1))
+        .to.be.revertedWithCustomError(arbitration, "ExcessiveWithdraw");
+    });
+
+    it("the owner can still take a genuine surplus", async function () {
+      // Someone sends ETH to the contract by mistake: that is not a stake.
+      await stranger.sendTransaction({ to: await arbitration.getAddress(), value: ethers.parseEther("0.01") });
+      expect(await arbitration.totalStaked()).to.equal(0);
+      await arbitration.connect(owner).emergencyWithdraw(owner.address, ethers.parseEther("0.001"));
+    });
+  });
+});
