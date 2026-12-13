@@ -15,7 +15,8 @@
     "start:http": "node dist/index.js --http",
     "dev": "tsx src/index.ts --stdio",
     "dev:http": "tsx src/index.ts --http",
-    "postinstall": "node dist/postinstall.js || echo 'COVENANT MCP Server installed. Run: npx covenant add'"
+    "postinstall": "node dist/postinstall.js || echo 'COVENANT MCP Server installed. Run: npx covenant add'",
+    "test": "tsx test/match-score.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

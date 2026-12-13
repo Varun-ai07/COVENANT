@@ -26,36 +26,15 @@ interface AgentProfile {
 
 const agentProfiles = loadStore<Record<string, AgentProfile>>('agent_profiles', {});
 
-// Scoring weights
-const W_CAPABILITY = 0.30;
-const W_SUCCESS_RATE = 0.20;
-const W_PRICE = 0.15;
-const W_REPUTATION = 0.55;
-const MAX_REPUTATION = 1000;
-
-// ─── Helpers ─────────────────────────────────────────────────
-
-function capabilityMatchScore(agentCaps: string[], requiredCaps: string[]): number {
-  if (requiredCaps.length === 0) return 1;
-  const agentSet = new Set(agentCaps.map((c) => c.toLowerCase()));
-  const matched = requiredCaps.filter((c) => agentSet.has(c.toLowerCase()));
-  return matched.length / requiredCaps.length;
-}
-
-function successRateScore(completed: number, failed: number): number {
-  const total = completed + failed;
-  if (total === 0) return 0.5;
-  return completed / total;
-}
-
-function priceCompetitivenessScore(stakeWei: bigint, maxStakeWei: bigint): number {
-  if (maxStakeWei === 0n) return 0.5;
-  return Number((stakeWei * 10000n) / maxStakeWei) / 10000;
-}
-
-function reputationScore(reputation: number): number {
-  return Math.min(reputation / MAX_REPUTATION, 1);
-}
+// Scoring weights and helpers live in ../lib/match-score.ts so they can be unit
+// tested without loading the chain client. The documented 30/20/15/55 weights
+// are normalised there because they sum to 120 and used to produce scores >100%.
+import {
+  capabilityMatchScore,
+  successRateScore,
+  reputationScore,
+  computeMatchScore,
+} from "../lib/match-score.js";
 
 // ─── Input Schemas ───────────────────────────────────────────
 
@@ -102,7 +81,7 @@ export function registerMatchTools(server: McpServer): void {
         "ACTIONS:\n" +
         "  find  — Discover and rank agents by capability match, success rate, price competitiveness, and reputation.\n" +
         "  match — Get a detailed match score for a specific worker against your requirements.\n\n" +
-        "SCORING: capability_match(30%) + success_rate(20%) + price_competitiveness(15%) + reputation(55%).\n" +
+        "SCORING: capability_match(25%) + success_rate(16.7%) + price_competitiveness(12.5%) + reputation(45.8%) — the documented 30/20/15/55 weighting, normalised so the total is a real 0-100 score.\n" +
         "WORKFLOW: corven_match find → corven_get_agent (inspect top candidates) → corven_create_task.\n" +
         "WHEN TO USE: Before creating a task to find the optimal worker. Free read-only call, no gas cost.\n\n" +
         "NEXT STEP: Inspect top candidates with corven_agent({ action: 'get' }), then create a task.\n\n" +
@@ -214,11 +193,12 @@ export function registerMatchTools(server: McpServer): void {
             const priceScore = 0.5;
             const repScore = reputationScore(rep);
 
-            const total =
-              capScore * W_CAPABILITY +
-              srScore * W_SUCCESS_RATE +
-              priceScore * W_PRICE +
-              repScore * W_REPUTATION;
+            const total = computeMatchScore({
+              capabilityMatch: capScore,
+              successRate: srScore,
+              priceCompetitiveness: priceScore,
+              reputation: repScore,
+            });
 
             return formatReadResult(
               {
