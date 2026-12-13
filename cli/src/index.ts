@@ -46,6 +46,7 @@ import { registerArbitrationCommand } from "./commands/arbitration.js";
 import { registerAttestationCommand } from "./commands/attestation.js";
 import { registerGovernanceCommand } from "./commands/governance.js";
 import { registerRevisionCommand } from "./commands/revision.js";
+import { registerVerifyCommand } from "./commands/verify.js";
 import { CovenantAI } from "./ai.js";
 import { getProvider, listProviders } from "./ai-providers.js";
 import { AI_API_KEY, AI_BASE_URL, AI_MODEL } from "./config.js";
@@ -194,6 +195,7 @@ function showHelp(): void {
   const cmds: [string, string][] = [
     ["agent", "Agent identity — register, get, stake, deactivate, capability, total"],
     ["task", "Task escrow — create, fund, get, submit, complete, cancel, dispute, fail, count"],
+    // complete needs the client's signed verdict; `covenant verify submit` signs it
     ["market", "Open task marketplace — post, bid, select, get"],
     ["settlement", "Payment streams — create, withdraw, cancel, get, count"],
     ["disputes", "Dispute arbitration (V1) — file, vote, get"],
@@ -207,6 +209,7 @@ function showHelp(): void {
     ["receipts", "ERC-8004 receipts (V1) — get, count"],
     ["milestones", "Milestone tasks (V1) — create, submit, verify"],
     ["protocol", "Protocol stats — stats, leaderboard"],
+    ["verify", "Completion verdict — submit (sign + complete), check"],
   ];
 
   for (const [cmd, desc] of cmds) {
@@ -262,6 +265,7 @@ registerArbitrationCommand(program);
 registerAttestationCommand(program);
 registerGovernanceCommand(program);
 registerRevisionCommand(program);
+registerVerifyCommand(program);
 
 // ── Custom help command ───────────────────────────────────────
 

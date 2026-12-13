@@ -14,6 +14,8 @@ import { Command } from "commander";
 import { parseEther, type Address, isAddress } from "viem";
 import * as readline from "node:readline";
 import { loadAbi, CONTRACTS } from "../config.js";
+import { getAccount } from "../config.js";
+import { describeCompletionGate, printCompletionRefusal, submitVerdict } from "./verify.js";
 import {
   readContract,
   writeContract,
@@ -236,22 +238,23 @@ async function complete(taskId: string): Promise<void> {
   const id = parseInt(taskId, 10);
   if (isNaN(id) || id < 0) throw new Error("Task ID must be a non-negative integer");
 
-  await preWriteGuard(
-    `Complete task #${id} and release payment.`,
-    "0"
+  // completeTask recovers the client's signature over the completion digest and
+  // rejects anything else. Sending "0x" therefore always reverted, with no hint
+  // about why. Check the gate first and explain it; if this wallet can sign a
+  // passing verdict, do that instead of failing.
+  const account = getAccount();
+  const task = decodeTaskRecord(
+    await readContract(CONTRACTS.CovenantEscrow, ABI, "getTask", [BigInt(id)])
   );
+  const check = describeCompletionGate(task, account?.address ?? null, BigInt(id));
 
-  printHeader("Completing Task");
-  printField("Task ID", String(id));
+  if (!check.ok) {
+    printCompletionRefusal(check);
+    printField("Instead", `covenant verify submit --task ${id}`);
+    throw new Error(check.reason ?? "Cannot complete this task");
+  }
 
-  const result = await writeContract(
-    CONTRACTS.CovenantEscrow,
-    ABI,
-    "completeTask",
-    [BigInt(id), "0x"]
-  );
-
-  printSuccess(`Task completed — block ${result.blockNumber}`);
+  await submitVerdict(BigInt(id));
 }
 
 // ──────────────────────────────────────────────────────────────
