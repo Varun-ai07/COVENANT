@@ -71,6 +71,9 @@ describe("task ids", () => {
     const parsed = parseTaskId("9007199254740993");
     expect(parsed.ok).toBe(true);
     expect(parsed.ok === true ? parsed.value : 0n).toBe(9007199254740993n);
+    // Deliberately passed as a Number, which has already lost the precision:
+    // the point is that a lossy Number is refused rather than read as a task id.
+    // eslint-disable-next-line no-loss-of-precision
     expect(parseTaskId(9007199254740993).ok).toBe(false);
   });
 

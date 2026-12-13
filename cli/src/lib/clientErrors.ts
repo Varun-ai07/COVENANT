@@ -152,6 +152,9 @@ export function formatTaskId(id: bigint): string {
   return id.toString();
 }
 
+// Control characters, zero-width joiners and line separators are stripped from
+// agent names on purpose: they make two names that look identical compare unequal.
+// eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\ufeff]/;
 
 /**
