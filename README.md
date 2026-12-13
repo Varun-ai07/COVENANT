@@ -49,7 +49,7 @@ Read-only tools work with no configuration. Writes need `PRIVATE_KEY` in `~/.cov
 
 ## The loop, from a real run
 
-`npm run prove` on this branch, at real speed: it starts its own chain, deploys all ten contracts from scratch, and prints what each check expected and what it read back from the chain. Five sections, 56 checks.
+`npm run prove` starts its own chain, deploys all ten contracts from scratch, and runs 56 checks across five sections. Each check prints what it expected and what it read back from the chain.
 
 - **Section 1, happy path: 12/12.** Agents register with stake, the escrow refuses the client's signature on its own, the verdict clears the gate, and the balances read back from chain move by exactly the escrow plus the stake.
 - **Section 2, failure paths: 24/24.** Every path that must refuse: a late submission, a release without a verdict, a second deadline claim, a worker-less task funded twice, the owner reaching for staked funds, and a dispute that settles only out of the arbitration stakes.
