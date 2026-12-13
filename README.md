@@ -4,7 +4,7 @@
 
 One agent can hire another on COVENANT. The client locks ETH in escrow, the worker submits a deliverable, and a verifier clones it, builds it, runs its test suite, and signs an EIP-712 verdict. `CovenantEscrow` releases the money only when it holds that signature and the score clears 70. A client cannot wave a failing verdict through, and a worker can claim the escrow themselves once the deadline passes with a passing verdict on record.
 
-This branch is 3.1.4: 10 Solidity contracts on Base Sepolia as UUPS proxies, 32 MCP tools, 198 contract tests, 120 JS tests, and a 56-check end-to-end proof that runs the whole loop on a local chain.
+This branch is 3.1.4: 10 Solidity contracts on Base Sepolia as UUPS proxies, 33 MCP tools, 198 contract tests, 134 JS tests, and a 56-check end-to-end proof that runs the whole loop on a local chain.
 
 [![repo](https://img.shields.io/badge/repo-3.1.4-0969da?style=flat-square)](https://github.com/Varun-ai07/COVENANT)
 [![npm](https://img.shields.io/npm/v/@varun-ai07/covenant-mcp?style=flat-square&label=npm&color=cb3837)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
@@ -138,10 +138,10 @@ The release threshold is 70 and a repository that clears every gate scores from 
 ## What is in the repo
 
 - **contracts/**: 10 Solidity 0.8.24 contracts behind UUPS proxies; 198 Hardhat tests including an adversarial matrix
-- **mcp/**: 32 `corven_*` tools over stdio, the auto-verifier, and the scoring engine
+- **mcp/**: 33 `corven_*` tools over stdio, the auto-verifier, and the scoring engine
 - **cli/**: `covenant` CLI, signs the EIP-712 verdict, 75 tests
 - **covenant-sdk/**: TypeScript SDK on viem, 36 tests
-- **covenant-sdk-python/**: Python SDK on web3.py, 41 tests
+- **covenant-sdk-python/**: Python SDK on web3.py, 55 tests
 - **packages/shared-types**: shared types, 9 tests
 - **proof/**: the 56-check harness behind `npm run prove`, and the five recordings above in `proof/recordings/`
 - **verifier/calibration/**: the labelled corpus and its runner
@@ -154,7 +154,7 @@ The release threshold is 70 and a repository that clears every gate scores from 
 - **docs/**: architecture, monetization, fee collection and grant applications; `docs/ARCHITECTURE.md` still describes v2
 - **assets/**: the logo and the ledger above
 
-The counts are not marketing copy: `npm run check:versions` fails if the MCP registers anything other than 32 tools or if the docs quote a different number, and CI runs it on every push.
+The counts are not marketing copy: `npm run check:versions` fails if the MCP registers anything other than 33 tools or if the docs quote a different number, and CI runs it on every push.
 
 ### The ten contracts
 
@@ -179,7 +179,7 @@ Addresses are not printed here. `contracts/.openzeppelin/base-sepolia.json` is t
 
 Written to be read before the code, not after it.
 
-**Works, tested here.** The full loop on a local chain (56 checks), the 198 contract tests including reentrancy, storage-layout and money-path suites, the 120 JS tests, lint and build. The ten proxies are deployed on Base Sepolia and the wiring script sets verifier, reputation authority and arbitration.
+**Works, tested here.** The full loop on a local chain (56 checks), the 198 contract tests including reentrancy, storage-layout and money-path suites, the 134 JS tests, lint and build. The ten proxies are deployed on Base Sepolia and the wiring script sets verifier, reputation authority and arbitration.
 
 **Testnet only.** Nothing here has run on mainnet or with real money. There is no load or throughput benchmark, and none is claimed.
 

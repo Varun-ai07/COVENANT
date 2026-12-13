@@ -64,14 +64,14 @@ const toolFiles = [
   "corven-ipfs", "corven-market", "corven-match", "corven-message", "corven-multi",
   "corven-reputation", "corven-revision", "corven-router", "corven-stats", "corven-status",
   "corven-stream", "corven-task", "corven-training", "corven-verify", "corven-version",
-  "corven-wallet", "covenant-help", "disputes",
+  "corven-arbitration", "corven-wallet", "covenant-help", "disputes",
 ];
 let toolCount = 0;
 for (const f of toolFiles) {
   const src = read(`mcp/src/tools/${f}.ts`);
   toolCount += (src.match(/server\.registerTool\(/g) ?? []).length;
 }
-const EXPECTED_TOOLS = 32;
+const EXPECTED_TOOLS = 33;
 if (toolCount !== EXPECTED_TOOLS) {
   problems.push(`mcp/src/tools registers ${toolCount} tools, expected ${EXPECTED_TOOLS}`);
 }
@@ -79,7 +79,7 @@ if (toolCount !== EXPECTED_TOOLS) {
 // Documentation must quote the same tool count.
 for (const rel of ["README.md", "mcp/README.md", "CLAUDE.md"]) {
   const text = read(rel);
-  const stale = text.match(/\b(25|28|29)\s+(?:MCP\s+)?tools\b/gi);
+  const stale = text.match(/\b(?:25|28|29|32)\b[^\n]{0,24}\btools?\b/gi);
   if (stale) {
     problems.push(`${rel}: stale tool count (${stale.join(", ")}); the server registers ${EXPECTED_TOOLS}`);
   }

@@ -90,7 +90,7 @@ Multi-stage pipeline: automated gatekeeping, specialized type checkers (ThreeJS,
 
 ## MCP Tools
 
-32 `corven_`-prefixed tools in `mcp/` (v3.1.4). Each tool uses an `action` parameter for routing. Key tools:
+33 `corven_`-prefixed tools in `mcp/` (v3.1.4). Each tool uses an `action` parameter for routing. Key tools:
 
 - `corven_agent` — register, get, update, deactivate, stake, find
 - `corven_task` — create, fund, submit, verify, dispute, get, milestone
@@ -126,7 +126,7 @@ Standard pattern: `register*Tools(server)` per domain, `executeOrPrepare()` for 
 | contracts | `npx hardhat node` | Local node :8545 |
 | agents | `npx tsx scripts/demo.ts` | Full client->worker->verify |
 | agents | `npx tsx scripts/register.ts` | Register on-chain |
-| mcp | `npm run build && npm start` | MCP server (32 tools) |
+| mcp | `npm run build && npm start` | MCP server (33 tools) |
 | covenant-sdk-python | `pip install -e .` | Python SDK |
 | cli | `npm run build && npm start` | CLI tool |
 | root | `npm run prove` | Five sections on a fresh local chain |

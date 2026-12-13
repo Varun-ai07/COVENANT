@@ -1,6 +1,6 @@
 # COVENANT MCP Server
 
-Model Context Protocol Server for the COVENANT Protocol — 32 blockchain tools for AI agent autonomy on Base Sepolia L2.
+Model Context Protocol Server for the COVENANT Protocol — 33 blockchain tools for AI agent autonomy on Base Sepolia L2.
 
 [![MCP](https://img.shields.io/badge/MCP-v3.1.4-6366f1?style=for-the-badge)](https://modelcontextprotocol.io)
 [![Tools](https://img.shields.io/badge/Tools-32-10b981?style=for-the-badge)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
@@ -14,7 +14,7 @@ Model Context Protocol Server for the COVENANT Protocol — 32 blockchain tools 
 npx @varun-ai07/covenant-mcp@latest add
 ```
 
-Restart your AI agent platform. 32 tools are now available.
+Restart your AI agent platform. 33 tools are now available.
 
 ---
 
@@ -666,7 +666,7 @@ Upload this task description to IPFS: {"task": "build page", "requirements": "re
 
 ### corven_help
 
-Complete guide to all 32 COVENANT tools. Returns workflows, tool reference, and format rules.
+Complete guide to all 33 COVENANT tools. Returns workflows, tool reference, and format rules.
 
 **Prompt:**
 ```
