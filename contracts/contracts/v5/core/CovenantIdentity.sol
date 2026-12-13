@@ -45,6 +45,11 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     ///      every pre-existing slot keeps its position for UUPS upgrades.
     address public reputationAuthority;
 
+    /// @notice Sum of every agent stake this contract is holding.
+    /// @dev The owner may never withdraw into this amount; see emergencyWithdraw().
+    ///      Appended after reputationAuthority and carved out of the storage gap.
+    uint256 public totalStaked;
+
     uint256 public constant MAX_REPUTATION = 1000;
     /// @notice Largest score move a single authorised call may make.
     /// @dev Keeps a compromised or buggy escrow from zeroing an agent in one tx.
@@ -105,6 +110,7 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
             registeredAt: uint32(block.timestamp), lastActivity: uint32(block.timestamp), active: true, metadataRoot: metadataRoot
         });
         unchecked { totalAgents++; }
+        totalStaked += msg.value;
         emit AgentRegistered(msg.sender, uint96(msg.value));
     }
 
@@ -126,6 +132,7 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         if (!_agents[msg.sender].active) revert NotRegistered();
         if (msg.value == 0) revert MustSendETH();
         _agents[msg.sender].stake += uint96(msg.value);
+        totalStaked += msg.value;
         emit StakeIncreased(msg.sender, uint96(msg.value));
     }
 
@@ -134,6 +141,7 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         if (_agents[msg.sender].stake < amount) revert InsufficientStake();
         if (_agents[msg.sender].stake - amount < minimumStake) revert StakeBelowMinimum();
         _agents[msg.sender].stake -= amount;
+        totalStaked -= amount;
         (bool success, ) = msg.sender.call{value: amount}("");
         require(success, "transfer failed");
         emit StakeWithdrawn(msg.sender, amount);
@@ -167,9 +175,20 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         emit CapabilityRevoked(agent, capabilityHash);
     }
 
+    /// @notice Owner can only ever take the surplus that is not owed to a stake.
+    /// @dev Previously the only limit was 10% of the current balance per call, so
+    ///      repeated calls reached agent stakes: an owner could withdraw 0.002 ETH
+    ///      from 0.02 ETH of stakes and leave the contract under-collateralised.
+    ///      The ceiling is now balance - totalStaked, which is zero while every wei
+    ///      is owed to an agent, and the 10%-per-call rate limit stays as a second
+    ///      brake.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
-        if (amount > address(this).balance / 10) revert ExcessiveWithdraw();
+        uint256 balance = address(this).balance;
+        uint256 staked = totalStaked > balance ? balance : totalStaked;
+        uint256 surplus = balance - staked;
+        if (amount > surplus) revert ExcessiveWithdraw();
+        if (amount > balance / 10) revert ExcessiveWithdraw();
         (bool success, ) = to.call{value: amount}("");
         require(success, "emergency withdraw failed");
         emit EmergencyWithdraw(to, amount);
@@ -238,6 +257,6 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    // One slot was taken by reputationAuthority above.
-    uint256[49] private __gap;
+    // Two slots were taken above: reputationAuthority and totalStaked.
+    uint256[48] private __gap;
 }

@@ -43,6 +43,8 @@ interface ICovenantIdentity {
     function applyReputationDelta(address agent, int16 delta, bytes32 reason) external returns (uint16 newReputation);
     function reputationOf(address agent) external view returns (uint16);
     function reputationAuthority() external view returns (address);
+    /// @notice Sum of every stake the contract holds; emergencyWithdraw cannot touch it.
+    function totalStaked() external view returns (uint256);
     function setReputationAuthority(address authority) external;
     function getAgent(address agent) external view returns (AgentRecord memory);
     function getCapability(address agent, bytes32 capabilityHash) external view returns (CapabilityRecord memory);
