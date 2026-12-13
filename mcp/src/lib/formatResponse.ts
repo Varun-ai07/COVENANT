@@ -1,4 +1,5 @@
 import { formatEther, parseEther } from "viem";
+import { ClientInputError, describeClientError } from "./clientErrors.js";
 
 // ─── Response Types ───────────────────────────────────────────
 
@@ -64,6 +65,8 @@ export function formatStructuredError(
 // ─── Contract Error Parser ────────────────────────────────────
 
 export function parseContractError(err: unknown): ErrorResponse {
+  // A request the tool itself refused already carries its explanation.
+  if (err instanceof ClientInputError) return { success: false, ...err.clientError };
   const msg = String(err);
 
   if (msg.includes("InsufficientStake")) {
@@ -100,7 +103,10 @@ export function parseContractError(err: unknown): ErrorResponse {
     return { success: false, error: "IPFS hash could not be resolved.", cause: "The IPFS CID provided is not reachable through any gateway.", fix: "Re-upload your content to Pinata (pinata.cloud) and use the returned CID. Wait 30 seconds after upload for propagation.", retryable: true };
   }
 
-  return { success: false, error: "Transaction failed with an unexpected error.", cause: msg.slice(0, 300), fix: "Verify all parameters are correct format (ETH as decimal strings, addresses as full 42-char 0x... values). Check wallet has enough ETH for gas.", retryable: true };
+  // Nothing in the table above matched: classify by what actually failed (unreachable
+  // node, missing contract, stale ABI, malformed number) instead of calling every
+  // case a failed transaction, which sent people debugging the wrong layer.
+  return { success: false, ...describeClientError(err) };
 }
 
 // ─── Pre-flight Validators ────────────────────────────────────

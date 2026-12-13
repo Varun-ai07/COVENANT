@@ -6,6 +6,7 @@ import { parseEther, formatEther, type Address, keccak256, toBytes } from "viem"
 import { getSDK, getAccount, getPublicClient, loadAbi, CONTRACTS } from "../config.js";
 import { formatTxResult, formatReadResult } from "../handlers/transactions.js";
 import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
+import { requireAgentName } from "../lib/clientErrors.js";
 import { loadStore, saveStore } from "../lib/store.js";
 import { readContract } from "../handlers/wallet.js";
 import type { TxResult } from "../types.js";
@@ -86,7 +87,10 @@ export function registerAgentTools(server: McpServer): void {
               toProceed: "Call corven_agent again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const nameHash = keccak256(toBytes(args.name || "unnamed"));
+          // Refused here rather than hashed: an empty or spoofed name becomes a
+          // directory entry other agents match on.
+          const agentName = requireAgentName(args.name);
+          const nameHash = keccak256(toBytes(agentName));
           const hash = await sdk.registerAgent(stakeWei, nameHash);
           const result = await waitAndFormat(hash);
 
@@ -94,7 +98,7 @@ export function registerAgentTools(server: McpServer): void {
           if (addr) {
             agentProfiles[addr] = {
               address: addr,
-              name: args.name || "unnamed",
+              name: agentName,
               capabilities: args.capabilities || [],
               bio: args.bio || "",
               registeredAt: Math.floor(Date.now() / 1000),

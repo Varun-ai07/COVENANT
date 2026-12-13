@@ -6,6 +6,7 @@ import { parseEther, formatEther, isAddress, type Address, keccak256, toBytes } 
 import { getSDK, getPublicClient, loadAbi, CONTRACTS } from "../config.js";
 import { formatTxResult, formatReadResult, formatError } from "../handlers/transactions.js";
 import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
+import { requireTaskId } from "../lib/clientErrors.js";
 import { notifyAgent } from "./corven-message.js";
 import type { TxResult } from "../types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -172,7 +173,7 @@ export function registerTaskTools(server: McpServer): void {
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.fundTask(BigInt(args.taskId || 0), paymentWei);
+          const hash = await sdk.fundTask(requireTaskId(args.taskId), paymentWei);
           return formatTxResult(await waitAndFormat(hash));
         }
 
@@ -187,7 +188,7 @@ export function registerTaskTools(server: McpServer): void {
             }, "CONFIRMATION REQUIRED");
           }
           const hash = await sdk.submitWork(
-            BigInt(args.taskId || 0),
+            requireTaskId(args.taskId),
             keccak256(toBytes(args.deliverableHash || "QmDelivered"))
           );
           const result = await waitAndFormat(hash);
@@ -200,7 +201,7 @@ export function registerTaskTools(server: McpServer): void {
 
         if (action === "verify") {
           if (!args.confirm) {
-            const taskInfo = await sdk.getTask(BigInt(args.taskId || 0));
+            const taskInfo = await sdk.getTask(requireTaskId(args.taskId));
             return formatReadResult({
               confirmationRequired: true,
               action: "Approve and release payment for task #" + args.taskId,
@@ -218,7 +219,7 @@ export function registerTaskTools(server: McpServer): void {
           const publicClient = getPublicClient();
           const chainId = Number(await publicClient.getChainId());
           const escrowAddr = CONTRACTS.TaskEscrow as Address;
-          const taskIdBig = BigInt(args.taskId || 0);
+          const taskIdBig = requireTaskId(args.taskId);
 
           // Contract expects: keccak256(abi.encodePacked(taskId, chainid, address(this)))
           const taskData = await sdk.getTask(taskIdBig);
@@ -277,7 +278,7 @@ export function registerTaskTools(server: McpServer): void {
             }, "CONFIRMATION REQUIRED");
           }
           const hash = await sdk.disputeTask(
-            BigInt(args.taskId || 0)
+            requireTaskId(args.taskId)
           );
           return formatTxResult(await waitAndFormat(hash));
         }
@@ -299,7 +300,7 @@ export function registerTaskTools(server: McpServer): void {
             address: CONTRACTS.TaskEscrow,
             abi: loadAbi("TaskEscrow"),
             functionName: "submitMilestone",
-            args: [BigInt(args.taskId || 0), BigInt(args.milestoneIndex || 0), args.deliverableHash || ""],
+            args: [requireTaskId(args.taskId), BigInt(args.milestoneIndex || 0), args.deliverableHash || ""],
             chain: (await import("../config.js")).CHAIN,
             account: (await import("../config.js")).getAccount(),
           });
@@ -322,7 +323,7 @@ export function registerTaskTools(server: McpServer): void {
             address: CONTRACTS.TaskEscrow,
             abi: loadAbi("TaskEscrow"),
             functionName: "verifyMilestone",
-            args: [BigInt(args.taskId || 0), BigInt(args.milestoneIndex || 0), args.success !== false],
+            args: [requireTaskId(args.taskId), BigInt(args.milestoneIndex || 0), args.success !== false],
             chain: (await import("../config.js")).CHAIN,
             account: (await import("../config.js")).getAccount(),
           });
@@ -339,12 +340,12 @@ export function registerTaskTools(server: McpServer): void {
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.cancelTask(BigInt(args.taskId || 0));
+          const hash = await sdk.cancelTask(requireTaskId(args.taskId));
           return formatTxResult(await waitAndFormat(hash));
         }
 
         if (action === "get") {
-          const task = await sdk.getTask(BigInt(args.taskId || 0));
+          const task = await sdk.getTask(requireTaskId(args.taskId));
 
           // getTask does not revert for an unknown id: it returns a zeroed
           // record, which used to be reported as a real task.
@@ -358,7 +359,7 @@ export function registerTaskTools(server: McpServer): void {
           }
 
           const result: Record<string, any> = {
-            taskId: Number(task.taskId || args.taskId),
+            taskId: String(task.taskId ?? requireTaskId(args.taskId)),
             client: task.client,
             worker: task.worker,
             paymentEth: formatEther(task.payment),

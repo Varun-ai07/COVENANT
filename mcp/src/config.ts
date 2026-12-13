@@ -43,6 +43,16 @@ if (existsSync(homeConfig)) {
 export const RPC_URL =
   process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org";
 
+/**
+ * How long a single RPC request may take before it fails.
+ *
+ * Without it a node that accepts the connection and never answers leaves the tool
+ * call hanging until the host gives up, which surfaces to the user as a dead tool
+ * with no error at all. 20s is long enough for a slow public RPC and short enough
+ * that a host's own request timeout is not what the user sees.
+ */
+export const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS ?? 20000);
+
 const hardhatLocal = defineChain({
   id: 31337,
   name: "Hardhat Local",
@@ -274,7 +284,7 @@ export function getPublicClient(): any {
   if (!_publicClient) {
     _publicClient = createPublicClient({
       chain: CHAIN,
-      transport: http(RPC_URL),
+      transport: http(RPC_URL, { timeout: RPC_TIMEOUT_MS }),
     });
   }
   return _publicClient;
@@ -290,7 +300,7 @@ export function getWalletClient(): any {
     _walletClient = createWalletClient({
       account: _account,
       chain: CHAIN,
-      transport: http(RPC_URL),
+      transport: http(RPC_URL, { timeout: RPC_TIMEOUT_MS }),
     });
   }
   return _walletClient;
