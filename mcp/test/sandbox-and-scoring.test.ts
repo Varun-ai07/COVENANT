@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePassCount, runIsolated, sandboxAvailable } from "../src/lib/sandbox.js";
+import { scoreRepository, type VerificationResult } from "../src/lib/verify.js";
 import { AutoVerifier } from "../src/auto-verifier.js";
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
@@ -73,35 +74,60 @@ test("parsePassCount reads the usual runner formats", () => {
   assert.equal(parsePassCount("nothing to report"), 0);
 });
 
-test("four empty test files score zero when no test command is declared", () => {
+/**
+ * The test-execution gate lives in scoreRepository (lib/verify.ts). These three
+ * tests used to call `verifier().checkTests`, a method AutoVerifier does not
+ * have, so they threw a TypeError and proved nothing about the gate.
+ *
+ * The passing fixture prints the vitest/jest summary shape on purpose: the
+ * tally parser reads a runner summary by detected family, and an npm project
+ * with no mocha dependency is not tallied from a "N passing" line.
+ */
+function testsGate(result: VerificationResult) {
+  const gate = result.gates.find((g) => g.id === "tests_execute");
+  assert.ok(gate, `no tests_execute gate; got ${result.gates.map((g) => g.id).join(", ")}`);
+  return gate;
+}
+
+async function scoreDir(dir: string) {
+  return await scoreRepository(dir, { install: false });
+}
+
+test("four empty test files score zero when no test command is declared", async () => {
   const dir = tmpRepo({ name: "stub", scripts: {} });
   try {
     for (let i = 0; i < 4; i++) writeFileSync(join(dir, `empty${i}.test.js`), "");
-    const res = (verifier() as unknown as { checkTests: (d: string) => { passed: boolean; score: number } }).checkTests(dir);
-    assert.equal(res.score, 0, `stub repo scored ${res.score}`);
-    assert.equal(res.passed, false);
+    const gate = testsGate(await scoreDir(dir));
+    assert.equal(gate.passed, false, `a repo with no test command passed: ${gate.detail}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("a failing test command scores zero", () => {
+test("a failing test command scores zero", async () => {
   const dir = tmpRepo({ name: "failing", scripts: { test: "node -e \"process.exit(1)\"" } });
   try {
-    const res = (verifier() as unknown as { checkTests: (d: string) => { passed: boolean; score: number } }).checkTests(dir);
-    assert.equal(res.score, 0);
-    assert.equal(res.passed, false);
+    const gate = testsGate(await scoreDir(dir));
+    assert.equal(gate.passed, false, `a failing test command passed the gate: ${gate.detail}`);
+    assert.match(gate.detail, /exit 1/, `the detail does not name the failure: ${gate.detail}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("a real passing suite scores on the passes that actually ran", () => {
-  const dir = tmpRepo({ name: "real", scripts: { test: "node -e \"console.log('3 passing (10ms)')\"" } });
+test("a real passing suite scores on the passes that actually ran", async () => {
+  const dir = tmpRepo({
+    name: "real",
+    scripts: { test: "node -e \"console.log('Tests  3 passed (3)')\"" },
+  });
   try {
-    const res = (verifier() as unknown as { checkTests: (d: string) => { passed: boolean; score: number } }).checkTests(dir);
-    assert.equal(res.passed, true);
-    assert.ok(res.score >= 40, `score was ${res.score}`);
+    const result = await scoreDir(dir);
+    const gate = testsGate(result);
+    assert.equal(gate.passed, true, `a real passing suite failed the gate: ${gate.detail}`);
+    // The runner summary can be captured more than once (npm echoes it), so the
+    // count is at least the three that ran, never zero.
+    const executed = Number((gate.detail.match(/(\d+) executed/) || [])[1] ?? 0);
+    assert.ok(executed >= 3, `the three passing tests were not counted: ${gate.detail}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

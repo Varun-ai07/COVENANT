@@ -100,10 +100,14 @@ describe("documented method surface", () => {
     );
     // 17 before fix/thesis; +5 verdict/settlement methods:
     // submitVerdict, hasPassingVerdict, getVerdict, verdictNonce, settleDisputedTask.
-    expect(publicMethods).toHaveLength(22);
+    // +12 with the rest of the V5 escrow/identity surface: claimVerifiedTask,
+    // refundExpiredTask, verificationThreshold, reputationOf, increaseStake,
+    // withdrawStake, updateMetadata, deactivate, getCapability, grantCapability,
+    // revokeCapability, taskStatusOf.
+    expect(publicMethods).toHaveLength(34);
   });
 
-  it("CovenantSDKV5 exposes 96 public methods", () => {
+  it("CovenantSDKV5 exposes 100 public methods", () => {
     const names = new Set<string>();
     let proto: object | null = CovenantSDKV5.prototype;
     while (proto && proto !== Object.prototype) {
@@ -114,6 +118,8 @@ describe("documented method surface", () => {
       (name) => name !== "constructor" && !name.startsWith("_") &&
         !["requireWallet", "parseAgentData", "parseTaskData", "mapV5Status"].includes(name),
     );
-    expect(publicMethods).toHaveLength(96);
+    // 96 before; +4 arbitration and record methods: voidDispute, splitBpsOf,
+    // disputeVoidWindow, disputeRecord.
+    expect(publicMethods).toHaveLength(100);
   });
 });

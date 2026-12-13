@@ -37,10 +37,13 @@ describe("V5 task status map", () => {
     5: "Completed",
     6: "Failed",
     7: "Cancelled",
+    // Appended by the contract so the older slots keep their values; a disputed
+    // task closed by the arbiter ends here.
+    8: "Settled",
   };
 
-  it("maps every one of the eight on-chain values", () => {
-    expect(Object.keys(TASK_STATUS).map(Number).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  it("maps every one of the nine on-chain values", () => {
+    expect(Object.keys(TASK_STATUS).map(Number).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
     for (const [index, name] of Object.entries(expected)) {
       expect(TASK_STATUS[Number(index)]).toBe(name);
     }

@@ -385,9 +385,9 @@ const completeHash = await sdk.completeTask(1n, "0x...");
 | **Verification** | `submitVerdict`, `hasPassingVerdict`, `getVerdict`, `verdictNonce`, `settleDisputedTask` |
 | **Utility** | `waitForTransaction`, `getAddresses` |
 
-`CovenantSDK` has 22 public methods in total. `CovenantSDKV5` (a separate class, not a subclass) covers
+`CovenantSDK` has 34 public methods in total. `CovenantSDKV5` (a separate class, not a subclass) covers
 Settlement, Arbitration, Attestation, Governance, Insurance, Training, Grants, Revision, Batch, Collective,
-MultiToken and Router, and exposes 96 public methods. The counts are asserted in
+MultiToken and Router, and exposes 100 public methods. The counts are asserted in
 `covenant-sdk/test/v5.test.ts`, so the docs and the code move together.
 
 ---

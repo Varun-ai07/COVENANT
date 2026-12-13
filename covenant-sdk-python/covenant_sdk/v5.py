@@ -107,6 +107,10 @@ class CovenantSDKV5:
 
     def _send_transaction(self, tx: Dict[str, Any]) -> str:
         assert self._account is not None
+        # _base_tx seeds gas with 0 as a placeholder. Handing that to
+        # eth_estimateGas makes the node reject the call ("requires at least
+        # 21776 gas but got 0"), so every V5 write used to fail at estimate time.
+        tx.pop("gas", None)
         tx["gas"] = self._w3.eth.estimate_gas(tx)
         signed = self._account.sign_transaction(tx)
         tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)

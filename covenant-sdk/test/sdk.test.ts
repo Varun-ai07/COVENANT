@@ -84,7 +84,14 @@ describe("CovenantSDK reads", () => {
   });
 
   it("decodes every task status the escrow can return", async () => {
-    const statuses = ["Open", "Funded", "InProgress", "Submitted", "Completed", "Disputed", "Failed", "Cancelled"];
+    // CovenantEscrow.TaskStatus, in declaration order:
+    // None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.
+    // This list used to read ["Open", "Funded", "InProgress", "Submitted",
+    // "Completed", "Disputed", ...], which is the V1 order shifted by one slot:
+    // it asserted that a Created task is Funded and a Completed task is Disputed,
+    // so the mapping bug could never fail a test. Slot 0 is reported as "Open"
+    // because no task is ever created in it.
+    const statuses = ["Open", "Created", "Funded", "Submitted", "Disputed", "Completed", "Failed", "Cancelled", "Settled"];
     for (const [index, expected] of statuses.entries()) {
       const { client } = fakePublicClient(() => [ALICE, BOB, 100n, 1_700_000_000n, index, 0, "0xmeta"]);
       const sdk = new CovenantSDK({ chainId: 84532, publicClient: client });
