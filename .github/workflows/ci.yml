@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Solidity — compile + tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - run: npm ci
+      - name: Compile contracts
+        run: npx hardhat compile
+      - name: Run contract tests
+        run: npx hardhat test
+
+  node:
+    name: TypeScript — build, lint, tests, pack check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: Check versions and documented counts
+        run: npm run check:versions
+      - name: Build every workspace package
+        run: npm run build
+      - name: Lint
+        run: npm run lint
+      - name: Unit and CLI tests (shared-types, sdk, cli)
+        run: npm test
+
+      - name: Monitoring — typecheck and tests
+        run: |
+          cd monitoring
+          npm ci
+          npx tsc --noEmit
+          npx vitest run
+
+      - name: ElizaOS plugin — typecheck and tests
+        run: |
+          cd elizaos-plugin
+          npm ci
+          npx tsc --noEmit
+          npx vitest run
+
+      - name: MCP server imports from a clean build
+        run: node -e "import('./mcp/dist/server.js').then(m => { if (!m.createServer && !m.default) process.exit(1); })"
+
+      - name: Publish tarball check (npm pack --dry-run only)
+        run: npm run check:pack
+
+  python:
+    name: Python SDK — install and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install the SDK from source
+        run: pip install -e ./covenant-sdk-python
+      - name: Import the SDK
+        run: python -c "import covenant_sdk; print('covenant_sdk', covenant_sdk.__version__)"
+      - name: Run the SDK tests
+        run: python -m unittest discover -s covenant-sdk-python/tests -v

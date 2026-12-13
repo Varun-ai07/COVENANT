@@ -215,16 +215,16 @@ export async function collectSubgraphMetrics(): Promise<Partial<ProtocolMetrics>
     const now24hAgo = Math.floor(Date.now() / 1000) - 86400;
 
     const recentNew = (data.recentTaskCreateds ?? []).filter(
-      (t: any) => Number(t.blockTimestamp) > now24hAgo,
+      (t: { blockTimestamp: number | string }) => Number(t.blockTimestamp) > now24hAgo,
     ).length;
     const recentCompleted = (data.recentTaskCompleteds ?? []).filter(
-      (t: any) => Number(t.blockTimestamp) > now24hAgo,
+      (t: { blockTimestamp: number | string }) => Number(t.blockTimestamp) > now24hAgo,
     ).length;
     const recentDisputes = (data.disputeFileds ?? []).filter(
-      (d: any) => Number(d.blockTimestamp) > now24hAgo,
+      (d: { blockTimestamp: number | string }) => Number(d.blockTimestamp) > now24hAgo,
     ).length;
     const recentClaims = (data.claimFileds ?? []).filter(
-      (c: any) => Number(c.blockTimestamp) > now24hAgo,
+      (c: { blockTimestamp: number | string }) => Number(c.blockTimestamp) > now24hAgo,
     ).length;
 
     return {
@@ -307,7 +307,7 @@ async function main() {
 
   if (loop) {
     console.log(`[${ts()}] Polling every ${METRICS_INTERVAL_MS / 1000}s\n`);
-    // eslint-disable-next-line no-constant-condition
+     
     while (true) {
       try {
         const metrics = await collectAllMetrics();

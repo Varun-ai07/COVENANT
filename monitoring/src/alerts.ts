@@ -15,8 +15,20 @@
  */
 
 import {
-  createPublicClient, http, formatEther, type Log,
-} from "viem";
+  createPublicClient, http, formatEther } from "viem";
+
+/**
+ * Decoded event log. viem hands watchers a log whose `args` are the decoded
+ * event fields; they are `unknown` here because each watcher uses a different
+ * ABI, so every field is converted where it is read.
+ */
+interface DecodedEventLog {
+  args?: Record<string, unknown>;
+}
+
+function eventArgs(log: unknown): Record<string, unknown> {
+  return (log as DecodedEventLog).args ?? {};
+}
 import { baseSepolia } from "viem/chains";
 import {
   CONTRACTS, RPC_URL, ALERT_WEBHOOK_URL,
@@ -179,7 +191,7 @@ function watchAlerts() {
     eventName: "ClaimFiled",
     onLogs(logs) {
       for (const log of logs) {
-        const args = (log as any).args;
+        const args = eventArgs(log);
         const amount = args.amount as bigint;
         const threshold = BigInt(Math.floor(CLAIM_ALERT_ETH * 1e18));
         if (amount >= threshold) {
@@ -206,7 +218,7 @@ function watchAlerts() {
     eventName: "DisputeFiled",
     onLogs(logs) {
       for (const log of logs) {
-        const args = (log as any).args;
+        const args = eventArgs(log);
         fireAlert({
           level: "WARN",
           source: "DisputeResolution",
@@ -229,7 +241,7 @@ function watchAlerts() {
     eventName: "AgentDeactivated",
     onLogs(logs) {
       for (const log of logs) {
-        const args = (log as any).args;
+        const args = eventArgs(log);
         fireAlert({
           level: "INFO",
           source: "AgentRegistry",
@@ -248,14 +260,14 @@ function watchAlerts() {
     eventName: "StakeSlashed",
     onLogs(logs) {
       for (const log of logs) {
-        const args = (log as any).args;
+        const args = eventArgs(log);
         fireAlert({
           level: "CRITICAL",
           source: "AgentRegistry",
-          message: `Stake slashed: ${formatEther(args.amount)} ETH — ${args.reason}`,
+          message: `Stake slashed: ${formatEther(args.amount as bigint)} ETH — ${args.reason}`,
           data: {
             agent: args.agent,
-            amount: formatEther(args.amount) + " ETH",
+            amount: formatEther(args.amount as bigint) + " ETH",
             reason: args.reason,
           },
           timestamp: ts(),
@@ -271,7 +283,7 @@ function watchAlerts() {
     eventName: "TaskDisputed",
     onLogs(logs) {
       for (const log of logs) {
-        const args = (log as any).args;
+        const args = eventArgs(log);
         fireAlert({
           level: "WARN",
           source: "TaskEscrow",

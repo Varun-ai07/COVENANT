@@ -131,7 +131,7 @@ async function getStream(streamId: string): Promise<void> {
     ABI,
     "getStream",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
 

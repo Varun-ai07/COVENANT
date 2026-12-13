@@ -120,7 +120,7 @@ async function listAttestations(agent: string): Promise<void> {
     ABI,
     "getAgentAttestations",
     [agent as Address]
-  )) as any[];
+  ));
 
   printHeader(`Attestations for ${shortAddr(agent)}`);
   printField("Total", String(data.length));

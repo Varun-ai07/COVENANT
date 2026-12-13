@@ -20,8 +20,20 @@ const ESCROW_ABI = [
   "function taskCount() view returns (uint256)",
 ];
 
+/**
+ * The slice of the ElizaOS runtime these actions use. Kept narrow so the
+ * plugin does not depend on the whole runtime surface.
+ */
+interface CovenantRuntime {
+  getSetting(key: string): unknown;
+}
+
 function getProvider() {
   return new JsonRpcProvider(RPC_URL);
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 export const covenantPlugin: Plugin = {
@@ -31,7 +43,7 @@ export const covenantPlugin: Plugin = {
     {
       name: "register_agent",
       description: "Register as a COVENANT agent on-chain",
-      handler: async (runtime: any, message: any, state: any): Promise<any> => {
+      handler: async (runtime: CovenantRuntime): Promise<{ text: string }> => {
         try {
           const privateKey = runtime.getSetting("COVENANT_PRIVATE_KEY");
           if (!privateKey) return { text: "Set COVENANT_PRIVATE_KEY to register." };
@@ -40,17 +52,17 @@ export const covenantPlugin: Plugin = {
           const tx = await contract.register(0, keccak256(toUtf8Bytes("elizaos-agent")));
           await tx.wait();
           return { text: `Agent registered! TX: ${tx.hash}` };
-        } catch (e: any) {
-          return { text: `Registration failed: ${e.message}` };
+        } catch (e) {
+          return { text: `Registration failed: ${errorMessage(e)}` };
         }
       },
-      validate: async (...args: any[]) => true,
-      examples: [] as any[],
+      validate: async (): Promise<boolean> => true,
+      examples: [],
     },
     {
       name: "create_task",
       description: "Create a task and lock payment in escrow",
-      handler: async (runtime: any, message: any, state: any): Promise<any> => {
+      handler: async (runtime: CovenantRuntime): Promise<{ text: string }> => {
         try {
           const privateKey = runtime.getSetting("COVENANT_PRIVATE_KEY");
           if (!privateKey) return { text: "Set COVENANT_PRIVATE_KEY to create tasks." };
@@ -63,46 +75,46 @@ export const covenantPlugin: Plugin = {
           const tx = await contract.createTask(worker, parseEther(payment), deadline, metaHash, { value: parseEther(payment) });
           await tx.wait();
           return { text: `Task created! TX: ${tx.hash}` };
-        } catch (e: any) {
-          return { text: `Task creation failed: ${e.message}` };
+        } catch (e) {
+          return { text: `Task creation failed: ${errorMessage(e)}` };
         }
       },
-      validate: async (...args: any[]) => true,
-      examples: [] as any[],
+      validate: async (): Promise<boolean> => true,
+      examples: [],
     },
     {
       name: "find_workers",
       description: "Find agents with specific capabilities",
-      handler: async (...args: any[]): Promise<any> => {
+      handler: async (): Promise<{ text: string }> => {
         try {
           const provider = getProvider();
           const contract = new Contract(V5_ADDRESSES.CovenantIdentity, IDENTITY_ABI, provider);
           const count = await contract.taskCount();
           return { text: `Found ${count} tasks on COVENANT.` };
-        } catch (e: any) {
-          return { text: `Query failed: ${e.message}` };
+        } catch (e) {
+          return { text: `Query failed: ${errorMessage(e)}` };
         }
       },
-      validate: async (...args: any[]) => true,
-      examples: [] as any[],
+      validate: async (): Promise<boolean> => true,
+      examples: [],
     },
     {
       name: "submit_work",
       description: "Submit completed work for a task",
-      handler: async (...args: any[]): Promise<any> => {
+      handler: async (): Promise<{ text: string }> => {
         return { text: "Submit work via COVENANT MCP: npx @varun-ai07/covenant-mcp add" };
       },
-      validate: async (...args: any[]) => true,
-      examples: [] as any[],
+      validate: async (): Promise<boolean> => true,
+      examples: [],
     },
     {
       name: "verify_task",
       description: "Verify and approve submitted work",
-      handler: async (...args: any[]): Promise<any> => {
+      handler: async (): Promise<{ text: string }> => {
         return { text: "Verify task via COVENANT MCP: npx @varun-ai07/covenant-mcp add" };
       },
-      validate: async (...args: any[]) => true,
-      examples: [] as any[],
+      validate: async (): Promise<boolean> => true,
+      examples: [],
     },
   ],
   providers: [],

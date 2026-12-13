@@ -7,7 +7,6 @@
  *   count    — get revision count
  */
 import { Command } from "commander";
-import { type Address, isAddress } from "viem";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
@@ -96,7 +95,7 @@ async function getRevision(taskId: string): Promise<void> {
     ABI,
     "getRevision",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
 

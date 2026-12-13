@@ -12,17 +12,14 @@ import {
   METRICS_INTERVAL_MS, ts,
 } from "./config.js";
 import {
-  collectAllMetrics, type ProtocolMetrics, displayMetrics,
-} from "./metrics-collector.js";
+  collectAllMetrics, type ProtocolMetrics, } from "./metrics-collector.js";
 import { checkSubgraphHealth, type HealthStatus } from "./subgraph-health.js";
 
 // ---------------------------------------------------------------------------
 // Dashboard state
 // ---------------------------------------------------------------------------
 
-let lastMetrics: ProtocolMetrics | null = null;
-let lastHealth: HealthStatus | null = null;
-let eventLog: string[] = [];
+const eventLog: string[] = [];
 const MAX_LOG_LINES = 50;
 
 function pushLog(msg: string) {
@@ -40,7 +37,7 @@ const screen = blessed.screen({
 });
 
 // Header
-const header = blessed.box({
+blessed.box({
   parent: screen,
   top: 0,
   left: 0,
@@ -107,7 +104,7 @@ const logBox = blessed.log({
 });
 
 // Footer
-const footer = blessed.box({
+blessed.box({
   parent: screen,
   bottom: 0,
   left: 0,
@@ -201,9 +198,6 @@ async function refresh() {
       collectAllMetrics(),
       checkSubgraphHealth(),
     ]);
-
-    lastMetrics = metrics;
-    lastHealth = health;
 
     renderStats(metrics);
     renderHealth(health);

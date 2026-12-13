@@ -147,7 +147,7 @@ async function get(taskId: string): Promise<void> {
     ABI,
     "getTask",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const statusNum = Number(data.status ?? data[5]);
 

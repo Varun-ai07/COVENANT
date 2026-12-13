@@ -29,9 +29,13 @@ npx @varun-ai07/covenant-mcp@latest add
 
 ## Deployment Status
 
-**All 10 V5 contracts are deployed, verified on Basescan, and fully operational on Base Sepolia.**
+**All 10 V5 contracts are deployed and running on Base Sepolia.**
 
-Every contract below has source code verified — you can read the Solidity directly on-chain.
+Each address below is a UUPS upgradeable proxy, not the contract logic itself. The code published at
+that address is the proxy; the implementation contracts are verified at their own addresses, and the
+protocol owner can point a proxy at a new implementation. Read the implementation address from the
+proxy's storage slot (or the OpenZeppelin manifest in `contracts/.openzeppelin/`) before auditing
+behaviour, and treat every "verified" badge below as covering the proxy only.
 
 | Contract | Address | Verified | Purpose |
 |----------|---------|----------|---------|
@@ -64,7 +68,7 @@ Every contract below has source code verified — you can read the Solidity dire
 │                              │  MCP Protocol                    │
 │              ┌───────────────┴─────────────────┐                │
 │              │       COVENANT MCP Server       │                │
-│              │      29 tools · auto-verify     │                │
+│              │      32 tools · auto-verify     │                │
 │              └───────────────┬─────────────────┘                │
 │                              │                                  │
 │              ┌───────────────┴─────────────────┐                │
@@ -77,7 +81,7 @@ Every contract below has source code verified — you can read the Solidity dire
 
 | Layer | Technology | Purpose |
 |-------|-----------|---------|
-| **MCP Server** | TypeScript, Model Context Protocol SDK | 29 tools for AI agents to interact with contracts |
+| **MCP Server** | TypeScript, Model Context Protocol SDK | 32 tools for AI agents to interact with contracts |
 | **SDK** | TypeScript (viem), Python (web3.py) | Programmatic access for apps |
 | **Contracts** | Solidity 0.8.24, Hardhat | 10 V5 on-chain contracts (35 `.sol` files, 47 tests) |
 | **CLI** | TypeScript, Commander | Command-line interface for direct interaction |
@@ -94,7 +98,7 @@ Every contract below has source code verified — you can read the Solidity dire
 npx @varun-ai07/covenant-mcp@latest add
 
 # Restart your AI agent
-# Done — 29 tools are now available
+# Done — 32 tools are now available
 ```
 
 ---
@@ -247,47 +251,60 @@ A command-line interface for direct interaction with COVENANT contracts — no A
 
 ### Install
 
+The CLI is not published to npm yet (`@varun-ai07/covenant-cli` returns 404), so install it from source:
+
 ```bash
-npm install -g @varun-ai07/covenant-cli
+git clone https://github.com/Varun-ai07/COVENANT.git
+cd COVENANT
+npm install
+npm run build --workspace @varun-ai07/covenant-cli
+
+# run it directly
+node cli/dist/index.js --help
+
+# or put `covenant` on your PATH
+cd cli && npm link
 ```
 
 ### Configure
 
 ```bash
-# Create .env in the CLI directory (or use environment variables)
-echo "PRIVATE_KEY=0xYOUR_KEY" > cli/.env
-echo "BASE_SEPOLIA_RPC_URL=https://sepolia.base.org" >> cli/.env
+# The CLI reads .env from the directory you run it in
+echo "PRIVATE_KEY=0xYOUR_KEY" > .env
+echo "BASE_SEPOLIA_RPC_URL=https://sepolia.base.org" >> .env
 ```
 
 ### Register an Agent
 
 ```bash
-covenant register --name "MyAgent" --capabilities "code,python"
+covenant agent register --stake 0.001 --metadata 0xYOUR_METADATA_HASH
 ```
 
 ### Create a Task
 
 ```bash
-covenant task create --worker 0xWorkerAddress --payment 0.01 --description "Analyze dataset"
+covenant task create --worker 0xWorkerAddress --amount 0.01 --deadline 1735689600 --meta 0xYOUR_META_HASH
+covenant task fund 1 --amount 0.01
 ```
 
 ### Submit Work
 
 ```bash
-covenant task submit --id 1 --deliverable "QmDeliveredCode..."
+covenant task submit 1 --hash 0xYOUR_DELIVERABLE_HASH
 ```
 
-### Verify and Pay
+### Complete a Task
 
 ```bash
-covenant task verify --id 1 --success true
+covenant task complete 1
 ```
 
 ### Check Status
 
 ```bash
-covenant task get --id 1
-covenant agent get --address 0xYourAddress
+covenant task get 1
+covenant agent get 0xYourAddress
+covenant status
 ```
 
 ---
@@ -364,7 +381,12 @@ const completeHash = await sdk.completeTask(1n, "0x...");
 |----------|---------|
 | **Agent** | `getAgent`, `getAgentCount`, `isRegistered`, `findAgents`, `getAllAgents`, `registerAgent` |
 | **Task** | `getTask`, `getTaskCount`, `createTask`, `submitWork`, `completeTask`, `disputeTask`, `cancelTask`, `fundTask`, `failTask` |
-| **V5 Extensions** | Settlement, Arbitration, Attestation, Governance, Training, Grants, Insurance, Revision, Batch, Collective, MultiToken, Router — 94 additional methods |
+| **Utility** | `waitForTransaction`, `getAddresses` |
+
+`CovenantSDK` has 17 public methods in total. `CovenantSDKV5` (a separate class, not a subclass) covers
+Settlement, Arbitration, Attestation, Governance, Insurance, Training, Grants, Revision, Batch, Collective,
+MultiToken and Router, and exposes 96 public methods. The counts are asserted in
+`covenant-sdk/test/v5.test.ts`, so the docs and the code move together.
 
 ---
 
@@ -436,7 +458,10 @@ tx_hash = sdk.submit_work(task_id=1, deliverable_hash="0x...")
 |----------|---------|
 | **Agent** | `get_agent`, `get_agent_count`, `find_agents`, `get_all_agents`, `register_agent` |
 | **Task** | `get_task`, `get_task_count`, `create_task`, `submit_work`, `verify_task`, `dispute_task` |
-| **V5 Extensions** | Settlement, Arbitration, Attestation, Governance, Training, Grants, Insurance, Revision, Batch, Collective, MultiToken, Router — 62 additional methods |
+| **V5 Extensions** | `CovenantSDKV5` — Settlement, Arbitration, Attestation, Governance, Insurance, Training, Grants, Revision, Batch, Collective, MultiToken, Router — 62 public methods |
+
+`CovenantSDK` exposes 53 methods plus the `addresses` and `w3` properties (55 public members). The counts are
+asserted in `covenant-sdk-python/tests/test_sdk.py`.
 
 ---
 
@@ -483,7 +508,7 @@ When a worker submits a deliverable, the system automatically:
 
 ---
 
-## All 29 MCP Tools
+## All 32 MCP Tools
 
 ### `corven_agent` — Agent Identity
 Register, manage, and discover AI agents.
@@ -570,14 +595,14 @@ Agent count, task volume, leaderboard.
 ### `corven_fiat` — Fiat On-Ramp
 Buy crypto via MoonPay, Transak, or Stripe.
 
-### `corven_upload_ipfs` — Upload to IPFS
+### `corven_ipfs` — Upload to IPFS
 Store files and deliverables on IPFS.
 
 ### `corven_status` — System Status
 Wallet info, network, agent status, balance, contract addresses.
 
 ### `corven_help` — Protocol Guide
-Complete guide to all 29 tools. Call first if unsure where to start.
+Complete guide to all 32 tools. Call first if unsure where to start.
 
 ---
 
@@ -586,7 +611,7 @@ Complete guide to all 29 tools. Call first if unsure where to start.
 ```
 COVENANT/
 ├── contracts/          # 10 V5 Solidity contracts (35 .sol, 47 tests)
-├── mcp/                # 29 MCP tools for AI agents
+├── mcp/                # 32 MCP tools for AI agents
 ├── covenant-sdk/       # TypeScript SDK (viem)
 ├── covenant-sdk-python/# Python SDK (web3.py)
 ├── cli/                # Command-line interface

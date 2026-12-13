@@ -1,6 +1,6 @@
 {
   "name": "covenant-monorepo",
-  "version": "1.0.1",
+  "version": "3.1.4",
   "private": true,
   "workspaces": [
     "packages/*",
@@ -8,7 +8,21 @@
     "mcp",
     "cli"
   ],
+  "scripts": {
+    "build": "npm run build --workspace @covenant/shared-types && npm run build --workspace @varun-ai07/covenant-sdk && npm run build --workspace @varun-ai07/covenant-mcp && npm run build --workspace @varun-ai07/covenant-cli",
+    "test": "npm run test --workspace @covenant/shared-types && npm run test --workspace @varun-ai07/covenant-sdk && npm run test --workspace @varun-ai07/covenant-cli",
+    "lint": "eslint .",
+    "check:versions": "node scripts/check-versions.mjs",
+    "check:pack": "node scripts/check-pack.mjs",
+    "verify": "npm run check:versions && npm run build && npm run lint && npm test && npm run check:pack"
+  },
   "dependencies": {
     "ethers": "^6.16.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "eslint": "^9.39.0",
+    "typescript-eslint": "^8.46.0",
+    "vitest": "^3.2.4"
   }
 }

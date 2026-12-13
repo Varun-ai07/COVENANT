@@ -1,6 +1,6 @@
 {
   "name": "covenant-monitoring",
-  "version": "1.0.0",
+  "version": "3.1.4",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,9 @@
     "metrics": "tsx src/metrics-collector.ts",
     "alerts": "tsx src/alerts.ts",
     "dashboard": "tsx src/dashboard.ts",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "vitest run",
+    "lint": "eslint src"
   },
   "dependencies": {
     "@apollo/client": "^3.11.0",
@@ -22,6 +24,7 @@
   "devDependencies": {
     "@types/blessed": "^0.1.25",
     "tsx": "^4.19.0",
-    "typescript": "^5.5.0"
+    "typescript": "^5.5.0",
+    "vitest": "^3.2.4"
   }
 }

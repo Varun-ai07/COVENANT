@@ -33,7 +33,7 @@ async function get(address: string): Promise<void> {
     ABI,
     "getReceiptsByAgent",
     [address as Address]
-  )) as any[];
+  ));
 
   printHeader(`Receipts for ${shortAddr(address)}`);
   printField("Total", String(data.length));

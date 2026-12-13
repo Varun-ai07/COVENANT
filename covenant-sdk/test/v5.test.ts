@@ -1,0 +1,117 @@
+import { describe, it, expect, vi } from "vitest";
+import type { Address, PublicClient, WalletClient } from "viem";
+import { CovenantSDKV5, CovenantSDK } from "../src/index.js";
+import { BASE_SEPOLIA_ADDRESSES } from "@covenant/shared-types";
+
+const ALICE = "0x1111111111111111111111111111111111111111" as Address;
+const BOB = "0x2222222222222222222222222222222222222222" as Address;
+
+function fakeClients() {
+  const readContract = vi.fn(async (call: { functionName: string }) => {
+    void call;
+    return 1n;
+  });
+  const writeContract = vi.fn(async (req: { functionName: string }) => {
+    void req;
+    return `0x${"ab".repeat(32)}`;
+  });
+  const account = { address: ALICE, type: "local" };
+  return {
+    publicClient: {
+      readContract,
+      waitForTransactionReceipt: vi.fn(async ({ hash }: { hash: string }) => ({ transactionHash: hash })),
+    } as unknown as PublicClient,
+    walletClient: { account, writeContract } as unknown as WalletClient,
+    readContract,
+    writeContract,
+  };
+}
+
+describe("CovenantSDKV5", () => {
+  it("sends a stream to CovenantSettlement with the total cost attached", async () => {
+    const { publicClient, walletClient, writeContract } = fakeClients();
+    const sdk = new CovenantSDKV5({ chainId: 84532, publicClient, walletClient });
+
+    await sdk.createStream(BOB, 100n, 60);
+
+    const request = writeContract.mock.calls[0][0] as unknown as Record<string, unknown>;
+    expect(request.address).toBe(BASE_SEPOLIA_ADDRESSES.CovenantSettlement);
+    expect(request.functionName).toBe("createStream");
+    expect(request.args).toEqual([BOB, 100n, 60]);
+    // rate per second x duration, not the rate alone
+    expect(request.value).toBe(6000n);
+  });
+
+  it("refuses settlement writes without a wallet", async () => {
+    const { publicClient } = fakeClients();
+    const sdk = new CovenantSDKV5({ chainId: 84532, publicClient });
+    await expect(sdk.withdrawStream(1n)).rejects.toThrow(/Wallet client required/);
+  });
+
+  it("routes each domain to its own contract", async () => {
+    const { publicClient, walletClient, writeContract } = fakeClients();
+    const sdk = new CovenantSDKV5({ chainId: 84532, publicClient, walletClient });
+
+    await sdk.attest(BOB, "0xschema", "0xdata", 1_700_000_000);
+    await sdk.propose(BOB, "0xcalldata", "0xdesc", 3600);
+    await sdk.emergencyPause(BOB, true);
+
+    const targets = writeContract.mock.calls.map((c) => {
+      const req = c[0] as unknown as { address: string; functionName: string };
+      return [req.functionName, req.address];
+    });
+    expect(targets).toEqual([
+      ["attest", BASE_SEPOLIA_ADDRESSES.CovenantAttestation],
+      ["propose", BASE_SEPOLIA_ADDRESSES.CovenantGovernance],
+      ["emergencyPause", BASE_SEPOLIA_ADDRESSES.CovenantGovernance],
+    ]);
+  });
+
+  it("reads counts and structs from the contracts that own them", async () => {
+    const { publicClient, readContract } = fakeClients();
+    const sdk = new CovenantSDKV5({ chainId: 84532, publicClient });
+
+    await sdk.streamCount();
+    await sdk.disputeCount();
+    await sdk.proposalCount();
+
+    expect(readContract.mock.calls.map((c) => c[0].functionName)).toEqual([
+      "streamCount",
+      "disputeCount",
+      "proposalCount",
+    ]);
+  });
+
+  it("verifies an attestation through the attestation contract", async () => {
+    const { publicClient } = fakeClients();
+    const sdk = new CovenantSDKV5({ chainId: 84532, publicClient });
+    const result = await sdk.verifyAttestation(`0x${"11".repeat(32)}`);
+    expect(result).toBe(1n);
+  });
+});
+
+describe("documented method surface", () => {
+  // These numbers are quoted in README.md. If the SDK surface changes, the
+  // docs change with it in the same commit.
+  it("CovenantSDK exposes 17 public methods", () => {
+    const publicMethods = Object.getOwnPropertyNames(CovenantSDK.prototype).filter(
+      (name) => name !== "constructor" && !name.startsWith("_") &&
+        !["requireWallet", "parseAgentData", "parseTaskData", "mapV5Status"].includes(name),
+    );
+    expect(publicMethods).toHaveLength(17);
+  });
+
+  it("CovenantSDKV5 exposes 96 public methods", () => {
+    const names = new Set<string>();
+    let proto: object | null = CovenantSDKV5.prototype;
+    while (proto && proto !== Object.prototype) {
+      for (const name of Object.getOwnPropertyNames(proto)) names.add(name);
+      proto = Object.getPrototypeOf(proto);
+    }
+    const publicMethods = [...names].filter(
+      (name) => name !== "constructor" && !name.startsWith("_") &&
+        !["requireWallet", "parseAgentData", "parseTaskData", "mapV5Status"].includes(name),
+    );
+    expect(publicMethods).toHaveLength(96);
+  });
+});

@@ -13,14 +13,12 @@ import {
   getWalletClient,
   getAccount,
   explorerTxUrl,
-  explorerAddrUrl,
   CHAIN_NAME,
-  CHAIN,
-  RPC_URL,
   SPENDING_LIMIT,
   CONTRACTS,
   loadAbi,
 } from "./config.js";
+import { VERSION } from "./version.js";
 
 // ── Global flags ──────────────────────────────────────────────
 
@@ -93,7 +91,7 @@ export function printBanner(): void {
   const addr = account ? shortAddr(account.address) : "Not configured";
 
   const banner = `
-  ${chalk.bold.white("COVENANT")}  ${chalk.dim("v2.1.0")}
+  ${chalk.bold.white("COVENANT")}  ${chalk.dim(`v${VERSION}`)}
   ${chalk.gray("Agent economy protocol")} ${chalk.gray("—")} ${chalk.yellow(CHAIN_NAME)}
 
   ${account ? chalk.green("⛓ Connected") : chalk.yellow("⚓ Disconnected")}   ${chalk.white(addr)}
@@ -355,14 +353,25 @@ export function checkSpendingCap(valueWei: bigint): void {
 
 // ── Contract read helper ─────────────────────────────────────
 
+/**
+ * Decoded contract return value. A runtime-loaded ABI decodes to a positional
+ * tuple, and a few helpers return a named struct; both are read through this
+ * shape, and values are converted at the point of use (String/Number/BigInt).
+ */
+export type DecodedContractReturn = { readonly [key: string]: unknown };
+
 export async function readContract(
   address: Address,
   abi: Abi,
   functionName: string,
   args: readonly unknown[] = []
+  // viem decodes a runtime-loaded ABI to `any`. Keeping the boundary here means
+  // call sites convert explicitly (String/Number/BigInt) instead of each one
+  // re-casting. Narrow the result where it is used, not where it is read.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
   const client = getPublicClient();
-  return client.readContract({ address, abi, functionName, args: args as any });
+  return client.readContract({ address, abi, functionName, args });
 }
 
 export class CancellationError extends Error {
@@ -414,7 +423,7 @@ export async function writeContract(
     address,
     abi,
     functionName,
-    args: args as any,
+    args,
     account,
     value,
   });
@@ -422,7 +431,7 @@ export async function writeContract(
 
   const sendSpinner = startSpinner("Sending transaction...");
   const hash = await wallet.writeContract(request);
-  succeedSpinner(spinner, `TX sent: ${chalk.yellow(hash)}`);
+  succeedSpinner(sendSpinner, `TX sent: ${chalk.yellow(hash)}`);
 
   printInfo(`Explorer: ${chalk.underline(explorerTxUrl(hash))}`);
 

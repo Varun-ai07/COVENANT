@@ -71,7 +71,7 @@ async function leaderboard(limit: number): Promise<void> {
     for (let i = 0; i < results.length; i++) {
       const r = results[i];
       if (r.status === "fulfilled") {
-        const data = r.value as any;
+        const data = r.value;
         const rep = Number(Array.isArray(data) ? data[1] : data.reputation ?? 0);
         entries.push({ addr: toCheck[i], rep });
       }

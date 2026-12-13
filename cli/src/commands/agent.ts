@@ -8,7 +8,7 @@
  *   capability  — check if agent has a capability
  */
 import { Command } from "commander";
-import { parseEther, type Address, isAddress, toBytes } from "viem";
+import { parseEther, type Address, isAddress } from "viem";
 import chalk from "chalk";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
@@ -68,7 +68,7 @@ async function get(address: string): Promise<void> {
     ABI,
     "getAgent",
     [address as Address]
-  )) as any;
+  ));
 
   printHeader(`Agent Profile — ${shortAddr(address)}`);
 

@@ -19,8 +19,6 @@ import {
   printSuccess,
   printInfo,
   shortAddr,
-  toEth,
-  toDate,
   handleError,
 } from "../utils.js";
 
@@ -112,7 +110,7 @@ async function get(batchId: string): Promise<void> {
     ABI,
     "getBatch",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
   const client = isTuple ? data[0] : data.client;

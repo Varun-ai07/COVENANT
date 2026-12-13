@@ -14,27 +14,21 @@
 import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
-import { formatEther, isAddress } from "viem";
-import { CHAIN_NAME, CHAIN, CONTRACTS, SPENDING_LIMIT, getAccount, getPublicClient, loadAbi, RPC_URL } from "./config.js";
+import { formatEther } from "viem";
+import { pathToFileURL } from "node:url";
+import { VERSION } from "./version.js";
+import { CHAIN_NAME, CHAIN, CONTRACTS, SPENDING_LIMIT, getAccount, getPublicClient, loadAbi } from "./config.js";
 import {
+  type DecodedContractReturn,
   printBanner,
-  printHeader,
-  printFooter,
-  printField,
-  printFieldColor,
-  printSuccess,
-  printInfo,
-  printWarning,
   shortAddr,
-  toEth,
   getTotalSpent,
   handleError,
   setJsonMode,
   setQuietMode,
   isJsonMode,
   isQuietMode,
-  printTicker,
-} from "./utils.js";
+  } from "./utils.js";
 
 import { registerAgentCommand } from "./commands/agent.js";
 import { registerTaskCommand } from "./commands/task.js";
@@ -55,8 +49,14 @@ import { CovenantAI } from "./ai.js";
 import { getProvider, listProviders } from "./ai-providers.js";
 import { AI_API_KEY, AI_BASE_URL, AI_MODEL } from "./config.js";
 
-const VERSION = "2.1.0";
+interface AiCommandOptions {
+  model?: string;
+  provider?: string;
+  apiKey?: string;
+  baseUrl?: string;
+}
 
+export function buildProgram(): Command {
 const program = new Command();
 
 // ── Custom help ───────────────────────────────────────────────
@@ -116,7 +116,6 @@ function showHelp(): void {
 
 async function showStatus(): Promise<void> {
   const account = getAccount();
-  const hasWallet = !!account;
 
   if (!isQuietMode() && !isJsonMode()) printBanner();
 
@@ -163,7 +162,7 @@ async function showStatus(): Promise<void> {
         abi: identityAbi,
         functionName: "getAgent",
         args: [account.address],
-      })) as any;
+      })) as DecodedContractReturn;
       reputation = Number(Array.isArray(data) ? data[1] : data.reputation ?? 0);
     } catch { /* ok */ }
 
@@ -257,8 +256,8 @@ program
   .option("--provider <name>", `Provider preset (${listProviders().join(", ")})`)
   .option("--api-key <key>", "API key override")
   .option("--base-url <url>", "API base URL override")
-  .action(async (text: string | undefined, opts: any) => {
-    let apiKey = opts.apiKey || AI_API_KEY;
+  .action(async (text: string | undefined, opts: AiCommandOptions) => {
+    const apiKey = opts.apiKey || AI_API_KEY;
     let baseUrl = opts.baseUrl || AI_BASE_URL;
     let model = opts.model || AI_MODEL;
 
@@ -319,9 +318,33 @@ program.action(() => {
   showHelp();
 });
 
-// ── Global flags (detect from argv before parse) ──────────────
+return program;
+}
 
-if (process.argv.includes("--json")) setJsonMode(true);
-if (process.argv.includes("--quiet")) setQuietMode(true);
+// ── Entry point ──────────────────────────────────────────────
+// Global flags are detected from argv before commander parses, so they work
+// in any position. Exported so tests can drive the CLI in-process.
 
-program.parse();
+export async function main(argv: string[] = process.argv): Promise<void> {
+  if (argv.includes("--json")) setJsonMode(true);
+  if (argv.includes("--quiet")) setQuietMode(true);
+
+  await buildProgram().parseAsync(argv);
+}
+
+const invokedDirectly = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(entry).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -1,4 +1,3 @@
-import type { Address } from "viem";
 
 /**
  * Minimal ABI for TaskEscrow contract
