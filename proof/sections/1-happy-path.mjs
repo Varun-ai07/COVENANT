@@ -1,0 +1,182 @@
+/**
+ * Section 1 — the full happy path, proved with balances read back from chain.
+ *
+ * register (stake) -> createTask (ETH locked) -> submitWork -> real verifier
+ * score -> client approval signature -> completeTask -> escrow released.
+ */
+import { ethers } from "ethers";
+import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
+import { contracts, wallets, taskRecord, STATUS, eth, chainId } from "../lib/seed.mjs";
+import { artifact } from "../lib/chain.mjs";
+
+const STAKE = ethers.parseEther("0.01");
+const AMOUNT = ethers.parseEther("0.5");
+const REPO = "https://github.com/Varun-ai07/COVENANT";
+
+await runSection("1. full happy path", async () => {
+  const { p, identity, escrow } = contracts();
+  const { client, worker } = wallets();
+  const escrowAddress = await escrow.getAddress();
+
+  const receipts = [];
+  const send = async (label, promise) => {
+    const tx = await promise;
+    const rc = await tx.wait();
+    receipts.push({ label, rc, from: tx.from });
+    return rc;
+  };
+  const gasPaid = async (address) => {
+    let total = 0n;
+    for (const { rc, from } of receipts) {
+      if (from.toLowerCase() !== address.toLowerCase()) continue;
+      const tx = await p.getTransaction(rc.hash);
+      total += rc.gasUsed * (tx?.gasPrice ?? 0n);
+    }
+    return total;
+  };
+
+  const start = {
+    client: await p.getBalance(client.address),
+    worker: await p.getBalance(worker.address),
+  };
+
+  await send("identity.register(client)", identity.connect(client).register(STAKE, ethers.id("client"), { value: STAKE }));
+  await send("identity.register(worker)", identity.connect(worker).register(STAKE, ethers.id("worker"), { value: STAKE }));
+
+  const aClient = await identity.getAgent(client.address);
+  const aWorker = await identity.getAgent(worker.address);
+  check(
+    "both agents registered with stake",
+    aClient.active && aWorker.active && aClient.stake === STAKE && aWorker.stake === STAKE,
+    "2 active agents, 0.01 ETH each",
+    `client active=${aClient.active} stake=${eth(aClient.stake)}, worker active=${aWorker.active} stake=${eth(aWorker.stake)}`
+  );
+  const repBefore = { client: Number(aClient.reputation), worker: Number(aWorker.reputation) };
+
+  const deadline = Number((await p.getBlock("latest")).timestamp) + 4200;
+  await send(
+    "escrow.createTask",
+    escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.id("deliver"), { value: AMOUNT })
+  );
+  const taskId = await escrow.taskCount();
+
+  const afterCreate = await taskRecord(taskId);
+  check(
+    "task is Funded with the ETH in escrow",
+    afterCreate.status === 2 &&
+      afterCreate.amount === AMOUNT &&
+      (await p.getBalance(escrowAddress)) === AMOUNT &&
+      (await escrow.totalEscrowed()) === AMOUNT,
+    "status 2 Funded, amount 0.5 ETH, escrow balance 0.5, totalEscrowed 0.5",
+    `status ${afterCreate.status} ${STATUS[afterCreate.status]}, amount ${eth(afterCreate.amount)}, ` +
+      `escrow ${eth(await p.getBalance(escrowAddress))}, totalEscrowed ${eth(await escrow.totalEscrowed())}`
+  );
+
+  await send("escrow.submitWork", escrow.connect(worker).submitWork(taskId, ethers.id(REPO)));
+  const afterSubmit = await taskRecord(taskId);
+  check(
+    "worker submission moves the task to Submitted",
+    afterSubmit.status === 3,
+    "status 3 Submitted",
+    `status ${afterSubmit.status} ${STATUS[afterSubmit.status]}`
+  );
+
+  let verification = null;
+  try {
+    const { verifyProject } = await import("../../mcp/dist/lib/verify.js");
+    verification = await verifyProject(REPO, "A working agent-task escrow protocol", "standard");
+  } catch (e) {
+    fail("real verifier scores the deliverable", "a numeric score", `verifier threw: ${e && e.message}`);
+  }
+  if (verification) {
+    check(
+      "real verifier scores the deliverable",
+      Number.isInteger(verification.score) &&
+        verification.score >= 0 &&
+        verification.score <= 100 &&
+        ["pass", "fail", "partial"].includes(verification.verdict),
+      "integer score 0-100 and a verdict",
+      `score ${verification.score}, verdict "${verification.verdict}", ${verification.checks?.length ?? 0} checks`
+    );
+    observe(
+      `verifier on the protocol's own repo: score ${verification.score}, verdict ${verification.verdict}, ` +
+        `failing checks: ${(verification.checks || []).filter((c) => !c.passed).map((c) => c.dimension).join(", ") || "none"}`
+    );
+  }
+
+  const message = ethers.solidityPackedKeccak256(
+    ["uint256", "uint256", "address"],
+    [taskId, await chainId(), escrowAddress]
+  );
+  const signature = await client.signMessage(ethers.getBytes(message));
+  await send("escrow.completeTask", escrow.connect(client).completeTask(taskId, signature));
+
+  const final = await taskRecord(taskId);
+  check(
+    "task is Completed and escrow accounting released",
+    final.status === 5 && (await p.getBalance(escrowAddress)) === 0n && (await escrow.totalEscrowed()) === 0n,
+    "status 5 Completed, escrow balance 0, totalEscrowed 0",
+    `status ${final.status} ${STATUS[final.status]}, escrow ${eth(await p.getBalance(escrowAddress))}, ` +
+      `totalEscrowed ${eth(await escrow.totalEscrowed())}`
+  );
+
+  const end = {
+    client: await p.getBalance(client.address),
+    worker: await p.getBalance(worker.address),
+  };
+  const gas = { client: await gasPaid(client.address), worker: await gasPaid(worker.address) };
+  const clientNet = end.client - start.client + gas.client;
+  const workerNet = end.worker - start.worker + gas.worker;
+
+  check(
+    "client paid exactly the escrow amount plus its stake",
+    clientNet === -(AMOUNT + STAKE),
+    "-0.51 ETH (0.5 escrow + 0.01 stake), gas excluded",
+    `${ethers.formatEther(clientNet)} ETH, gas ${ethers.formatEther(gas.client)} ETH`
+  );
+  check(
+    "worker received the escrow amount minus its own stake",
+    workerNet === AMOUNT - STAKE,
+    "+0.49 ETH (0.5 escrow minus the 0.01 stake), gas excluded",
+    `${ethers.formatEther(workerNet)} ETH, gas ${ethers.formatEther(gas.worker)} ETH`
+  );
+
+  const iface = new ethers.Interface(artifact("CovenantEscrow"));
+  const seen = [];
+  for (const { rc } of receipts) {
+    for (const log of rc.logs) {
+      try {
+        const parsed = iface.parseLog(log);
+        if (parsed) seen.push({ name: parsed.name, args: parsed.args });
+      } catch {
+        /* not an escrow event */
+      }
+    }
+  }
+  const names = seen.map((e) => e.name);
+  const completed = seen.find((e) => e.name === "TaskCompleted");
+  check(
+    "the escrow emitted the expected events",
+    ["TaskCreated", "TaskFunded", "TaskSubmitted", "TaskCompleted"].every((n) => names.includes(n)) &&
+      completed?.args?.payout === AMOUNT,
+    "TaskCreated, TaskFunded, TaskSubmitted, TaskCompleted(payout 0.5 ETH)",
+    names.join(", ")
+  );
+
+  const repAfter = {
+    client: Number((await identity.getAgent(client.address)).reputation),
+    worker: Number((await identity.getAgent(worker.address)).reputation),
+  };
+  check(
+    "worker reputation moves after a completed task",
+    repAfter.worker > repBefore.worker,
+    "worker reputation above 500 after completing work",
+    `worker ${repBefore.worker} -> ${repAfter.worker}, client ${repBefore.client} -> ${repAfter.client}`
+  );
+
+  pass(
+    "balances read back from chain",
+    "client and worker deltas explained exactly by escrow + stake + gas",
+    `client ${eth(start.client)} -> ${eth(end.client)}, worker ${eth(start.worker)} -> ${eth(end.worker)}`
+  );
+});

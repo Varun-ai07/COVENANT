@@ -29,6 +29,8 @@ export default tseslint.config(
       "examples/**",
       "mcp/**",
       "scripts/**",
+      // The proof harness is plain ESM run by node, not part of the TS packages.
+      "proof/**",
     ],
   },
   js.configs.recommended,
