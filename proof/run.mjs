@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ethers } from "ethers";
 import { ROOT, RPC_URL, withChain, assertArtifacts, provider, wallet, artifact } from "./lib/chain.mjs";
-import { createTask, register, setVerifier, setReputationAuthority } from "./lib/seed.mjs";
+import { createTask, register } from "./lib/seed.mjs";
 
 const PY_KEY = "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6"; // hardhat #3
 
@@ -106,11 +106,9 @@ async function main() {
         process.env.PROOF_ESCROW = addresses.CovenantEscrow;
         process.env.PROOF_ARBITRATION = addresses.CovenantArbitration;
         process.env.PROOF_SETTLEMENT = addresses.CovenantSettlement;
-        // V5.1: the escrow is fail-closed until a verifier is set, and the
-        // identity must authorise the escrow to write reputation. The repo's
-        // deploy script sets neither; scripts/e2e-thesis.cjs wires both.
-        await setVerifier(wallet(0));
-        await setReputationAuthority(wallet(0));
+        // The deploy script now sets the escrow verifier and the identity
+        // reputation authority itself, so the harness no longer wires them.
+        // proof/run.mjs fails loudly below if a deployment ships unwired.
 
         const env = {
           PROOF_RPC_URL: RPC_URL,
