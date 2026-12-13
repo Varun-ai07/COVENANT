@@ -1,4 +1,3 @@
-import type { Address } from "viem";
 import { BASE_SEPOLIA_ADDRESSES } from "@covenant/shared-types";
 import type { ContractAddresses, V2ContractAddresses } from "./types.js";
 

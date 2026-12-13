@@ -64,3 +64,6 @@ __pycache__/
 *.db
 ruvector.db
 mcp/*.tgz
+
+# Python build artifacts
+*.egg-info/

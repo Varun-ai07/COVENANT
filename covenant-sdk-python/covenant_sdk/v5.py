@@ -16,9 +16,18 @@ _ABI_DIR = Path(__file__).parent / "abis"
 
 
 def _load_abi(name: str) -> List[Dict[str, Any]]:
+    """Load an ABI JSON file from the abis/ directory.
+
+    Some files are committed as full Hardhat artifacts (a dict with an "abi"
+    key) and others as plain ABI arrays. Both are accepted here so callers
+    always get the ABI list web3 expects.
+    """
     path = _ABI_DIR / f"{name}.json"
     with open(path) as f:
-        return json.load(f)
+        data = json.load(f)
+    if isinstance(data, dict):
+        data = data.get("abi", [])
+    return data
 
 
 class CovenantSDKV5:

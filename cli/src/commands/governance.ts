@@ -10,7 +10,6 @@
  */
 import { Command } from "commander";
 import { type Address, isAddress } from "viem";
-import chalk from "chalk";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
@@ -20,7 +19,6 @@ import {
   printField,
   printSuccess,
   shortAddr,
-  toDate,
   PROPOSAL_STATUS,
   handleError,
 } from "../utils.js";
@@ -171,7 +169,7 @@ async function getProposal(proposalId: string): Promise<void> {
     ABI,
     "getProposal",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
 

@@ -1,19 +1,22 @@
 {
   "name": "@covenant/elizaos-plugin",
-  "version": "1.0.0",
+  "version": "3.1.4",
   "description": "COVENANT Protocol plugin for ElizaOS - agent economy tools",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "dev": "tsc --watch"
+    "dev": "tsc --watch",
+    "test": "vitest run",
+    "lint": "eslint src"
   },
   "dependencies": {
     "@elizaos/core": "^1.7.2",
     "ethers": "^6.17.0"
   },
   "devDependencies": {
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "vitest": "^3.2.4"
   },
   "keywords": [
     "elizaos",

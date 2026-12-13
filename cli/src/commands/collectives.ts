@@ -6,7 +6,7 @@
  *   get    — get collective details
  */
 import { Command } from "commander";
-import { parseEther, type Address } from "viem";
+import { parseEther } from "viem";
 import chalk from "chalk";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
@@ -18,7 +18,6 @@ import {
   printSuccess,
   shortAddr,
   toEth,
-  toDate,
   handleError,
 } from "../utils.js";
 
@@ -103,7 +102,7 @@ async function get(collectiveId: string): Promise<void> {
     ABI,
     "getCollective",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
   const creator = isTuple ? data[0] : data.creator;

@@ -6,7 +6,7 @@
  *   get   — get dispute details
  */
 import { Command } from "commander";
-import { parseEther, type Address } from "viem";
+import { parseEther } from "viem";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
@@ -16,8 +16,6 @@ import {
   printField,
   printSuccess,
   shortAddr,
-  toEth,
-  toDate,
   handleError,
 } from "../utils.js";
 
@@ -95,7 +93,7 @@ async function getDispute(disputeId: string): Promise<void> {
     ABI,
     "getDispute",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
   const taskId = isTuple ? data[0] : data.taskId;

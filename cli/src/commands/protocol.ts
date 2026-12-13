@@ -10,6 +10,7 @@ import chalk from "chalk";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
+  agentReputation,
   printHeader,
   printField,
   shortAddr,
@@ -71,8 +72,7 @@ async function leaderboard(limit: number): Promise<void> {
     for (let i = 0; i < results.length; i++) {
       const r = results[i];
       if (r.status === "fulfilled") {
-        const data = r.value as any;
-        const rep = Number(Array.isArray(data) ? data[1] : data.reputation ?? 0);
+        const rep = agentReputation(r.value);
         entries.push({ addr: toCheck[i], rep });
       }
     }

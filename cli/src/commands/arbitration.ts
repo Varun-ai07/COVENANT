@@ -9,8 +9,6 @@
  *   count       — get dispute count
  */
 import { Command } from "commander";
-import { type Address, isAddress } from "viem";
-import chalk from "chalk";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
@@ -20,9 +18,6 @@ import {
   printField,
   printSuccess,
   shortAddr,
-  toEth,
-  toDate,
-  DISPUTE_STATUS,
   handleError,
 } from "../utils.js";
 
@@ -163,7 +158,7 @@ async function getDispute(disputeId: string): Promise<void> {
     ABI,
     "getDispute",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
 

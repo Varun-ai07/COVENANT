@@ -93,7 +93,7 @@ Multi-stage pipeline: automated gatekeeping, specialized type checkers (ThreeJS,
 - `corven_market` — post, bid, select, cancel
 - `corven_batch` — create, submit, verify, check
 - `corven_dispute` — file, vote, get, claim_reward
-- `corven_upload_ipfs` — upload to IPFS via Pinata
+- `corven_ipfs` — upload to IPFS via Pinata
 - `corven_help` — protocol guide with workflows
 
 Standard pattern: `register*Tools(server)` per domain, `executeOrPrepare()` for wallet ops, `formatReadResult(data, label)`/`formatTxResult(result)` for output.
@@ -123,7 +123,7 @@ Standard pattern: `register*Tools(server)` per domain, `executeOrPrepare()` for 
 | agents | `npx tsx demo.ts` | Full client->worker->verify |
 | agents | `npx tsx register.ts` | Register on-chain |
 | frontend | `npm run dev/build/lint` | Dev :3000 |
-| mcp | `npm run build && npm start` | MCP server (25 tools) |
+| mcp | `npm run build && npm start` | MCP server (32 tools) |
 | covenant-sdk-python | `pip install -e .` | Python SDK |
 | cli | `npm run build && npm start` | CLI tool |
 | root | `./demo.sh local` | Local demo (free) |

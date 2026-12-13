@@ -9,7 +9,6 @@
  */
 import { Command } from "commander";
 import { parseEther, type Address, isAddress } from "viem";
-import chalk from "chalk";
 import * as readline from "node:readline";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
@@ -175,7 +174,7 @@ async function getOpenTask(taskId: string): Promise<void> {
     ABI,
     "getTask",
     [BigInt(id)]
-  )) as any;
+  ));
 
   const isTuple = Array.isArray(data);
   const client = isTuple ? data[0] : data.client;

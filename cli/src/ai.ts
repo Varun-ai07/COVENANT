@@ -10,7 +10,7 @@ import {
   loadAbi,
   CHAIN_NAME,
 } from "./config.js";
-import { shortAddr, toEth, TASK_STATUS, printTicker, isJsonMode, isQuietMode, preWriteGuard, printError } from "./utils.js";
+import { type DecodedContractReturn, decodeAgentRecord, toEth, TASK_STATUS, printTicker, isJsonMode, isQuietMode, preWriteGuard, printError } from "./utils.js";
 
 const MAX_TOOL_ITERATIONS = 5;
 
@@ -157,6 +157,8 @@ const TOOL_SCHEMAS = [
 
 // ── Tool execution ─────────────────────────────────────────────
 
+type Decoded = DecodedContractReturn;
+
 async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
   const account = getAccount();
   const client = getPublicClient();
@@ -171,24 +173,21 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
         abi: identityAbi,
         functionName: "getAgent",
         args: [addr as Address],
-      })) as any;
-      if (Array.isArray(data)) {
-        return JSON.stringify({
-          stake: toEth(data[0]),
-          reputation: Number(data[1]),
-          registered: data[2] ? new Date(Number(data[2]) * 1000).toISOString() : "N/A",
-          metadata: data[3],
-          active: data[4],
-          tasksCompleted: Number(data[5]),
-          tasksFailed: Number(data[6]),
-        });
-      }
+      })) as Decoded;
+      const agent = decodeAgentRecord(data);
+      if (!agent) return `Error: no agent registered at ${addr}`;
       return JSON.stringify({
-        stake: toEth(data.stakedAmount ?? data.stake),
-        reputation: data.reputation ?? 0,
-        active: data.isActive ?? data.active,
-        tasksCompleted: data.tasksCompleted ?? 0,
-        tasksFailed: data.tasksFailed ?? 0,
+        owner: agent.owner,
+        stake: toEth(agent.stake),
+        reputation: agent.reputation,
+        registered: agent.registeredAt
+          ? new Date(agent.registeredAt * 1000).toISOString()
+          : "N/A",
+        lastActivity: agent.lastActivity
+          ? new Date(agent.lastActivity * 1000).toISOString()
+          : "N/A",
+        active: agent.active,
+        metadataRoot: agent.metadataRoot,
       });
     }
 
@@ -211,13 +210,13 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
         abi: escrowAbi,
         functionName: "getTask",
         args: [BigInt(taskId)],
-      })) as any;
+      })) as Decoded;
       const statusNum = Number(data.status ?? data[5]);
       if (Array.isArray(data)) {
         return JSON.stringify({
           client: data[0],
           worker: data[1],
-          amount: toEth(data[2]),
+          amount: toEth(data[2] as bigint | undefined),
           deadline: data[3] ? new Date(Number(data[3]) * 1000).toISOString() : "N/A",
           metaHash: data[4],
           status: TASK_STATUS[statusNum] ?? `Unknown(${statusNum})`,
@@ -227,7 +226,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       return JSON.stringify({
         client: data.client,
         worker: data.worker,
-        amount: toEth(data.amount ?? data.payment),
+        amount: toEth((data.amount ?? data.payment) as bigint | undefined),
         deadline: data.deadline ? new Date(Number(data.deadline) * 1000).toISOString() : "N/A",
         metaHash: data.metaHash ?? data.descriptionHash,
         status: TASK_STATUS[statusNum] ?? `Unknown(${statusNum})`,

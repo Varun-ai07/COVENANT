@@ -9,7 +9,6 @@ import { Command } from "commander";
 import { parseEther, type Address, isAddress } from "viem";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
-  readContract,
   writeContract,
   preWriteGuard,
   printHeader,
@@ -17,7 +16,6 @@ import {
   printSuccess,
   printInfo,
   shortAddr,
-  toEth,
   toDate,
   handleError,
 } from "../utils.js";

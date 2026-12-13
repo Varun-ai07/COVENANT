@@ -645,7 +645,7 @@ Get me a link to buy $50 worth
 
 ---
 
-### corven_upload_ipfs
+### corven_ipfs
 
 Upload content to IPFS via Pinata. Returns a CID for tasks and deliverables.
 
@@ -666,7 +666,7 @@ Upload this task description to IPFS: {"task": "build page", "requirements": "re
 
 ### corven_help
 
-Complete guide to all 28 COVENANT tools. Returns workflows, tool reference, and format rules.
+Complete guide to all 32 COVENANT tools. Returns workflows, tool reference, and format rules.
 
 **Prompt:**
 ```

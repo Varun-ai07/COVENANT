@@ -19,7 +19,7 @@ import {
   type Chain,
 } from "viem";
 import { baseSepolia } from "viem/chains";
-import { privateKeyToAccount } from "viem/accounts";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 
 dotenv.config();
 
@@ -126,10 +126,27 @@ export const CONTRACTS: Record<string, Address> = {
 
 // ── Viem clients ──────────────────────────────────────────────
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
-let _publicClient: any = null;
-let _walletClient: any = null;
-let _account: any = null;
+function makePublicClient() {
+  return createPublicClient({
+    chain: CHAIN,
+    transport: http(RPC_URL),
+  });
+}
+
+function makeWalletClient(account: PrivateKeyAccount) {
+  return createWalletClient({
+    account,
+    chain: CHAIN,
+    transport: http(RPC_URL),
+  });
+}
+
+export type CovenantPublicClient = ReturnType<typeof makePublicClient>;
+export type CovenantWalletClient = ReturnType<typeof makeWalletClient>;
+
+let _publicClient: CovenantPublicClient | null = null;
+let _walletClient: CovenantWalletClient | null = null;
+let _account: PrivateKeyAccount | null = null;
 
 function getPrivateKey(): `0x${string}` | null {
   const key = process.env.PRIVATE_KEY;
@@ -143,12 +160,9 @@ function getPrivateKey(): `0x${string}` | null {
   return normalized as `0x${string}`;
 }
 
-export function getPublicClient() {
+export function getPublicClient(): CovenantPublicClient {
   if (!_publicClient) {
-    _publicClient = createPublicClient({
-      chain: CHAIN,
-      transport: http(RPC_URL),
-    });
+    _publicClient = makePublicClient();
   }
   return _publicClient;
 }
@@ -162,15 +176,11 @@ export function getAccount() {
   return _account;
 }
 
-export function getWalletClient() {
+export function getWalletClient(): CovenantWalletClient | null {
   const account = getAccount();
   if (!account) return null;
   if (!_walletClient) {
-    _walletClient = createWalletClient({
-      account,
-      chain: CHAIN,
-      transport: http(RPC_URL),
-    });
+    _walletClient = makeWalletClient(account);
   }
   return _walletClient;
 }

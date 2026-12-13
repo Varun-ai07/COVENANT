@@ -9,7 +9,7 @@
  *   count      — get claim count
  */
 import { Command } from "commander";
-import { parseEther, type Address } from "viem";
+import { parseEther } from "viem";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
@@ -18,9 +18,7 @@ import {
   printHeader,
   printField,
   printSuccess,
-  shortAddr,
   toEth,
-  CLAIM_STATUS,
   handleError,
 } from "../utils.js";
 

@@ -13,14 +13,12 @@ import {
   getWalletClient,
   getAccount,
   explorerTxUrl,
-  explorerAddrUrl,
   CHAIN_NAME,
-  CHAIN,
-  RPC_URL,
   SPENDING_LIMIT,
   CONTRACTS,
   loadAbi,
 } from "./config.js";
+import { VERSION } from "./version.js";
 
 // ── Global flags ──────────────────────────────────────────────
 
@@ -93,7 +91,7 @@ export function printBanner(): void {
   const addr = account ? shortAddr(account.address) : "Not configured";
 
   const banner = `
-  ${chalk.bold.white("COVENANT")}  ${chalk.dim("v2.1.0")}
+  ${chalk.bold.white("COVENANT")}  ${chalk.dim(`v${VERSION}`)}
   ${chalk.gray("Agent economy protocol")} ${chalk.gray("—")} ${chalk.yellow(CHAIN_NAME)}
 
   ${account ? chalk.green("⛓ Connected") : chalk.yellow("⚓ Disconnected")}   ${chalk.white(addr)}
@@ -353,16 +351,182 @@ export function checkSpendingCap(valueWei: bigint): void {
   }
 }
 
+// ── CovenantIdentity.getAgent decoding ───────────────────────
+
+/**
+ * The agent record as CovenantIdentity stores it:
+ * (owner, stake, reputation, registeredAt, lastActivity, active, metadataRoot).
+ * viem decodes the struct positionally, so the order lives here once. Anything
+ * that prints an agent reads it through this decoder; a shifted index cannot
+ * reach the output unnoticed.
+ */
+export interface AgentRecord {
+  owner: string;
+  stake: bigint;
+  reputation: number;
+  registeredAt: number;
+  lastActivity: number;
+  active: boolean;
+  metadataRoot: string;
+}
+
+export function decodeAgentRecord(data: unknown): AgentRecord | null {
+  if (Array.isArray(data)) {
+    if (data.length < 7) return null;
+    return {
+      owner: String(data[0] ?? ""),
+      stake: (data[1] ?? 0n) as bigint,
+      reputation: Number(data[2] ?? 0),
+      registeredAt: Number(data[3] ?? 0),
+      lastActivity: Number(data[4] ?? 0),
+      active: Boolean(data[5]),
+      metadataRoot: String(data[6] ?? ""),
+    };
+  }
+
+  // Some call paths decode into a named struct instead of a tuple.
+  if (data && typeof data === "object") {
+    const record = data as Record<string, unknown>;
+    if (!("reputation" in record) && !("stake" in record) && !("stakedAmount" in record)) {
+      return null;
+    }
+    return {
+      owner: String(record.owner ?? record.walletAddress ?? record.wallet ?? ""),
+      stake: (record.stake ?? record.stakedAmount ?? 0n) as bigint,
+      reputation: Number(record.reputation ?? 0),
+      registeredAt: Number(record.registeredAt ?? record.registered ?? 0),
+      lastActivity: Number(record.lastActivity ?? 0),
+      active: Boolean(record.active ?? record.isActive),
+      metadataRoot: String(record.metadataRoot ?? record.metadata ?? ""),
+    };
+  }
+
+  return null;
+}
+
+/** Reputation only, for status lines and leaderboard ranking. */
+export function agentReputation(data: unknown): number {
+  return decodeAgentRecord(data)?.reputation ?? 0;
+}
+
+// ── CovenantEscrow.getTask decoding ──────────────────────────
+
+/**
+ * The task record as CovenantEscrow stores it:
+ * (client, worker, amount, deadline, status, disputeCount, metaHash).
+ * Decoded in one place, for the same reason as the agent record.
+ */
+export interface TaskRecord {
+  client: string;
+  worker: string;
+  amount: bigint;
+  deadline: number;
+  status: number;
+  disputeCount: number;
+  metaHash: string;
+}
+
+export function decodeTaskRecord(data: unknown): TaskRecord | null {
+  if (Array.isArray(data)) {
+    if (data.length < 7) return null;
+    return {
+      client: String(data[0] ?? ""),
+      worker: String(data[1] ?? ""),
+      amount: (data[2] ?? 0n) as bigint,
+      deadline: Number(data[3] ?? 0),
+      status: Number(data[4] ?? 0),
+      disputeCount: Number(data[5] ?? 0),
+      metaHash: String(data[6] ?? ""),
+    };
+  }
+
+  if (data && typeof data === "object") {
+    const record = data as Record<string, unknown>;
+    if (!("status" in record) && !("amount" in record) && !("payment" in record)) {
+      return null;
+    }
+    return {
+      client: String(record.client ?? ""),
+      worker: String(record.worker ?? ""),
+      amount: (record.amount ?? record.payment ?? 0n) as bigint,
+      deadline: Number(record.deadline ?? 0),
+      status: Number(record.status ?? 0),
+      disputeCount: Number(record.disputeCount ?? 0),
+      metaHash: String(record.metaHash ?? record.descriptionHash ?? ""),
+    };
+  }
+
+  return null;
+}
+
+// ── ParallelTaskBatch.getBatch decoding ──────────────────────
+
+/**
+ * The batch record as ParallelTaskBatch stores it:
+ * (client, totalBudget, taskIds, aggregationSpec, status, createdAt, aggregatedResultHash).
+ */
+export interface BatchRecord {
+  client: string;
+  totalBudget: bigint;
+  taskIds: readonly bigint[];
+  aggregationSpec: string;
+  status: number;
+  createdAt: number;
+  aggregatedResultHash: string;
+}
+
+export function decodeBatchRecord(data: unknown): BatchRecord | null {
+  if (Array.isArray(data)) {
+    if (data.length < 7) return null;
+    return {
+      client: String(data[0] ?? ""),
+      totalBudget: (data[1] ?? 0n) as bigint,
+      taskIds: (data[2] ?? []) as readonly bigint[],
+      aggregationSpec: String(data[3] ?? ""),
+      status: Number(data[4] ?? 0),
+      createdAt: Number(data[5] ?? 0),
+      aggregatedResultHash: String(data[6] ?? ""),
+    };
+  }
+
+  if (data && typeof data === "object") {
+    const record = data as Record<string, unknown>;
+    if (!("taskIds" in record) && !("aggregationSpec" in record)) return null;
+    return {
+      client: String(record.client ?? ""),
+      totalBudget: (record.totalBudget ?? 0n) as bigint,
+      taskIds: (record.taskIds ?? []) as readonly bigint[],
+      aggregationSpec: String(record.aggregationSpec ?? ""),
+      status: Number(record.status ?? 0),
+      createdAt: Number(record.createdAt ?? 0),
+      aggregatedResultHash: String(record.aggregatedResultHash ?? ""),
+    };
+  }
+
+  return null;
+}
+
 // ── Contract read helper ─────────────────────────────────────
+
+/**
+ * Decoded contract return value. A runtime-loaded ABI decodes to a positional
+ * tuple, and a few helpers return a named struct; both are read through this
+ * shape, and values are converted at the point of use (String/Number/BigInt).
+ */
+export type DecodedContractReturn = { readonly [key: string]: unknown };
 
 export async function readContract(
   address: Address,
   abi: Abi,
   functionName: string,
   args: readonly unknown[] = []
+  // viem decodes a runtime-loaded ABI to `any`. Keeping the boundary here means
+  // call sites convert explicitly (String/Number/BigInt) instead of each one
+  // re-casting. Narrow the result where it is used, not where it is read.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
   const client = getPublicClient();
-  return client.readContract({ address, abi, functionName, args: args as any });
+  return client.readContract({ address, abi, functionName, args });
 }
 
 export class CancellationError extends Error {
@@ -414,7 +578,7 @@ export async function writeContract(
     address,
     abi,
     functionName,
-    args: args as any,
+    args,
     account,
     value,
   });
@@ -422,7 +586,7 @@ export async function writeContract(
 
   const sendSpinner = startSpinner("Sending transaction...");
   const hash = await wallet.writeContract(request);
-  succeedSpinner(spinner, `TX sent: ${chalk.yellow(hash)}`);
+  succeedSpinner(sendSpinner, `TX sent: ${chalk.yellow(hash)}`);
 
   printInfo(`Explorer: ${chalk.underline(explorerTxUrl(hash))}`);
 

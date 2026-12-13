@@ -8,12 +8,14 @@
  *   capability  — check if agent has a capability
  */
 import { Command } from "commander";
-import { parseEther, type Address, isAddress, toBytes } from "viem";
+import { parseEther, type Address, isAddress } from "viem";
 import chalk from "chalk";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
   writeContract,
+  decodeAgentRecord,
+  type AgentRecord,
   preWriteGuard,
   printHeader,
   printField,
@@ -58,6 +60,20 @@ async function register(stake: string, metadata: string): Promise<void> {
 // get
 // ──────────────────────────────────────────────────────────────
 
+/**
+ * Print an agent record. Exported so tests can assert the exact values shown
+ * for a known on-chain tuple.
+ */
+export function printAgentRecord(agent: AgentRecord): void {
+  printField("Owner", agent.owner ? shortAddr(agent.owner) : "—");
+  printField("Stake", toEth(agent.stake));
+  printField("Reputation", String(agent.reputation));
+  printField("Registered", toDate(agent.registeredAt));
+  printField("Last Activity", toDate(agent.lastActivity));
+  printField("Active", agent.active ? "Yes" : "No");
+  printField("Metadata Root", agent.metadataRoot || "—");
+}
+
 async function get(address: string): Promise<void> {
   if (!isAddress(address)) {
     throw new Error(`Invalid Ethereum address: ${address}`);
@@ -68,27 +84,17 @@ async function get(address: string): Promise<void> {
     ABI,
     "getAgent",
     [address as Address]
-  )) as any;
+  ));
 
   printHeader(`Agent Profile — ${shortAddr(address)}`);
 
-  if (Array.isArray(data)) {
-    printField("Stake", toEth(data[0]));
-    printField("Reputation", String(data[1] ?? 0));
-    printField("Registered", toDate(data[2]));
-    printField("Metadata Root", data[3] ?? "—");
-    printField("Active", data[4] ? "Yes" : "No");
-    printField("Tasks Completed", String(data[5] ?? 0));
-    printField("Tasks Failed", String(data[6] ?? 0));
-  } else {
-    printField("Stake", toEth(data.stakedAmount ?? data.stake));
-    printField("Reputation", String(data.reputation ?? 0));
-    printField("Registered", toDate(data.registeredAt ?? data.registered));
-    printField("Metadata Root", data.metadataRoot ?? data.metadata ?? "—");
-    printField("Active", (data.isActive ?? data.active) ? "Yes" : "No");
-    printField("Tasks Completed", String(data.tasksCompleted ?? 0));
-    printField("Tasks Failed", String(data.tasksFailed ?? 0));
+  const agent = decodeAgentRecord(data);
+  if (!agent) {
+    printField("Result", "Not a registered agent");
+    return;
   }
+
+  printAgentRecord(agent);
 }
 
 // ──────────────────────────────────────────────────────────────

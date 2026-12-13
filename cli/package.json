@@ -1,16 +1,23 @@
 {
-  "name": "@covenant/cli",
-  "version": "1.0.0",
+  "name": "@varun-ai07/covenant-cli",
+  "version": "3.1.4",
   "description": "COVENANT Protocol CLI — command-line access to on-chain agent marketplace",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
     "covenant": "dist/index.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "npm run build && vitest run",
+    "lint": "eslint src"
   },
   "dependencies": {
     "@covenant/shared-types": "*",
@@ -23,10 +30,16 @@
   "devDependencies": {
     "@types/node": "^22.15.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.8.0"
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.4"
   },
   "engines": {
     "node": ">=18.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Varun-ai07/COVENANT.git",
+    "directory": "cli"
+  }
 }

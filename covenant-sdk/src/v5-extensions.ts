@@ -24,6 +24,13 @@ import MultiTokenEscrowABI from "./contracts/MultiTokenEscrow.json" with { type:
 import COVENANTRouterABI from "./contracts/COVENANTRouter.json" with { type: "json" };
 import type { ContractAddresses } from "./types.js";
 
+/**
+ * Decoded struct returned by a contract getter. viem types a runtime-loaded
+ * ABI as `unknown`; these getters return positional structs, so fields are read
+ * by name or index and converted at the call site.
+ */
+export type DecodedStruct = { readonly [key: string]: unknown };
+
 export interface V5Config {
   chainId: number;
   publicClient: PublicClient;
@@ -107,13 +114,13 @@ export class CovenantSDKV5 {
     });
   }
 
-  async getStream(streamId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getStream(streamId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.CovenantSettlement,
       abi: CovenantSettlementABI.abi,
       functionName: "getStream",
       args: [streamId],
-    });
+    })) as DecodedStruct;
   }
 
   async streamCount(): Promise<bigint> {
@@ -229,13 +236,13 @@ export class CovenantSDKV5 {
     });
   }
 
-  async getDispute(disputeId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getDispute(disputeId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.CovenantArbitration,
       abi: CovenantArbitrationABI.abi,
       functionName: "getDispute",
       args: [disputeId],
-    });
+    })) as DecodedStruct;
   }
 
   async disputeCount(): Promise<bigint> {
@@ -284,14 +291,14 @@ export class CovenantSDKV5 {
     });
   }
 
-  async verifyAttestation(attestationId: `0x${string}`): Promise<{ valid: boolean; attestation: any }> {
+  async verifyAttestation(attestationId: `0x${string}`): Promise<{ valid: boolean; attestation: DecodedStruct }> {
     const result = await this.publicClient.readContract({
       address: this.addresses.CovenantAttestation,
       abi: CovenantAttestationABI.abi,
       functionName: "verify",
       args: [attestationId],
     });
-    return result as { valid: boolean; attestation: any };
+    return result as { valid: boolean; attestation: DecodedStruct };
   }
 
   async attestationCount(): Promise<bigint> {
@@ -430,13 +437,13 @@ export class CovenantSDKV5 {
     });
   }
 
-  async getProposal(proposalId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getProposal(proposalId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.CovenantGovernance,
       abi: CovenantGovernanceABI.abi,
       functionName: "getProposal",
       args: [proposalId],
-    });
+    })) as DecodedStruct;
   }
 
   async proposalCount(): Promise<bigint> {
@@ -606,22 +613,22 @@ export class CovenantSDKV5 {
     }) as Promise<bigint>;
   }
 
-  async getMemberInfo(address: Address): Promise<any> {
-    return this.publicClient.readContract({
+  async getMemberInfo(address: Address): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.InsurancePool,
       abi: InsurancePoolABI.abi,
       functionName: "members",
       args: [address],
-    });
+    })) as DecodedStruct;
   }
 
-  async getClaim(claimId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getClaim(claimId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.InsurancePool,
       abi: InsurancePoolABI.abi,
       functionName: "claims",
       args: [claimId],
-    });
+    })) as DecodedStruct;
   }
 
   async claimCount(): Promise<bigint> {
@@ -671,13 +678,13 @@ export class CovenantSDKV5 {
     });
   }
 
-  async getTraining(trainingId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getTraining(trainingId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.TrainingMarketplace,
       abi: TrainingMarketplaceABI.abi,
       functionName: "trainings",
       args: [trainingId],
-    });
+    })) as DecodedStruct;
   }
 
   async trainingCount(): Promise<bigint> {
@@ -760,13 +767,13 @@ export class CovenantSDKV5 {
     });
   }
 
-  async getGrant(grantId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getGrant(grantId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.GrantProgram,
       abi: GrantProgramABI.abi,
       functionName: "grants",
       args: [grantId],
-    });
+    })) as DecodedStruct;
   }
 
   async grantCount(): Promise<bigint> {
@@ -833,22 +840,22 @@ export class CovenantSDKV5 {
     }) as Promise<bigint>;
   }
 
-  async getLatestRevision(taskId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getLatestRevision(taskId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.RevisionManager,
       abi: RevisionManagerABI.abi,
       functionName: "getLatestRevision",
       args: [taskId],
-    });
+    })) as DecodedStruct;
   }
 
-  async getRevision(taskId: bigint, revisionNumber: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getRevision(taskId: bigint, revisionNumber: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.RevisionManager,
       abi: RevisionManagerABI.abi,
       functionName: "revisions",
       args: [taskId, revisionNumber],
-    });
+    })) as DecodedStruct;
   }
 
   async revisionAllowed(taskId: bigint): Promise<boolean> {
@@ -944,13 +951,13 @@ export class CovenantSDKV5 {
     });
   }
 
-  async getBatch(batchId: bigint): Promise<any> {
-    return this.publicClient.readContract({
+  async getBatch(batchId: bigint): Promise<DecodedStruct> {
+    return (await this.publicClient.readContract({
       address: this.addresses.ParallelTaskBatch,
       abi: ParallelTaskBatchABI.abi,
       functionName: "getBatch",
       args: [batchId],
-    });
+    })) as DecodedStruct;
   }
 
   async batchCounter(): Promise<bigint> {

@@ -107,6 +107,19 @@ const watches: WatchConfig[] = [
   },
 ];
 
+/**
+ * viem's watcher is generic over the ABI. Each watch here pairs a contract with
+ * its own ABI at runtime, so the call is typed at this boundary and the decoded
+ * args are read as `unknown` fields.
+ */
+type WatchContractEvent = (options: {
+  address: `0x${string}`;
+  abi: unknown;
+  eventName: string;
+  onLogs: (logs: unknown[]) => void;
+  onError: (error: unknown) => void;
+}) => () => void;
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -123,30 +136,35 @@ async function main() {
   if (filters) console.log(`[${ts()}] Filtering: ${[...filters].join(", ")}`);
   console.log("─".repeat(80));
 
-  let activeWatchers = 0;
+  const watchEvent = (client as unknown as { watchContractEvent: WatchContractEvent })
+    .watchContractEvent.bind(client);
+  const unwatchers: Array<() => void> = [];
 
   for (const watch of watches) {
     for (const eventName of watch.events) {
       if (filters && !filters.has(eventName)) continue;
 
-      const unwatch = (client as any).watchContractEvent({
+      const unwatch = watchEvent({
         address: watch.address,
         abi: watch.abi,
         eventName: eventName,
-        onLogs(logs: any[]) {
+        onLogs(logs: unknown[]) {
           for (const log of logs) {
-            const msg = formatEvent(watch.name, eventName, (log as any).args ?? {});
-            console.log(msg);
+            const args = (log as { args?: Record<string, unknown> }).args ?? {};
+            console.log(formatEvent(watch.name, eventName, args));
           }
         },
-        onError(error: any) {
-          console.error(`[${ts()}] [${watch.name}] ERROR on ${eventName}:`, error.message);
+        onError(error: unknown) {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.error(`[${ts()}] [${watch.name}] ERROR on ${eventName}:`, detail);
         },
       });
 
-      activeWatchers++;
+      unwatchers.push(unwatch);
     }
   }
+
+  const activeWatchers = unwatchers.length;
 
   console.log(`[${ts()}] Watching ${activeWatchers} event types across ${watches.length} contracts`);
   console.log(`[${ts()}] Press Ctrl+C to stop\n`);
@@ -154,6 +172,7 @@ async function main() {
   // Keep process alive
   process.on("SIGINT", () => {
     console.log(`\n[${ts()}] Shutting down event listener...`);
+    for (const unwatch of unwatchers) unwatch();
     process.exit(0);
   });
 }
