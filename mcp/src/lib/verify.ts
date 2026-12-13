@@ -1,4 +1,4 @@
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import { readFileSync, readdirSync, statSync, existsSync } from "fs";
 import { join, extname } from "path";
 import { createHash } from "crypto";
@@ -191,14 +191,29 @@ interface CheckResult {
 
 // ─── Clone ───────────────────────────────────────────────────
 
-export async function cloneRepo(url: string): Promise<string> {
-  // Validate URL to prevent shell injection
-  const allowed = /^https:\/\/(github\.com|gitlab\.com|bitbucket\.org)\/[\w.\-]+\/[\w.\-]+/;
-  if (!allowed.test(url)) {
+/**
+ * Reject anything that is not a plain HTTPS GitHub/GitLab/Bitbucket repo URL.
+ *
+ * The previous check was an unanchored `test()`, so `https://github.com/a/b$(cmd)`
+ * matched on its prefix and the payload was then interpolated into a shell
+ * command. Anchoring is not the real defence any more (cloneRepo no longer uses
+ * a shell), but a URL with shell metacharacters is never a repo URL and should
+ * be refused loudly.
+ */
+const REPO_URL_RE = /^https:\/\/(github\.com|gitlab\.com|bitbucket\.org)\/[\w.\-]+\/[\w.\-]+$/;
+
+export function assertSafeRepoUrl(url: string): void {
+  if (typeof url !== "string" || !REPO_URL_RE.test(url)) {
     throw new Error(`Invalid repo URL. Only HTTPS GitHub/GitLab/Bitbucket URLs allowed.`);
   }
+}
+
+export async function cloneRepo(url: string): Promise<string> {
+  assertSafeRepoUrl(url);
   const tmpDir = `/tmp/covenant-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  execSync(`git clone --depth 1 --single-branch "${url}" "${tmpDir}"`, {
+  // execFile, not exec: the URL is passed as an argv element, so no shell ever
+  // parses it and no worker-supplied byte can become a command.
+  execFileSync("git", ["clone", "--depth", "1", "--single-branch", url, tmpDir], {
     timeout: 60000,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
     stdio: "pipe",

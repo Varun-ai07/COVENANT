@@ -16,6 +16,7 @@ import {
   type Address,
   type Abi,
   defineChain,
+  type Chain,
 } from "viem";
 import { baseSepolia } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
@@ -52,7 +53,9 @@ const hardhatLocal = defineChain({
   rpcUrls: { default: { http: ["http://127.0.0.1:8545"] } },
 });
 
-export const CHAIN =
+// Explicit `Chain` annotation: without it tsc has to name a viem-internal
+// helper type from a deep path, which breaks after a viem upgrade (TS2742).
+export const CHAIN: Chain =
   RPC_URL.includes("127.0.0.1") || RPC_URL.includes("localhost")
     ? hardhatLocal
     : baseSepolia;

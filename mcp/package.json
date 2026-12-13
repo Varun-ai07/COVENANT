@@ -16,15 +16,15 @@
     "dev": "tsx src/index.ts --stdio",
     "dev:http": "tsx src/index.ts --http",
     "postinstall": "node dist/postinstall.js || echo 'COVENANT MCP Server installed. Run: npx covenant add'",
-    "test": "tsx test/match-score.test.ts"
+    "test": "tsx test/match-score.test.ts && tsx test/verifier-hardening.test.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
     "express-rate-limit": "^8.5.1",
     "pino": "^10.3.1",
-    "viem": "^2.23.0"
+    "viem": "^2.58.13"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

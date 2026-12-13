@@ -70,6 +70,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error NotWorker();
     error NotParty();
     error DeadlineExceeded();
+    error DeadlineNotPassed();
     error NotSubmitted();
     error NotFunded();
     error NotDisputable();
@@ -216,6 +217,33 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         // External call AFTER state update
         (bool success, ) = task.client.call{value: task.amount}("");
+        require(success, "refund failed");
+    }
+
+    /**
+     * @notice Client reclaims the escrow when the assigned worker missed the
+     *         deadline without submitting anything.
+     * @dev Without this path a funded task whose worker goes silent locks the
+     *      client's ETH forever: submitWork() reverts after the deadline,
+     *      completeTask() needs a Submitted task, cancelTask() refuses once a
+     *      worker is assigned, and failTask() is restricted to the owner /
+     *      arbitration / settlement. The window is disjoint from submitWork(),
+     *      which is allowed up to and including the deadline, so a worker is
+     *      never raced out of a submission.
+     */
+    function refundExpiredTask(uint256 taskId) external nonReentrant returns (uint128 refunded) {
+        TaskStorage storage task = _tasks[taskId];
+        if (task.client != msg.sender) revert NotClient();
+        if (task.status != TaskStatus.Funded) revert NotActionable();
+        if (block.timestamp <= task.deadline) revert DeadlineNotPassed();
+
+        refunded = task.amount;
+
+        // CEI: state update before the external call
+        task.status = TaskStatus.Cancelled;
+        emit TaskCancelled(taskId);
+
+        (bool success, ) = msg.sender.call{value: refunded}("");
         require(success, "refund failed");
     }
 

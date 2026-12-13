@@ -17,11 +17,12 @@
 import { createPublicClient, createWalletClient, http, type Address, type Hash, keccak256, toBytes } from "viem";
 import { baseSepolia } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
-import { execSync } from "child_process";
-import { existsSync, rmSync } from "fs";
+import { execFileSync, execSync } from "child_process";
+import { existsSync, readFileSync, rmSync } from "fs";
 import { createHash } from "crypto";
 import { CONTRACTS } from "./config.js";
 import { notifyAgent } from "./tools/corven-message.js";
+import { assertSafeRepoUrl } from "./lib/verify.js";
 
 // ─── Configuration ───────────────────────────────────────────
 
@@ -313,11 +314,8 @@ export class AutoVerifier {
   // ─── Verification Runner ───────────────────────────────────
 
   private async verifyRepo(repoUrl: string, taskId: bigint): Promise<VerificationResult> {
-    // Validate URL
-    const urlPattern = /^https:\/\/(github\.com|gitlab\.com|bitbucket\.org)\/[\w.\-]+\/[\w.\-]+/;
-    if (!urlPattern.test(repoUrl)) {
-      throw new Error(`Invalid repo URL: only GitHub/GitLab/Bitbucket HTTPS URLs allowed`);
-    }
+    // Validate URL (anchored; the clone below is shell-free)
+    assertSafeRepoUrl(repoUrl);
 
     const tmpDir = `/tmp/covenant-auto-verify-${taskId}-${Date.now()}`;
     const cleanup = () => {
@@ -330,7 +328,7 @@ export class AutoVerifier {
 
     try {
       // Clone (shallow, single branch, no prompts)
-      execSync(`git clone --depth 1 --single-branch "${repoUrl}" "${tmpDir}"`, {
+      execFileSync("git", ["clone", "--depth", "1", "--single-branch", repoUrl, tmpDir], {
         timeout: 60000,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
         stdio: "pipe",
@@ -384,17 +382,35 @@ export class AutoVerifier {
     const hasPackageJson = existsSync(`${dir}/package.json`);
     const hasTsconfig = existsSync(`${dir}/tsconfig.json`);
 
-    let buildPassed = false;
+    // A build only counts when the repo declares a build script and that script
+    // actually exits 0. `npm run build || true` used to make this check score 100
+    // for any repo that merely contained a package.json, which is what let a
+    // worker clear the 70-point bar without building anything.
+    let hasBuildScript = false;
     if (hasPackageJson) {
       try {
-        execSync("npm run build 2>/dev/null || true", { cwd: dir, timeout: 30000, stdio: "pipe" });
+        const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
+        hasBuildScript = typeof pkg?.scripts?.build === "string" && pkg.scripts.build.trim().length > 0;
+      } catch {
+        hasBuildScript = false;
+      }
+    }
+
+    let buildPassed = false;
+    if (hasBuildScript) {
+      try {
+        execFileSync("npm", ["run", "build"], { cwd: dir, timeout: 120000, stdio: "pipe" });
         buildPassed = true;
-      } catch {}
+      } catch {
+        buildPassed = false;
+      }
     }
 
     return {
       name: "build",
-      passed: buildPassed || hasPackageJson || hasTsconfig,
+      // `passed` used to be true whenever a package.json existed, even if the
+      // build script failed. A build only passes when it actually built.
+      passed: buildPassed,
       score: buildPassed ? 100 : (hasPackageJson ? 50 : 30),
     };
   }
