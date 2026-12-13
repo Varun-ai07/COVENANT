@@ -33,6 +33,22 @@ function isDisputeDeployed(): boolean {
   return CONTRACTS.DisputeArbitration.toLowerCase() !== ZERO_ADDRESS;
 }
 
+// The five tools in this file drive the V1 juror-voting DisputeArbitration
+// contract. The V5 protocol has no jurors and no vote: a dispute is opened,
+// staked, ruled by the arbiter and settled through corven_arbitration. The tools
+// stay because deleting them changes the tool count and breaks existing callers,
+// so each one says what it is and what replaced it.
+const LEGACY_NOTICE =
+  "LEGACY V1 PATH - NOT AVAILABLE ON THE V5 DEPLOYMENT. This tool drives the old juror-voting DisputeArbitration contract; the V5 protocol has no jurors and no vote. ";
+
+const LEGACY_POINTER =
+  "This is the legacy V1 juror-voting path and it does not work against the V5 contracts: use corven_arbitration (actions: create, stake, rule, settle, void, get).";
+
+const LEGACY_UNAVAILABLE =
+  "The legacy V1 DisputeArbitration contract is not deployed on this network, so this juror-voting tool cannot run. " +
+  "On V5 the dispute path is corven_arbitration: action 'create' opens the dispute, 'stake' funds your side, " +
+  "'rule' records the arbiter's ruling, 'settle' moves the money, 'void' closes one nobody ruled on.";
+
 // Input validation schemas
 const fileDisputeSchema = z.object({
   taskId: z.number().int().positive(),
@@ -54,6 +70,8 @@ export function registerDisputeTools(server: McpServer): void {
     {
       title: "File Dispute",
       description:
+        LEGACY_NOTICE +
+        "On V5 use corven_arbitration({ action: 'create', taskId, evidenceHash }) to open a dispute, then { action: 'stake' } to fund your side.\n\n" +
         "File a formal dispute on a task on COVENANT. Requires a bond in ETH. The dispute will be resolved by juror voting.\n\n" +
         "ACTIONS:\n" +
         "  file — File a dispute (requires taskId, bond of at least 0.001 ETH)\n\n" +
@@ -80,7 +98,7 @@ export function registerDisputeTools(server: McpServer): void {
     async ({ taskId, bond, confirm }) => {
       try {
         if (!isDisputeDeployed()) {
-          return formatError(new Error("DisputeArbitration contract is not deployed on this network. Dispute functionality is unavailable."));
+          return formatError(new Error(LEGACY_UNAVAILABLE));
         }
         const validation = fileDisputeSchema.safeParse({ taskId, bond });
         if (!validation.success) {
@@ -112,7 +130,7 @@ export function registerDisputeTools(server: McpServer): void {
         return formatTxResult(result);
       } catch (e) {
         const parsed = parseContractError(e);
-        return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+        return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);
       }
     }
   );
@@ -125,6 +143,8 @@ export function registerDisputeTools(server: McpServer): void {
     {
       title: "Cast Vote",
       description:
+        LEGACY_NOTICE +
+        "On V5 there is no vote: the arbiter records the outcome with corven_arbitration({ action: 'rule', disputeId, ruling, splitBps }) and { action: 'settle' } moves the money.\n\n" +
         "Cast your vote on a dispute on COVENANT. True = favor worker, False = favor client. Only selected jurors can vote.\n\n" +
         "ACTIONS:\n" +
         "  vote — Cast a vote (requires disputeId, inFavorOfWorker)\n\n" +
@@ -151,7 +171,7 @@ export function registerDisputeTools(server: McpServer): void {
     async ({ disputeId, inFavorOfWorker, confirm }) => {
       try {
         if (!isDisputeDeployed()) {
-          return formatError(new Error("DisputeArbitration contract is not deployed on this network. Dispute functionality is unavailable."));
+          return formatError(new Error(LEGACY_UNAVAILABLE));
         }
         const validation = castVoteSchema.safeParse({ disputeId, inFavorOfWorker });
         if (!validation.success) {
@@ -183,7 +203,7 @@ export function registerDisputeTools(server: McpServer): void {
         return formatTxResult(result);
       } catch (e) {
         const parsed = parseContractError(e);
-        return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+        return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);
       }
     }
   );
@@ -196,6 +216,8 @@ export function registerDisputeTools(server: McpServer): void {
     {
       title: "Get Dispute",
       description:
+        LEGACY_NOTICE +
+        "On V5 read the live record with corven_arbitration({ action: 'get', disputeId }) or { action: 'split_bps' } / { action: 'void_window' }.\n\n" +
         "Get dispute details by ID on COVENANT, or total dispute count if no ID provided.\n\n" +
         "ACTIONS:\n" +
         "  get — Get dispute details (requires disputeId) or total count (omit disputeId)\n\n" +
@@ -220,7 +242,7 @@ export function registerDisputeTools(server: McpServer): void {
     async ({ disputeId }) => {
       try {
         if (!isDisputeDeployed()) {
-          return formatError(new Error("DisputeArbitration contract is not deployed on this network."));
+          return formatError(new Error(LEGACY_UNAVAILABLE));
         }
         if (disputeId === undefined) {
           const count = await readContract(CONTRACTS.DisputeArbitration, ABI, "disputeCount", []);
@@ -245,7 +267,7 @@ export function registerDisputeTools(server: McpServer): void {
         return formatReadResult(enriched, `Dispute #${disputeId}`);
       } catch (e) {
         const parsed = parseContractError(e);
-        return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+        return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);
       }
     }
   );
@@ -258,6 +280,8 @@ export function registerDisputeTools(server: McpServer): void {
     {
       title: "Claim Juror Reward",
       description:
+        LEGACY_NOTICE +
+        "V5 pays no juror rewards. A dispute's stakes go back through corven_arbitration({ action: 'settle', disputeId }).\n\n" +
         "Claim your accumulated juror rewards from resolved disputes on COVENANT.\n\n" +
         "ACTIONS:\n" +
         "  claim — Claim juror rewards (no parameters needed)\n\n" +
@@ -279,7 +303,7 @@ export function registerDisputeTools(server: McpServer): void {
     async () => {
       try {
         if (!isDisputeDeployed()) {
-          return formatError(new Error("DisputeArbitration contract is not deployed on this network."));
+          return formatError(new Error(LEGACY_UNAVAILABLE));
         }
         return formatReadResult({
           info: "Juror reward claiming is not available in V5 CovenantArbitration.",
@@ -287,7 +311,7 @@ export function registerDisputeTools(server: McpServer): void {
         }, "Claim Reward — Not Available");
       } catch (e) {
         const parsed = parseContractError(e);
-        return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+        return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);
       }
     }
   );
@@ -300,6 +324,8 @@ export function registerDisputeTools(server: McpServer): void {
     {
       title: "Dispute Evidence",
       description:
+        LEGACY_NOTICE +
+        "Nothing here reaches the chain: evidence is kept in this agent's local store, so a counterparty never sees it. On V5 the evidence hash is supplied when the dispute is opened, corven_arbitration({ action: 'create', taskId, evidenceHash }).\n\n" +
         "Attach evidence to a dispute or list evidence for a dispute on COVENANT.\n\n" +
         "ACTIONS:\n" +
         "  evidence — Attach evidence (requires disputeId, evidenceHash, description, type)\n" +
@@ -371,7 +397,7 @@ export function registerDisputeTools(server: McpServer): void {
         return formatStructuredError("Unknown action.", "Valid actions: evidence, evidence_list.", "Pass a valid action.", false);
       } catch (e) {
         const parsed = parseContractError(e);
-        return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+        return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);
       }
     }
   );
