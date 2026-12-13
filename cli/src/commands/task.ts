@@ -15,7 +15,12 @@ import { parseEther, type Address, isAddress } from "viem";
 import * as readline from "node:readline";
 import { loadAbi, CONTRACTS } from "../config.js";
 import { getAccount } from "../config.js";
-import { describeCompletionGate, printCompletionRefusal, submitVerdict } from "./verify.js";
+import {
+  completeAsClient,
+  describeCompletionGate,
+  printCompletionRefusal,
+  readVerdictState,
+} from "./verify.js";
 import {
   readContract,
   writeContract,
@@ -243,18 +248,16 @@ async function complete(taskId: string): Promise<void> {
   // about why. Check the gate first and explain it; if this wallet can sign a
   // passing verdict, do that instead of failing.
   const account = getAccount();
-  const task = decodeTaskRecord(
-    await readContract(CONTRACTS.CovenantEscrow, ABI, "getTask", [BigInt(id)])
-  );
-  const check = describeCompletionGate(task, account?.address ?? null, BigInt(id));
+  const state = await readVerdictState(BigInt(id));
+  const check = describeCompletionGate(state, account?.address ?? null, BigInt(id));
 
   if (!check.ok) {
     printCompletionRefusal(check);
-    printField("Instead", `covenant verify submit --task ${id}`);
     throw new Error(check.reason ?? "Cannot complete this task");
   }
 
-  await submitVerdict(BigInt(id));
+  await preWriteGuard(`Complete task #${id} and release payment.`, "0");
+  await completeAsClient(BigInt(id));
 }
 
 // ──────────────────────────────────────────────────────────────
