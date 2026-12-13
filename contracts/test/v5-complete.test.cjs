@@ -194,7 +194,9 @@ describe("V5 CovenantEscrow", function () {
 
   it("should cancel task and refund", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
-    await escrow.connect(client).createTask(ethers.ZeroAddress, 1000, deadline, ethers.ZeroHash, { value: 1000 });
+    // A task with no worker reserves the slot only; the money moves in fundTask().
+    await escrow.connect(client).createTask(ethers.ZeroAddress, 1000, deadline, ethers.ZeroHash, { value: 0 });
+    await escrow.connect(client).fundTask(1, { value: 1000 });
 
     const balanceBefore = await ethers.provider.getBalance(client.address);
     const tx = await escrow.connect(client).cancelTask(1);

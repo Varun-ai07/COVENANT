@@ -170,6 +170,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error NotVerifier();
     error InvalidBps();
     error NotDisputed();
+    error InvalidAmount();
+    error EmptyBatch();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -201,7 +203,19 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     ) external payable nonReentrant whenNotPaused returns (uint256 taskId) {
         if (deadline < block.timestamp + MIN_DEADLINE) revert DeadlineTooSoon();
         if (deadline > block.timestamp + MAX_DEADLINE) revert DeadlineTooFar();
-        if (msg.value < amount) revert InsufficientValue();
+        // A zero-amount task is a free option on a worker's time: it can never pay
+        // anyone, yet it looks funded. Refuse it.
+        if (amount == 0) revert InvalidAmount();
+        // With no worker there is nothing to pay yet. Taking the money here and
+        // again in fundTask() charged the client twice for one task: the second
+        // amount was counted in totalEscrowed but no task ever released it, so it
+        // was locked forever (emergencyWithdraw cannot reach it). The no-worker
+        // path only reserves the slot; fundTask() moves the money once.
+        if (worker == address(0)) {
+            if (msg.value != 0) revert Overpayment();
+        } else if (msg.value < amount) {
+            revert InsufficientValue();
+        }
 
         taskId = ++taskCount;
 
@@ -216,7 +230,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             metaHash: metaHash
         });
 
-        totalEscrowed += amount;
+        if (worker != address(0)) totalEscrowed += amount;
 
         emit TaskCreated(taskId, msg.sender, metaHash);
 
@@ -232,7 +246,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         }
     }
 
-    function fundTask(uint256 taskId) external payable nonReentrant {
+    function fundTask(uint256 taskId) external payable nonReentrant whenNotPaused {
         TaskStorage storage task = _tasks[taskId];
         if (task.status != TaskStatus.Created) revert NotCreatable();
         if (task.client != msg.sender) revert NotClient();
@@ -289,8 +303,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         (bool success, ) = task.worker.call{value: payout}("");
         require(success, "payout failed");
 
-        _applyReputation(task.worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
-        _applyReputation(task.client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+        _applyCompletionReputation(task.worker, task.client);
     }
 
     function failTask(uint256 taskId, bytes32 reason) external nonReentrant {
@@ -325,14 +338,19 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             revert WorkerAssigned();
         }
 
-        // CEI: State update before external call
+        // CEI: State update before external call. A task that was never funded (no
+        // worker, money still with the client) holds no escrow, so it must not
+        // debit the accounting.
+        uint128 refund = task.status == TaskStatus.Funded ? task.amount : 0;
         task.status = TaskStatus.Cancelled;
-        totalEscrowed -= task.amount;
+        if (refund > 0) totalEscrowed -= refund;
         emit TaskCancelled(taskId);
 
         // External call AFTER state update
-        (bool success, ) = task.client.call{value: task.amount}("");
-        require(success, "refund failed");
+        if (refund > 0) {
+            (bool success, ) = task.client.call{value: refund}("");
+            require(success, "refund failed");
+        }
     }
 
     /**
@@ -396,8 +414,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         (bool success, ) = task.worker.call{value: payout}("");
         require(success, "payout failed");
 
-        _applyReputation(task.worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
-        _applyReputation(task.client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+        _applyCompletionReputation(task.worker, task.client);
     }
 
     function disputeTask(uint256 taskId) external nonReentrant {
@@ -514,10 +531,21 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
         TaskStorage storage task = _tasks[taskId];
         if (task.status != TaskStatus.Disputed) revert NotDisputed();
+        // A party to the task can never settle it, even when the owner has pointed
+        // authorizedArbitration at that party's address: it would award itself the
+        // whole escrow. The check is on the task, not on the configuration, so a
+        // misconfiguration cannot turn a client or a worker into a judge.
+        if (msg.sender == task.client || msg.sender == task.worker) revert Unauthorized();
 
         uint128 amount = task.amount;
         clientPayout = uint128((uint256(amount) * clientBps) / 10000);
         workerPayout = amount - clientPayout;
+        // A task with no worker cannot be paid to one: address(0) accepts value and
+        // the ETH is destroyed. Send the whole escrow back to the client instead.
+        if (task.worker == address(0)) {
+            clientPayout = amount;
+            workerPayout = 0;
+        }
 
         // CEI: terminal state and accounting before any transfer
         task.status = TaskStatus.Settled;
@@ -549,6 +577,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         if (taskIds.length != amounts.length || taskIds.length != signatures.length) {
             revert BatchLengthMismatch();
         }
+        if (taskIds.length == 0) revert EmptyBatch();
         if (taskIds.length > MAX_BATCH_SIZE) revert BatchTooLarge();
 
         uint256 totalSettled;
@@ -587,8 +616,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
 
             totalSettled += amounts[i];
 
-            _applyReputation(task.worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
-            _applyReputation(task.client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+            _applyCompletionReputation(task.worker, task.client);
         }
 
         emit BatchSettled(totalSettled, taskIds.length);
@@ -627,8 +655,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     // ═══════════════════════════════════════════════════════════════
 
     /// @dev Reverts unless the stored verdict matches the submitted deliverable and
-    ///      clears the current threshold. Threshold is read live, so raising it
-    ///      also invalidates verdicts that were passing when they were recorded.
+    ///      clears the bar that was in force when the verdict was accepted (see
+    ///      VerdictRecord.threshold). The live `verificationThreshold` is not read
+    ///      here: it only gates verdicts submitted from now on.
     ///      `verdictNonce` is the existence marker: nonce 0 is never accepted, so a
     ///      non-zero entry means a verdict was recorded. A task whose deliverable
     ///      hash happens to be zero still gets gated.
@@ -650,6 +679,15 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             abi.encodeWithSelector(ICovenantIdentity.applyReputationDelta.selector, agent, delta, reason)
         );
         if (!ok) emit ReputationUpdateSkipped(agent, delta, reason);
+    }
+
+    /// @dev Completion bonuses are skipped when the client and the worker are the
+    ///      same address. Otherwise an agent could hire itself, approve its own
+    ///      work and mint reputation at gas cost, with no other party involved.
+    function _applyCompletionReputation(address worker, address client) internal {
+        if (worker == client) return;
+        _applyReputation(worker, WORKER_COMPLETION_BONUS, REASON_TASK_COMPLETED);
+        _applyReputation(client, CLIENT_COMPLETION_BONUS, REASON_TASK_COMPLETED);
     }
 
     /// @dev Dispute deltas are linear in the worker's share of the award.

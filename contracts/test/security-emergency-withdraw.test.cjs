@@ -85,7 +85,8 @@ describe("CovenantEscrow — owner cannot drain escrow", function () {
 
   it("releases the accounting on cancel, fail and deadline refund", async function () {
     let now = (await ethers.provider.getBlock("latest")).timestamp;
-    await escrow.connect(client).createTask(ethers.ZeroAddress, AMOUNT, now + HOUR + 120, ethers.ZeroHash, { value: AMOUNT });
+    await escrow.connect(client).createTask(ethers.ZeroAddress, AMOUNT, now + HOUR + 120, ethers.ZeroHash, { value: 0 });
+    await escrow.connect(client).fundTask(1n, { value: AMOUNT });
     await escrow.connect(client).cancelTask(1n);
     expect(await escrow.totalEscrowed()).to.equal(0n);
 
