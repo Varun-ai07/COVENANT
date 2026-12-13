@@ -328,4 +328,100 @@ describe("Adversarial — CovenantArbitration V5", function () {
       await arbitration.connect(owner).emergencyWithdraw(owner.address, ethers.parseEther("0.001"));
     });
   });
+
+  // ── 4. the staleness window ────────────────────────────────────────────────
+
+  describe("4. voiding an unruled dispute after the staleness window", function () {
+    /** A dispute with both stakes in, and the window set to its 1-hour minimum. */
+    async function fundedDispute() {
+      await arbitration.connect(owner).setDisputeVoidWindow(await arbitration.MIN_VOID_WINDOW());
+      const { taskId, disputeId } = await disputedTask();
+      await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
+      await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
+      return { taskId, disputeId };
+    }
+
+    it("a stranger cannot void before the window has passed", async function () {
+      const { disputeId } = await fundedDispute();
+      // A quarter of the way in: still closed. Every block, including the reverted
+      // attempts, advances the clock by a second, so leave margin.
+      await network.provider.send("evm_increaseTime", [900]);
+      await network.provider.send("evm_mine");
+      await expect(arbitration.connect(stranger).voidDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "VoidWindowNotPassed");
+
+      // Most of the way in, still short of the window: still closed.
+      await network.provider.send("evm_increaseTime", [2000]);
+      await network.provider.send("evm_mine");
+      await expect(arbitration.connect(stranger).voidDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "VoidWindowNotPassed");
+      expect(await arbitration.totalStaked()).to.equal(2n * MIN_STAKE);
+    });
+
+    it("after the window anyone can void, both stakes go back, and the event carries the window", async function () {
+      const { taskId, disputeId } = await fundedDispute();
+      const window = await arbitration.disputeVoidWindow();
+      await network.provider.send("evm_increaseTime", [Number(window) + 2]);
+      await network.provider.send("evm_mine");
+
+      const clientBefore = await ethers.provider.getBalance(client.address);
+      const workerBefore = await ethers.provider.getBalance(worker.address);
+      const receipt = await (await arbitration.connect(stranger).voidDispute(disputeId)).wait();
+
+      const event = receipt.logs
+        .map((log) => { try { return arbitration.interface.parseLog(log); } catch { return null; } })
+        .find((parsed) => parsed && parsed.name === "DisputeVoidedAfterWindow");
+      expect(event, "DisputeVoidedAfterWindow must be emitted").to.not.equal(undefined);
+      expect(event.args.window).to.equal(window);
+
+      expect((await ethers.provider.getBalance(client.address)) - clientBefore).to.equal(MIN_STAKE);
+      expect((await ethers.provider.getBalance(worker.address)) - workerBefore).to.equal(MIN_STAKE);
+      expect(await arbitration.totalStaked()).to.equal(0);
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      expect((await arbitration.getDispute(disputeId)).clientStake).to.equal(0);
+
+      expect((await escrow.getTask(taskId)).status).to.equal(BigInt(STATUS.Disputed));
+      await escrow.connect(owner).settleDisputedTask(taskId, 5000);
+      expect((await escrow.getTask(taskId)).status).to.equal(BigInt(STATUS.Settled));
+
+      // No ruling is on record, so a settlement attempt is refused for that reason
+      // first: a voided unruled dispute can never be settled.
+      await expect(arbitration.connect(stranger).settleDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "NotRuled");
+    });
+
+    it("a ruling inside the window takes precedence over the window", async function () {
+      const { disputeId } = await fundedDispute();
+      await rule(disputeId, RULING.Split, 5000);
+
+      const window = await arbitration.disputeVoidWindow();
+      await network.provider.send("evm_increaseTime", [Number(window) + 2]);
+      await network.provider.send("evm_mine");
+
+      await expect(arbitration.connect(stranger).voidDispute(disputeId))
+        .to.be.revertedWithCustomError(arbitration, "NotArbiter");
+      await arbitration.connect(stranger).settleDispute(disputeId);
+      expect(await arbitration.totalStaked()).to.equal(0);
+    });
+
+    it("the window is bounded on both sides and owner-only", async function () {
+      const min = await arbitration.MIN_VOID_WINDOW();
+      const max = await arbitration.MAX_VOID_WINDOW();
+      expect(min).to.equal(3600n);
+      expect(max).to.equal(90n * 24n * 3600n);
+      expect(await arbitration.disputeVoidWindow()).to.equal(14n * 24n * 3600n);
+
+      for (const bad of [0n, min - 1n, max + 1n]) {
+        await expect(arbitration.connect(owner).setDisputeVoidWindow(bad))
+          .to.be.revertedWithCustomError(arbitration, "InvalidWindow");
+      }
+      await expect(arbitration.connect(stranger).setDisputeVoidWindow(min))
+        .to.be.revertedWith("Ownable: caller is not the owner");
+
+      await arbitration.connect(owner).setDisputeVoidWindow(min);
+      expect(await arbitration.disputeVoidWindow()).to.equal(min);
+      await arbitration.connect(owner).setDisputeVoidWindow(max);
+      expect(await arbitration.disputeVoidWindow()).to.equal(max);
+    });
+  });
 });
