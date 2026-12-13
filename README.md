@@ -49,43 +49,57 @@ Read-only tools work with no configuration. Writes need `PRIVATE_KEY` in `~/.cov
 
 ## The loop, from a real run
 
-Recordings, not animations. Each one is `npm run prove` on this branch, at real speed: it starts its own chain, deploys all ten contracts from scratch, and prints what each check expected and what it read back. The only cuts are dead air, marked on the clip.
+`npm run prove` on this branch, at real speed: it starts its own chain, deploys all ten contracts from scratch, and prints what each check expected and what it read back from the chain. Five sections, 56 checks.
 
-**Section 1, happy path: 12/12 checks.** The escrow refuses the client's signature on its own, the verdict clears the gate, and the balances read back from chain move by exactly the escrow plus the stake.
+- **Section 1, happy path: 12/12.** Agents register with stake, the escrow refuses the client's signature on its own, the verdict clears the gate, and the balances read back from chain move by exactly the escrow plus the stake.
+- **Section 2, failure paths: 24/24.** Every path that must refuse: a late submission, a release without a verdict, a second deadline claim, a worker-less task funded twice, the owner reaching for staked funds, and a dispute that settles only out of the arbitration stakes.
+- **Section 3, MCP server over stdio: 6/6.** The tool list, a read, a discovery, a write and its read-back, and a failure reported as an error.
+- **Section 4, CLI against a live node: 9/9.** Register, read back, task states and amounts, a date deadline, the leaderboard, the stats.
+- **Section 5, Python SDK: 5/5.** Connect, decode an agent record, count agents, decode a task, register.
 
-<img src="proof/recordings/s1-happy-path.gif" alt="Recording of section 1: the proof run prints PASS for each check, including the escrow reverting on a client signature alone, then section pass 12/12 and a summary of all five sections passing" width="900">
 
-**Section 2, failure paths: 24/24 checks.** Every path that must refuse: a worker submitting after the deadline, a release without a verdict, a second deadline claim, a worker-less task funded twice, the owner reaching for staked funds, and a dispute that settles only out of the arbitration stakes.
-
-<img src="proof/recordings/s2-failure-paths.gif" alt="Recording of section 2: the proof run prints PASS for each refusal and dispute check, then section pass 24/24" width="900">
-
-The other three sections, recorded the same way: [MCP server over stdio, 6/6](proof/recordings/s3-mcp-stdio.gif) · [CLI against a live node, 9/9](proof/recordings/s4-cli-live-node.gif) · [Python SDK, 5/5](proof/recordings/s5-python-sdk.gif)
-
-Section 1 again, as text, so it can be read, searched and quoted:
+Section 1 in full, so it can be read, searched and quoted:
 
 ```text
 [1/5] full happy path
+  PASS  both agents registered with stake
+        expected=2 active agents, 0.01 ETH each
+        actual=client active=true stake=0.01 ETH, worker active=true stake=0.01 ETH
+  PASS  task is Funded with the ETH in escrow
+        expected=status 2 Funded, amount 0.5 ETH, escrow balance 0.5, totalEscrowed 0.5
+        actual=status 2 Funded, amount 0.5 ETH, escrow 0.5 ETH, totalEscrowed 0.5 ETH
+  PASS  worker submission moves the task to Submitted
+        expected=status 3 Submitted
+        actual=status 3 Submitted
   PASS  the verifier passes the tree that is being released
         expected=score at or above the 70 gate, verdict pass, for this branch
-        actual=score 97, verdict "pass", 5 gates, 6 signals
+        actual=score 98, verdict "pass", 5 gates, 6 signals
+  note  verifier on this tree: score 98, verdict pass, engine covenant-verifier/3.0.0, gates: build=pass tests_execute=pass assertions=pass code_substance=pass test_substance=pass
   PASS  the escrow refuses to release without a verifier verdict
         expected=completeTask reverts on a client signature alone
         actual=execution reverted (unknown custom error)
   PASS  the verdict on record clears the threshold
         expected=hasPassingVerdict true for a score at or above 70
-        actual=score 97, hasPassingVerdict true
+        actual=score 98, hasPassingVerdict true
   PASS  task is Completed and escrow accounting released
         expected=status 5 Completed, escrow balance 0, totalEscrowed 0
         actual=status 5 Completed, escrow 0.0 ETH, totalEscrowed 0.0 ETH
   PASS  client paid exactly the escrow amount plus its stake
         expected=-0.51 ETH (0.5 escrow + 0.01 stake), gas excluded
-        actual=-0.51 ETH, gas 0.000433676871505792 ETH
+        actual=-0.51 ETH, gas 0.00043367687130037 ETH
   PASS  worker received the escrow amount minus its own stake
         expected=+0.49 ETH (0.5 escrow minus the 0.01 stake), gas excluded
         actual=0.49 ETH, gas 0.00016149348817515 ETH
+  PASS  the escrow emitted the expected events
+        expected=TaskCreated, TaskFunded, TaskSubmitted, TaskCompleted(payout 0.5 ETH)
+        actual=TaskCreated, TaskFunded, TaskSubmitted, TaskCompleted
   PASS  worker reputation moves after a completed task
         expected=worker reputation above 500 after completing work
         actual=worker 500 -> 550, client 500 -> 510
+  PASS  balances read back from chain
+        expected=client and worker deltas explained exactly by escrow + stake + gas
+        actual=client 10000.0 ETH -> 9999.48956632312869963 ETH, worker 10000.0 ETH -> 10000.48983850651182485 ETH
+  log     [tx] escrow.submitVerdict -> 0xe1b7881e1b681120759edc671e0aefb7b622bbb0e5994afdab48bcc43f51dfe8
   section pass (12/12 checks)
 ```
 
@@ -143,7 +157,7 @@ The release threshold is 70 and a repository that clears every gate scores from 
 - **covenant-sdk/**: TypeScript SDK on viem, 36 tests
 - **covenant-sdk-python/**: Python SDK on web3.py, 55 tests (9 of them sign a transaction and need an RPC on 8545; the other 46 need no chain)
 - **packages/shared-types**: shared types, 9 tests
-- **proof/**: the 56-check harness behind `npm run prove`, and the five recordings above in `proof/recordings/`
+- **proof/**: the 56-check harness behind `npm run prove`, and the 37 further live checks behind `npm run prove:tools`
 - **verifier/calibration/**: the labelled corpus and its runner
 - **agents/**: an agent runtime that discovers, negotiates, hires and pays other agents on chain
 - **monitoring/**: event listener, subgraph health, metrics and alerts for the deployed contracts, with a Dockerfile and compose file; 7 tests
