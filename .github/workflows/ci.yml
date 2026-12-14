@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Solidity — compile + tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      # The contracts lockfile resolves one dependency over git+ssh
+      # (matter-labs/era-contracts via the Chainlink tree). Runners have no SSH
+      # key, so rewrite git+ssh to https before installing.
+      - name: Allow public git dependencies over https
+        run: |
+          git config --global url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+      - run: npm ci
+      - name: Compile contracts
+        run: npx hardhat compile
+      - name: Run contract tests
+        run: npx hardhat test
+      # A stale ABI copy is how the clients silently broke: the escrow grew
+      # totalEscrowed and the MCP's copy still described the old surface. The
+      # artifacts are right here, so this is where drift is cheap to catch.
+      - name: Check shipped ABI copies match the compiled contracts
+        run: node ../scripts/check-abis.mjs
+
+  node:
+    name: TypeScript — build, lint, tests, pack check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: Check versions and documented counts
+        run: npm run check:versions
+      - name: Check every shipped address table against the deployment record
+        run: npm run check:addresses
+      - name: Build every workspace package
+        run: npm run build
+      - name: Lint
+        run: npm run lint
+      - name: Unit and CLI tests (shared-types, sdk, cli)
+        run: npm test
+
+      - name: Monitoring — typecheck and tests
+        run: |
+          cd monitoring
+          npm ci
+          npx tsc --noEmit
+          npx vitest run
+
+      - name: ElizaOS plugin — typecheck and tests
+        run: |
+          cd elizaos-plugin
+          npm ci
+          npx tsc --noEmit
+          npx vitest run
+
+      # Importing the server module starts the event watcher, which keeps two
+      # sockets open, so this process never exits on its own: the step used to
+      # hang until the job timed out. Assert the import, then exit.
+      - name: MCP server imports from a clean build
+        run: |
+          timeout 60 node -e "import('./mcp/dist/server.js').then(m => { const ok = typeof m.createServer === 'function' || Boolean(m.default); console.log('server module loaded:', ok); process.exit(ok ? 0 : 1); })"
+
+      # Four tsx suites, 49 checks, covering error classification, timeouts,
+      # match scoring and the verifier's sandbox. They ran only when someone
+      # typed the command; an import check does not exercise any of it.
+      - name: MCP — tool and error-path suites
+        run: npm test --workspace @varun-ai07/covenant-mcp
+
+      - name: Publish tarball check (npm pack --dry-run only)
+        run: npm run check:pack
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks (pinned)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      # Working tree only: the point is that no commit can republish a secret.
+      # .gitleaks.toml holds the reviewed false positives (public contract
+      # addresses and the literal "..." placeholders in agents/.env.example).
+      - name: Scan the working tree
+        run: gitleaks detect --source . --no-git --config .gitleaks.toml --redact --verbose --exit-code 1
+
+  python:
+    name: Python SDK — install and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: covenant-sdk-python/setup.py
+      - name: Install the SDK from source
+        run: pip install -e ./covenant-sdk-python
+      - name: Import the SDK
+        run: python -c "import covenant_sdk; print('covenant_sdk', covenant_sdk.__version__)"
+      - name: Run the SDK tests
+        run: python -m unittest discover -s covenant-sdk-python/tests -v
