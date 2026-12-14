@@ -622,8 +622,8 @@ Written to be read before the code, not after it.
 - **One key owns all ten proxies.** `owner()` on every proxy answers the same EOA, with no timelock, so that key can replace the escrow logic. `scripts/security/ownership-transfer-runbook.md` is the plan to move to a Safe 2-of-3 behind a 48-hour timelock. Nothing in it has been executed.
 - **A Pinata key pair and JWT were committed.** They sat in `.env.example` until commit `01593c8` removed them. They are still in git history and should be treated as burned: revoke them at Pinata.
 - **No audit.** No third party has reviewed these contracts. The adversarial suites are ours, and an audit is not claimed anywhere in this repo.
-- **The 1% protocol fee is not in the V5 contracts.** `CovenantEscrow` and `CovenantSettlement` contain no fee code: a completed task pays the worker the escrowed amount. The MCP's task text and `docs/MONETIZATION.md` still describe the V1 escrow's `feeRecipient` and `withdrawFees`, which V5 does not have. `TrainingMarketplace` does charge its 2.5%.
-- **Some docs are stale.** `docs/ARCHITECTURE.md` still describes the v2 contract set, not the ten deployed here. `contracts/README.md` is the closest thing to a contract reference, but it lists four extension addresses (ParallelTaskBatch, AgentCollective, MultiTokenEscrow, COVENANTRouter) under its V5 heading that are not in the UUPS manifest. `SECURITY.md` is a real policy now, not the GitHub template.
+- **There is no protocol fee.** `CovenantEscrow` and `CovenantSettlement` contain no fee code: a completed task pays the worker the full escrowed amount. The 1% belonged to the V1 `TaskEscrow`, which does have `feeRecipient`, `accumulatedFees` and `withdrawFees`. `docs/MONETIZATION.md`, `docs/fee-collection-guide.md` and the MCP task text now say this. `TrainingMarketplace` does charge its real 2.5%.
+- **`docs/ARCHITECTURE.md` is history.** It describes the v2 contract set, not the ten deployed here, so read it as background rather than as the current design. `contracts/README.md` now separates the ten UUPS proxies from the deployments that are not in the manifest.
 
 ## Where to read next
 
@@ -658,7 +658,7 @@ The body above is what a reader needs to decide whether to trust this repo. Ever
 **Around it**
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the v2 architecture write-up. It predates the ten V5 contracts and still shows the v2 addresses, so read it as background, not as the current design.
-- [`docs/MONETIZATION.md`](docs/MONETIZATION.md) and [`docs/fee-collection-guide.md`](docs/fee-collection-guide.md): the business model, and the V1 fee-collection steps (`setFeeRecipient`, `withdrawFees`) that the V5 escrow does not carry.
+- [`docs/MONETIZATION.md`](docs/MONETIZATION.md) and [`docs/fee-collection-guide.md`](docs/fee-collection-guide.md): what the contracts can charge for, which is nothing on the V5 escrow and 2.5% on `TrainingMarketplace`, and what the V1 escrow fee mechanism was.
 - [`docs/grants/`](docs/grants): the grant applications, kept public as a record.
 
 ## License

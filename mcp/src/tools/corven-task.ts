@@ -124,7 +124,7 @@ export function registerTaskTools(server: McpServer): void {
         "VERDICT GATE: CovenantEscrow will not release money for a task until a verifier-signed verdict whose score clears the escrow threshold is recorded for it. 'verify' and 'claim' both check this first and explain the gap instead of letting the call revert. Read the current state with action 'verdict'.\n\n" +
         "WORKFLOW: create -> fund -> submit -> (verdict recorded) -> verify (client) or claim (worker, after deadline)\n" +
         "STATUS VALUES: None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.\n" +
-        "FEE: 1% protocol fee + priority fee deducted from payment\n\n" +
+        "FEE: The V5 escrow takes no cut. A completed task pays the worker the full escrowed amount; there is no protocol fee and no priority fee. The one fee that exists is the 2.5% charged by TrainingMarketplace on enrollment, not on escrow.\n\n" +
         "WORKER SUBMISSION WORKFLOW:\n" +
         "1. Create a GitHub repo for your deliverable\n" +
         "2. Commit your code with tests and documentation\n" +
