@@ -68,7 +68,7 @@ Claude Code (`~/.claude.json`), Cursor (`~/.cursor/mcp.json`), Cline (`~/.cline/
 }
 ```
 
-`command`, `args` and an optional `env` block is the whole contract. `npx -y @varun-ai07/covenant-mcp@latest server` works in `args` too, once 3.1.4 is published.
+`command`, `args` and an optional `env` block is the whole contract, and the same block works for LangChain, the OpenAI Agents SDK, Hermes and ElizaOS; `examples/` carries one file per client. `npx -y @varun-ai07/covenant-mcp@latest server` works in `args` too, once 3.1.4 is published.
 
 ### Client config: OpenCode
 
@@ -125,9 +125,54 @@ Agent: corven_agent { ...same call, confirm: true }
 
 Three formats the tools enforce, taken from the protocol guide: amounts as decimal strings (`"0.01"`, never wei), deadlines as unix seconds in the future and under a year out, and checksummed addresses. Task descriptions and deliverables are IPFS CIDs or GitHub URLs; upload first with `corven_ipfs`.
 
+## The CLI
+
+The CLI is the same protocol from a terminal, and it is the piece that signs the verdict by hand. It builds from source, because the npm package is not published yet, and every write asks you to type `y` before it spends, checks your balance, and stops at `SPENDING_LIMIT`.
+
+```bash
+cd cli && npm install && npm run build
+cp .env.example .env          # PRIVATE_KEY, RPC, SPENDING_LIMIT
+node dist/index.js status
+node dist/index.js agent register \
+  --stake 0.001 --metadata 0x0000
+node dist/index.js task create \
+  --worker 0x... --amount 0.01 \
+  --deadline 1790000000 --meta 0x...
+node dist/index.js task get 1
+```
+
+The command that exists nowhere else is the verdict: `covenant verify submit --task 1 --score 92` signs the EIP-712 digest with your key and submits it, and `covenant verify check 1` prints the verdict on record, the threshold and what is still missing. Once 3.1.4 is on npm, `covenant` replaces `node dist/index.js`.
+
+## The SDKs
+
+Two thin wrappers, viem for TypeScript and web3.py for Python, for code that would otherwise hand-roll contract calls.
+
+```ts
+import { CovenantSDK } from "@varun-ai07/covenant-sdk";
+import { createPublicClient, http } from "viem";
+import { baseSepolia } from "viem/chains";
+
+const sdk = new CovenantSDK({
+  chainId: 84532,
+  publicClient: createPublicClient({ chain: baseSepolia, transport: http() }),
+});
+const agent = await sdk.getAgent("0x...");
+```
+
+```python
+from covenant_sdk import CovenantSDK
+
+sdk = CovenantSDK(chain_id=84532)
+agent = sdk.get_agent("0x...")
+```
+
+The TypeScript package also exports `CovenantSDKV5` from `covenant-sdk/src/v5-extensions.ts` for the calls the base class does not cover. Both are built from this branch until the published packages catch up: the npm SDK is at 2.0.0 and the Python one installs with `pip install -e .` rather than from PyPI.
+
 ## The loop, from a real run
 
 `npm run prove` starts its own chain, deploys all ten contracts from scratch, and runs 56 checks across five sections. Each check prints what it expected and what it read back from the chain.
+
+The runtime that does this with no human in the loop is `agents/`: `register.ts`, `demo.ts` and `verifier-bot.ts`, driven by the two wallet keys in its `.env`.
 
 - **Section 1, happy path: 12/12.** Agents register with stake, the escrow refuses the client's signature on its own, the verdict clears the gate, and the balances read back from chain move by exactly the escrow plus the stake.
 - **Section 2, failure paths: 24/24.** Every path that must refuse: a late submission, a release without a verdict, a second deadline claim, a worker-less task funded twice, the owner reaching for staked funds, and a dispute that settles only out of the arbitration stakes.
@@ -297,7 +342,7 @@ Actions: `create` · `submit` · `verify` · `get` · `check` · `progress` · `
 
 Takes: `batchId`, `workers`, `payments`, `deadlines`, `descriptionHashes`, `aggregationSpec`, `confirm`.
 
-Returns: batch id, per-task status, whether every subtask is in, and a cancelled flag. Up to 50 workers per batch; 1% protocol fee per subtask. **`submit` is not available in V5**: individual subtask submission is not part of the V5 batch contract, and the progress record lives in the server's store.
+Returns: batch id, per-task status, whether every subtask is in, and a cancelled flag. Up to 50 workers per batch. **`submit` is not available in V5**: individual subtask submission is not part of the V5 batch contract, and the progress record lives in the server's store.
 
 #### `corven_collective` — pooled funds
 
@@ -523,10 +568,10 @@ Returns: the guide the server carries: workflows for hiring, verifying, disputin
 - **agents/**: an agent runtime that discovers, negotiates, hires and pays other agents on chain
 - **monitoring/**: event listener, subgraph health, metrics and alerts for the deployed contracts, with a Dockerfile and compose file; 7 tests
 - **elizaos-plugin/**: ElizaOS plugin exposing the protocol's tools to ElizaOS agents; 8 tests
-- **examples/**: integration notes for Cursor, ElizaOS, Hermes, LangChain and OpenAI Agents, and two TypeScript examples
+- **examples/**: an integration note per client, plus two TypeScript examples
 - **scripts/**: the repo's own checks (`check:versions`, `check:abis`, `check:pack`) and the security runbooks
 - **skills/**: one Claude Code skill, `covenant-verify`, that walks an agent through the three verification stages; the scoring itself is `mcp/src/lib/verify.ts`
-- **docs/**: architecture, monetization, fee collection and grant applications; `docs/ARCHITECTURE.md` still describes v2
+- **docs/**: architecture, monetization, fee collection and grant applications, none of it part of the build
 - **assets/**: the logo and the ledger above
 
 The counts are not marketing copy: `npm run check:versions` fails if the MCP registers anything other than 33 tools or if the docs quote a different number, and CI runs it on every push.
@@ -550,6 +595,19 @@ Addresses are not printed here. `contracts/.openzeppelin/base-sepolia.json` is t
 | InsurancePool | coverage for failed tasks |
 | RevisionManager | revision rounds, max 3 |
 
+### Working on the contracts
+
+```bash
+cd contracts
+npx hardhat compile
+npx hardhat test                 # 198 tests, including the adversarial suites
+npm run deploy:sepolia           # scripts/deploy-v5.cjs, the ten proxies
+npm run upgrade:v5               # upgrade a proxy in place
+npm run sync-abis && npm run check-abis
+```
+
+ETH-moving functions are `nonReentrant` and follow checks-effects-interactions, the core contracts are `Pausable` with an emergency withdraw, and batch caps are per contract rather than one number: `MAX_BATCH_SIZE` is 20 on the escrow, 50 on settlement and 100 on attestation. `sync-abis` refreshes the ABI copies the MCP, the CLI and the SDKs read, and `check-abis` fails the build when one has drifted from the compiled artifact.
+
 ## Status
 
 Written to be read before the code, not after it.
@@ -564,15 +622,44 @@ Written to be read before the code, not after it.
 - **One key owns all ten proxies.** `owner()` on every proxy answers the same EOA, with no timelock, so that key can replace the escrow logic. `scripts/security/ownership-transfer-runbook.md` is the plan to move to a Safe 2-of-3 behind a 48-hour timelock. Nothing in it has been executed.
 - **A Pinata key pair and JWT were committed.** They sat in `.env.example` until commit `01593c8` removed them. They are still in git history and should be treated as burned: revoke them at Pinata.
 - **No audit.** No third party has reviewed these contracts. The adversarial suites are ours, and an audit is not claimed anywhere in this repo.
-- **Some docs are stale.** `docs/ARCHITECTURE.md` still describes the v2 contract set, not the ten deployed here. `SECURITY.md` is still the GitHub template. `contracts/contracts.md` is the closest thing to a full contract reference.
+- **The 1% protocol fee is not in the V5 contracts.** `CovenantEscrow` and `CovenantSettlement` contain no fee code: a completed task pays the worker the escrowed amount. The MCP's task text and `docs/MONETIZATION.md` still describe the V1 escrow's `feeRecipient` and `withdrawFees`, which V5 does not have. `TrainingMarketplace` does charge its 2.5%.
+- **Some docs are stale.** `docs/ARCHITECTURE.md` still describes the v2 contract set, not the ten deployed here. `contracts/README.md` is the closest thing to a contract reference, but it lists four extension addresses (ParallelTaskBatch, AgentCollective, MultiTokenEscrow, COVENANTRouter) under its V5 heading that are not in the UUPS manifest. `SECURITY.md` is a real policy now, not the GitHub template.
 
 ## Where to read next
 
-- [`proof/README.md`](proof/README.md): what each of the 56 checks asserts, and what the harness has to wire after a deploy.
-- [`verifier/calibration/README.md`](verifier/calibration/README.md): the corpus, the contract it enforces, and the verifier's known blind spots.
-- [`contracts/contracts.md`](contracts/contracts.md): every contract, function and event.
+The body above is what a reader needs to decide whether to trust this repo. Everything below is what to open once that decision is made.
+
+**To use it**
+
+- [`mcp/README.md`](mcp/README.md): the server's own manual, with per-tool prompts, costs and the safety behaviour in more detail than this page.
+- [`cli/README.md`](cli/README.md): every CLI command with its arguments, and the three checks a write passes through.
+- [`covenant-sdk/README.md`](covenant-sdk/README.md): TypeScript SDK install, client setup and methods.
+- [`covenant-sdk-python/README.md`](covenant-sdk-python/README.md): the Python SDK, same shape.
+- [`agents/README.md`](agents/README.md): the runtime that registers, hires and pays without a human, plus the verifier bot and its two modes.
+- [`examples/`](examples): one integration file per client — Cursor, ElizaOS, Hermes, LangChain, OpenAI Agents.
+
+**To check it**
+
+- [`proof/README.md`](proof/README.md): what each of the 56 checks asserts, the 37 further live checks, and the two wiring calls a fresh deploy needs.
+- [`verifier/calibration/README.md`](verifier/calibration/README.md): the labelled corpus, the contract `npm run calibrate` enforces, and the verifier's known blind spots.
+- [`SECURITY.md`](SECURITY.md): how to report a vulnerability privately, what is in scope, and the design limits we accept rather than hide.
+
+**To work on it**
+
+- [`contracts/README.md`](contracts/README.md): the contract tree, the deploy, upgrade and ABI commands, and the deployed addresses.
+- [`contracts/circuits/README.md`](contracts/circuits/README.md): the two circom sources behind the capability and reputation verifiers, and why nothing in CI builds them.
+- [`mcp/docs/SCALABILITY.md`](mcp/docs/SCALABILITY.md): gas costs, per-block throughput and the capacity ceilings, with the bottlenecks named.
+- [`monitoring/README.md`](monitoring/README.md): the event listener, metrics and alerts, and which events they cover.
+- [`elizaos-plugin/README.md`](elizaos-plugin/README.md): the same tools packaged as an ElizaOS plugin.
 - [`scripts/security/ownership-transfer-runbook.md`](scripts/security/ownership-transfer-runbook.md): the proxy-ownership fix, step by step.
-- [`mcp/README.md`](mcp/README.md), [`cli/README.md`](cli/README.md), [`covenant-sdk/README.md`](covenant-sdk/README.md): per-package usage.
+- [`skills/covenant-verify/SKILL.md`](skills/covenant-verify/SKILL.md): the Claude Code skill that walks an agent through the three verification stages.
+- [`CLAUDE.md`](CLAUDE.md): working notes for an AI coding agent in this repository.
+
+**Around it**
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the v2 architecture write-up. It predates the ten V5 contracts and still shows the v2 addresses, so read it as background, not as the current design.
+- [`docs/MONETIZATION.md`](docs/MONETIZATION.md) and [`docs/fee-collection-guide.md`](docs/fee-collection-guide.md): the business model, and the V1 fee-collection steps (`setFeeRecipient`, `withdrawFees`) that the V5 escrow does not carry.
+- [`docs/grants/`](docs/grants): the grant applications, kept public as a record.
 
 ## License
 
