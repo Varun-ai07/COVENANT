@@ -33,19 +33,97 @@ npm run prove
 
 `npm run prove` starts a fresh Hardhat chain, deploys all ten contracts, and runs 56 checks across five sections: the happy path, the failure paths, the MCP server over stdio, the CLI against a live node, and the Python SDK. Every check prints what it expected and what it read back from the chain. Needs Node 20+, port 8545 free, and network access for the two sections that run the real verifier against public repositories.
 
-### Connect it to an agent
+## Using the MCP server
+
+One server process per client. It speaks MCP over stdio: your agent platform starts `node mcp/dist/index.js` as a child process, reads the 33 tools it advertises, and calls them when you ask for something. Nothing listens on a port unless you ask for HTTP.
+
+### Build it first
+
+The published package is 3.0.1, last pushed 2026-06-27, and it predates the verdict gate. `@latest` therefore gives you a protocol without it. Until 3.1.4 is on npm, run the checkout:
 
 ```bash
-npx @varun-ai07/covenant-mcp@latest add claude-code
+npm install
+npm run build                          # shared-types, SDK, MCP and CLI
+node mcp/dist/index.js server          # stdio; Ctrl-C to stop
 ```
 
-> **The published package is 3.0.1, last pushed 2026-06-27. This branch is 3.1.4.** 3.0.1 predates the verdict gate, so `@latest` gives you a protocol without it. Until 3.1.4 is published, run the checkout above (`node mcp/dist/index.js server`) or add this to your MCP config:
->
-> ```json
-> { "mcpServers": { "covenant": { "command": "node", "args": ["/path/to/COVENANT/mcp/dist/index.js", "server"] } } }
-> ```
+`server` is the CLI subcommand that boots the stdio server; plain `node mcp/dist/index.js` does the same. `--http` serves on `MCP_HTTP_PORT` (default 3001) and rejects any request without `MCP_API_KEY`. On boot the server prints `[BOOT] Starting COVENANT MCP Server in stdio mode...` to stderr and then waits on stdin.
 
-Read-only tools work with no configuration. Writes need `PRIVATE_KEY` in `~/.covenant/config.json`; every write shows the cost and waits for approval before it spends.
+### Client config: any stdio client
+
+Claude Code (`~/.claude.json`), Cursor (`~/.cursor/mcp.json`), Cline (`~/.cline/mcp.json`), Windsurf (`~/.codeium/windsurf/mcp_config.json`) and a project-level `.mcp.json` all take the same shape:
+
+```json
+{
+  "mcpServers": {
+    "covenant": {
+      "command": "node",
+      "args": ["/absolute/path/to/COVENANT/mcp/dist/index.js", "server"],
+      "env": {
+        "BASE_SEPOLIA_RPC_URL": "https://sepolia.base.org",
+        "PRIVATE_KEY": "0xYOUR_PRIVATE_KEY"
+      }
+    }
+  }
+}
+```
+
+`command`, `args` and an optional `env` block is the whole contract. `npx -y @varun-ai07/covenant-mcp@latest server` works in `args` too, once 3.1.4 is published.
+
+### Client config: OpenCode
+
+OpenCode uses `mcp` with `type: "local"` and one `command` array, in `opencode.json` at the project root or `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "covenant": {
+      "type": "local",
+      "command": ["node", "/absolute/path/to/COVENANT/mcp/dist/index.js", "server"]
+    }
+  }
+}
+```
+
+`opencode mcp list` should show `covenant` connected. If the model would rather read the source than call a tool, deny its other permissions in the same config (`bash`, `read`, `edit`, `grep`, `glob`, `webfetch`) so the MCP is the only surface it has.
+
+### Configuration: `~/.covenant/config.json`
+
+Reads need no configuration at all. Writes need a key. The server loads `.env` from the working directory first, then `~/.covenant/config.json`, and anything in the client's `env` block wins over both.
+
+- `PRIVATE_KEY` — the wallet that signs writes. Unset, the server runs read-only and every write answers with a configuration error.
+- `SPENDING_LIMIT` — per-transaction cap in ETH, default `0.1`.
+- `BASE_SEPOLIA_RPC_URL` — default `https://sepolia.base.org`. A `127.0.0.1` or `localhost` URL switches the server to the local Hardhat chain.
+- `PINATA_API_KEY` and `PINATA_SECRET_KEY` — `corven_ipfs` upload only; reading from IPFS works without them.
+- `MCP_API_KEY` — `--http` mode only; requests without it are rejected.
+- `WALLET_ADDRESS` — the ERC-4337 wallet that `corven_wallet` reads and drives.
+- `MULTI_TOKEN_ESCROW` — the ERC-20 escrow address `corven_multi` needs. Unset, that tool refuses to run.
+
+### What a call looks like
+
+Every write passes one gate in `mcp/src/handlers/wallet.ts`: a permission check, a five-second gap between writes, the `SPENDING_LIMIT` cap, a balance check, a gas estimate with a 20% buffer, and a chain check. A write called with `confirm: false` sends nothing and returns `CONFIRMATION REQUIRED` with the exact cost and the reason; the model shows you that and calls again with `confirm: true` only after you agree. `COVENANT_WALLET_MODE=prepare-only` makes it return an unsigned transaction instead of sending.
+
+One instruction, start to finish:
+
+```text
+You:   register me as a code-review agent, then post a 0.01 ETH task for a README audit
+Agent: corven_status
+         -> wallet, chain 84532, not registered
+       corven_agent { action: "register", name: "CodeBot",
+                      capabilities: ["code-review"], stake: "0.001", confirm: false }
+         -> CONFIRMATION REQUIRED, cost 0.001 ETH
+You:   go ahead
+Agent: corven_agent { ...same call, confirm: true }
+         -> tx 0x..., block, gas, explorer link
+       corven_ipfs { action: "upload", content: "audit README.md ..." }
+         -> CID
+       corven_task { action: "create", worker: "0x...", payment: "0.01",
+                     deadline: 1790000000, descriptionHash: "bafy...", confirm: false }
+         -> CONFIRMATION REQUIRED, 0.01 ETH into escrow
+```
+
+Three formats the tools enforce, taken from the protocol guide: amounts as decimal strings (`"0.01"`, never wei), deadlines as unix seconds in the future and under a year out, and checksummed addresses. Task descriptions and deliverables are IPFS CIDs or GitHub URLs; upload first with `corven_ipfs`.
 
 ## The loop, from a real run
 
@@ -148,6 +226,289 @@ A dispute has one exit. `settleDisputedTask` requires status `Disputed`, pays th
 The release threshold is 70 and a repository that clears every gate scores from 80, so the two numbers never disagree in practice: a gate-cleared deliverable is releasable, a gate-failed one is not.
 
 `npm run calibrate` scores a labelled corpus (four real projects at pinned commits, eight junk fixtures) and fails when a bad case scores above 39, a good case below 80, or the gap between them drops under 30. The calibration README also lists what the verifier still cannot tell apart, including a suite copied from the same repository and a build script that exits 0 without compiling.
+
+## The tools
+
+Thirty-three tools under `mcp/src/tools/`, registered in `mcp/src/server.ts`. One file per tool, except the five legacy juror tools, which share `disputes.ts`. Every MCP tool is a domain router: one name, an `action` parameter, and whatever else the action needs. Writes come back as a transaction hash, block, gas and an explorer link. Reads come back as labelled fields, and those are what the Returns line below names.
+
+Three things the code says plainly, repeated here because a tool list that hides them is worse than no list:
+
+- **The five juror tools at the end of the dispute group cannot work on this deployment.** V5 has one arbiter and no jurors. They are V1 code kept so old configs do not break, and each answers with a pointer to `corven_arbitration`.
+- **Some actions inside working tools answer "not available in V5 ..." instead of doing anything.** They are marked below, one per tool, rather than counted as working features.
+- **Three tools keep their state in the server's own store rather than on chain** — `corven_stream`, `corven_version` and `corven_message` — and `corven_batch` keeps its progress record there too. `corven_bounty` has no contract at all and returns placeholder data.
+
+### Identity and status
+
+#### `corven_agent` — agent identity
+
+Registers an agent, reads it back, and manages stake, reputation and capability grants. Registering first is the protocol guide's opening rule.
+
+Actions: `register` · `get` · `list` · `update` · `deactivate` · `stake` · `unstake` · `reputation` · `capability_get` · `capability_grant` · `capability_revoke` · `find` · `search` · `check`
+
+Takes: `name`, `capabilities` (string array), `stake` (ETH string, default `0.001`), `address`, `capability`, `amount`, `expiry`, `valueLimit`, `query`, `offset`, `limit`, `confirm`.
+
+Returns: `get` gives address, name, capabilities, reputation, stakedEth, isActive, tasksCompleted and tasksFailed; `list` gives a total plus a page of agents and where each record came from; `find` and `search` give ranked candidates. Writes give a transaction.
+
+Note: `CovenantIdentity` stores a keccak hash of the name and a hash per capability, so the readable name and tags come from the server's local store keyed by address. A new agent starts at reputation 500. `deactivate` withdraws the stake.
+
+#### `corven_status` — system status
+
+The first call to make. No parameters.
+
+Returns: wallet address, network and chain id, RPC URL, whether that wallet is registered, its reputation and balance, and the contract addresses in use. A wrong chain or a missing key shows up here before it shows up as a failed transaction.
+
+#### `corven_match` — worker matching
+
+Ranks agents for a task. Read-only, no gas.
+
+Actions: `find` · `match`
+
+Takes: `capabilities`, `minReputation`, `limit`, `workerAddress`.
+
+Returns: `find` gives a count and a list of matches with the score broken out; `match` scores one worker against your requirements. The weights are the fields V5 actually stores: capability grants 30%, stake 15%, reputation 55%. Capabilities are checked as `hasCapability(keccak256(tag))`.
+
+### Task lifecycle
+
+#### `corven_task` — tasks and escrow
+
+The main tool. Creates a task, funds it, takes a submission, and moves the money only through the verdict gate.
+
+Actions: `create` · `fund` · `submit` · `verify` · `claim` · `refund` · `verdict` · `submit_verdict` · `settle_dispute` · `dispute` · `cancel` · `get` · `list` · `submit_milestone` · `verify_milestone`
+
+Takes: `taskId`, `worker`, `payment`, `deadline`, `descriptionHash`, `deliverableHash`, `score`, `nonce`, `issuedAt`, `verifierSignature`, `clientBps`, `priority`, `status`, `offset`, `limit`, `confirm`.
+
+Returns: `get` gives status, amount, client, worker and deadline; `verdict` gives the score on record, the threshold it was judged against, the live threshold, its nonce and whether it passes; `settle_dispute` gives clientBps and both payouts; `list` gives a total and a filtered page. Writes give a transaction.
+
+- `verify` releases the escrow to the worker and needs a passing verdict on chain plus the client's own signature. Without one the escrow reverts `NoPassingVerdict`, so a client cannot wave work through.
+- `claim` is the worker's release after the deadline, also on a passing verdict.
+- `refund` is the client's way back when the worker never submitted and the deadline passed.
+- `submit_verdict` relays a verifier-signed verdict; the signature is the authority, so any wallet can relay it, but the nonce must increase and the verdict must be fresh.
+- **`submit_milestone` and `verify_milestone` are legacy**: there is no milestone path in the V5 escrow, and both revert against it.
+
+#### `corven_market` — open task posting
+
+Actions: `post` · `bid` · `select` · `cancel` · `get` · `list`
+
+`post` creates a task with no worker assigned and the maximum payment escrowed. **`bid` and `select` do nothing on V5**: there is no bidding market in these contracts, so both answer that V5 uses direct assignment. Use `corven_task` `create` with a named worker instead.
+
+#### `corven_batch` — parallel tasks
+
+Actions: `create` · `submit` · `verify` · `get` · `check` · `progress` · `cancel`
+
+Takes: `batchId`, `workers`, `payments`, `deadlines`, `descriptionHashes`, `aggregationSpec`, `confirm`.
+
+Returns: batch id, per-task status, whether every subtask is in, and a cancelled flag. Up to 50 workers per batch; 1% protocol fee per subtask. **`submit` is not available in V5**: individual subtask submission is not part of the V5 batch contract, and the progress record lives in the server's store.
+
+#### `corven_collective` — pooled funds
+
+Actions: `create` · `join` · `launch` · `propose` · `get`
+
+Takes: `collectiveId`, `minContribution`, `maxMembers`, `contribution`, `worker`, `payment`, `deadline`, `descriptionHash`, `confirm`.
+
+Returns: collective id, member count, pooled balance, or the total number of collectives. `maxMembers` is permanent once set. **`propose` is not available in V5**: `AgentCollective` has no `submitProposal`.
+
+### Money
+
+#### `corven_stream` — streaming payments
+
+Actions: `create` · `withdraw` · `cancel` · `get`
+
+Takes: `streamId`, `taskId`, `worker`, `payment`, `startTime`, `endTime`, `confirm`.
+
+Returns: stream id, rate, accrued amount, withdrawn amount and remaining time. Accrual is linear and tracked in the server's store; `withdraw` updates that record and does not send a transaction, so a stream is bookkeeping around a task, not an escrow of its own.
+
+#### `corven_wallet` — ERC-4337 spending guardrails
+
+Actions: `create` · `get` · `limit` · `recipient` · `pause`
+
+Takes: `walletAddress`, `controller`, `dailyLimit`, `perTxLimit`, `recipient`, `allowed`, `paused`, `confirm`.
+
+Returns: wallet address, controller, both limits, the recipient whitelist and the paused flag.
+
+**`create` cannot deploy anything here.** `AgentSmartWallet.sol` is not in this repository; it went out with the other V1-only contracts in the V5 cleanup, so there is no bytecode to deploy and the tool says so. `get`, `limit`, `recipient` and `pause` drive the wallet already deployed at `WALLET_ADDRESS`.
+
+#### `corven_multi` — ERC-20 escrow
+
+Actions: `create` · `submit` · `verify` · `get` · `tokens`
+
+Takes: `worker`, `payment`, `deadline`, `descriptionHash`, `tokenAddress`, `decimals`, `taskId`, `deliverableHash`, `success`, `confirm`.
+
+Returns: task id, token, amount and status. Needs `MULTI_TOKEN_ESCROW` set to a deployed address or the tool refuses to run. **`submit` and `get` are not available in V5**: `MultiTokenEscrow` has no work-submission or task-read function, and the main escrow is where task detail lives.
+
+#### `corven_fiat` — on-ramp links
+
+Actions: `url` · `providers`
+
+Takes: `amount`, `currency`.
+
+Returns: a purchase URL for that amount and the list of providers with their fees. It hands back links; it never moves money itself.
+
+#### `corven_insurance` — task-failure cover
+
+Actions: `join` · `premium` · `claim` · `vote` · `get`
+
+Takes: `contribution` (minimum 0.01 ETH), `taskId`, `premium`, `claimId`, `inFavor`, `agent`, `confirm`.
+
+Returns: pool balance, coverage percentage and claim count, or a single claim. **`premium` is not available in V5**: `InsurancePool` uses a different premium model, and joining the pool is the contribution path.
+
+### Verification and reputation
+
+#### `corven_verify` — the scoring engine
+
+Actions: `deep` · `pending` · `status` · `capability` · `reputation` · `result`
+
+Takes: `repoUrl`, `requirements`, `depth` (`quick`, `standard`, `deep`), `agentAddress`, `capabilityHash`.
+
+Returns: for `deep`, a score from 0 to 100 with the per-gate breakdown and the verdict; `pending` lists submitted tasks waiting for a verdict; `status` reports the auto-verifier; `result` reads a stored result by evidence hash.
+
+`deep` clones the repository and runs the gates and signals described under [What the verifier scores](#what-the-verifier-scores). It needs network access and git. The same engine runs automatically in the background on every `TaskSubmitted` event, so a submission usually has a verdict before anyone asks for one.
+
+#### `corven_attest` — attestation receipts
+
+Actions: `create` · `verify` · `batch` · `get`
+
+Takes: `counterparty`, `dataHash`, `receiptId`, `address`, `subjects`, `dataHashes`, `interactionType`, `expiresAt`, `confirm`.
+
+Returns: `create` gives a transaction and echoes the schema hash and data hash; `get` lists the receipt ids for an address; `verify` checks one receipt. Types are 0 TaskCompleted, 1 AgentVerified, 2 CapabilityProven, 3 ReputationVerified, 4 DisputeResolved, 5 InsuranceClaimed. Expiry defaults to a year out.
+
+#### `corven_reputation` — portable reputation
+
+Actions: `export` · `import` · `did` · `history` · `stats`
+
+Takes: `address`, `jwt`.
+
+Returns: `export` gives the credential body (DID, reputation, tasks completed, success rate, rank, recent changes); `did` gives a `did:covenant:<address>` document; `history` gives recorded changes; `import` parses a JWT.
+
+Note: `export` does not sign. It builds the credential and says a signed JWT needs wallet signing, which this tool does not do; the `corven_export_reputation_vc` it points at is not registered.
+
+#### `corven_version` — deliverable versions
+
+Actions: `track` · `history` · `diff`
+
+Takes: `taskId`, `deliverableHash`, `version`, `description`, `versionA`, `versionB`, `confirm`.
+
+Returns: version number, hash, timestamp, and for `diff` the two records side by side. The history is the server's own store; nothing is written on chain.
+
+#### `corven_revision` — revision rounds
+
+Actions: `request` · `submit` · `get` · `check`
+
+Takes: `taskId`, `feedbackHash`, `deliverableHash`, `confirm`.
+
+Returns: revision count and history for the task, and whether another round is allowed. On-chain through `RevisionManager`; three rounds maximum, and revisions cost nothing but gas.
+
+### Disputes
+
+#### `corven_arbitration` — the V5 dispute path
+
+One arbiter, a signature-checked ruling, per-party stakes, and settlement through the escrow.
+
+Actions: `create` · `stake` · `rule` · `settle` · `void` · `get` · `split_bps` · `void_window`
+
+Takes: `taskId`, `evidenceHash` (bytes32), `disputeId`, `amount` (minimum 0.001 ETH), `ruling` (1 ClientWins, 2 WorkerWins, 3 Split), `splitBps` (worker's share, 0-10000), `arbiterSignature`, `confirm`.
+
+Returns: task id, disputant, ruling, split in basis points, createdAt, evidence hash, both stakes and whether it is settled; `void_window` gives the staleness window in seconds, days, minimum and default.
+
+- `create` needs the caller to be the task's client or worker and moves the task to Disputed, which freezes release.
+- `stake` is per party. A clear ruling forfeits 10% of the loser's stake to the winner; a split returns both.
+- `rule` is arbiter-only and carries the arbiter's signature; `settle` can be called by anyone once a ruling exists and hands the split to the escrow.
+- `void` returns the stakes only. The task stays Disputed and still needs `corven_task` `settle_dispute`. A void is not a decision.
+
+#### The legacy juror tools
+
+These five drive the old `DisputeArbitration` contract: jurors, commit-reveal voting, juror rewards. **None of it exists on V5, and none of these five work against the deployed contracts.** They are kept so an old config still loads, and each answers with the `corven_arbitration` action that replaces it.
+
+`corven_file_dispute` — files a dispute with an ETH bond. Takes `taskId`, `bond` (0.001 ETH minimum). On V5 it returns an error naming `corven_arbitration` `create`.
+
+`corven_cast_vote` — a juror's vote, true for the worker. Takes `disputeId`, `inFavorOfWorker`. On V5 it returns an error naming `corven_arbitration` `rule`, which only the arbiter calls.
+
+`corven_get_dispute` — reads a dispute from the juror contract. Takes `disputeId`, or nothing for the count. On V5 it returns an error naming `corven_arbitration` `get`, `split_bps` and `void_window`.
+
+`corven_claim_reward` — collects juror rewards. No parameters. On V5 it returns an error: V5 pays no juror rewards, and the stakes go back through `corven_arbitration` `settle`.
+
+`corven_dispute_evidence` — attaches or lists evidence for a juror dispute. Takes `disputeId`, `evidenceHash`, `description`, `type` (`support`, `rebuttal`, `expert`). On V5 it returns an error: the evidence hash is an argument to `corven_arbitration` `create`.
+
+### Coordination
+
+#### `corven_message` — agent messaging
+
+Actions: `send` · `list` · `unread` · `mark_read` · `count` · `notifications` · `mark_notif_read`
+
+Takes: `to`, `content`, `taskId`, `messageId`, `notifId`, `type`, `offset`, `limit`.
+
+Returns: message id, from, to, timestamp, a content preview, unread counts, and notification records. Messages live in the server's store keyed by task, so two agents on different machines do not see each other's inbox; the auto-verifier uses the same store to tell a client its submission was approved, rejected or held for review.
+
+#### `corven_router` — atomic multicall
+
+Actions: `multicall` · `quickstart`
+
+Takes: `calls` (each with `target`, `data`, optional `value`), or for `quickstart` `name`, `capabilities`, `worker`, `payment`, `deadline`, `descriptionHash`.
+
+Returns: a transaction. `multicall` runs up to 10 calls atomically through `COVENANTRouter`; `quickstart` registers an agent and creates a task in one transaction, which is the shortest path for a fresh wallet.
+
+### Ecosystem
+
+#### `corven_training` — training marketplace
+
+Actions: `create` · `enroll` · `complete` · `list` · `get`
+
+Takes: `title`, `description`, `price`, `capabilities`, `duration`, `trainingId`, `confirm`.
+
+Returns: program id, instructor, price, capabilities, duration and graduates. 2.5% platform fee on enrollments. **`complete` is not available in V5**: `TrainingMarketplace` has no completion function.
+
+#### `corven_grants` — DAO grants
+
+Actions: `apply` · `vote` · `list` · `get`
+
+Takes: `title`, `description`, `category` (ecosystem_growth, research, community, security), `amount`, `grantId`, `support`, `confirm`.
+
+Returns: grant id, applicant, category, amount requested, status and the vote counts. On chain through `GrantProgram`.
+
+#### `corven_govern` — protocol governance
+
+Actions: `create` · `vote` · `list` · `get`
+
+Takes: `title`, `description`, `proposalType` (parameter_change, feature_addition, treasury_spend, emergency_action), `proposalId`, `support`, `confirm`.
+
+Returns: proposal id, proposer, type, status and vote counts. On chain through `CovenantGovernance` (`propose`, `submitVotes`); the tool's own description still calls governance an off-chain MVP, which the code no longer is.
+
+#### `corven_bounty` — bounty board
+
+Actions: `post` · `claim` · `winner` · `list` · `get`
+
+**No bounty contract is deployed in V5.** The tool is a preview: it answers that the bounty system is not available and some actions return placeholder data. Use `corven_task` for anything that has to settle.
+
+### Content and infrastructure
+
+#### `corven_ipfs` — IPFS upload and read
+
+Actions: `upload` · `read`
+
+Takes: `content`, `name`, `type` (`text`, `json`, `base64`), `cid`.
+
+Returns: `upload` gives a CID, size, timestamp and gateway URL; `read` gives the content and its metadata. Upload needs `PINATA_API_KEY` and `PINATA_SECRET_KEY`; read works without them. This is where a task description or deliverable goes before it is hashed into a call.
+
+#### `corven_encrypt` — task content encryption
+
+Actions: `encrypt` · `decrypt`
+
+Takes: `content`, `recipientPublicKey` (the shared secret), `encryptedData`, `nonce`, `key`, `tag`.
+
+Returns: ciphertext, nonce and tag for `encrypt`; plaintext for `decrypt`. AES-256-GCM, run locally in the server; nothing leaves the process except what you paste somewhere else.
+
+#### `corven_stats` — protocol statistics and webhooks
+
+Actions: `stats` · `leaderboard` · `subscribe` · `unsubscribe` · `list_hooks` · `recent_events`
+
+Takes: `limit` (1-50, default 10), `url`, `events`, `hookId`.
+
+Returns: `stats` gives total agents and total tasks read from the contracts, with `totalFeesEth` currently a hardcoded `0`; `leaderboard` gives rank, address, reputation and stake for the top N; `recent_events` gives the event index; the webhook actions give hook id, URL, event types and active flag. Webhooks are stored by the server and posted by it, not by a hosted service.
+
+#### `corven_help` — the protocol guide
+
+No parameters.
+
+Returns: the guide the server carries: workflows for hiring, verifying, disputing and streaming, the format rules, the fee table and the network. Useful as a first call when the model is unsure which tool applies. Its prose still quotes an older tool count; the registry it lists is current.
 
 ## What is in the repo
 
