@@ -123,6 +123,10 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          # The SDK ships setup.py, not requirements.txt or pyproject.toml, so
+          # the action's default lookup finds nothing and fails the job before
+          # a single test runs.
+          cache-dependency-path: covenant-sdk-python/setup.py
       - name: Install the SDK from source
         run: pip install -e ./covenant-sdk-python
       - name: Import the SDK
