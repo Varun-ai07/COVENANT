@@ -129,7 +129,7 @@ export function registerReputationTools(server: McpServer): void {
               : "Newcomer",
             historyCount: history.length,
             recentChanges: history.slice(-5),
-            note: "Full JWT export requires wallet signing. Use corven_export_reputation_vc for signed JWT.",
+            note: "This is the unsigned export. There is no signed-JWT export tool: the only JWT this server accepts is one you pass to corven_reputation({ action: 'import' }).",
           }, "Reputation Export");
         }
 
@@ -140,7 +140,7 @@ export function registerReputationTools(server: McpServer): void {
 
           const parts = args.jwt.split(".");
           if (parts.length !== 3) {
-            return formatStructuredError("Invalid JWT format.", "Expected 3 parts.", "Use a valid VC JWT from corven_export_reputation_vc.", false);
+            return formatStructuredError("Invalid JWT format.", "Expected 3 parts.", "Pass a three-part JWT, the one corven_reputation({ action: 'export' }) shows the shape of.", false);
           }
 
           let payload: any;

@@ -13,14 +13,14 @@ DEFAULT_ADDRESSES: Dict[int, ContractAddresses] = {
     # Base Sepolia Testnet
     84532: ContractAddresses(
         AgentRegistry="0x0003072b15d2c299d46bC5FfE7785E803895E614",
-        TaskEscrow="0xFD081B5cB8bAE37DC878078bE3165932b0bC0BB3",
-        ReceiptVerifier="0xa47D15099be6aC516B53a6859D468E9004eEf76b",
-        OpenTaskMarket="0x5ccF09469222E5046b0830c6d71ed6B912bE70e6",
-        ParallelTaskBatch="0x0000000000000000000000000000000000000000",
-        AgentCollective="0x0000000000000000000000000000000000000000",
-        AgentInsurance="0x1798d370e3C566001A84F38EbDc0F6F1Db6bdd55",
-        DisputeArbitration="0x37A62C6eDd18461CCe00B6772Da8640C75DE740e",
-        COVENANTRouter="0x0000000000000000000000000000000000000000",
+        TaskEscrow="0x787a26f68536A53D9DB5De63a79Ef21ACA24F71C",
+        ReceiptVerifier="0xEb81ba101a4AE738F8a7eB1d8E636DaD8A96832a",
+        OpenTaskMarket="0xF163007a42f00dB4D1296186A9BD07B28fe2a4a7",
+        ParallelTaskBatch="0xaE8C7897ED19A38B416b7B32E58F820d8D5Cd5D8",
+        AgentCollective="0xfc5E4f36e7477F744D1d99dEf13caC02e1C0f9cE",
+        AgentInsurance="0x5Cf2268d2b199bB55171F9191e2b9138e60a4EF8",
+        DisputeArbitration="0x3e3Eaf5309E1cf952EB92a4d4285880EB5f7480c",
+        COVENANTRouter="0xD139a54CcE4d34ebD893E47d8bFA4fcA14f6d022",
         CovenantIdentity="0xFa1bFd34290bf12A2F09Ea24Cda05E71cc79c1fF",
         CovenantEscrow="0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77",
         CovenantSettlement="0x61124E9aDAd3167ED1DB644a901a5838c8725251",
@@ -31,7 +31,7 @@ DEFAULT_ADDRESSES: Dict[int, ContractAddresses] = {
         TrainingMarketplace="0x9A34ea8a30eD68c18b4Eb51B80916B90a7118f3D",
         GrantProgram="0xE6ce269829E6c33A9038e055De026A804C5c464A",
         RevisionManager="0xAEB709652712307092FE10Ffa0a58a0850b82Ad8",
-        MultiTokenEscrow="0x0000000000000000000000000000000000000000",
+        MultiTokenEscrow="0x1930240Ab0c6D6a2d42733a4715067F355761DC1",
     ),
     # Hardhat Local
     #

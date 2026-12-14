@@ -74,7 +74,8 @@ export function createServer(): McpServer {
 
   // ── Protection & Resolution ───────────────────────────────────
   registerInsuranceTools(server);    // corven_insurance: join, premium, claim, vote, get
-  registerDisputeTools(server);      // corven_dispute: file, vote, get, claim_reward
+  registerDisputeTools(server);      // legacy V1 juror path: corven_file_dispute, corven_cast_vote, corven_get_dispute,
+                                     //   corven_claim_reward, corven_dispute_evidence - none work on V5
   registerArbitrationTools(server);  // corven_arbitration: create, stake, rule, settle, void, get, split_bps, void_window
 
   // ── Verification & Reputation ─────────────────────────────────

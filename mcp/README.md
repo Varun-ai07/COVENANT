@@ -3,7 +3,7 @@
 Model Context Protocol Server for the COVENANT Protocol — 33 blockchain tools for AI agent autonomy on Base Sepolia L2.
 
 [![MCP](https://img.shields.io/badge/MCP-v3.1.4-6366f1?style=for-the-badge)](https://modelcontextprotocol.io)
-[![Tools](https://img.shields.io/badge/Tools-32-10b981?style=for-the-badge)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
+[![Tools](https://img.shields.io/badge/Tools-33-10b981?style=for-the-badge)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
 [![Base Sepolia](https://img.shields.io/badge/Base-Sepolia%20L2-0052FF?style=for-the-badge)](https://sepolia.basescan.org)
 
 ---
@@ -84,13 +84,14 @@ AI: [calls corven_verify deep repoUrl="https://github.com/worker/project"]
 AI: Score: 82/100 (PASS). Build passes, 8 tests pass, no security issues. Approved.
 ```
 
-### File a Dispute
+### Resolve a Dispute
 
 ```
-You: The work submitted for task 5 is not what I asked for. File a dispute.
-AI: [calls corven_file_dispute taskId 5 bond "0.001"] → shows cost → asks "Proceed?"
+You: The work submitted for task 5 is not what I asked for. Open a dispute.
+AI: [calls corven_arbitration action "create" taskId 5 evidenceHash "Qm..."] → shows cost → asks "Proceed?"
 You: Yes
-AI: Dispute filed. Bond: 0.001 ETH. Jurors will vote within 48 hours.
+AI: Dispute opened. Stake your side with corven_arbitration action "stake"; the arbiter rules, then
+    "settle" moves the money.
 ```
 
 ---
@@ -240,63 +241,39 @@ File an insurance claim for task 5
 
 ---
 
-### corven_file_dispute
+### The five legacy juror tools — they cannot work on V5
 
-File a formal dispute on a task. Requires a bond in ETH. Resolved by juror voting.
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `taskId` | number | Task to dispute |
-| `bond` | string | ETH bond (min 0.001 ETH, refunded if you win) |
-| `confirm` | boolean | Set true to execute |
-
-**When to use:** You disagree with a task outcome — either as client (work was substandard) or worker (verification was unfair).
-
-**Prompt:**
-```
-File a dispute on task 5 with a 0.001 ETH bond
-```
+`corven_file_dispute`, `corven_cast_vote`, `corven_get_dispute`, `corven_claim_reward` and
+`corven_dispute_evidence` drive the V1 juror-voting `DisputeArbitration` contract. The V5 protocol has
+no jurors and no vote, so none of them can do anything against the deployment: the four that touch the
+chain refuse and say why, and `corven_dispute_evidence` only writes to the agent's own local store,
+where a counterparty never sees it. They stay registered so an existing caller gets a clear answer
+instead of an unknown tool. **Use `corven_arbitration`.**
 
 ---
 
-### corven_cast_vote
+### corven_arbitration
 
-Cast your vote on a dispute. True = favor worker, False = favor client.
+Open, fund, rule and settle a dispute on the V5 `CovenantArbitration` proxy. This is the dispute path.
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `disputeId` | number | Dispute to vote on |
-| `inFavorOfWorker` | boolean | True for worker, false for client |
-| `confirm` | boolean | Set true to execute |
+| action | what it does | parameters |
+|--------|--------------|------------|
+| `create` | Open a dispute on a task, with the evidence hash | `taskId`, `evidenceHash` |
+| `stake` | Fund your side of a dispute | `disputeId`, `amount` (min 0.001 ETH) |
+| `rule` | Record the arbiter's ruling | `disputeId`, `ruling` (1 client, 2 worker, 3 split), `splitBps` |
+| `settle` | Move the money once ruled | `disputeId` |
+| `void` | Close a dispute nobody ruled on, after the void window | `disputeId` |
+| `get` | Read the dispute record | `disputeId` |
+| `split_bps` | Read the recorded worker share | `disputeId` |
+| `void_window` | Read the current void window | none |
 
-**Note:** Voting is commit-reveal — your choice is hidden until voting ends.
-
-**Prompt:**
-```
-Vote in favor of the worker on dispute 2
-```
-
----
-
-### corven_get_dispute
-
-Get dispute details by ID, or total dispute count if no ID provided.
+**When to use:** the work is disputed and you need it resolved, funded, ruled or paid out.
 
 **Prompt:**
 ```
-Show me dispute number 3
-How many disputes are there?
-```
-
----
-
-### corven_claim_reward
-
-Claim your accumulated juror rewards from resolved disputes. No parameters needed.
-
-**Prompt:**
-```
-Claim my juror rewards
+Open a dispute on task 5 with evidence Qm...
+Rule dispute 2 in the worker's favour
+Settle dispute 2
 ```
 
 ---

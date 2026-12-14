@@ -23,9 +23,29 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => readFileSync(join(ROOT, rel), "utf8");
 
-const DEPLOYMENT = JSON.parse(read("contracts/v5/deployed-addresses.json")).contracts;
-const V5 = Object.keys(DEPLOYMENT);
+const V5_RECORD = JSON.parse(read("contracts/v5/deployed-addresses.json")).contracts;
+const V1_RECORD = JSON.parse(read("contracts/deployed-addresses.json"));
+const V5 = Object.keys(V5_RECORD);
 const ZERO = "0x0000000000000000000000000000000000000000";
+
+/**
+ * Every address the two deployment records pin, keyed by contract name. The V5
+ * record wins over the V1 one, and the V1 one wins over nothing: a name that
+ * appears in both is a V5 contract and takes the V5 address.
+ *
+ * This is what catches the class of drift the router had: the same name with two
+ * addresses in different files, one of them not the deployment.
+ */
+const TRUTH = new Map();
+for (const [name, address] of Object.entries(V5_RECORD)) TRUTH.set(name, address);
+for (const [name, address] of Object.entries(V1_RECORD)) {
+  if (typeof address === "string" && /^0x[0-9a-fA-F]{40}$/.test(address) && !TRUTH.has(name)) {
+    TRUTH.set(name, address);
+  }
+}
+for (const [name, address] of Object.entries(V1_RECORD.V5 ?? {})) {
+  if (!TRUTH.has(name)) TRUTH.set(name, address);
+}
 
 /**
  * The slice of each file that holds its Base Sepolia table. Slicing first keeps
@@ -82,12 +102,17 @@ for (const table of TABLES) {
   const end = source.indexOf(table.to, start);
   const slice = source.slice(start, end === -1 ? undefined : end);
 
-  for (const name of V5) {
-    const expected = DEPLOYMENT[name];
+  // Every name the table carries that a deployment record also pins must match
+  // the record. The ten V5 contracts must additionally be present.
+  for (const [name, expected] of TRUTH) {
     const actual = addressOf(slice, name, table.separator);
     if (!actual) {
-      problems.push(`${table.file}: no Base Sepolia address for ${name} (deployed at ${expected})`);
-    } else if (actual === ZERO) {
+      if (V5.includes(name)) {
+        problems.push(`${table.file}: no Base Sepolia address for ${name} (deployed at ${expected})`);
+      }
+      continue;
+    }
+    if (actual === ZERO) {
       problems.push(`${table.file}: ${name} is the zero address; it is deployed at ${expected}`);
     } else if (actual.toLowerCase() !== expected.toLowerCase()) {
       problems.push(`${table.file}: ${name} is ${actual}, deployed at ${expected}`);
@@ -104,6 +129,6 @@ if (problems.length) {
 }
 
 console.log(
-  `Address check passed: ${V5.length} V5 contracts agree across ${TABLES.length} address tables ` +
-    `(shared-types, MCP, CLI, Python SDK).`
+  `Address check passed: ${TRUTH.size} addresses pinned by the deployment records agree across ` +
+    `${TABLES.length} address tables (shared-types, MCP, CLI, Python SDK), including the ten V5 contracts.`
 );

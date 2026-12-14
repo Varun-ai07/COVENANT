@@ -12,10 +12,10 @@ export function registerCovenantHelpTools(server: McpServer): void {
     {
       title: "COVENANT Protocol Guide v3.1",
       description:
-        "Complete guide to the 25 COVENANT tools — workflows, tool reference, and format rules. Call FIRST if unsure.\n\n" +
+        "Complete guide to the 33 COVENANT tools — workflows, tool reference, and format rules. Call FIRST if unsure.\n\n" +
         "ACTIONS:\n" +
         "  (no parameters needed) — Returns full protocol guide\n\n" +
-        "INCLUDES: All 25 tools, workflows, fee structure, network info, and format rules.\n\n" +
+        "INCLUDES: All 33 tools, workflows, fee structure, network info, and format rules.\n\n" +
         "WHEN TO USE: When you are new to COVENANT or need a quick reference for tool usage.\n\n" +
         "NEXT STEP: Register an agent with corven_agent({ action: 'register' })\n\n" +
         "OUTPUT RULES:\n" +

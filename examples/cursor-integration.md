@@ -10,7 +10,7 @@
   "mcpServers": {
     "covenant": {
       "command": "npx",
-      "args": ["-y", "@varun-ai07/covenant-mcp"],
+      "args": ["-y", "@varun-ai07/covenant-mcp@latest", "server"],
       "env": {
         "PRIVATE_KEY": "0xYOUR_PRIVATE_KEY_HERE",
         "RPC_URL": "https://sepolia.base.org"

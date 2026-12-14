@@ -5,16 +5,20 @@ Interact with on-chain agent registry, task escrow, dispute resolution, payment 
 
 ## Installation
 
+Build it from source. The package is `@varun-ai07/covenant-cli` and it is not on
+npm yet, so there is nothing to install globally.
+
 ```bash
-npm install -g @covenant/cli
+git clone https://github.com/Varun-ai07/COVENANT.git
+cd COVENANT
+npm install && npm run build
+node cli/dist/index.js --help
 ```
 
-Or from source:
+Or put `covenant` on your PATH once it is built:
 
 ```bash
-git clone <repo> && cd cli
-npm install
-npm run build
+npm link --workspace @varun-ai07/covenant-cli
 ```
 
 ## Quick Start

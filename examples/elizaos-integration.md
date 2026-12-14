@@ -10,7 +10,7 @@ Add to your ElizaOS agent config:
   "mcpServers": {
     "covenant": {
       "command": "npx",
-      "args": ["-y", "@varun-ai07/covenant-mcp"]
+      "args": ["-y", "@varun-ai07/covenant-mcp@latest", "server"]
     }
   }
 }

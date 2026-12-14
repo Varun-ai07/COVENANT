@@ -10,7 +10,7 @@ from agents.mcp import MCPServerStdio
 async def main():
     async with MCPServerStdio(
         command="npx",
-        args=["-y", "@varun-ai07/covenant-mcp"],
+        args=["-y", "@varun-ai07/covenant-mcp@latest", "server"],
         env={"PRIVATE_KEY": "0xYOUR_KEY", "RPC_URL": "https://sepolia.base.org"}
     ) as covenant:
         agent = Agent(

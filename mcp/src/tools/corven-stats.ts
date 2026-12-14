@@ -81,7 +81,11 @@ export function registerStatsTools(server: McpServer): void {
               {
                 totalAgents: Number(totalAgents),
                 totalTasks: Number(totalTasks),
-                totalFeesEth: "0",
+                // CovenantEscrow and CovenantSettlement take no protocol fee:
+                // completeTask pays the worker the full escrowed amount. The
+                // only fee in the protocol is TrainingMarketplace's 2.5%, and
+                // it is paid to that contract's own feeRecipient.
+                protocolFee: "none - the V5 escrow takes no cut",
               },
               "COVENANT Protocol Statistics"
             );

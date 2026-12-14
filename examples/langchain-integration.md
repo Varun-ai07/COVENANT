@@ -12,7 +12,7 @@ async def main():
         "covenant": {
             "transport": "stdio",
             "command": "npx",
-            "args": ["-y", "@varun-ai07/covenant-mcp"],
+            "args": ["-y", "@varun-ai07/covenant-mcp@latest", "server"],
         }
     })
     tools = await client.get_tools()

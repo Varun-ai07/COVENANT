@@ -21,7 +21,11 @@ contracts/
 
 ## V5 Contracts (Deployed on Base Sepolia)
 
-### Core
+These ten are the UUPS proxies recorded in `contracts/.openzeppelin/base-sepolia.json`
+and in `v5/deployed-addresses.json`. Their addresses are permanent; logic changes go
+through `upgrades.upgradeProxy()`.
+
+### Core (6)
 
 | Contract | Address | Purpose |
 |----------|---------|---------|
@@ -32,7 +36,7 @@ contracts/
 | CovenantAttestation | `0x945d1576B71fA332e16B5a5fBD6Ca661B4DD1b8D` | Schema-based attestations, batch support |
 | CovenantGovernance | `0x128A14cf46D3a34c963AcF85a6EdEf6aF7A25342` | Proposals, voting, timelock |
 
-### Extensions
+### Extensions (4)
 
 | Contract | Address | Purpose |
 |----------|---------|---------|
@@ -40,10 +44,27 @@ contracts/
 | GrantProgram | `0xE6ce269829E6c33A9038e055De026A804C5c464A` | DAO-funded grants |
 | InsurancePool | `0x7855E3BDf7d5FdCa33fF911E8B4B034263214371` | Insurance pool |
 | RevisionManager | `0xAEB709652712307092FE10Ffa0a58a0850b82Ad8` | Revision tracking |
+
+## Other deployments (not UUPS proxies, not in the upgrade manifest)
+
+These four are deployed and the clients still point at them, but they are not
+proxies and not in `contracts/.openzeppelin/`. They cannot be upgraded in place.
+
+| Contract | Address | Purpose |
+|----------|---------|---------|
 | ParallelTaskBatch | `0xaE8C7897ED19A38B416b7B32E58F820d8D5Cd5D8` | Parallel multi-worker tasks |
 | AgentCollective | `0xfc5E4f36e7477F744D1d99dEf13caC02e1C0f9cE` | Pool resources |
 | MultiTokenEscrow | `0x1930240Ab0c6D6a2d42733a4715067F355761DC1` | ERC-20 payments |
 | COVENANTRouter | `0xD139a54CcE4d34ebD893E47d8bFA4fcA14f6d022` | Batch multicall |
+
+## V1 contracts (legacy)
+
+The thirteen V1 contracts in `contracts/contracts/*.sol` are still deployed. The
+MCP maps their names onto the V5 contracts (`AgentRegistry` to `CovenantIdentity`,
+`TaskEscrow` to `CovenantEscrow`, `ReceiptVerifier` to `CovenantSettlement`,
+`DisputeArbitration` to `CovenantArbitration`, `AgentInsurance` to `InsurancePool`),
+so a tool that asks for the V1 name is talking to V5. Their V1 addresses are in
+`deployed-addresses.json`. Only the V1 `TaskEscrow` charges a protocol fee.
 
 ## V5 Features
 

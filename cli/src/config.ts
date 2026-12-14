@@ -113,13 +113,13 @@ export const CONTRACTS: Record<string, Address> = {
   OpenTaskMarket: (process.env.MARKET_ADDRESS ||
     "0xF163007a42f00dB4D1296186A9BD07B28fe2a4a7") as Address,
   DisputeArbitration: (process.env.DISPUTE_ARBITRATION_ADDRESS ||
-    "0x37A62C6eDd18461CCe00B6772Da8640C75DE740e") as Address,
+    "0x3e3Eaf5309E1cf952EB92a4d4285880EB5f7480c") as Address,
   AgentInsurance: (process.env.AGENT_INSURANCE_ADDRESS ||
-    "0x1798d370e3C566001A84F38EbDc0F6F1Db6bdd55") as Address,
+    "0x5Cf2268d2b199bB55171F9191e2b9138e60a4EF8") as Address,
   TaskEscrow: (process.env.TASK_ESCROW_ADDRESS ||
-    "0xFD081B5cB8bAE37DC878078bE3165932b0bC0BB3") as Address,
+    "0x787a26f68536A53D9DB5De63a79Ef21ACA24F71C") as Address,
   ReceiptVerifier: (process.env.RECEIPT_VERIFIER_ADDRESS ||
-    "0xa47D15099be6aC516B53a6859D468E9004eEf76b") as Address,
+    "0xEb81ba101a4AE738F8a7eB1d8E636DaD8A96832a") as Address,
   AgentRegistry: (process.env.AGENT_REGISTRY_ADDRESS ||
     "0x0003072b15d2c299d46bC5FfE7785E803895E614") as Address,
 };
