@@ -43,7 +43,7 @@ function repoWith(files: Record<string, string>): { dir: string; commit: string 
 const treeGate = (result: { gates: Array<{ id: string; passed: boolean; detail?: string }> }) =>
   result.gates.find((g) => g.id === "tree");
 
-test("a commit that ships dist fails the tree gate", () => {
+test("a commit that ships dist fails the tree gate", async () => {
   const { dir, commit } = repoWith({
     "package.json": JSON.stringify({ name: "x", version: "1.0.0" }),
     "index.js": "module.exports = 1;\n",
@@ -51,7 +51,7 @@ test("a commit that ships dist fails the tree gate", () => {
   });
   try {
     const committedFiles = committedPathsAt(dir, commit);
-    const result = scoreRepository(dir, { commit, install: false, committedFiles });
+    const result = await scoreRepository(dir, { commit, install: false, committedFiles });
     const gate = treeGate(result);
     assert.ok(gate, "the tree gate should run");
     assert.equal(gate!.passed, false, "a committed dist must fail the gate");
@@ -61,7 +61,7 @@ test("a commit that ships dist fails the tree gate", () => {
   }
 });
 
-test("a commit that does not ship dist but builds to it passes the tree gate", () => {
+test("a commit that does not ship dist but builds to it passes the tree gate", async () => {
   const { dir, commit } = repoWith({
     "package.json": JSON.stringify({ name: "x", version: "1.0.0" }),
     "index.js": "module.exports = 1;\n",
@@ -73,7 +73,7 @@ test("a commit that does not ship dist but builds to it passes the tree gate", (
     writeFileSync(join(dir, "dist", "bundle.js"), "module.exports = 3;\n");
 
     const committedFiles = committedPathsAt(dir, commit);
-    const result = scoreRepository(dir, { commit, install: false, committedFiles });
+    const result = await scoreRepository(dir, { commit, install: false, committedFiles });
     const gate = treeGate(result);
     if (gate) assert.equal(gate.passed, true, `a generated dist must not fail the gate: ${gate.detail}`);
   } finally {
@@ -81,7 +81,7 @@ test("a commit that does not ship dist but builds to it passes the tree gate", (
   }
 });
 
-test("a commit that ships node_modules fails the tree gate", () => {
+test("a commit that ships node_modules fails the tree gate", async () => {
   const { dir, commit } = repoWith({
     "package.json": JSON.stringify({ name: "x", version: "1.0.0" }),
     "index.js": "module.exports = 1;\n",
@@ -89,7 +89,7 @@ test("a commit that ships node_modules fails the tree gate", () => {
   });
   try {
     const committedFiles = committedPathsAt(dir, commit);
-    const result = scoreRepository(dir, { commit, install: false, committedFiles });
+    const result = await scoreRepository(dir, { commit, install: false, committedFiles });
     const gate = treeGate(result);
     assert.ok(gate, "the tree gate should run");
     assert.equal(gate!.passed, false, "a committed node_modules must fail the gate");
