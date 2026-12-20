@@ -82,7 +82,10 @@ jobs:
               bad=1
               continue
             fi
-            cmp -s "mcp/src/abis/$base" "$f" || { echo "differs from the source copy: $base"; bad=1; }
+            # tsc re-serialises the JSON it emits, so compare the parsed
+            # documents, not the bytes.
+            diff -q <(jq -S . "mcp/src/abis/$base") <(jq -S . "$f") >/dev/null \
+              || { echo "differs from the source copy: $base"; bad=1; }
           done
           if [ "$count" -eq 0 ]; then
             echo "mcp/dist/abis holds no ABI copies: the build did not emit what it ships"
