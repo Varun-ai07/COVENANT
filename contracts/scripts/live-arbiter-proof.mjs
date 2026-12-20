@@ -26,9 +26,43 @@ const arbiter = new ethers.Wallet(key("arbiter"), provider);
 
 const ESCROW_ABI = [
   "function createTask(address,uint128,uint32,bytes32) payable returns (uint256)",
-  "function submitWork(uint256,bytes32)",
+  // The two-argument submitWork reverts AttestationRequired on the upgraded
+  // escrow: a submission carries a worker-signed attestation now. Components are
+  // named so the helper's struct object encodes by name rather than position.
+  {
+    type: "function",
+    name: "submitWork",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "taskId", type: "uint256" },
+      {
+        name: "att",
+        type: "tuple",
+        components: [
+          { name: "version", type: "uint8" },
+          { name: "taskId", type: "uint256" },
+          { name: "chainId", type: "uint256" },
+          { name: "escrow", type: "address" },
+          { name: "worker", type: "address" },
+          { name: "commit", type: "bytes20" },
+          { name: "repoHash", type: "bytes32" },
+          { name: "pathHash", type: "bytes32" },
+          { name: "artifactHash", type: "bytes32" },
+          { name: "keyFingerprint", type: "bytes32" },
+          { name: "keyScheme", type: "uint8" },
+          { name: "issuedAt", type: "uint64" },
+        ],
+      },
+      { name: "repoUrl", type: "string" },
+      { name: "path", type: "string" },
+      { name: "keyMaterial", type: "bytes" },
+      { name: "workerSignature", type: "bytes" },
+    ],
+    outputs: [],
+  },
   "function taskCount() view returns (uint256)",
   "function getTask(uint256) view returns (address,address,uint128,uint32,uint8,uint8,bytes32)",
+  "function verifier() view returns (address)",
 ];
 const ARB_ABI = [
   "function postArbiterBond() payable",
@@ -72,6 +106,18 @@ async function main() {
   log("1 arbiterBond", eth(await arbC.arbiterBond()));
 
   // 2. A real task, funded by signer 1, worked by the deployer.
+  //
+  // The worker must not be the escrow's verifier. Nothing in the escrow refuses a
+  // verdict on a task the verifier itself submitted, so a run with one key would
+  // prove the mechanics and demonstrate that hole at the same time.
+  const verifierAddress = await escrowC.verifier();
+  if (verifierAddress.toLowerCase() === deployer.address.toLowerCase()) {
+    throw new Error(
+      `the worker (${deployer.address}) is the escrow's verifier; register a separate worker key and fund it instead`
+    );
+  }
+  log("2 worker is not the verifier", `${deployer.address} vs ${verifierAddress}`);
+
   const now = (await provider.getBlock("latest")).timestamp;
   const amount = ethers.parseEther("0.0001");
   const createTx = await escrowC.createTask(deployer.address, amount, now + 7200, ethers.id("live-proof"), { value: amount });
@@ -79,9 +125,20 @@ async function main() {
   const taskId = await escrowC.taskCount();
   log("2 escrow.createTask(0.0001)", `task ${taskId} ${createTx.hash} ${link(createTx.hash)}`);
 
-  const workTx = await escrowW.submitWork(taskId, ethers.id("live-deliverable"));
+  // The attestation helper reads the chain through proof/lib/chain.mjs, which takes
+  // its RPC from PROOF_RPC_URL at import time. Point it at Base Sepolia before the
+  // dynamic import so the domain it signs is this chain's, not a local node's.
+  process.env.PROOF_RPC_URL = RPC;
+  const { attestationArgs } = await import("../../proof/lib/attestation.mjs");
+  const attestation = await attestationArgs(escrowW, deployer, taskId, {
+    repoUrl: "https://github.com/Varun-ai07/COVENANT",
+    seed: "live-proof",
+  });
+  const workTx = await escrowW.submitWork(taskId, ...attestation);
   await workTx.wait();
-  log("3 escrow.submitWork", `${workTx.hash} ${link(workTx.hash)}`);
+  log("3 escrow.submitWork(attestation)", `${workTx.hash} ${link(workTx.hash)}`);
+  const submitted = await escrowC.getTask(taskId);
+  log("3 task metaHash", `${submitted[6]} status ${submitted[4]}`);
 
   const dispTx = await arbC.createDispute(taskId, ethers.id("live-evidence"));
   await dispTx.wait();

@@ -58,7 +58,12 @@ export function verifierWallet() {
  * that reaches Disputed.
  */
 export function arbiterWallet() {
-  if (isLocal()) return wallet(8);
+  // Local deployments set the arbiter to the deployer: contracts/scripts/deploy-v5.cjs
+  // initializes CovenantArbitration with [escrow, deployer.address], and that is the
+  // script proof/lib/chain.mjs deploys with. Signing with any other local account
+  // reverts NotArbiter. On a real chain the arbiter is its own key, which is what the
+  // "not the deployer" check in audit/flow.mjs asserts.
+  if (isLocal()) return wallet(0);
   const key = process.env.COVENANT_ARBITER_KEY;
   if (!key) throw new Error("COVENANT_ARBITER_KEY is unset: the ruling has to be signed by arbitration.arbiter");
   return new ethers.Wallet(key.startsWith("0x") ? key : `0x${key}`, provider());
