@@ -51,7 +51,8 @@ export function registerCovenantHelpTools(server: McpServer): void {
           ],
           verify_work: [
             "corven_verify({ action: 'deep', repoUrl: 'https://github.com/worker/project', requirements: 'Build a landing page' })",
-            "If score >= 70: corven_task({ action: 'verify', taskId: 1, success: true })",
+            "The verifier is experimental and is being hardened: its score is one input, not the only thing that should gate a payment. Read the deliverable yourself.",
+            "If score >= 70: read the deliverable, then corven_task({ action: 'verify', taskId: 1, success: true })",
             "If score < 70: corven_revision({ action: 'request', taskId: 1, feedback: 'Fix issues' })",
           ],
           dispute: [
