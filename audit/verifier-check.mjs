@@ -48,7 +48,7 @@ for (const [who, name] of [[client, "client"], [worker, "worker"]]) {
   }
 }
 
-const amount = ethers.parseEther("0.05");
+const amount = ethers.parseEther("0.0005");
 const deadline = Number((await p.getBlock("latest")).timestamp) + 7200;
 const created = await escrow.createTask(worker.address, amount, deadline, ethers.id("spec"), { value: amount });
 const rcCreate = await created.wait();
