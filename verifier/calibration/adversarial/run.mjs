@@ -604,6 +604,28 @@ add("runner", "runner-tsx-test", "pass: tsx --test is accepted and runs under no
   tree(dir, tsRunnerProject("tsx --test test/*.ts"));
 }, parsedThroughPipe, { install: true });
 
+add("runner", "runner-chained-test-files", "pass: a chain where every command runs a test file is accepted", (dir) => {
+  const project = tsRunnerProject("tsx test/math.test.ts && tsx test/extra.test.ts");
+  project["test/extra.test.ts"] = [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    'import { add, mul } from "../src/math.js";',
+    'test("adds through a second file", () => { assert.equal(add(2, 3), 5); });',
+    'test("multiplies through a second file", () => { assert.equal(mul(3, 3), 9); });',
+  ].join("\n") + "\n";
+  tree(dir, project);
+}, (result) => {
+  // A chain of test-file runs has no single runner for the verifier to wrap, so
+  // it is scored from the TAP the runs print, as the repository's own root script
+  // always has been. What matters here is that it is accepted and that every test
+  // in both files executed.
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  const text = `${result.gates.find((g) => g.id === "tests_execute")?.detail ?? ""}`;
+  const executed = Number(/(\d+) executed/.exec(text)?.[1] ?? 0);
+  if (executed < 10) return { ok: false, note: `only ${executed} executed: ${text.slice(0, 120)}` };
+  return { ok: true, note: summarise(result) };
+}, { install: true });
+
 add("runner", "runner-chained-summary-still-refused", "fail: a runner followed by a script that prints its own summary is still refused", (dir) => {
   tree(
     dir,

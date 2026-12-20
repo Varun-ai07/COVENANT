@@ -2021,14 +2021,37 @@ const RUNNER_TOKENS =
  * reviewer's `vitest run; node -e "console.log('Tests 500 passed')"` starts with
  * vitest and then prints a summary it did not earn.
  */
+const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+
+/**
+ * One command in a script: either a recognised runner, or a runtime pointed
+ * straight at test files (`tsx test/a.test.ts`), which is how a project runs a
+ * suite it has not put behind a runner of its own.
+ */
+function segmentRunsTests(segment: string): boolean {
+  if (RUNNER_TOKENS.test(runnerTokens(segment).join(" "))) return true;
+  const tokens = segment.split(/\s+/).filter(Boolean);
+  const [first] = tokens;
+  if (!first || !RUNTIME_TOKENS.has(first)) return false;
+  const files = tokens.slice(1).filter((t) => !t.startsWith("-"));
+  return files.length > 0 && files.every((f) => TEST_FILE.test(f));
+}
+
+/**
+ * The runner has to be the command, not a word anywhere in the script: the
+ * reviewer's `vitest run; node -e "console.log('Tests 500 passed')"` starts with
+ * vitest and then prints a summary it did not earn.
+ *
+ * A chain is fine when every command in it runs a suite - `npm run test
+ * --workspace a && npm run test --workspace b`, or a list of `tsx test/x.test.ts`
+ * runs. Refusing those outright refused a repository its own test script. What is
+ * refused is a chain with a segment that is not a suite run, because then the
+ * numbers could be the project's own.
+ */
 function startsWithRunner(script: string): boolean {
-  // A chain is refused whatever follows the runner: the verifier runs the runner
-  // and nothing else, so a second command is either dead weight or a summary the
-  // project prints for itself. Only a single command can be judged by its runner.
   const segments = script.split(/&&|\|\||;/).map((s) => s.trim()).filter(Boolean);
-  if (segments.length !== 1) return false;
-  const rest = runnerTokens(segments[0]!).join(" ");
-  return RUNNER_TOKENS.test(rest);
+  if (segments.length === 0) return false;
+  return segments.every(segmentRunsTests);
 }
 
 /** File shapes only a compiler or bundler produces. */
