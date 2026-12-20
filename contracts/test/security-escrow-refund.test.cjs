@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { submitVerdict } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * Security regression tests for CovenantEscrow.
@@ -45,9 +46,9 @@ describe("CovenantEscrow — deadline refund path", function () {
     const { taskId } = await fundedTask(2 * HOUR + 120);
     await escrow.setVerifier(verifier.address);
     const deliverable = ethers.keccak256(ethers.toUtf8Bytes("work"));
-    await escrow.connect(worker).submitWork(taskId, deliverable);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     // A release now also needs a passing verifier verdict for this deliverable.
-    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash: deliverable, score: 85 });
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address,  score: 85 });
 
     const message = ethers.solidityPackedKeccak256(
       ["uint256", "uint256", "address"],
@@ -88,7 +89,7 @@ describe("CovenantEscrow — deadline refund path", function () {
 
   it("cannot drain a task the worker already submitted", async function () {
     const { taskId, deadline } = await fundedTask(HOUR + 120);
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     await mineTo(deadline + 1);
     await expect(escrow.connect(client).refundExpiredTask(taskId))
       .to.be.revertedWithCustomError(escrow, "NotActionable");
@@ -97,8 +98,9 @@ describe("CovenantEscrow — deadline refund path", function () {
   it("a worker can still submit at the exact deadline (no race with the refund)", async function () {
     const { taskId, deadline } = await fundedTask(HOUR + 120);
     await ethers.provider.send("evm_setNextBlockTimestamp", [deadline]);
-    await expect(escrow.connect(worker).submitWork(taskId, ethers.ZeroHash))
-      .to.emit(escrow, "TaskSubmitted");
+    await expect(
+      escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)))
+    ).to.emit(escrow, "TaskSubmitted");
     await expect(escrow.connect(client).refundExpiredTask(taskId))
       .to.be.revertedWithCustomError(escrow, "NotActionable");
   });

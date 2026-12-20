@@ -9,6 +9,7 @@ import { defineChain } from "viem";
 // V5 ABIs
 import CovenantIdentityABI from "./abis/CovenantIdentity.json" with { type: "json" };
 import CovenantEscrowABI from "./abis/CovenantEscrow.json" with { type: "json" };
+import { attestationArgs } from "./lib/deliverable.js";
 
 import type { ContractAddresses, AgentData, TaskData, CovenantConfig } from "./shared-types.js";
 
@@ -182,12 +183,19 @@ export class CovenantSDK {
     });
   }
 
-  async submitWork(taskId: bigint, deliverableHash: `0x${string}`): Promise<Hash> {
+  /**
+   * Submit a deliverable. The attestation is the whole record: its struct names
+   * the commit, the repository and the tree that will be scored, and the escrow
+   * stores its hash and emits the evidence beside it.
+   */
+  async submitWork(taskId: bigint, attestation: string): Promise<Hash> {
     this.requireWallet();
+    const args = attestationArgs(attestation);
     return this.walletClient!.writeContract({
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI.abi,
-      functionName: "submitWork", args: [taskId, deliverableHash],
+      functionName: "submitWork",
+      args: [taskId, args.struct, args.repoUrl, args.path, args.keyMaterial, args.workerSignature],
       chain: await this.getChain(), account: this.account!,
     });
   }

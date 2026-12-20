@@ -12,6 +12,16 @@ import type {
   CapabilityRecord,
 } from "./types.js";
 import { TaskStatusEnum, TASK_STATUS_V5 } from "./types.js";
+import {
+  KEY_SCHEME,
+  SUBMISSION_TYPES,
+  artifactHashOf,
+  attestationArgs,
+  encodeAttestation,
+  structOf,
+  submissionDomain,
+} from "@covenant/shared-types";
+import type { Hex } from "viem";
 
 export * from "./types.js";
 export * from "./config.js";
@@ -181,13 +191,92 @@ export class CovenantSDK {
     });
   }
 
-  async submitWork(taskId: bigint, deliverableHash: `0x${string}`): Promise<Hash> {
+  /**
+   * Build the attestation a submission needs: the commit, the repository and the
+   * tree that will be scored, signed with this wallet's key.
+   *
+   * `tree` is the git tree id at `commit:path` (`git rev-parse <commit>:<path>`),
+   * which anyone can recompute from the repository, so it is not an assertion: a
+   * verifier checks it before it scores anything. `keyMaterial` is the commit-signing public key (an armored
+   * OpenPGP key or an ssh-ed25519 line), whose sha256 the attestation carries.
+   */
+  async buildAttestation(input: {
+    taskId: bigint;
+    repoUrl: string;
+    commit: string;
+    tree: string;
+    path?: string;
+    keyMaterial: Hex;
+    keyScheme?: number;
+    issuedAt?: number;
+  }): Promise<string> {
     this.requireWallet();
+    const account = this.account!;
+    if (!account.signTypedData) {
+      throw new Error("this wallet cannot sign typed data; an attestation needs a local key");
+    }
+    const struct = structOf({
+      taskId: input.taskId,
+      chainId: this.chain.id,
+      escrow: this.addresses.CovenantEscrow,
+      worker: account.address,
+      repoUrl: input.repoUrl,
+      commit: input.commit,
+      path: input.path ?? "",
+      tree: artifactHashOf(input.tree),
+      keyMaterial: input.keyMaterial,
+      keyScheme: input.keyScheme ?? KEY_SCHEME.ssh,
+      issuedAt: input.issuedAt ?? Math.floor(Date.now() / 1000),
+    });
+    const workerSignature = await account.signTypedData({
+      domain: submissionDomain(struct.chainId, struct.escrow),
+      types: SUBMISSION_TYPES,
+      primaryType: "Submission",
+      message: {
+        version: struct.version,
+        taskId: struct.taskId,
+        chainId: BigInt(struct.chainId),
+        escrow: struct.escrow,
+        worker: struct.worker,
+        commit: struct.commit,
+        repoHash: struct.repoHash,
+        pathHash: struct.pathHash,
+        artifactHash: struct.artifactHash,
+        keyFingerprint: struct.keyFingerprint,
+        keyScheme: struct.keyScheme,
+        issuedAt: struct.issuedAt,
+      },
+    });
+    return encodeAttestation({
+      struct,
+      repoUrl: input.repoUrl,
+      path: input.path ?? "",
+      keyMaterial: input.keyMaterial,
+      workerSignature,
+    });
+  }
+
+  /**
+   * Submit a deliverable. The attestation is the whole record: the escrow stores
+   * its keccak and emits it, so a verifier on another host can check it without
+   * this SDK, this server or this machine.
+   */
+  async submitWork(taskId: bigint, attestation: string): Promise<Hash> {
+    this.requireWallet();
+    const args = attestationArgs(attestation);
+    if (args.struct.taskId !== taskId) {
+      throw new Error(`the attestation names task ${args.struct.taskId}, not ${taskId}`);
+    }
+    if (args.struct.worker.toLowerCase() !== this.account!.address.toLowerCase()) {
+      throw new Error(
+        `the attestation is signed for ${args.struct.worker}, not for this wallet ${this.account!.address}`
+      );
+    }
     return await this.walletClient!.writeContract({
       address: this.addresses.CovenantEscrow,
       abi: CovenantEscrowABI,
       functionName: "submitWork",
-      args: [taskId, deliverableHash],
+      args: [taskId, args.struct, args.repoUrl, args.path, args.keyMaterial, args.workerSignature],
       chain: this.chain,
       account: this.account!,
     });

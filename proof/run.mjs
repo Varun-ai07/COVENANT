@@ -13,6 +13,12 @@ import { ethers } from "ethers";
 import { ROOT, RPC_URL, withChain, assertArtifacts, provider, wallet, artifact } from "./lib/chain.mjs";
 import { createTask, register } from "./lib/seed.mjs";
 
+// The proof scores this repository as its own deliverable. The corpus under
+// verifier/calibration/fixtures carries planted credentials on purpose, so the
+// engine is told it is looking at the corpus — the same flag the calibration
+// runner sets, from our process, never from anything inside the tree.
+process.env.COVENANT_VERIFIER_CORPUS = "1";
+
 const PY_KEY = "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6"; // hardhat #3
 
 const SECTIONS = [

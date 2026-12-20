@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { submitVerdict } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * S8 regression: emergencyWithdraw() must never be able to reach funds that
@@ -64,8 +65,8 @@ describe("CovenantEscrow — owner cannot drain escrow", function () {
   it("releases the accounting once the task pays out", async function () {
     const taskId = await fundedTask();
     await escrow.setVerifier(verifier.address);
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
-    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash: ethers.ZeroHash, score: 90 });
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address,  score: 90 });
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const message = ethers.solidityPackedKeccak256(
       ["uint256", "uint256", "address"],

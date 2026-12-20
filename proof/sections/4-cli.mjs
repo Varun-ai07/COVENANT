@@ -111,8 +111,13 @@ await runSection("4. CLI against the live node", async () => {
     `Amount ${amountShown || "missing"}`
   );
 
+  // A date, not a timestamp: the CLI accepts either. It has to be a future date,
+  // and a hardcoded one goes stale the day it arrives.
+  const tomorrow = new Date((Number((await p.getBlock("latest")).timestamp) + 86400) * 1000)
+    .toISOString()
+    .slice(0, 10);
   const dateCreate = await runCli(
-    ["task", "create", "--worker", worker.address, "--amount", "0.1", "--deadline", "2026-12-20", "--meta", META],
+    ["task", "create", "--worker", worker.address, "--amount", "0.1", "--deadline", tomorrow, "--meta", META],
     env
   );
   check(

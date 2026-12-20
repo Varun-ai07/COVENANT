@@ -10,6 +10,7 @@ import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import {
   contracts, wallets, register, createTask, submit, complete, taskRecord, submitVerdict, STATUS, eth, chainId,
 } from "../lib/seed.mjs";
+import { attestationArgs } from "../lib/attestation.mjs";
 
 const JUNK = "https://github.com/octocat/Hello-World";
 const GOOD = "https://github.com/Varun-ai07/COVENANT";
@@ -42,7 +43,7 @@ await runSection("2. failure paths", async () => {
       .connect(client)
       .createTask(worker.address, amount, deadline, ethers.id("t"), { value: amount });
     await tx.wait();
-    return { id: await escrow.taskCount(), amount };
+    return { id: await escrow.taskCount(), amount, deadline };
   };
   const clientSig = async (taskId) => {
     const m = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskId, chain, escrowAddress]);
@@ -68,11 +69,11 @@ await runSection("2. failure paths", async () => {
   );
 
   const taskA = await newTask("0.3");
-  await (await escrow.connect(worker).submitWork(taskA.id, ethers.id(JUNK))).wait();
+  await (await escrow.connect(worker).submitWork(taskA.id, ...(await attestationArgs(escrow, worker, taskA.id)))).wait();
   const verdictA = await submitVerdict(deployer, {
     taskId: taskA.id,
     worker: worker.address,
-    deliverableHash: ethers.id(JUNK),
+    deliverableHash: (await taskRecord(taskA.id)).metaHash,
     score: junk.score,
   });
   observe(`verdict for task ${taskA.id}: score ${verdictA.score}, nonce ${verdictA.nonce}`);
@@ -109,7 +110,8 @@ await runSection("2. failure paths", async () => {
   };
   await p.send("evm_increaseTime", [4400]);
   await p.send("evm_mine", []);
-  const lateSubmit = await reverts(escrow.connect(worker).submitWork(taskB.id, ethers.id("late")));
+  const lateArgs = await attestationArgs(escrow, worker, taskB.id, { issuedAt: taskB.deadline + 1 });
+  const lateSubmit = await reverts(escrow.connect(worker).submitWork(taskB.id, ...lateArgs));
   check(
     "a worker cannot submit after the deadline",
     lateSubmit.reverted,
@@ -144,11 +146,21 @@ await runSection("2. failure paths", async () => {
 
   // ── C. dispute through arbitration ─────────────────────────────
   const taskC = await newTask("0.4");
-  await (await escrow.connect(worker).submitWork(taskC.id, ethers.id(GOOD))).wait();
+  await (await escrow.connect(worker).submitWork(taskC.id, ...(await attestationArgs(escrow, worker, taskC.id)))).wait();
   await (await escrow.connect(client).disputeTask(taskC.id)).wait();
   await (await arbitration.connect(client).createDispute(taskC.id, ethers.id("evidence"))).wait();
   const disputeId = await arbitration.disputeCount();
   await (await arbitration.connect(client).stakeForDispute(disputeId, { value: ethers.parseEther("0.001") })).wait();
+
+  // The bonded arbiter cannot rule until it has a bond posted: a ruling is a
+  // proposal the arbiter pays for, not a payout. The proof posts the bond the
+  // contract asks for rather than assuming the old unbonded path.
+  const amount = (await escrow.getTask(taskC.id)).amount;
+  const bps = await arbitration.arbiterBondBps();
+  const floor = await arbitration.DEFAULT_MIN_ARBITER_BOND();
+  const proportional = (amount * bps) / 10000n;
+  const bond = proportional > floor ? proportional : floor;
+  await (await arbitration.connect(deployer).postArbiterBond({ value: bond })).wait();
 
   // V5.1 packs splitBps as uint16 so the arbiter can rule any 0-10000 split.
   const rulingMsg = ethers.solidityPackedKeccak256(
@@ -167,6 +179,17 @@ await runSection("2. failure paths", async () => {
   };
   observe(`arbitration contract holds ${eth(beforeC.arbitration)} when the ruling lands (the client's stake only)`);
 
+  // A ruling is a proposal, not a payout: settlement waits out the ruling delay,
+  // and that window is what gives the arbiter's bond something to lose.
+  const early = await reverts(arbitration.connect(client).settleDispute(disputeId));
+  check(
+    "settleDispute refuses before the ruling delay has passed",
+    early.reverted,
+    "reverts RulingDelayNotPassed",
+    early.reverted ? early.error : "succeeded before the delay"
+  );
+  await p.send("evm_increaseTime", [Number(await arbitration.rulingDelay()) + 60]);
+  await p.send("evm_mine", []);
   const settle = await reverts(arbitration.connect(client).settleDispute(disputeId));
   const afterC = {
     client: await p.getBalance(client.address),
@@ -194,11 +217,15 @@ await runSection("2. failure paths", async () => {
     "status 8 Settled",
     `status ${taskCAfter.status} ${STATUS[taskCAfter.status]}`
   );
+  // The stakes go home; the arbiter's own bond stays in the contract until the
+  // arbiter withdraws it, so what is left is exactly that bond.
+  const bondStillHeld = await arbitration.arbiterBond();
+  const committed = await arbitration.committedBonds();
   check(
     "dispute stakes go back to their owners",
-    afterC.arbitration === 0n,
-    "arbitration contract back to 0 ETH",
-    `${eth(beforeC.arbitration)} -> ${eth(afterC.arbitration)}`
+    afterC.arbitration === bondStillHeld && committed === 0n,
+    "arbitration holds only the arbiter's withdrawable bond, nothing committed",
+    `${eth(beforeC.arbitration)} -> ${eth(afterC.arbitration)} (bond ${eth(bondStillHeld)}, committed ${eth(committed)})`
   );
   check(
     "the winning client is paid from the escrow",
@@ -249,11 +276,11 @@ await runSection("2. failure paths", async () => {
   // A verdict accepted at 70 must still release after the owner raises the bar
   // to 80: the verdict record snapshots the threshold it was judged against.
   const taskE = await newTask("0.1");
-  await (await escrow.connect(worker).submitWork(taskE.id, ethers.id("threshold-task"))).wait();
+  await (await escrow.connect(worker).submitWork(taskE.id, ...(await attestationArgs(escrow, worker, taskE.id)))).wait();
   await submitVerdict(deployer, {
     taskId: taskE.id,
     worker: worker.address,
-    deliverableHash: ethers.id("threshold-task"),
+    deliverableHash: (await taskRecord(taskE.id)).metaHash,
     score: 70,
   });
   const passingAt70 = await escrow.hasPassingVerdict(taskE.id);
@@ -273,11 +300,11 @@ await runSection("2. failure paths", async () => {
 
   // ── F. a verified worker can claim the escrow after the deadline ─
   const taskF = await newTask("0.15");
-  await (await escrow.connect(worker).submitWork(taskF.id, ethers.id("claimed-task"))).wait();
+  await (await escrow.connect(worker).submitWork(taskF.id, ...(await attestationArgs(escrow, worker, taskF.id)))).wait();
   await submitVerdict(deployer, {
     taskId: taskF.id,
     worker: worker.address,
-    deliverableHash: ethers.id("claimed-task"),
+    deliverableHash: (await taskRecord(taskF.id)).metaHash,
     score: 90,
   });
   await p.send("evm_increaseTime", [4400]);

@@ -171,11 +171,56 @@ class TestEscrowCalldata(OfflineChain, unittest.TestCase, CalldataAssertions):
         args = self._run("complete_task_v5", (5, sig), "completeTask")
         self.expect_call(self.abi, "completeTask(uint256,bytes)", args, (5, sig))
 
-    def test_submit_work_hashes_the_deliverable_to_bytes32(self) -> None:
-        args = self._run("submit_work_v5", (5, "0x" + "11" * 32), "submitWork")
-        self.expect_call(
-            self.abi, "submitWork(uint256,bytes32)", args, (5, b"\x11" * 32)
-        )
+    def test_submit_work_carries_the_attestation(self) -> None:
+        """A submission is a signed attestation, not a hash of a URL.
+
+        The escrow refuses the old bytes32 form outright: a hash of a public URL
+        is derivable by anyone and proves nothing about who wrote the work.
+        """
+        attestation = {
+            "version": 1,
+            "task_id": 5,
+            "chain_id": 31337,
+            "escrow": "0x" + "33" * 20,
+            "worker": "0x" + "44" * 20,
+            "commit": "0x" + "aa" * 20,
+            "repo_hash": "0x" + "bb" * 32,
+            "path_hash": "0x" + "cc" * 32,
+            "artifact_hash": "0x" + "dd" * 32,
+            "key_fingerprint": "0x" + "ee" * 32,
+            "key_scheme": 2,
+            "issued_at": 1_700_000_000,
+            "repo_url": "https://github.com/example/repo",
+            "path": "",
+            "key_material": "0x" + "7373682d65643235353139",
+            "worker_signature": "0x" + "11" * 65,
+        }
+        args = self._run("submit_work_v5", (5, attestation), "submitWork")
+
+        # Two entries share the name: the pre-attestation form, kept so an old
+        # client gets a named revert, and the one that takes the attestation.
+        entries = [
+            e
+            for e in self.abi
+            if e.get("type") == "function" and e.get("name") == "submitWork" and len(e.get("inputs", [])) == 6
+        ]
+        self.assertTrue(entries, "the shipped ABI has no submitWork")
+        inputs = entries[0]["inputs"]
+        self.assertEqual([i["type"] for i in inputs], ["uint256", "tuple", "string", "string", "bytes", "bytes"])
+
+        self.assertEqual(args[0], 5)
+        struct = args[1]
+        self.assertEqual(struct[0], 1)
+        self.assertEqual(struct[1], 5)
+        self.assertEqual(struct[2], 31337)
+        self.assertEqual(struct[5], b"\xaa" * 20)
+        self.assertEqual(struct[9], b"\xee" * 32)
+        self.assertEqual(struct[10], 2)
+        self.assertEqual(struct[11], 1_700_000_000)
+        self.assertEqual(args[2], attestation["repo_url"])
+        self.assertEqual(args[3], "")
+        self.assertEqual(args[4], b"ssh-ed25519")
+        self.assertEqual(len(args[5]), 65)
 
 
 class TestIdentityCalldata(OfflineChain, unittest.TestCase, CalldataAssertions):

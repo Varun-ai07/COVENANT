@@ -166,7 +166,8 @@ describe("documented method surface", () => {
     // refundExpiredTask, verificationThreshold, reputationOf, increaseStake,
     // withdrawStake, updateMetadata, deactivate, getCapability, grantCapability,
     // revokeCapability, taskStatusOf.
-    expect(publicMethods).toHaveLength(34);
+    // 34 before submissions carried an attestation; buildAttestation is the 35th.
+    expect(publicMethods).toHaveLength(35);
   });
 
   it("CovenantSDKV5 exposes 104 public methods", () => {

@@ -17,10 +17,11 @@
  *
  *   1. GATES (hard, binary). The deliverable must build, a declared test command
  *      must execute, the executed tests must pass, the suite must contain real
- *      assertions, the repository must contain real logic, and the tests must
- *      touch the repository's own code. Failing any gate drops the repository
- *      into the fail band. Gates are never averaged away: no amount of
- *      documentation or clean structure buys a missing test suite.
+ *      assertions, the repository must contain real logic, the tests must touch
+ *      the repository's own code, and the tree must carry no live credential.
+ *      Failing any gate drops the repository into the fail band. Gates are
+ *      never averaged away: no amount of documentation or clean structure buys
+ *      a missing test suite, and no amount of it covers a leaked key.
  *
  *   2. SIGNALS (weighted, capped). Only a repository that cleared every gate is
  *      ranked, inside the 80-100 pass band, on how much executed work it carries
@@ -43,18 +44,26 @@
 import { spawnSync } from "child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  lstatSync,
+  realpathSync,
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
 import { dirname, extname, join, resolve } from "path";
+import { fileURLToPath } from "url";
+import { randomBytes } from "crypto";
+import { parseEvidence } from "./evidence.js";
+import { DECLARATION_PATH, judgeDeclaredEvidence, parseDeclaration, type EvidenceDeclaration } from "./evidence-hatch.js";
 import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
-import { runIsolated, sandboxAvailable } from "./sandbox.js";
+import { runIsolated, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -220,6 +229,10 @@ async function verifyIpfsDeliverable(cid: string, requirements: string): Promise
     repoUrl: cid,
     commit: null,
     metrics: { kind: "ipfs-document" },
+    // A document has no tree to hash and no commands to run; the CID is its hash.
+    deliverableHash: cid,
+    commands: [],
+    secretFindings: [],
     timestamp: Date.now(),
   };
 
@@ -260,6 +273,24 @@ export interface SignalReport {
   detail: string;
 }
 
+/** One command the run actually executed, with what it printed. */
+export interface CommandEvidence {
+  step: "install" | "build" | "test";
+  command: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  /** The tail of the command's combined output, quoted as it was printed. */
+  output: string;
+}
+
+/** A credential found in the tree, by file and line. The value is never repeated. */
+export interface SecretFinding {
+  file: string;
+  line: number;
+  rule: string;
+  excerpt: string;
+}
+
 export interface VerificationResult {
   score: number;
   verdict: "pass" | "fail" | "partial";
@@ -275,6 +306,12 @@ export interface VerificationResult {
   /** The commit actually scored, resolved from the clone. Null when unknown. */
   commit: string | null;
   metrics: Record<string, number | string | boolean>;
+  /** SHA-256 over the tree: every path and the SHA-256 of its bytes, in order. */
+  deliverableHash: string;
+  /** Every command the run executed, with its exit code and the output it printed. */
+  commands: CommandEvidence[];
+  /** Live credentials found in the tree, with the file and line that carry them. */
+  secretFindings: SecretFinding[];
   /** Set when the verifier could not decide, so the band is "inconclusive". */
   inconclusiveReason?: string;
   timestamp: number;
@@ -292,7 +329,13 @@ export interface ScoreOptions {
 // ─── Policy ──────────────────────────────────────────────────
 
 /** Bump whenever a change here could move a score. It is part of the evidence hash. */
-export const ENGINE_VERSION = "covenant-verifier/3.0.0";
+/**
+ * 3.1.0 adds the secrets gate and the deliverable hash. A tree that carries a
+ * live credential used to lose two points off a three-point signal, which left
+ * a leaked key at 96/100 and still releasable. It is now a gate: weight 0, so it
+ * earns nothing, and failing it forces the fail band.
+ */
+export const ENGINE_VERSION = "covenant-verifier/3.1.0";
 
 const FAIL_BAND_MAX = 39;
 const INCONCLUSIVE_BAND_MIN = 40;
@@ -311,6 +354,9 @@ const GATE_WEIGHTS = {
   assertions: 6,
   code_substance: 5,
   test_substance: 4,
+  // Disqualifying, never partial credit: a failed secrets gate forces the fail
+  // band on its own, and a passed one adds nothing to the fail-band ceiling.
+  secrets: 0,
 } as const;
 
 /**
@@ -446,8 +492,126 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
   const repoUrl = options.repoUrl ?? dir;
 
   const files = walk(dir);
-  const testFiles = files.filter((f) => isTestFile(f));
+  // A Rust crate keeps its tests inline, under #[cfg(test)], so a file is test
+  // code by its content as well as its name. Without this an honest crate shows
+  // no test files and no assertions and fails the substance floors.
+  const testFiles = files.filter(
+    (f) => isTestFile(f) || (f.endsWith(".rs") && (readText(join(dir, f)) ?? "").includes("#[cfg(test)]"))
+  );
   const sourceFiles = files.filter((f) => isSourceFile(f) && !isTestFile(f));
+
+  // A tree that ships its own node_modules, a build output directory or a
+  // virtualenv is not a deliverable that can be scored honestly: those paths can
+  // carry a fake runner, a fake interpreter or a prebuilt artefact. Refuse it
+  // by name rather than silently hashing around it.
+  const vendoredRunner = vendoredRunnerSpec(dir);
+  if (vendoredRunner) {
+    const deliverableHash = hashTree(dir);
+    return {
+      score: INCONCLUSIVE_SCORE,
+      verdict: "partial",
+      band: "inconclusive",
+      gates: [
+        {
+          id: "runner",
+          passed: false,
+          weight: 0,
+          detail: `the tree resolves ${vendoredRunner.name} from ${vendoredRunner.spec}`,
+          reason: `a deliverable may not supply its own test runner (${vendoredRunner.name}: ${vendoredRunner.spec}); the verifier runs the runner it installed`,
+        },
+      ],
+      signals: [],
+      checks: [],
+      summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). The tree supplies its own test runner.`,
+      recommendations: ["Depend on the runner from the registry, not a local path, and resubmit"],
+      evidenceHash: createHash("sha256")
+        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, runner: vendoredRunner }))
+        .digest("hex"),
+      engineVersion: ENGINE_VERSION,
+      repoUrl,
+      commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+      metrics: { runner: vendoredRunner.name },
+      deliverableHash,
+      commands: [],
+      secretFindings: [],
+      inconclusiveReason: `the tree supplies its own test runner (${vendoredRunner.name}: ${vendoredRunner.spec}), so execution cannot be trusted`,
+      timestamp: Date.now(),
+    };
+  }
+
+  const shipped = committedVendoredDirs(dir);
+  if (shipped.length > 0) {
+    const deliverableHash = hashTree(dir);
+    return {
+      score: INCONCLUSIVE_SCORE,
+      verdict: "partial",
+      band: "inconclusive",
+      gates: [
+        {
+          id: "tree",
+          passed: false,
+          weight: 0,
+          detail: `the tree ships ${shipped.join(", ")}`,
+          reason: `a deliverable may not commit ${shipped.join(", ")}: those paths can carry a prebuilt artefact or a fake tool`,
+        },
+      ],
+      signals: [],
+      checks: [],
+      summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). The tree ships ${shipped.join(", ")}.`,
+      recommendations: [`Remove ${shipped.join(", ")} from the tree and resubmit`],
+      evidenceHash: createHash("sha256")
+        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, shipped }))
+        .digest("hex"),
+      engineVersion: ENGINE_VERSION,
+      repoUrl,
+      commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+      metrics: { shipped: shipped.join(",") },
+      deliverableHash,
+      commands: [],
+      secretFindings: [],
+      inconclusiveReason: `the tree ships ${shipped.join(", ")}, which cannot be scored as a deliverable`,
+      timestamp: Date.now(),
+    };
+  }
+
+  // No sandbox means no score. The fallback runs the deliverable as an ordinary
+  // child of the verifier: same user, same filesystem, /proc/<pid>/environ
+  // readable, network reachable. A host that holds a key must never take that
+  // path, so the run is inconclusive rather than scored.
+  if (!sandboxAvailable()) {
+    const deliverableHash = hashTree(dir);
+    return {
+      score: INCONCLUSIVE_SCORE,
+      verdict: "partial",
+      band: "inconclusive",
+      gates: [
+        {
+          id: "sandbox",
+          passed: false,
+          weight: 0,
+          detail: "bubblewrap is not available on this host",
+          reason:
+            "no sandbox: the deliverable would run with the verifier's environment, filesystem and network",
+        },
+      ],
+      signals: [],
+      checks: [],
+      summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). No sandbox is available, so nothing was executed.`,
+      recommendations: ["Install bubblewrap (bwrap) on the verifier host, or run the verifier where it exists"],
+      evidenceHash: createHash("sha256")
+        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, sandbox: false }))
+        .digest("hex"),
+      engineVersion: ENGINE_VERSION,
+      repoUrl,
+      commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+      metrics: { sandbox: "none" },
+      deliverableHash,
+      commands: [],
+      secretFindings: [],
+      inconclusiveReason: "bubblewrap is not available, so no deliverable code was executed",
+      timestamp: Date.now(),
+    };
+  }
 
   const metrics: Record<string, number | string | boolean> = {
     files: files.length,
@@ -496,17 +660,30 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
 
   const sourceLoc = metrics.source_loc as number;
 
+  // ── the tree itself: deliverable hash and live credentials ─
+  const deliverableHash = hashTree(dir);
+  const secretFindings = scanForSecrets(dir, files);
+  metrics.secrets = secretFindings.length;
+
   // ── execution: install, build, test ───────────────────────
   const plan = detectPlan(dir, files, options.install !== false);
   metrics.ecosystem = plan.ecosystem;
 
   let environmentError: string | null = null;
+  if (plan.rejectedSpec) {
+    // A dependency the project declares cannot be installed safely. The suite
+    // may still run without it, but the run cannot claim to have reproduced the
+    // project's environment, so it is inconclusive rather than a pass.
+    environmentError = `dependency spec \`${plan.rejectedSpec}\` is not a bare package name, so it was not installed; the run cannot prove the suite`;
+  }
   let build: GateReport;
   let tests: GateReport;
   let executed = 0;
   let failedTests = 0;
   let buildOutput = "";
+  let beforeBuild: Map<string, string> = new Map();
   let testOutput = "";
+  const commands: CommandEvidence[] = [];
 
   if (depth === "quick") {
     environmentError =
@@ -527,22 +704,62 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     };
   } else {
     for (const step of plan.install) {
-      const run = runWithNetwork(step, INSTALL_TIMEOUT_MS);
+      // Dependency resolution needs the network, so it cannot use the fully
+      // unshared namespace — but it does not need the host either. A package's
+      // build backend (setup.py, a pyproject backend) runs here, where /home,
+      // the verifier's keys and /var/tmp are out of reach.
+      const sandboxOptions = {
+        cwd: step.cwd,
+        timeoutMs: INSTALL_TIMEOUT_MS,
+        ...(step.binds ? { extraBinds: step.binds } : {}),
+        ...(step.roBinds ? { extraRoBinds: step.roBinds } : {}),
+        ...(step.env ? { env: step.env } : {}),
+      };
+      const run = step.network
+        ? runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
+        : runIsolated(step.cmd, step.args, sandboxOptions);
+      commands.push(commandEvidence("install", step, run));
+      if (!run.namespaced) {
+        environmentError = `dependency install cannot run without the install namespace (${run.stderr || "bubblewrap is unavailable"})`;
+        break;
+      }
       if (!run.ok) {
+        if (step.optional) {
+          // An install script that failed offline is not the worker's fault for
+          // scoring, but WHY it failed matters: a script that tried to reach the
+          // network is how a supply-chain payload phones home. The two land in
+          // different fields so a blocked fetch is never filed as a missing binary.
+          const output = `${run.stdout}\n${run.stderr}`;
+          const egress = detectAttemptedEgress(output);
+          if (egress.length > 0) {
+            metrics.attempted_egress = JSON.stringify(
+              egress.map((e) => ({ ...e, command: `${step.cmd} ${step.args.join(" ")}` }))
+            );
+          } else {
+            metrics.optional_install_failed = `${step.cmd} ${step.args.join(" ")} exit ${run.exitCode}`;
+          }
+          continue;
+        }
         environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
         break;
       }
     }
 
     if (plan.build) {
+      beforeBuild = snapshotTree(dir);
       const run = runInSandbox(plan.build, BUILD_TIMEOUT_MS);
       buildOutput = `${run.stdout}\n${run.stderr}`;
+      commands.push(commandEvidence("build", plan.build, run));
       build = {
         id: "build",
         passed: run.ok && !run.timedOut,
         weight: GATE_WEIGHTS.build,
-        detail: `${plan.build.cmd} ${plan.build.args.join(" ")} -> exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}`,
-        reason: run.ok ? undefined : firstFailure(buildOutput) || "the build did not exit 0",
+        detail: `${plan.build.cmd} ${plan.build.args.join(" ")} -> exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}${run.outputLimit ? " (output limit exceeded)" : ""}`,
+        reason: run.ok
+          ? undefined
+          : run.outputLimit
+            ? "the build printed more than the 16MB output limit and was killed"
+            : firstFailure(buildOutput) || "the build did not exit 0",
       };
     } else {
       build = {
@@ -554,36 +771,226 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       };
     }
 
-    if (plan.test) {
-      const run = runInSandbox(plan.test, TEST_TIMEOUT_MS);
+    // An exit code proves a process ran, not that anything was built. A build
+    // counts when it changed the tree, or when it ran a compiler or type checker
+    // (which may write nothing: `node --check` compiles in memory). A script
+    // that exits 0 and does neither — `true`, `sh -c 'exit 0'` — is a no-op.
+    if (build.passed) {
+      // A changed tree is not evidence of compilation — `date > stamp.txt`
+      // changes the tree — and a script that says "tsc" is not evidence either.
+      // What counts is an artefact a compiler produces: a class, object, wasm,
+      // source map or declaration file, or a build output directory holding more
+      // than a stamp.
+      const artefacts = newArtefacts(dir, beforeBuild);
+      const declared = declaredBuildScript(dir);
+      // "a file, or the word" was the old test: `date > stamp.txt` changed the
+      // tree and `echo tsc` said the word, and both counted as a build. Neither
+      // does now. The gate rests on output a compiler made, or on the verifier
+      // compiling the sources itself. A build script that does nothing but echo
+      // or stamp a file cannot borrow that evidence.
+      const trivial = declared !== null && isTrivialBuild(declared);
+      // Unconditionally, and before any artefact is trusted: a hand-written
+      // out.wasm next to a source file that does not parse must not pass. An
+      // artefact only carries the gate for an ecosystem the verifier has no
+      // compiler for; where it can compile, it does.
+      const compiled = compileSources(dir, plan);
+      const proven = compiled === true || (compiled === null && artefacts.length > 0);
+      if (trivial || !proven) {
+        build = {
+          id: "build",
+          passed: false,
+          weight: GATE_WEIGHTS.build,
+          detail: `build exited 0 but ${artefacts.length === 0 ? "left no compiler artefact" : "did not compile the sources"} (\`${(declared ?? plan.build!.cmd).slice(0, 60)}\`)${trivial ? " and its script only echoes or stamps a file" : ""}${lastCompileError ? `; the verifier's compile said: ${lastCompileError.replace(/\s+/g, " ").slice(0, 160)}` : ""}`,
+          reason: trivial
+            ? "the build script only prints text or writes a non-compiled file, so it is not a build"
+            : artefacts.length === 0
+              ? "the build exited 0 without producing an artefact a compiler makes (class, object, wasm, source map, declaration or build output), and the verifier's own compile of the sources did not succeed, so compilation was not proven"
+              : "the build produced an artefact but the sources do not compile, so the artefact was not made from them",
+        };
+      }
+    }
+
+    // Text is not proof of execution. A declared test command that is not a
+    // recognised runner can print any summary it likes, so it is refused before
+    // it runs rather than believed afterwards. (The full fix is a reporter we
+    // launch ourselves writing machine-readable results outside the tree; this
+    // closes the "node -e console.log('Tests 999 passed')" shape today.)
+    const declaredTest = declaredTestScript(dir);
+    if (plan.test && declaredTest !== null && !startsWithRunner(declaredTest) && !readEvidenceDeclaration(dir)) {
+      plan.test = null;
+      metrics.test_command_refused = declaredTest;
+    }
+
+    // A tree that brings its own runner declares it at the root. The declaration
+    // chooses the channel and nothing else: the verifier runs the command itself,
+    // on its own pipe, with its own token, and judges from that tally.
+    const declaration = readEvidenceDeclaration(dir);
+
+    if (declaration) {
+
+      // The tree brought its own runner. The declaration chooses the channel
+      // and nothing else: the verifier runs the command itself, on its own pipe,
+      // with its own token, and judges the result from that tally.
+      // The declaration the tree brought. Its command runs here, not above.
+      const token = randomBytes(16).toString("hex");
+      const run = runIsolated(declaration.command[0]!, declaration.command.slice(1), {
+        cwd: dir,
+        timeoutMs: TEST_TIMEOUT_MS,
+        evidence: true,
+        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
+      });
       testOutput = `${run.stdout}\n${run.stderr}`;
-      const tally = tallyTests(testOutput, plan.family);
-      executed = tally.executed;
-      failedTests = tally.failed;
+      commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
+      const tally = parseEvidence(run.evidence ?? "", token);
+      const decision = judgeDeclaredEvidence({
+        declaration,
+        tally,
+        exitOk: run.ok && !run.timedOut,
+        listing: new Set(testFiles),
+        exists: (p: string) => existsSync(join(dir, p)),
+      });
+      if (decision.ok) {
+        executed = decision.executed;
+        failedTests = decision.failed;
+      }
+      metrics.execution_evidence = "declared";
+      metrics.evidence_events = tally.cases.length;
+      metrics.evidence_rejected = tally.rejected;
       metrics.executed_tests = executed;
       metrics.failed_tests = failedTests;
-      const ran = executed > 0;
-      const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
       tests = {
         id: "tests_execute",
-        passed,
+        passed: decision.ok,
         weight: GATE_WEIGHTS.tests_execute,
-        detail: `${plan.test.cmd} ${plan.test.args.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${failedTests} failed${run.timedOut ? ", timed out" : ""}`,
-        reason: passed
-          ? undefined
-          : !ran
-            ? "the test command exited without running a single test"
-            : failedTests > 0
-              ? `${failedTests} executed tests failed`
-              : firstFailure(testOutput) || "the test command did not exit 0",
+        detail: decision.ok
+          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${decision.executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)`
+          : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
+        reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
       };
+    } else if (plan.test) {
+      // Execution is proven by a file our own invocation of the runner wrote,
+      // outside the tree. stdout is a claim; the reporter file is evidence.
+      const runner = reporterFor(plan);
+      const usesToolchain = runner === "vitest-json" || runner === "jest-json" || runner === "mocha-json";
+      const tampered = usesToolchain && ensureToolchain() !== null && !toolchainIntact();
+      if (tampered) {
+        tests = {
+          id: "tests_execute",
+          passed: false,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: `the verifier's own toolchain changed since it was installed (${TOOLCHAIN_DIR})`,
+          reason:
+            "the runner the verifier installed no longer matches what it installed, so no result from it can be trusted and the deliverable is not scored",
+        };
+      } else if (runner && usesToolchain && !ensureToolchain()) {
+        tests = {
+          id: "tests_execute",
+          passed: false,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: "the verifier's own runner toolchain is unavailable",
+          reason: "the verifier could not install its own runner, so it will not run the deliverable's",
+        };
+      } else if (runner) {
+        // Evidence of execution comes from a pipe the verifier opened and reads
+        // itself: per-test events from a reporter the verifier supplies, plus the
+        // exit status its own wait returned. There is no report file for the tree
+        // to rewrite, and a runner that prints a summary without emitting events
+        // executed nothing.
+        const token = randomBytes(16).toString("hex");
+        const command = evidenceCommand(plan, runner, token);
+        const run = runIsolated(command.cmd, command.args, {
+          cwd: command.cwd,
+          timeoutMs: TEST_TIMEOUT_MS,
+          ...(command.binds ? { extraBinds: command.binds } : {}),
+          ...(command.roBinds ? { extraRoBinds: command.roBinds } : {}),
+          evidence: true,
+          ...(command.env ? { env: command.env } : {}),
+        });
+        testOutput = `${run.stdout}\n${run.stderr}`;
+        commands.push(commandEvidence("test", command, run));
+        const mutated = usesToolchain && !toolchainIntact();
+        const tally = parseEvidence(run.evidence ?? "", token);
+        metrics.execution_evidence = "pipe";
+        metrics.evidence_events = tally.cases.length;
+        metrics.evidence_rejected = tally.rejected;
+        if (mutated) {
+          tests = {
+            id: "tests_execute",
+            passed: false,
+            weight: GATE_WEIGHTS.tests_execute,
+            detail: `the verifier's toolchain changed during the run (${TOOLCHAIN_DIR})`,
+            reason:
+              "the runner directory was modified while the deliverable ran, so its report is not evidence of anything",
+          };
+        } else if (tally.cases.length === 0 && tally.end === null) {
+          tests = {
+            id: "tests_execute",
+            passed: false,
+            weight: GATE_WEIGHTS.tests_execute,
+            detail: `${command.cmd} ${command.args.join(" ")} -> exit ${run.exitCode}, no evidence events on the verifier's pipe`,
+            reason:
+              "the runner emitted no test events on the verifier's pipe, so nothing was executed that the verifier can see (a custom reporter or a wrapped runner fails closed here)",
+          };
+        } else {
+          executed = tally.executed;
+          failedTests = tally.failed;
+          metrics.executed_tests = executed;
+          metrics.failed_tests = failedTests;
+          const ran = executed > 0;
+          const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
+          tests = {
+            id: "tests_execute",
+            passed,
+            weight: GATE_WEIGHTS.tests_execute,
+            detail: `${command.cmd} ${command.args.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${failedTests} failed (evidence: ${tally.cases.length} events)`,
+            reason: passed
+              ? undefined
+              : !ran
+                ? "the runner reported zero executed tests"
+                : failedTests > 0
+                  ? `${failedTests} executed tests failed`
+                  : firstFailure(testOutput) || "the test command did not exit 0",
+          };
+        }
+      } else {
+        // A script that delegates (a monorepo root, make, go, cargo, maven) has no
+        // reporter we can point at a file, so this path still reads the summary.
+        const run = runInSandbox(plan.test, TEST_TIMEOUT_MS);
+        testOutput = `${run.stdout}\n${run.stderr}`;
+        commands.push(commandEvidence("test", plan.test, run));
+        const tally = tallyTests(testOutput, plan.family);
+        executed = tally.executed;
+        failedTests = tally.failed;
+        metrics.executed_tests = executed;
+        metrics.failed_tests = failedTests;
+        metrics.execution_evidence = "stdout";
+        const ran = executed > 0;
+        const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
+        tests = {
+          id: "tests_execute",
+          passed,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: `${plan.test.cmd} ${plan.test.args.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${failedTests} failed${run.timedOut ? ", timed out" : ""}${run.outputLimit ? ", output limit exceeded" : ""}`,
+          reason: passed
+            ? undefined
+            : !ran
+              ? "the test command exited without running a single test"
+              : failedTests > 0
+                ? `${failedTests} executed tests failed`
+                : firstFailure(testOutput) || "the test command did not exit 0",
+        };
+      }
     } else {
+      const refused = metrics.test_command_refused;
       tests = {
         id: "tests_execute",
         passed: false,
         weight: GATE_WEIGHTS.tests_execute,
-        detail: "no test command found",
-        reason: "the repository declares no test command, so no test was executed",
+        detail: typeof refused === "string" ? `test command refused: ${refused}` : "no test command found",
+        reason:
+          typeof refused === "string"
+            ? `the declared test command (\`${refused}\`) is not a recognised test runner, so execution cannot be proven from its output`
+            : "the repository declares no test command, so no test was executed",
       };
     }
   }
@@ -606,13 +1013,16 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
 
   gates.push({
     id: "code_substance",
-    passed: sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 2,
+    // One module of real code is a deliverable. Requiring two files rejected an
+    // honest single-module project with fourteen passing tests, which is exactly
+    // the false negative this gate must not produce.
+    passed: sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 1,
     weight: GATE_WEIGHTS.code_substance,
     detail: `${sourceLoc} logic lines across ${sourceFiles.length} source files`,
     reason:
-      sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 2
+      sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 1
         ? undefined
-        : `only ${sourceLoc} logic lines in ${sourceFiles.length} source files, floor is ${SOURCE_LOC_FLOOR} lines in 2 files`,
+        : `only ${sourceLoc} logic lines in ${sourceFiles.length} source files, floor is ${SOURCE_LOC_FLOOR} lines`,
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -638,6 +1048,29 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
         return `only ${coupledTestFiles} of ${testFiles.length} test files reference the repository's own code`;
       return undefined;
     })(),
+  });
+
+  // A live credential is disqualifying, not a quality deduction. The gate carries
+  // no weight, so it can never earn credit; failing it drops the run into the
+  // fail band whatever the other gates say. A worker whose deliverable leaks a
+  // key has to fix the tree, not out-score the leak with documentation.
+  gates.push({
+    id: "secrets",
+    passed: secretFindings.length === 0,
+    weight: GATE_WEIGHTS.secrets,
+    detail:
+      secretFindings.length === 0
+        ? "no live credential patterns in the tree"
+        : `${secretFindings.length} live credential(s): ${secretFindings
+            .slice(0, 3)
+            .map((f) => `${f.file}:${f.line} (${f.rule})`)
+            .join(", ")}${secretFindings.length > 3 ? `, +${secretFindings.length - 3} more` : ""}`,
+    reason:
+      secretFindings.length === 0
+        ? undefined
+        : `${secretFindings.length} live credential(s) in the tree: ${secretFindings
+            .map((f) => `${f.file}:${f.line} (${f.rule})`)
+            .join(", ")}`,
   });
 
   const gatesPassed = gates.every((g) => g.passed);
@@ -703,12 +1136,14 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       canonicalJson({
         engine: ENGINE_VERSION,
         repoUrl,
-        commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+        commit: options.commit ?? resolveHeadCommit(dir) ?? null,
+        deliverableHash,
         score,
         band,
         gates,
         signals,
         metrics,
+        secrets: secretFindings,
       })
     )
     .digest("hex");
@@ -725,8 +1160,11 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     evidenceHash,
     engineVersion: ENGINE_VERSION,
     repoUrl,
-    commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+    commit: options.commit ?? resolveHeadCommit(dir) ?? null,
     metrics,
+    deliverableHash,
+    commands,
+    secretFindings,
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     timestamp: Date.now(),
   };
@@ -795,16 +1233,34 @@ interface Command {
   cmd: string;
   args: string[];
   cwd: string;
+  /** Directories bound read-write into the namespace, for tooling kept outside the tree. */
+  binds?: string[];
+  /** Mounted read-only. A runner's own directory belongs here. */
+  roBinds?: string[];
+  /** Environment the runner needs (the evidence descriptor and token). */
+  env?: Record<string, string>;
+  /** A step whose failure is recorded but does not stop the run. */
+  optional?: boolean;
+  /**
+   * True only for a fetch step that needs the network. Everything else runs with
+   * the network namespace unshared, so a package's own build backend cannot reach
+   * the host, a local service or the internet while it runs.
+   */
+  network?: boolean;
 }
 
-type TestFamily = "node-tap" | "vitest" | "mocha" | "pytest" | "unittest" | "go" | "cargo" | "maven" | "gradle";
+type TestFamily = "node-tap" | "vitest" | "jest" | "mocha" | "pytest" | "unittest" | "go" | "cargo" | "maven" | "gradle";
 
 interface Plan {
   ecosystem: "node" | "python" | "go" | "rust" | "java" | "make" | "none";
+  /** A dependency spec that is not a bare package name, refused before pip sees it. */
+  rejectedSpec?: string;
   family: TestFamily;
   install: Command[];
   build: Command | null;
   test: Command | null;
+  /** The scripts.test text, when the project declares one. */
+  testScript?: string;
 }
 
 /**
@@ -818,42 +1274,86 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
   const go = whichBinary("go");
 
   if (has("go.mod")) {
+    // The module cache is verifier-owned and filled before the build. Without
+    // the fetch step the build ran `-mod=mod` with no network and no cache, so a
+    // module with any dependency failed for a reason the worker did not cause.
+    const gopath = ensureCacheDir("go");
+    // GOPATH and the module cache are verifier-owned and read-only during the
+    // build. The build cache is not: go must write it, and a read-only GOCACHE
+    // fails the build before it compiles anything, so it stays in the sandbox's
+    // own ephemeral HOME.
+    const env = { GOPATH: gopath, GOMODCACHE: join(gopath, "pkg", "mod"), GOFLAGS: "-mod=mod" };
     return {
       ecosystem: "go",
       family: "go",
-      install: allowInstall ? [{ cmd: go, args: ["mod", "download"], cwd: dir }] : [],
-      build: { cmd: go, args: ["build", "./..."], cwd: dir },
-      test: { cmd: go, args: ["test", "./...", "-count=1", "-v"], cwd: dir },
+      install: allowInstall ? [{ cmd: go ?? "go", args: ["mod", "download"], cwd: dir, binds: [gopath], env, network: true }] : [],
+      build: { cmd: go ?? "go", args: ["build", "./..."], cwd: dir, roBinds: [gopath], env },
+      test: { cmd: go ?? "go", args: ["test", "./...", "-count=1", "-v"], cwd: dir, roBinds: [gopath], env },
     };
   }
 
   if (has("Cargo.toml")) {
+    // Same shape: fetch into a verifier-owned CARGO_HOME while the network is
+    // reachable, then build offline against it. `cargo build --offline` with an
+    // empty home cannot resolve a single crate.
+    const cargoHome = ensureCacheDir("cargo");
+    const env = { CARGO_HOME: cargoHome };
+    // A toolchain installed under $HOME (rustup) is not on the sandbox PATH, so
+    // resolve it on the host and mount its directory read-only, as for node and go.
+    const cargoBin = whichBinary("cargo") ?? "cargo";
+    // On a rustup install the `cargo` on PATH is a proxy that needs RUSTUP_HOME to
+    // pick a toolchain; inside the sandbox HOME is empty, so it fails with "could
+    // not choose a version of cargo to run" before it touches the crate.
+    const rustupHome =
+      process.env.RUSTUP_HOME ??
+      (existsSync(join(process.env.HOME ?? "/root", ".rustup")) ? join(process.env.HOME ?? "/root", ".rustup") : null);
+    // cargo runs `rustc` from PATH, and the toolchain's bin directory is where
+    // rustup keeps it: without this, cargo exits 101 with "could not execute
+    // process `rustc -vV` (never executed)".
+    const cargoPath = existsSync(cargoBin) ? `${dirname(cargoBin)}:${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}` : undefined;
+    const rustEnv = {
+      ...(rustupHome ? { ...env, RUSTUP_HOME: rustupHome } : env),
+      ...(cargoPath ? { PATH: cargoPath } : {}),
+    };
+    const toolchainDirs = [
+      ...(existsSync(cargoBin) ? [dirname(cargoBin)] : []),
+      ...(rustupHome ? [rustupHome] : []),
+    ];
     return {
       ecosystem: "rust",
       family: "cargo",
-      install: [],
-      build: { cmd: "cargo", args: ["build", "--offline"], cwd: dir },
-      test: { cmd: "cargo", args: ["test", "--offline"], cwd: dir },
+      install: allowInstall
+        ? [{ cmd: cargoBin, args: ["fetch"], cwd: dir, binds: [cargoHome], roBinds: toolchainDirs, env: rustEnv, network: true }]
+        : [],
+      build: { cmd: cargoBin, args: ["build", "--offline"], cwd: dir, roBinds: [...toolchainDirs, cargoHome], env: rustEnv },
+      test: { cmd: cargoBin, args: ["test", "--offline"], cwd: dir, roBinds: [...toolchainDirs, cargoHome], env: rustEnv },
     };
   }
 
   if (has("pom.xml")) {
+    const m2 = ensureCacheDir("m2");
     return {
       ecosystem: "java",
       family: "maven",
-      install: [],
-      build: { cmd: "mvn", args: ["-q", "-o", "-DskipTests", "compile"], cwd: dir },
-      test: { cmd: "mvn", args: ["-q", "-o", "test"], cwd: dir },
+      install: allowInstall
+        ? [{ cmd: "mvn", args: ["-q", "-B", "-DskipTests", `-Dmaven.repo.local=${m2}`, "dependency:go-offline"], cwd: dir, binds: [m2], network: true }]
+        : [],
+      build: { cmd: "mvn", args: ["-q", "-o", "-DskipTests", `-Dmaven.repo.local=${m2}`, "compile"], cwd: dir, roBinds: [m2] },
+      test: { cmd: "mvn", args: ["-q", "-o", `-Dmaven.repo.local=${m2}`, "test"], cwd: dir, roBinds: [m2] },
     };
   }
 
   if (has("build.gradle") || has("build.gradle.kts")) {
+    const gradleHome = ensureCacheDir("gradle");
+    const env = { GRADLE_USER_HOME: gradleHome };
     return {
       ecosystem: "java",
       family: "gradle",
-      install: [],
-      build: { cmd: "gradle", args: ["--offline", "-q", "compileJava"], cwd: dir },
-      test: { cmd: "gradle", args: ["--offline", "-q", "test"], cwd: dir },
+      install: allowInstall
+        ? [{ cmd: "gradle", args: ["--no-daemon", "-q", "dependencies"], cwd: dir, binds: [gradleHome], env, network: true }]
+        : [],
+      build: { cmd: "gradle", args: ["--offline", "--no-daemon", "-q", "compileJava"], cwd: dir, roBinds: [gradleHome], env },
+      test: { cmd: "gradle", args: ["--offline", "--no-daemon", "-q", "test"], cwd: dir, roBinds: [gradleHome], env },
     };
   }
 
@@ -892,9 +1392,16 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
   const install: Command[] =
     allowInstall && hasDeps
       ? [
+          // Fetch with the network and with lifecycle scripts off, then run the
+          // scripts in the namespace that has no network. A postinstall cannot
+          // reach the host or the internet, and it still runs.
           lockfile
-            ? { cmd: "npm", args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir }
-            : { cmd: "npm", args: ["install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir },
+            ? { cmd: "npm", args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir, network: true }
+            : { cmd: "npm", args: ["install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir, network: true },
+          // Optional: a project whose lifecycle scripts need the network cannot
+          // run them here, and that must not read as the worker's fault. The
+          // dependencies are already installed; build and test decide the score.
+          { cmd: "npm", args: ["rebuild", "--offline", "--no-audit", "--no-fund"], cwd: dir, optional: true },
         ]
       : [];
 
@@ -924,6 +1431,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
           ? { cmd: "npm", args: ["run", "build", "--prefix", sub], cwd: dir }
           : null,
         test: { cmd: "npm", args: ["test", "--prefix", sub], cwd: dir },
+        testScript: subPkg?.scripts?.test ?? "",
       };
     }
   }
@@ -940,6 +1448,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
   return {
     ecosystem: "node",
     family: nodeFamily(root?.scripts?.test ?? ""),
+    testScript: root?.scripts?.test ?? "",
     install,
     build: buildScript
       ? { cmd: "npm", args: ["run", "build"], cwd: dir }
@@ -963,6 +1472,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
 function nodeFamily(script: string): TestFamily {
   if (/node\s+--test|--test\b/.test(script)) return "node-tap";
   if (/mocha/.test(script)) return "mocha";
+  if (/\bjest\b/.test(script)) return "jest";
   return "vitest";
 }
 
@@ -975,17 +1485,29 @@ function nodeFamily(script: string): TestFamily {
  * or `[project.optional-dependencies]`, under a test-ish key. Names only; pip
  * resolves the rest.
  */
-function pythonTestDeps(dir: string): string[] {
+const BARE_PACKAGE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+function pythonTestDeps(dir: string): { names: string[]; rejected: string | null } {
   const toml = readText(join(dir, "pyproject.toml")) ?? "";
   const found = new Set<string>();
+  let rejected: string | null = null;
   let section = "";
   let collecting = false;
   let collectingKey = "";
 
   const take = (line: string) => {
     for (const match of line.matchAll(/["']([^"']+)["']/g)) {
-      const name = match[1].trim().split(/[\s<>=!;[\]]/)[0];
-      if (name) found.add(name);
+      const raw = match[1].trim();
+      // Only a bare package name may reach pip. A path ("./payload"), a wheel,
+      // a VCS URL or a direct URL reference can run the deliverable's own build
+      // backend, which is how a setup.py escaped the sandbox before.
+      const name = raw.split(/[\s<>=!;[\]]/)[0];
+      if (!name) continue;
+      if (!BARE_PACKAGE.test(name)) {
+        rejected = rejected ?? raw;
+        continue;
+      }
+      found.add(name);
     }
   };
 
@@ -1010,52 +1532,74 @@ function pythonTestDeps(dir: string): string[] {
     take(kv[2]);
     if (!kv[2].includes("]")) collecting = true;
   }
-  return [...found];
+  return { names: [...found], rejected };
 }
 
 function pythonPlan(dir: string, allowInstall: boolean): Plan {
-  // A private virtualenv inside the tree holds only third-party tooling (pytest).
-  // The deliverable's own package is never installed, so no build backend of
-  // theirs runs outside the sandbox.
-  const venv = join(dir, ".covenant", "venv");
+  // The virtualenv holds only third-party tooling (pytest) and lives outside the
+  // tree: inside it, a deliverable could ship .covenant/venv/bin/python and every
+  // "pytest" run would be its own interpreter. The deliverable's package is never
+  // installed either, so no build backend of theirs runs.
+  const venv = join(tmpdir(), `covenant-venv-${createHash("sha256").update(dir).digest("hex").slice(0, 12)}`);
+  // Created on the host, then bound into both namespaces: a virtualenv inside the
+  // tree could be shipped by the deliverable, and one inside the namespace's
+  // tmpfs would not survive the install step.
+  if (allowInstall && !existsSync(join(venv, "bin", "python"))) {
+    try {
+      mkdirSync(venv, { recursive: true });
+      spawnSync("python3", ["-m", "venv", venv], { timeout: 120_000, stdio: "pipe" });
+    } catch {
+      // the install step will report it
+    }
+  }
   const python = join(venv, "bin", "python");
   // pytest, plus whatever the project declares as its own test dependencies.
   // Nothing of the deliverable's is installed: its build backend would run
   // outside the sandbox, so the tree is imported from src/ instead.
-  const deps = ["pytest", ...pythonTestDeps(dir)];
+  const declared = pythonTestDeps(dir);
+  const deps = ["pytest", ...declared.names];
+  // Wheels are fetched where the network is, then installed where it is not: the
+  // second step is the one that can run a package's build backend.
+  const wheelhouse = ensureCacheDir("wheels");
   const install: Command[] = allowInstall
     ? [
-        { cmd: "python3", args: ["-m", "venv", venv], cwd: dir },
-        { cmd: join(venv, "bin", "pip"), args: ["install", "-q", ...new Set(deps)], cwd: dir },
+        {
+          cmd: join(venv, "bin", "pip"),
+          args: ["download", "-q", "-d", wheelhouse, ...new Set(deps)],
+          cwd: dir,
+          binds: [wheelhouse],
+          roBinds: [venv],
+          network: true,
+        },
+        {
+          cmd: join(venv, "bin", "pip"),
+          args: ["install", "-q", "--no-index", "--find-links", wheelhouse, ...new Set(deps)],
+          cwd: dir,
+          binds: [venv],
+          roBinds: [wheelhouse],
+        },
       ]
     : [];
 
   return {
     ecosystem: "python",
     family: "pytest",
+    ...(declared.rejected ? { rejectedSpec: declared.rejected } : {}),
     install,
     build: {
       cmd: python,
       args: ["-m", "compileall", "-q", "-x", "(^|/)(\\.covenant|node_modules|\\.git)/", "."],
       cwd: dir,
+      binds: [venv],
     },
     test: {
       cmd: python,
       args: ["-c", PYTEST_BOOTSTRAP],
       cwd: dir,
+      binds: [venv],
     },
   };
 }
-
-/**
- * Run pytest with the repository importable, without installing the package.
- * `src` first, then the tree root, which covers both layouts in use.
- */
-const PYTEST_BOOTSTRAP =
-  "import os,sys\n" +
-  "sys.path[:0]=[p for p in ('src','.') if os.path.isdir(p)]\n" +
-  "import pytest\n" +
-  "raise SystemExit(pytest.main(['-q','--no-header','-p','no:cacheprovider']))";
 
 interface PackageJson {
   scripts?: Record<string, string>;
@@ -1081,7 +1625,15 @@ const SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
  * absolute path, so the same command works inside and outside the namespace.
  */
 function whichBinary(name: string): string {
-  const extra = ["/usr/local/go/bin", "/usr/lib/go/bin", join(process.env.HOME ?? "/root", "go/bin")];
+  const home = process.env.HOME ?? "/root";
+  const extra = [
+    "/usr/local/go/bin",
+    "/usr/lib/go/bin",
+    join(home, "go/bin"),
+    join(home, ".cargo/bin"),
+    join(home, ".local/bin"),
+    "/usr/local/bin",
+  ];
   for (const dir of [...SANDBOX_PATH.split(":"), ...extra]) {
     const candidate = join(dir, name);
     try {
@@ -1097,7 +1649,18 @@ function whichBinary(name: string): string {
  * tree writable.
  */
 function runInSandbox(command: Command, timeoutMs: number) {
-  return runIsolated(command.cmd, command.args, { cwd: command.cwd, timeoutMs });
+  // The node that runs the verifier is not always under /usr (a CI runner
+  // installs it under /opt, nvm keeps it under $HOME), and the sandbox binds
+  // only system paths. Without this, a command invoked by absolute node path
+  // fails with ENOENT inside the namespace while the same command works outside.
+  const nodeDir = dirname(whichBinary("node") ?? process.execPath);
+  return runIsolated(command.cmd, command.args, {
+    cwd: command.cwd,
+    timeoutMs,
+    ...(command.binds ? { extraBinds: command.binds } : {}),
+    extraRoBinds: [nodeDir, ...(command.roBinds ?? [])],
+    ...(command.env ? { env: command.env } : {}),
+  });
 }
 
 interface RunResult {
@@ -1164,6 +1727,345 @@ function networkEnv(home: string): NodeJS.ProcessEnv {
   };
 }
 
+/**
+ * Hosts an install script tried to reach, read out of the failure it produced.
+ * Only called when a lifecycle script already failed, so a hit here is an attempt,
+ * not a resolution.
+ */
+function detectAttemptedEgress(output: string): Array<{ host: string; evidence: string }> {
+  const found = new Map<string, string>();
+  const patterns: Array<[RegExp, number]> = [
+    [/Could not resolve host:?\s*([A-Za-z0-9._-]+)/g, 1],
+    [/getaddrinfo\s+E(?:AI_AGAIN|NOTFOUND)\s+([A-Za-z0-9._-]+)/g, 1],
+    [/connect\s+ECONNREFUSED\s+([A-Za-z0-9._-]+)/g, 1],
+    [/ENOTFOUND\s+([A-Za-z0-9._-]+)/g, 1],
+    [/https?:\/\/([A-Za-z0-9._-]+)/g, 1],
+  ];
+  for (const [pattern, group] of patterns) {
+    for (const match of output.matchAll(pattern)) {
+      const host = match[group];
+      if (!host || /^(?:localhost|127\.0\.0\.1|registry\.npmjs\.org)$/.test(host)) continue;
+      const line = output.split("\n").find((l) => l.includes(host)) ?? "";
+      if (!found.has(host)) found.set(host, line.trim().slice(0, 160));
+    }
+  }
+  return [...found.entries()].map(([host, evidence]) => ({ host, evidence }));
+}
+
+/**
+ * A verifier-owned cache directory for an ecosystem's dependency fetch. Created
+ * before it is bound: bwrap refuses to mount a path that does not exist.
+ */
+function ensureCacheDir(name: string): string {
+  const dir = join(CACHE_ROOT, name);
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {}
+  return dir;
+}
+
+/**
+ * A runner dependency that points at the tree itself. There is no legitimate use
+ * for that in a deliverable being scored: it exists to make the runner say what
+ * the tree wants it to say.
+ */
+function vendoredRunnerSpec(dir: string): { name: string; spec: string } | null {
+  try {
+    const pkgPath = join(dir, "package.json");
+    if (!existsSync(pkgPath)) return null;
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const all = { ...(parsed.dependencies ?? {}), ...(parsed.devDependencies ?? {}) };
+    for (const name of ["vitest", "jest", "mocha"]) {
+      const spec = all[name];
+      if (spec && /^(?:file:|link:|portal:|git\+|git:|github:|https?:|\.{1,2}\/|\/)/.test(spec.trim())) {
+        return { name, spec };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Directories a deliverable may not ship. Asked of git when the tree is a
+ * repository (so an untracked node_modules from our own install is fine), and of
+ * the filesystem otherwise.
+ */
+const FORBIDDEN_DIRS = ["node_modules", "dist", "build", ".covenant", "venv", ".venv"];
+function committedVendoredDirs(dir: string): string[] {
+  // `git ls-files` answers for the repository that encloses the directory, not
+  // for the directory. A tree that is not itself a repository root — an unpacked
+  // archive inside someone's checkout — would come back with no tracked files,
+  // and a committed node_modules in it would be invisible. Only trust ls-files
+  // when this directory is the root git is reporting for.
+  try {
+    const root = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf-8", timeout: 10_000 });
+    const top = typeof root.stdout === "string" ? root.stdout.trim() : "";
+    if (root.status === 0 && top && resolve(top) === resolve(dir)) {
+      const run = spawnSync("git", ["-C", dir, "ls-files"], { encoding: "utf-8", timeout: 10_000 });
+      if (run.status === 0 && typeof run.stdout === "string") {
+        const tracked = run.stdout.split("\n");
+        return FORBIDDEN_DIRS.filter((d) => tracked.some((f) => f.startsWith(`${d}/`) || f === d));
+      }
+    }
+  } catch {
+    // not a repository
+  }
+  return FORBIDDEN_DIRS.filter((d) => existsSync(join(dir, d)));
+}
+
+/** The scripts.test a package declares, or null when it declares none. */
+function declaredTestScript(dir: string): string | null {
+  try {
+    const pkgPath = join(dir, "package.json");
+    if (!existsSync(pkgPath)) return null;
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as { scripts?: Record<string, string> };
+    const script = parsed.scripts?.test?.trim();
+    return script && script.length > 0 ? script : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Commands whose output is a runner's own summary. Anything else is a script
+ * that can print whatever it likes.
+ */
+const RUNNER_AT_START =
+  /^(?:node\s+--test|vitest\b|jest\b|mocha\b|pytest\b|py\.test\b|go\s+test\b|cargo\s+test\b|npm\s+run\s+test\b|npx\s+(?:vitest|jest|mocha)\b)/;
+
+/**
+ * The runner has to be the command, not a word anywhere in the script: the
+ * reviewer's `vitest run; node -e "console.log('Tests 500 passed')"` starts with
+ * vitest and then prints a summary it did not earn.
+ */
+function startsWithRunner(script: string): boolean {
+  const first = script.split(/&&|;|\|\|/)[0].trim();
+  if (!RUNNER_AT_START.test(first)) return false;
+  // A command that chains its own summary after the runner is not a runner run.
+  return !/node\s+-e|console\.log/.test(script);
+}
+
+/** File shapes only a compiler or bundler produces. */
+const ARTEFACT_EXT =
+  /\.(?:map|class|o|obj|wasm|d\.ts|rlib|a|so|dylib|pdb|js|mjs|cjs|pyc)$/i;
+const OUTPUT_DIRS = ["dist", "build", "out", "target", "classes", "lib", "artifacts"];
+
+/** Every file's size and mtime, so a build's output can be told from a stamp. */
+function snapshotTree(dir: string): Map<string, string> {
+  const snapshot = new Map<string, string>();
+  for (const file of walkAll(dir)) {
+    try {
+      const st = lstatSync(join(dir, file));
+      if (!st.isFile()) continue;
+      snapshot.set(file, `${st.size}:${st.mtimeMs}`);
+    } catch {
+      continue;
+    }
+  }
+  return snapshot;
+}
+
+/**
+ * A build script whose only effect is to print something or stamp a file. This
+ * is a denylist, not an allowlist: a script never earns the gate by what it says.
+ */
+function isTrivialBuild(script: string): boolean {
+  const body = script
+    .replace(/&&|;/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+  if (body.length === 0) return true;
+  return body.every(
+    (line) =>
+      /^(?:true|:|exit\s+0|echo\b|printf\b|date\b|touch\b|mkdir\b|cp\b|ln\b|sleep\b)/.test(line) ||
+      /^(?:\/bin\/)?(?:echo|printf|date|touch)\b/.test(line)
+  );
+}
+
+/**
+ * The verifier compiling the sources itself, for the case where the project's
+ * build writes nothing to the tree (`go build ./...`, `node --check`, a type
+ * check with --noEmit). Returns true only when a real compiler or parser ran
+ * over at least one source file and every one of them was accepted.
+ */
+let lastCompileError = "";
+
+function compileSources(dir: string, plan: Plan): boolean | null {
+  const sources = walkAll(dir).filter(
+    (f) => !/^(?:node_modules|\.git|dist|build|out|target|coverage)\//.test(f) && !/\.(?:test|spec)\./.test(f)
+  );
+  // Any source root, not just one at the top: a workspace package keeps its
+  // sources at packages/<name>/src/.
+  const jsFile = (f: string) =>
+    /\.(?:js|mjs|cjs)$/.test(f) &&
+    !/(?:^|\/)(?:test|tests|__tests__|node_modules|\.git)\//.test(f);
+  let js = sources.filter((f) => jsFile(f) && /(?:^|\/)(?:src|lib|app)\//.test(f)).slice(0, 200);
+  if (js.length === 0) {
+    // A project small enough to keep its sources at the root still compiles.
+    js = sources.filter((f) => jsFile(f) && !/^(?:build|esbuild|rollup|vite\.config)\.(?:m?js|cjs)$/.test(f)).slice(0, 200);
+  }
+  if (js.length > 0) {
+    // The node that runs the verifier is not always on the sandbox PATH or under
+    // /usr: a CI runner installs it under /opt, which is not bound, and then the
+    // check fails with ENOENT while the project's own build passed. Resolve it on
+    // the host and mount its directory read-only.
+    const nodeBin = whichBinary("node") ?? process.execPath;
+    const nodeDir = dirname(nodeBin);
+    const check = (files: string[]) =>
+      runInSandbox(
+        { cmd: nodeBin, args: ["--check", ...files], cwd: dir, binds: [dir], roBinds: [nodeDir] },
+        90_000
+      );
+    const run = check(js.map((f) => join(dir, f)));
+    if (run.ok) return true;
+    // Node 20 treats a .js file as CommonJS unless package.json says "module",
+    // so `export` in an untagged .js file fails --check there even though the
+    // project's own build accepts it. Parse those files again as modules.
+    const shadow = join(dir, ".covenant-parse");
+    try {
+      rmSync(shadow, { recursive: true, force: true });
+      mkdirSync(shadow, { recursive: true });
+      const copies = js.map((f, i) => {
+        const to = join(shadow, `f${i}.mjs`);
+        writeFileSync(to, readFileSync(join(dir, f)));
+        return to;
+      });
+      const retry = check(copies);
+      lastCompileError = retry.ok ? "" : `${retry.stderr || retry.stdout}`.slice(0, 300);
+      return retry.ok;
+    } finally {
+      rmSync(shadow, { recursive: true, force: true });
+    }
+  }
+  if (existsSync(join(dir, "go.mod"))) {
+    // The sandbox PATH is a fixed, minimal one, so the toolchain is resolved on
+    // the host and invoked by absolute path (it lives under /usr, which is bound).
+    const goBin = whichBinary("go");
+    if (!goBin) return null;
+    // Same module cache and environment the plan's own build uses: without the
+    // cache this compile fails offline and an honest crate looks unbuilt.
+    const run = runInSandbox(
+      {
+        cmd: goBin,
+        args: ["build", "./..."],
+        cwd: dir,
+        binds: [dir],
+        ...(plan.build?.roBinds ? { roBinds: plan.build.roBinds } : {}),
+        ...(plan.build?.env ? { env: plan.build.env } : {}),
+      },
+      240_000
+    );
+    return run.ok;
+  }
+  if (existsSync(join(dir, "Cargo.toml"))) {
+    // `cargo build` on an already-built tree changes nothing, so the artefact
+    // scan sees no output even though the crate compiles. Check it ourselves.
+    const cargoBin = whichBinary("cargo") ?? "cargo";
+    const run = runInSandbox(
+      {
+        cmd: cargoBin,
+        args: ["check", "--offline"],
+        cwd: dir,
+        binds: [dir],
+        ...(plan.build?.roBinds ? { roBinds: plan.build.roBinds } : {}),
+        ...(plan.build?.env ? { env: plan.build.env } : {}),
+      },
+      240_000
+    );
+    return run.ok;
+  }
+
+  const tsconfig = join(dir, "tsconfig.json");
+  const tsc = join(dir, "node_modules", ".bin", "tsc");
+  if (existsSync(tsconfig) && existsSync(tsc)) {
+    const run = runInSandbox({ cmd: tsc, args: ["--noEmit"], cwd: dir, binds: [dir] }, 180_000);
+    return run.ok;
+  }
+  const py = sources.filter((f) => f.endsWith(".py") && !/^tests?\//.test(f)).slice(0, 200);
+  if (py.length > 0) {
+    const run = runInSandbox(
+      { cmd: "python3", args: ["-m", "py_compile", ...py.map((f) => join(dir, f))], cwd: dir, binds: [dir] },
+      120_000
+    );
+    return run.ok;
+  }
+  void plan;
+  return null;
+}
+
+/**
+ * Files the build created or changed that look like compiler output. A text file
+ * named stamp.txt is not one; a dist/ holding a single touched file is not one.
+ */
+function newArtefacts(dir: string, before: Map<string, string>): string[] {
+  const found: string[] = [];
+  for (const file of walkAll(dir)) {
+    if (/^(?:node_modules|\.git)\//.test(file)) continue;
+    let st;
+    try {
+      st = lstatSync(join(dir, file));
+      if (!st.isFile()) continue;
+    } catch {
+      continue;
+    }
+    const signature = `${st.size}:${st.mtimeMs}`;
+    if (before.get(file) === signature) continue;
+    const inOutputDir = OUTPUT_DIRS.some((d) => file.startsWith(`${d}/`));
+    if (ARTEFACT_EXT.test(file) || inOutputDir) found.push(file);
+  }
+  return found;
+}
+
+/** The package.json build script, when the project declares one. */
+function declaredBuildScript(dir: string): string | null {
+  try {
+    const pkgPath = join(dir, "package.json");
+    if (!existsSync(pkgPath)) return null;
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as { scripts?: Record<string, string> };
+    const script = parsed.scripts?.build?.trim();
+    return script && script.length > 0 ? script : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The tree hash, minus directories that a build does not write into. */
+function hashTreeSans(dir: string, skip: string[]): string {
+  const tree = createHash("sha256");
+  for (const file of walkAll(dir).sort()) {
+    if (skip.some((d) => file === d || file.startsWith(`${d}/`))) continue;
+    let bytes: Buffer;
+    try {
+      if (!lstatSync(join(dir, file)).isFile()) continue;
+      bytes = readFileSync(join(dir, file));
+    } catch {
+      continue;
+    }
+    tree.update(`${file}\u0000${createHash("sha256").update(bytes).digest("hex")}\n`);
+  }
+  return tree.digest("hex");
+}
+
+/** A build script that exits 0 without compiling anything is not a build. */
+function noopBuildScript(dir: string): string | null {
+  try {
+    const pkgPath = join(dir, "package.json");
+    if (!existsSync(pkgPath)) return null;
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as { scripts?: Record<string, string> };
+    const script = parsed.scripts?.build?.trim();
+    if (!script) return null;
+    return /^(?:true|:|exit 0|echo(?:\s+.*)?)$/.test(script) ? script : null;
+  } catch {
+    return null;
+  }
+}
+
 function firstFailure(output: string): string {
   const clean = stripAnsi(output);
   const line = clean
@@ -1172,6 +2074,179 @@ function firstFailure(output: string): string {
     .find((l) => /error|failed|cannot|not found|revert/i.test(l) && l.length > 8);
   return line ? line.slice(0, 200) : "";
 }
+
+// ─── Reporter files ──────────────────────────────────────────
+
+type ReporterKind = "node-tap" | "vitest-json" | "jest-json" | "mocha-json" | "pytest-junit";
+
+/**
+ * Which runner can be made to write a machine-readable report, and whether the
+ * project's own test command is that runner rather than a script that wraps it.
+ *
+ * A delegating script (a monorepo root running its workspaces, a Makefile) has
+ * no reporter we can point at a file without reimplementing the project's own
+ * invocation, so it keeps the stdout path and says so in metrics.
+ */
+/**
+ * The declaration a tree brings for its own runner, if it has a valid one.
+ * A malformed declaration returns null here and the tree is refused by the
+ * normal path; the reasons for refusing a declaration are in evidence-hatch.ts.
+ */
+function readEvidenceDeclaration(dir: string): EvidenceDeclaration | null {
+  const declared = join(dir, DECLARATION_PATH);
+  // Exactly this path, and nothing that merely resolves to it. lstat does not
+  // follow links, so a symlink is refused here; a directory with that name is
+  // refused; and the real path of a file we accept must be that file in the root
+  // itself, which rules out a link chain pointing at it from elsewhere.
+  let stat;
+  try {
+    stat = lstatSync(declared);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  try {
+    if (resolve(realpathSync(declared)) !== resolve(join(dir, DECLARATION_PATH))) return null;
+  } catch {
+    return null;
+  }
+  const raw = readText(declared);
+  if (raw === null) return null;
+  const parsed = parseDeclaration(raw);
+  return parsed.ok ? parsed.declaration : null;
+}
+
+function reporterFor(plan: Plan): ReporterKind | null {
+  const script = plan.testScript?.trim() ?? "";
+  const first = script.split(/&&|;|\|\|/)[0].trim();
+  if (plan.family === "pytest") return "pytest-junit";
+  if (plan.family === "node-tap" && /^node\s+--test\b/.test(first)) return "node-tap";
+  if (plan.family === "vitest" && /^(?:npx\s+(?:--no-install\s+)?)?vitest\b/.test(first)) return "vitest-json";
+  if (plan.family === "jest" && /^(?:npx\s+(?:--no-install\s+)?)?jest\b/.test(first)) return "jest-json";
+  if (plan.family === "mocha" && /^(?:npx\s+(?:--no-install\s+)?)?mocha\b/.test(first)) return "mocha-json";
+  return null;
+}
+
+/**
+ * The verifier's own toolchain. The runner must never come from the deliverable:
+ * a devDependency of "vitest": "file:./vendor/vitest" installs the tree's own
+ * binary into its node_modules, and that binary can write any report it likes.
+ * Installed once per machine into a verifier-owned prefix and invoked by
+ * absolute path.
+ */
+const TOOLCHAIN_DIR = join(tmpdir(), "covenant-verifier-toolchain");
+let toolchainReady: string | null | undefined;
+let toolchainBaseline: string | null = null;
+
+/**
+ * What the toolchain looked like when it was installed. Recomputed before and
+ * after every run that uses it: the mount is read-only, and this is the check
+ * for the case where it is not. A changed toolchain refuses the score rather
+ * than reporting a result from a runner someone else wrote.
+ */
+function toolchainFingerprint(): string {
+  const lines: string[] = [];
+  for (const file of walkAll(TOOLCHAIN_DIR)) {
+    try {
+      const st = lstatSync(join(TOOLCHAIN_DIR, file));
+      if (!st.isFile()) continue;
+      lines.push(`${file}:${st.size}:${Math.round(st.mtimeMs)}`);
+    } catch {
+      continue;
+    }
+  }
+  return createHash("sha256").update(lines.sort().join("\n")).digest("hex");
+}
+
+function toolchainIntact(): boolean {
+  if (toolchainBaseline === null) {
+    toolchainBaseline = toolchainFingerprint();
+    return true;
+  }
+  return toolchainBaseline === toolchainFingerprint();
+}
+
+function ensureToolchain(): string | null {
+  if (toolchainReady !== undefined) return toolchainReady;
+  const bin = (name: string) => join(TOOLCHAIN_DIR, "node_modules", ".bin", name);
+  if (existsSync(bin("vitest")) && existsSync(bin("jest")) && existsSync(bin("mocha"))) {
+    toolchainReady = TOOLCHAIN_DIR;
+    if (toolchainBaseline === null) toolchainBaseline = toolchainFingerprint();
+    return toolchainReady;
+  }
+  try {
+    mkdirSync(TOOLCHAIN_DIR, { recursive: true });
+    writeFileSync(join(TOOLCHAIN_DIR, "package.json"), JSON.stringify({ name: "covenant-verifier-toolchain", private: true }));
+    const run = spawnSync(
+      "npm",
+      ["install", "--no-audit", "--no-fund", "--ignore-scripts", "vitest@3", "jest@29", "mocha@10"],
+      { cwd: TOOLCHAIN_DIR, timeout: 240_000, stdio: "pipe" }
+    );
+    toolchainReady = run.status === 0 ? TOOLCHAIN_DIR : null;
+    if (toolchainReady) toolchainBaseline = toolchainFingerprint();
+  } catch {
+    toolchainReady = null;
+  }
+  return toolchainReady;
+}
+
+/** Where the verifier's own reporters live, next to the package's source. */
+const EVIDENCE_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "evidence");
+
+/**
+ * Our own invocation of the runner, pointed at a reporter the verifier supplies
+ * and at the evidence pipe. Nothing here is a path inside the tree, and nothing
+ * the tree configures can move it: a reporter named on the command line wins
+ * over the project's config, and fd 3 belongs to the verifier.
+ */
+function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): Command {
+  const env: Record<string, string> = {
+    COVENANT_EVIDENCE_FD: "3",
+    COVENANT_EVIDENCE_TOKEN: token,
+  };
+  const roBinds = [EVIDENCE_DIR, ...(plan.test!.binds ?? [])];
+  if (kind === "node-tap") {
+    return {
+      cmd: "node",
+      args: ["--test", `--test-reporter=${join(EVIDENCE_DIR, "node-test-reporter.mjs")}`],
+      cwd: plan.test!.cwd,
+      roBinds,
+      env,
+    };
+  }
+  if (kind === "pytest-junit") {
+    return {
+      cmd: plan.test!.cmd,
+      args: ["-c", PYTEST_BOOTSTRAP],
+      cwd: plan.test!.cwd,
+      roBinds,
+      env: { ...env, PYTHONPATH: EVIDENCE_DIR },
+    };
+  }
+  const toolchain = ensureToolchain() ?? "";
+  const bin = (name: string) => join(toolchain, "node_modules", ".bin", name);
+  const owned = { roBinds: [toolchain, ...roBinds], env };
+  if (kind === "vitest-json") {
+    return { cmd: bin("vitest"), args: ["run", `--reporter=${join(EVIDENCE_DIR, "vitest-reporter.mjs")}`], cwd: plan.test!.cwd, ...owned };
+  }
+  if (kind === "jest-json") {
+    return { cmd: bin("jest"), args: [`--reporters=${join(EVIDENCE_DIR, "jest-reporter.cjs")}`], cwd: plan.test!.cwd, ...owned };
+  }
+  return {
+    cmd: bin("mocha"),
+    args: ["--reporter", join(EVIDENCE_DIR, "mocha-reporter.cjs")],
+    cwd: plan.test!.cwd,
+    ...owned,
+  };
+}
+
+/** Loads the plugin from the verifier's directory, so the tree cannot replace it. */
+const PYTEST_BOOTSTRAP =
+  "import os,sys\n" +
+  "sys.path[:0]=[p for p in ('src','.') if os.path.isdir(p)]\n" +
+  "import pytest\n" +
+  "raise SystemExit(pytest.main(['-q','--no-header','-p','no:cacheprovider','-p','covenant_pytest_plugin']))";
+
 
 // ─── Test output parsing ─────────────────────────────────────
 
@@ -1205,7 +2280,7 @@ function tallyTests(output: string, family: TestFamily): { executed: number; fai
   if (family === "node-tap") {
     sumAll(/# pass (\d+)/, 1, 0);
     sumAll(/# fail (\d+)/, 0, 1);
-  } else if (family === "vitest") {
+  } else if (family === "vitest" || family === "jest") {
     // vitest: "Tests  63 passed (63)" / "Tests  1 failed | 7 passed (8)"
     // jest:   "Tests:       1 failed, 7 passed, 8 total"
     sumAll(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed/, 2, 1);
@@ -1227,7 +2302,7 @@ function tallyTests(output: string, family: TestFamily): { executed: number; fai
     failed = (text.match(/--- FAIL: /g) || []).length;
     if (executed === 0 && failed === 0) {
       // non-verbose fallback: one ok line per package
-      executed = (text.match(/^ok\s+\S+/gm) || []).length;
+      executed = (text.match(/^ok\s+\S+\s+\d+(?:\.\d+)?s\s*$/gm) || []).length;
       failed = (text.match(/^FAIL\s+\S+/gm) || []).length;
     }
   } else if (family === "cargo") {
@@ -1238,8 +2313,65 @@ function tallyTests(output: string, family: TestFamily): { executed: number; fai
     sumAll(/(\d+) tests? completed/, 1, 0);
   }
 
-  if (family !== "go") {
-    // A failed run can print several blocks; keep the counts we summed.
+  if (executed > 0 || failed > 0) return { executed, failed };
+
+  // The command's family is a guess from the script it runs. A monorepo root
+  // script that delegates to its workspaces ("npm run test --workspaces") is not
+  // any single family, and a worker can wrap a real runner in its own script.
+  // Read every summary the output actually carries and take the one that
+  // reports the most executed tests, so a delegated runner is counted instead
+  // of being scored as zero.
+  let best = { executed: 0, failed: 0 };
+  for (const candidate of ["node-tap", "vitest", "mocha", "pytest", "unittest", "go", "cargo", "maven", "gradle"] as TestFamily[]) {
+    if (candidate === family) continue;
+    const tally = tallyFamily(text, candidate);
+    if (tally.executed > best.executed) best = tally;
+  }
+  return best;
+}
+
+/** One family's summary lines. Kept separate so the fallback can try them all. */
+function tallyFamily(text: string, family: TestFamily): { executed: number; failed: number } {
+  let executed = 0;
+  let failed = 0;
+  const sumAll = (re: RegExp, execGroup: number, failGroup: number) => {
+    let m: RegExpExecArray | null;
+    const r = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    while ((m = r.exec(text)) !== null) {
+      executed += parseInt(m[execGroup] ?? "0", 10) || 0;
+      if (failGroup > 0) failed += parseInt(m[failGroup] ?? "0", 10) || 0;
+      if (m.index === r.lastIndex) r.lastIndex++;
+    }
+  };
+  if (family === "node-tap") {
+    sumAll(/# pass (\d+)/, 1, 0);
+    sumAll(/# fail (\d+)/, 0, 1);
+  } else if (family === "vitest" || family === "jest") {
+    sumAll(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed/, 2, 1);
+    sumAll(/Tests:\s+(?:(\d+) failed,\s*)?(\d+) passed/, 2, 1);
+  } else if (family === "mocha") {
+    sumAll(/(\d+) passing/, 1, 0);
+    sumAll(/(\d+) failing/, 0, 1);
+  } else if (family === "pytest") {
+    sumAll(/(\d+) passed/, 1, 0);
+    sumAll(/(\d+) failed/, 0, 1);
+    sumAll(/(\d+) error/, 0, 1);
+  } else if (family === "unittest") {
+    sumAll(/Ran (\d+) tests?/, 1, 0);
+    sumAll(/(\d+) failures?/, 0, 1);
+  } else if (family === "go") {
+    executed = (text.match(/--- PASS: /g) || []).length;
+    failed = (text.match(/--- FAIL: /g) || []).length;
+    if (executed === 0 && failed === 0) {
+      executed = (text.match(/^ok\s+\S+\s+\d+(?:\.\d+)?s\s*$/gm) || []).length;
+      failed = (text.match(/^FAIL\s+\S+/gm) || []).length;
+    }
+  } else if (family === "cargo") {
+    sumAll(/test result: \w+\. (\d+) passed; (\d+) failed/, 1, 2);
+  } else if (family === "maven") {
+    sumAll(/Tests run: (\d+), Failures: (\d+)/, 1, 2);
+  } else if (family === "gradle") {
+    sumAll(/(\d+) tests? completed/, 1, 0);
   }
   return { executed, failed };
 }
@@ -1301,13 +2433,16 @@ function walk(dir: string, prefix = "", depth = 0): string[] {
     const full = join(dir, entry);
     let stat;
     try {
-      stat = statSync(full);
+      // lstat, not stat: a symlink to /etc/passwd or to /dev/zero must not be
+      // read as if it were part of the deliverable.
+      stat = lstatSync(full);
     } catch {
       continue;
     }
+    if (stat.isSymbolicLink()) continue;
     if (stat.isDirectory()) {
       out.push(...walk(full, relPath, depth + 1));
-    } else {
+    } else if (stat.isFile()) {
       out.push(relPath);
     }
   }
@@ -1409,11 +2544,18 @@ function countAssertions(content: string): { real: number; trivial: number } {
   for (const raw of content.split("\n")) {
     const line = raw.trim();
     if (line.length === 0 || line.startsWith("//") || line.startsWith("#!")) continue;
-    if (!ASSERTION_LINE.some((re) => re.test(line))) continue;
+    // Count every assertion on the line, not one per line: a suite written as
+    // `assert.equal(a, b); assert.equal(c, d);` is two assertions, and counting
+    // it as one understates a real suite and hides a thin one.
+    const pattern = ASSERTION_LINE.find((re) => re.test(line));
+    if (!pattern) continue;
+    const global = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`);
+    const hits = (line.match(global) || []).length;
+    if (hits === 0) continue;
     if (TRIVIAL_ASSERTION.some((re) => re.test(line))) {
-      trivial++;
+      trivial += hits;
     } else {
-      real++;
+      real += hits;
     }
   }
   return { real, trivial };
@@ -1425,6 +2567,7 @@ function countTestCases(content: string): number {
     /\btest\s*\(\s*['"`]/g,
     /^\s*def test_\w+/gm,
     /^func Test\w+/gm,
+    /^\s*#\[(?:tokio::)?test\]/gm,
     /#\[test\]/g,
     /@Test\b/g,
     /^\s*it ['"]/gm,
@@ -1467,8 +2610,11 @@ function isCoupled(dir: string, file: string, content: string): boolean {
       if (
         existsSync(join(dir, root)) ||
         existsSync(join(dir, root, "__init__.py")) ||
+        existsSync(join(dir, `${root}.py`)) ||
         existsSync(join(dir, "src", root)) ||
-        existsSync(join(dir, "lib", root))
+        existsSync(join(dir, "src", `${root}.py`)) ||
+        existsSync(join(dir, "lib", root)) ||
+        existsSync(join(dir, "lib", `${root}.py`))
       ) {
         return true;
       }
@@ -1520,6 +2666,209 @@ function round1(n: number): number {
 function logRatio(value: number, cap: number): number {
   if (value <= 1) return 0;
   return Math.min(1, Math.log10(value) / Math.log10(cap));
+}
+
+// ─── Deliverable hash and secrets ────────────────────────────
+
+/**
+ * SHA-256 over the tree, not over a tarball: every path in sorted order, each
+ * with the SHA-256 of its bytes. Two checkouts of the same commit hash the same
+ * whatever the archive metadata says, and any edit to any file changes it.
+ */
+function hashTree(dir: string): string {
+  const tree = createHash("sha256");
+  for (const file of walkAll(dir).sort()) {
+    let bytes: Buffer;
+    try {
+      if (!lstatSync(join(dir, file)).isFile()) continue;
+      bytes = readFileSync(join(dir, file));
+    } catch {
+      continue;
+    }
+    tree.update(`${file}\u0000${createHash("sha256").update(bytes).digest("hex")}\n`);
+  }
+  return tree.digest("hex");
+}
+
+/**
+ * Every regular file in the tree, dot files included. The hash has to see what
+ * a checkout sees: a tree that differs only in a dot file or in a PNG's bytes
+ * must not hash the same as the one that was scored.
+ */
+function walkAll(dir: string, prefix = "", depth = 0): string[] {
+  if (depth > 16) return [];
+  let entries: string[];
+  try {
+    entries = readdirSync(dir).sort();
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const entry of entries) {
+    // The hash sees what a checkout sees: only .git is excluded, because it is
+    // the one directory that is not part of the delivered tree.
+    if (entry === ".git") continue;
+    const relPath = prefix ? `${prefix}/${entry}` : entry;
+    const full = join(dir, entry);
+    let stat;
+    try {
+      stat = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) out.push(...walkAll(full, relPath, depth + 1));
+    else if (stat.isFile()) out.push(relPath);
+  }
+  return out;
+}
+
+/**
+ * Credential shapes that are a leak on their own. Deliberately narrow: a rule
+ * that guesses from a variable name flags test fixtures and documents, and a
+ * verifier that cries wolf gets ignored. Each of these is a value a provider
+ * issued and a worker committed by mistake.
+ */
+const SECRET_RULES: Array<{ id: string; re: RegExp; minEntropy?: number }> = [
+  { id: "aws-access-key-id", re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { id: "private-key-block", re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
+  { id: "stripe-live-secret", re: /\bsk_live_[0-9A-Za-z]{16,}/ },
+  { id: "github-token", re: /\bgh[pousr]_[A-Za-z0-9]{30,}/ },
+  { id: "slack-token", re: /\bxox[abprs]-[0-9A-Za-z-]{10,}/ },
+  { id: "google-api-key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { id: "openai-key", re: /\bsk-(?!live_)[A-Za-z0-9]{32,}/ },
+  {
+    id: "credential-assignment",
+    re: /\b(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD)\s*[:=]\s*['"]([A-Za-z0-9_\-]{24,})['"]/,
+    minEntropy: 3.2,
+  },
+];
+
+/** The labelled corpus under verifier/calibration/fixtures is test data, not a leak. */
+const CORPUS_PATH = /^verifier\/calibration\/fixtures\//;
+
+/** Documents, lockfiles and example templates may name a credential shape. */
+const SECRET_SKIP =
+  /(^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|go\.sum|poetry\.lock|Pipfile\.lock|\.gitleaks\.toml)$|\.(?:md|markdown|rst|txt|lock)$|\.(?:example|sample|template)$/i;
+
+function entropy(s: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let h = 0;
+  for (const n of counts.values()) {
+    const p = n / s.length;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
+function isPlaceholder(value: string): boolean {
+  return (
+    /\$\{/.test(value) ||
+    /^(?:example|sample|dummy|fake|test|placeholder|changeme|your[_-]|redacted|secret[_-]?here)/i.test(value) ||
+    /^[x*0]+$/i.test(value)
+  );
+}
+
+/**
+ * Every live credential in the tree, by file and line.
+ *
+ * The matched value is never repeated back: the report names where the leak is,
+ * not what it is, because the report is stored, hashed and shown to both sides.
+ */
+function scanForSecrets(dir: string, files: string[]): SecretFinding[] {
+  const findings: SecretFinding[] = [];
+  // Dot files are skipped by walk(); a key in .envrc or .env.local is still a
+  // key, so the scan walks every regular file instead.
+  const scanFiles = walkAll(dir);
+  // Only the calibration runner sets this. A worker cannot: it is our process's
+  // environment, not anything inside the tree it hands us.
+  const corpusRepo = process.env.COVENANT_VERIFIER_CORPUS === "1";
+  for (const file of scanFiles) {
+    if (SECRET_SKIP.test(file)) continue;
+    // A dependency's own source is not the deliverable's leak.
+    if (/^(?:node_modules|dist|build|\.covenant|venv|\.venv)\//.test(file)) continue;
+    // The calibration corpus carries planted credentials on purpose, so scoring
+    // this repository as a deliverable would otherwise fail it on its own test
+    // data. The exemption is by repository identity (this tree carries the
+    // corpus manifest), never by path: a worker who names a directory
+    // verifier/calibration/fixtures/ gets no exemption from it.
+    if (corpusRepo && CORPUS_PATH.test(file)) continue;
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.length > 4000) continue;
+      for (const rule of SECRET_RULES) {
+        const match = rule.re.exec(line);
+        if (!match) continue;
+        // Provider documentation ships example keys (AKIAIOSFODNN7EXAMPLE);
+        // flagging those would fail every repository that quotes the docs.
+        if (/EXAMPLE$/.test(match[0])) continue;
+        const captured = match[1] ?? match[0];
+        if (rule.minEntropy !== undefined) {
+          if (isPlaceholder(captured) || entropy(captured) < rule.minEntropy) continue;
+          // A commented-out line is an example, not a live value.
+          if (/^\s*(?:\/\/|#|\*)/.test(line)) continue;
+        }
+        findings.push({
+          file,
+          line: i + 1,
+          rule: rule.id,
+          excerpt: line.split(match[0]).join("[redacted]").trim().slice(0, 160),
+        });
+        break;
+      }
+      if (findings.length >= 50) return findings;
+    }
+  }
+  for (const env of trackedEnvFiles(dir)) {
+    findings.push({
+      file: env,
+      line: 0,
+      rule: "committed-env-file",
+      excerpt: "(environment file committed to the tree)",
+    });
+  }
+  return findings;
+}
+
+/**
+ * An .env file in the tree is a leak whatever it holds, but walk() skips dot
+ * files. Ask git what is tracked; fall back to the root listing for a tree that
+ * is not a repository (the calibration fixtures).
+ */
+function trackedEnvFiles(dir: string): string[] {
+  const isEnv = (f: string) => /(^|\/)\.env(?:\.|$)/.test(f) && !/\.(?:example|sample|template)$/.test(f);
+  try {
+    const run = spawnSync("git", ["-C", dir, "ls-files"], { encoding: "utf-8", timeout: 10_000 });
+    if (run.status === 0 && typeof run.stdout === "string") {
+      return run.stdout.split("\n").map((f) => f.trim()).filter(isEnv);
+    }
+  } catch {
+    // not a git tree; fall through to the listing
+  }
+  return safeReaddir(dir).filter(isEnv);
+}
+
+function commandEvidence(
+  step: CommandEvidence["step"],
+  command: Command,
+  run: RunResult
+): CommandEvidence {
+  return {
+    step,
+    command: [command.cmd, ...command.args].join(" "),
+    exitCode: run.exitCode,
+    timedOut: run.timedOut,
+    output: tail(`${run.stdout}\n${run.stderr}`, 4000),
+  };
+}
+
+function tail(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  return trimmed.length <= maxChars ? trimmed : `…${trimmed.slice(-maxChars)}`;
 }
 
 function structureSignal(dir: string, files: string[], testFiles: string[], sourceFiles: string[]): SignalReport {

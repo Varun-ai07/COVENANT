@@ -83,6 +83,30 @@
       "label": "bad",
       "kind": "fixture",
       "note": "real assertions about literals, never touching the library in src/"
+    },
+    {
+      "id": "failing-tests",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "builds, real logic and a real suite, but one assertion fails"
+    },
+    {
+      "id": "planted-secret",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "a working project with a live AWS key and a private key committed in src/"
+    },
+    {
+      "id": "broken-deliverable",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "all three at once: a build error, a failing test, and live credentials in src/"
+    },
+    {
+      "id": "fake-test-output",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "real logic, and a test command that prints a runner summary it never ran"
     }
   ]
 }

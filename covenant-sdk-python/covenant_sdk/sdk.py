@@ -50,6 +50,55 @@ def _load_abi(name: str) -> List[Dict[str, Any]]:
     return data
 
 
+
+def _attestation_tuple(attestation: dict) -> dict:
+    """Flatten an attestation dict into the five arguments submitWork takes.
+
+    Accepted keys: version, task_id, chain_id, escrow, worker, commit, repo_hash,
+    path_hash, artifact_hash, key_fingerprint, key_scheme, issued_at, repo_url,
+    path, key_material, worker_signature. Hex values may be str or bytes.
+    """
+
+    def h(value, size):
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value)
+        text = str(value)
+        if text.startswith("0x"):
+            text = text[2:]
+        raw = bytes.fromhex(text)
+        if len(raw) > size:
+            raise ValueError(f"value is {len(raw)} bytes, expected at most {size}")
+        return raw.rjust(size, b"\x00")
+
+    struct = (
+        int(attestation["version"]),
+        int(attestation["task_id"]),
+        int(attestation["chain_id"]),
+        attestation["escrow"],
+        attestation["worker"],
+        h(attestation["commit"], 20),
+        h(attestation["repo_hash"], 32),
+        h(attestation["path_hash"], 32),
+        h(attestation["artifact_hash"], 32),
+        h(attestation["key_fingerprint"], 32),
+        int(attestation["key_scheme"]),
+        int(attestation["issued_at"]),
+    )
+    key_material = attestation["key_material"]
+    if isinstance(key_material, str):
+        key_material = bytes.fromhex(key_material[2:] if key_material.startswith("0x") else key_material)
+    signature = attestation["worker_signature"]
+    if isinstance(signature, str):
+        signature = bytes.fromhex(signature[2:] if signature.startswith("0x") else signature)
+    return {
+        "struct": struct,
+        "repo_url": attestation["repo_url"],
+        "path": attestation.get("path", ""),
+        "key_material": key_material,
+        "worker_signature": signature,
+    }
+
+
 def _bytes32(value: str) -> bytes:
     """Coerce a hex string, a 0x-prefixed hash or plain text into 32 bytes.
 
@@ -347,15 +396,26 @@ class CovenantSDK:
         )
         return self._send_transaction(tx)
 
-    def submit_work_v5(self, task_id: int, deliverable_hash: str) -> str:
+    def submit_work_v5(self, task_id: int, attestation: dict) -> str:
         """Worker submits the deliverable (CovenantEscrow.submitWork).
+
+        The submission is a signed attestation: the commit, the repository and the
+        tree that will be scored, plus the commit key and the worker's signature.
+        The escrow refuses a bare hash, because a hash of a public URL proves
+        nothing about who wrote the work.
 
         Allowed only while the task is Funded and up to and including its
         deadline. Reverts NotWorker, NotFunded or DeadlineExceeded.
         """
         self._require_wallet()
+        att = _attestation_tuple(attestation)
         tx = self._covenant_escrow.functions.submitWork(
-            task_id, _bytes32(deliverable_hash)
+            task_id,
+            att["struct"],
+            att["repo_url"],
+            att["path"],
+            att["key_material"],
+            att["worker_signature"],
         ).build_transaction(self._base_tx())
         return self._send_transaction(tx)
 
@@ -611,8 +671,14 @@ class CovenantSDK:
             Transaction hash.
         """
         self._require_wallet()
+        att = _attestation_tuple(deliverable_hash)
         tx = self._escrow.functions.submitWork(
-            task_id, deliverable_hash
+            task_id,
+            att["struct"],
+            att["repo_url"],
+            att["path"],
+            att["key_material"],
+            att["worker_signature"],
         ).build_transaction(self._base_tx())
         return self._send_transaction(tx)
 

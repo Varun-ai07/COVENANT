@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { submitVerdict, clientApproval } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * Fix 1 — reputation must actually move.
@@ -60,11 +61,11 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
 
   it("moves the worker and client reputation after a completed task", async function () {
     const { taskId } = await fundedTask();
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     await submitVerdict(escrow, verifier, {
       taskId,
       worker: worker.address,
-      deliverableHash: ethers.ZeroHash,
+      
       score: 90,
     });
     const sig = await clientApproval(escrow, client, taskId);
@@ -79,7 +80,7 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
 
   it("moves the worker reputation down after a failed task", async function () {
     const { taskId } = await fundedTask();
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
 
     await expect(escrow.connect(owner).failTask(taskId, ethers.ZeroHash))
       .to.emit(identity, "ReputationUpdated")
@@ -99,7 +100,7 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
 
   it("moves both scores on a dispute outcome", async function () {
     const { taskId } = await fundedTask();
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     await escrow.connect(client).disputeTask(taskId);
     await arbitration.connect(client).createDispute(taskId, ethers.ZeroHash);
 
@@ -122,7 +123,7 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
 
   it("gives the worker a bonus and the client a penalty when the worker wins", async function () {
     const { taskId } = await fundedTask();
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     await escrow.connect(client).disputeTask(taskId);
     await arbitration.connect(worker).createDispute(taskId, ethers.ZeroHash);
 
@@ -205,11 +206,11 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
     await freshEscrow
       .connect(client)
       .createTask(worker.address, 1000, now + 2 * HOUR + 120, ethers.ZeroHash, { value: 1000 });
-    await freshEscrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await freshEscrow.connect(worker).submitWork(1, ...(await attestationArgs(freshEscrow, worker, 1)));
     await submitVerdict(freshEscrow, verifier, {
       taskId: 1,
       worker: worker.address,
-      deliverableHash: ethers.ZeroHash,
+      
       score: 90,
     });
     const sig = await clientApproval(freshEscrow, client, 1);

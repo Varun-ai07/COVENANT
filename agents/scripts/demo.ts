@@ -2,15 +2,15 @@
  * COVENANT Demo Script
  * Full client→worker→verify flow using V5 contracts
  */
-import { createPublicClient, createWalletClient, http, parseEther, formatEther, keccak256, toUtf8Bytes } from "viem";
+import { createPublicClient, createWalletClient, http, parseEther, formatEther, keccak256, sha256, toUtf8Bytes } from "viem";
 import { baseSepolia } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
 import * as dotenv from "dotenv";
 
 dotenv.config();
 
-const IDENTITY_ADDRESS = "0xFa1bFd34290bf12A2F09Ea24Cda05E71cc79c1fF";
-const ESCROW_ADDRESS = "0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77";
+const IDENTITY_ADDRESS = "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf";
+const ESCROW_ADDRESS = "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61";
 
 const IDENTITY_ABI = [
   "function register(uint96 stake, bytes32 metadataRoot) payable",
@@ -20,7 +20,7 @@ const IDENTITY_ABI = [
 
 const ESCROW_ABI = [
   "function createTask(address worker, uint128 amount, uint32 deadline, bytes32 metaHash) payable returns (uint256)",
-  "function submitWork(uint256 taskId, bytes32 deliverableHash)",
+  "function submitWork(uint256 taskId, tuple(uint8 version, uint256 taskId, uint256 chainId, address escrow, address worker, bytes20 commit, bytes32 repoHash, bytes32 pathHash, bytes32 artifactHash, bytes32 keyFingerprint, uint8 keyScheme, uint64 issuedAt) att, string repoUrl, string path, bytes keyMaterial, bytes workerSignature)",
   "function completeTask(uint256 taskId, bytes calldata clientSignature)",
   "function getTask(uint256 taskId) view returns (tuple(address client, address worker, uint128 amount, uint32 deadline, uint8 status, uint8 disputeCount, bytes32 metaHash))",
   "function taskCount() view returns (uint256)",
@@ -97,14 +97,57 @@ async function main() {
   await publicClient.waitForTransactionReceipt({ hash: createHash });
   console.log(`Task created ✓ (TX: ${createHash})`);
 
-  // Step 3: Worker submits work
+  // Step 3: Worker submits work. The submission is a signed attestation: the
+  // commit, the repository and the tree that will be scored. The escrow refuses
+  // a bare hash, because a hash of a public URL proves nothing about authorship.
   console.log("\n[3/6] Worker submitting work...");
-  const deliverableHash = keccak256(toUtf8Bytes("QmDeliveredCodeCID123"));
+  const repoUrl = "https://github.com/Varun-ai07/COVENANT";
+  const commit = ("0x" + keccak256(toUtf8Bytes("demo-commit")).slice(2, 42)) as `0x${string}`;
+  const treeId = keccak256(toUtf8Bytes("demo-tree")).slice(2, 42);
+  const keyMaterial = toUtf8Bytes("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDEMOKEY covenant-demo");
+  // sha256, not keccak: the escrow checks sha256(keyMaterial) against the struct.
+  const keyFingerprint = sha256(keyMaterial);
+  const { chainId } = await publicClient.getChainId().then((id) => ({ chainId: id }));
+  const struct = {
+    version: 1,
+    taskId: 1n,
+    chainId: BigInt(chainId),
+    escrow: ESCROW_ADDRESS as `0x${string}`,
+    worker: workerAccount.address,
+    commit,
+    repoHash: keccak256(toUtf8Bytes(repoUrl)),
+    pathHash: keccak256(toUtf8Bytes("")),
+    artifactHash: keccak256(toUtf8Bytes(treeId)),
+    keyFingerprint,
+    keyScheme: 2,
+    issuedAt: BigInt(Math.floor(Date.now() / 1000)),
+  };
+  const workerSignature = await workerAccount.signTypedData({
+    domain: { name: "CovenantEscrow", version: "5", chainId: Number(chainId), verifyingContract: ESCROW_ADDRESS as `0x${string}` },
+    types: {
+      Submission: [
+        { name: "version", type: "uint8" },
+        { name: "taskId", type: "uint256" },
+        { name: "chainId", type: "uint256" },
+        { name: "escrow", type: "address" },
+        { name: "worker", type: "address" },
+        { name: "commit", type: "bytes20" },
+        { name: "repoHash", type: "bytes32" },
+        { name: "pathHash", type: "bytes32" },
+        { name: "artifactHash", type: "bytes32" },
+        { name: "keyFingerprint", type: "bytes32" },
+        { name: "keyScheme", type: "uint8" },
+        { name: "issuedAt", type: "uint64" },
+      ],
+    },
+    primaryType: "Submission",
+    message: struct,
+  });
 
   const { request: submitReq } = await publicClient.simulateContract({
     address: ESCROW_ADDRESS, abi: ESCROW_ABI,
     functionName: "submitWork",
-    args: [1n, deliverableHash],
+    args: [1n, struct, repoUrl, "", keyMaterial, workerSignature],
     account: workerAccount.address,
   });
   const submitHash = await workerWallet.writeContract(submitReq);

@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * Fix 3 — dispute settlement must not destroy funds.
@@ -49,7 +50,7 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
     await escrow
       .connect(client)
       .createTask(worker.address, AMOUNT, now + 2 * HOUR + 120, ethers.ZeroHash, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await escrow.connect(client).disputeTask(1);
     await arbitration.connect(client).createDispute(1, ethers.ZeroHash);
     if (clientStakes) await arbitration.connect(client).stakeForDispute(1, { value: STAKE });

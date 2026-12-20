@@ -5,6 +5,16 @@ interface ICovenantEscrow {
     event TaskCreated(uint256 indexed taskId, address indexed client, bytes32 metaHash);
     event TaskFunded(uint256 indexed taskId, uint128 amount);
     event TaskSubmitted(uint256 indexed taskId, address indexed worker, bytes32 deliverableHash);
+    event SubmissionAttested(
+        uint256 indexed taskId,
+        address indexed worker,
+        bytes32 attestationHash,
+        bytes attestation,
+        string repoUrl,
+        string path,
+        bytes keyMaterial,
+        bytes workerSignature
+    );
     event TaskCompleted(uint256 indexed taskId, uint128 payout);
     event TaskFailed(uint256 indexed taskId, bytes32 reason);
     event TaskCancelled(uint256 indexed taskId);
@@ -22,7 +32,15 @@ interface ICovenantEscrow {
     ) external payable returns (uint256 taskId);
 
     function fundTask(uint256 taskId) external payable;
-    function submitWork(uint256 taskId, bytes32 deliverableHash) external;
+    function submitWork(
+        uint256 taskId,
+        SubmissionAttestation calldata att,
+        string calldata repoUrl,
+        string calldata path,
+        bytes calldata keyMaterial,
+        bytes calldata workerSignature
+    ) external;
+    function rejectByVerdict(uint256 taskId) external returns (uint128 refunded);
     function completeTask(uint256 taskId, bytes calldata clientSignature) external;
     function failTask(uint256 taskId, bytes32 reason) external;
     function cancelTask(uint256 taskId) external;
@@ -50,6 +68,22 @@ interface ICovenantEscrow {
     function getVerdict(uint256 taskId) external view returns (Verdict memory);
     function hasPassingVerdict(uint256 taskId) external view returns (bool);
     function taskCount() external view returns (uint256);
+
+    /// @dev The signed submission record. Mirrors CovenantEscrow.SubmissionAttestation.
+    struct SubmissionAttestation {
+        uint8 version;
+        uint256 taskId;
+        uint256 chainId;
+        address escrow;
+        address worker;
+        bytes20 commit;
+        bytes32 repoHash;
+        bytes32 pathHash;
+        bytes32 artifactHash;
+        bytes32 keyFingerprint;
+        uint8 keyScheme;
+        uint64 issuedAt;
+    }
 
     struct Verdict {
         uint8 score;

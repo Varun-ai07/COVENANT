@@ -6,7 +6,7 @@
  * the call ends. One section = one chain = one deploy.
  */
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -66,11 +66,61 @@ async function rpcAlive() {
   }
 }
 
+/** Newest mtime among the Solidity sources and the build config, or 0. */
+function newestSourceMtime() {
+  let newest = 0;
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const path = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name !== "node_modules" && e.name !== "artifacts" && e.name !== "cache") walk(path);
+        continue;
+      }
+      if (!e.name.endsWith(".sol")) continue;
+      const m = statSync(path).mtimeMs;
+      if (m > newest) newest = m;
+    }
+  };
+  walk(join(CONTRACTS_DIR, "contracts"));
+  for (const config of ["hardhat.config.ts", "hardhat.config.js", "hardhat.config.cjs", "package.json"]) {
+    const path = join(CONTRACTS_DIR, config);
+    if (existsSync(path)) newest = Math.max(newest, statSync(path).mtimeMs);
+  }
+  return newest;
+}
+
+/**
+ * Refuse to run on a tree that has no compiled contracts, or that has compiled
+ * contracts older than the sources they came from.
+ *
+ * A fresh checkout has no artifacts at all: `artifacts/` is gitignored, so a
+ * clean runner used to fail here with an error telling you to run something
+ * that would not have fixed it. A leftover artifact from an earlier contract
+ * version is worse than no artifact, because the run goes green on bytecode
+ * nobody deployed today. Both are caught here, before any section runs.
+ */
 export function assertArtifacts() {
   const marker = join(CONTRACTS_DIR, "artifacts", "contracts", "v5", "core", "CovenantEscrow.sol", "CovenantEscrow.json");
   if (!existsSync(marker)) {
     throw new Error(
-      "contracts are not compiled. Run `npm run prove` from the repo root, or `cd contracts && npx hardhat compile`."
+      "contracts are not compiled (no CovenantEscrow artifact). Run `npm run prove` from the repo root, " +
+        "which installs the contracts toolchain and compiles them, or `npm ci --prefix contracts && npm --prefix contracts run compile`."
+    );
+  }
+  const built = statSync(marker).mtimeMs;
+  const newest = newestSourceMtime();
+  if (newest > built) {
+    const which = new Date(newest).toISOString();
+    const when = new Date(built).toISOString();
+    throw new Error(
+      `contracts are stale: a source file changed at ${which} but the artifacts were compiled at ${when}. ` +
+        "Recompile before proving anything: `npm run prove` (which compiles first) or `npm --prefix contracts run compile`."
     );
   }
 }
@@ -165,6 +215,17 @@ export async function withChain(fn) {
   node.stdout.on("data", (d) => (nodeLog += d));
   node.stderr.on("data", (d) => (nodeLog += d));
 
+  // A node that dies mid-section used to surface only as "socket hang up" on
+  // whatever call came next, which says nothing about which process died or
+  // why. Record the exit and report it with the failure.
+  let nodeExit = null;
+  node.on("exit", (code, signal) => {
+    nodeExit = { code, signal, at: new Date().toISOString() };
+  });
+  node.on("error", (e) => {
+    nodeExit = { code: null, signal: null, error: e.message, at: new Date().toISOString() };
+  });
+
   const stop = () => {
     try {
       process.kill(-node.pid, "SIGKILL");
@@ -177,6 +238,24 @@ export async function withChain(fn) {
     }
   };
 
+  const describeNode = () => {
+    const parts = [];
+    if (nodeExit) {
+      parts.push(
+        `the hardhat node exited (code ${nodeExit.code}, signal ${nodeExit.signal}` +
+          (nodeExit.error ? `, error ${nodeExit.error}` : "") +
+          `) at ${nodeExit.at}`
+      );
+    } else {
+      parts.push("the hardhat node was still running");
+    }
+    const oom = readOomKills();
+    parts.push(oom === null ? "cgroup oom_kill count: not readable here" : `cgroup oom_kill count: ${oom}`);
+    const tail = nodeLog.trim().split("\n").slice(-25).join("\n");
+    if (tail) parts.push(`node output (last 25 lines):\n${tail}`);
+    return parts.join("\n");
+  };
+
   try {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
@@ -187,12 +266,35 @@ export async function withChain(fn) {
       throw new Error(`hardhat node did not come up on ${RPC_URL}:\n${nodeLog.slice(-2000)}`);
     }
     const addresses = await deploy();
-    return await fn(addresses);
+    try {
+      return await fn(addresses);
+    } catch (e) {
+      // Only add the chain's own state to a failure, never to a pass.
+      throw new Error(`${e && e.message ? e.message : e}\n\n[chain] ${describeNode()}`);
+    }
   } finally {
     stop();
     await sleep(500);
     if (original !== null) writeFileSync(ADDRESS_FILE, original);
   }
+}
+
+/**
+ * The runner's cgroup OOM kill count, or null when it cannot be read. A node
+ * that disappears under memory pressure leaves this number behind; a node that
+ * was signalled by another process does not.
+ */
+export function readOomKills() {
+  for (const path of ["/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"]) {
+    try {
+      const text = readFileSync(path, "utf8");
+      const m = text.match(/oom_kill(?:ed)?\s+(\d+)/);
+      if (m) return Number(m[1]);
+    } catch {
+      /* not readable here */
+    }
+  }
+  return null;
 }
 
 export function etherscanless(address) {
