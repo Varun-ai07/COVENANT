@@ -27,8 +27,8 @@ import {
 } from "viem";
 import { failoverTransport, rpcUrls, describeRpcServing } from "./lib/rpc-failover.js";
 import { privateKeyToAccount } from "viem/accounts";
-import { execFileSync } from "child_process";
-import { existsSync, rmSync } from "fs";
+import { execFileSync, spawn } from "child_process";
+import { existsSync, mkdirSync, rmSync } from "fs";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
 import { loadStore, saveStore } from "./lib/store.js";
@@ -189,6 +189,85 @@ export function assertSubmissionCoherent(
       `task ${taskId}: the submission index names ${indexedUrl} but the attestation names ${attested.repoUrl}; refusing to score either`
     );
   }
+}
+
+
+/**
+ * The subtree an attestation names, as something git can materialise.
+ *
+ * `path` in the attestation is the tree the worker says will be scored, and the
+ * artifactHash is that tree's hash. Scoring the whole checkout instead makes the
+ * two different things: a clean subtree cannot vouch for a poisoned sibling, and
+ * a planted fixture elsewhere sinks a good subtree. Empty or "/" means the whole
+ * tree, which is what submissions made before paths existed carry.
+ */
+export function subtreeSpec(commit: string, path: string | undefined): string | null {
+  const cleaned = (path ?? "").trim();
+  if (!cleaned || cleaned === "/" || cleaned === ".") return null;
+  if (cleaned.startsWith("/") || cleaned.includes("..") || cleaned.includes("\\")) {
+    throw new Error(`the attested path ${JSON.stringify(cleaned)} is not a path inside the repository; refusing to score it`);
+  }
+  return `${commit}:${cleaned}`;
+}
+
+/**
+ * Materialise one tree from a clone into a clean directory, shell-free.
+ *
+ * git archive streams the tree and tar unpacks it; neither sees a shell, so a
+ * path or commit that carries shell syntax is a git error rather than a command.
+ * A tree that cannot be produced throws: falling back to the whole checkout
+ * would reintroduce exactly the mismatch this exists to remove.
+ */
+export async function materialiseSubtree(
+  repoDir: string,
+  spec: string,
+  destDir: string
+): Promise<void> {
+  mkdirSync(destDir, { recursive: true });
+  await new Promise<void>((resolve, reject) => {
+    const archive = spawn("git", ["-C", repoDir, "archive", "--format=tar", spec], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const untar = spawn("tar", ["-x", "-C", destDir], { stdio: ["pipe", "ignore", "pipe"] });
+    let archiveErr = "";
+    let untarErr = "";
+    archive.stderr.on("data", (d) => (archiveErr += String(d)));
+    untar.stderr.on("data", (d) => (untarErr += String(d)));
+    archive.stdout.pipe(untar.stdin);
+    let pending = 2;
+    const done = () => {
+      if (--pending > 0) return;
+      if (archiveFailed) {
+        reject(new Error(`the attested tree ${spec} could not be produced: ${archiveErr.trim() || "git archive failed"}`));
+        return;
+      }
+      if (untarFailed) {
+        reject(new Error(`the attested tree ${spec} could not be unpacked: ${untarErr.trim() || "tar failed"}`));
+        return;
+      }
+      resolve();
+    };
+    let archiveFailed = false;
+    let untarFailed = false;
+    archive.on("close", (code) => {
+      archiveFailed = code !== 0;
+      done();
+    });
+    untar.on("close", (code) => {
+      untarFailed = code !== 0;
+      done();
+    });
+    archive.on("error", (err) => {
+      archiveFailed = true;
+      archiveErr += String(err);
+      done();
+    });
+    untar.on("error", (err) => {
+      untarFailed = true;
+      untarErr += String(err);
+      done();
+    });
+  });
 }
 
 /**
@@ -882,11 +961,35 @@ export class AutoVerifier {
         });
       }
 
-      const report = scoreRepository(tmpDir, {
-        repoUrl,
-        commit,
-        requirements: `task ${taskId}`,
-      });
+      // Score the tree the attestation bound, not the checkout around it. The
+      // artifactHash above proves which tree was attested; scoring anything else
+      // would judge a different thing than the worker signed for.
+      let scoringDir = tmpDir;
+      let scoringCleanup: (() => void) | null = null;
+      if (attestation) {
+        const spec = subtreeSpec(commit, attestation.path);
+        if (spec) {
+          const subtreeDir = `${tmpDir}-subtree`;
+          await materialiseSubtree(tmpDir, spec, subtreeDir);
+          scoringDir = subtreeDir;
+          scoringCleanup = () => {
+            try {
+              rmSync(subtreeDir, { recursive: true, force: true });
+            } catch {}
+          };
+        }
+      }
+
+      let report;
+      try {
+        report = scoreRepository(scoringDir, {
+          repoUrl,
+          commit,
+          requirements: `task ${taskId}`,
+        });
+      } finally {
+        scoringCleanup?.();
+      }
 
       return {
         score: report.score,
