@@ -281,7 +281,8 @@ class TestMethodSurface(unittest.TestCase):
             if not name.startswith("_") and callable(getattr(CovenantSDKV5, name))
         ]
         # 62 -> 66: void_dispute, split_bps_of, dispute_void_window, settle_disputed_task
-        self.assertEqual(len(public), 66, public)
+        # 66 -> 69: post_arbiter_bond, challenge_ruling, resolve_appeal
+        self.assertEqual(len(public), 69, public)
 
     def test_v5_client_builds_offline(self):
         # every V5 ABI must load as a list, or web3 refuses the contract

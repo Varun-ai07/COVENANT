@@ -29,7 +29,7 @@ async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
 }
 
 const schema = z.object({
-  action: z.enum(["create", "stake", "rule", "settle", "void", "get", "split_bps", "void_window"]),
+  action: z.enum(["create", "stake", "rule", "settle", "void", "get", "split_bps", "void_window", "post_bond", "challenge", "resolve_appeal"]),
   taskId: z.number().optional().describe("Escrow task id (action: create)"),
   disputeId: z.number().optional().describe("Dispute id (stake, rule, settle, void, get, split_bps)"),
   evidenceHash: z.string().optional().describe("bytes32 hash of the evidence bundle (action: create)"),
@@ -37,6 +37,7 @@ const schema = z.object({
   ruling: z.number().optional().describe("1 ClientWins, 2 WorkerWins, 3 Split (action: rule)"),
   splitBps: z.number().optional().describe("Worker's share in basis points, 0-10000 (action: rule with Split)"),
   arbiterSignature: z.string().optional().describe("Optional pre-signed ruling (action: rule); omit to have the connected arbiter wallet sign"),
+  clientBps: z.number().optional().describe("Client share in basis points, 0-10000 (action: resolve_appeal)"),
   confirm: z.boolean().optional().default(false).describe("NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes."),
 });
 
@@ -51,12 +52,15 @@ export function registerArbitrationTools(server: McpServer): void {
         "  create — File a dispute on an escrow task (needs taskId, evidenceHash). Caller must be the task's client or worker. Free apart from gas. The task moves to Disputed, which freezes release until it is settled. Reverts NotParty for anyone else and NotDisputable unless the task is Funded, Submitted or already Disputed.\n" +
         "  stake — Stake ETH on the dispute (needs disputeId, amount >= 0.001). Costs the amount, held by the arbitration contract until settlement. The losing side of a clear ruling forfeits 10% of its stake to the winner; a Split award returns both stakes untouched. Reverts InsufficientStake below the minimum.\n" +
         "  rule — Record the arbiter's ruling (needs disputeId, ruling 1/2/3, splitBps). Gas only. Only the arbiter address may call it, and the ruling must carry the arbiter's own signature; the connected wallet signs it when the caller is the arbiter. For Split, splitBps is the WORKER's share (0-10000); ClientWins is 10000 client basis points and WorkerWins is 0. Reverts AlreadyRuled, AlreadySettled or InvalidSplit.\n" +
-        "  settle — Execute a recorded ruling (needs disputeId). Anyone may call it once a ruling exists. It hands the split to the escrow, which pays the client and the worker and closes the task as Settled, then returns both stakes. Reverts NotRuled, AlreadySettled, or NotDisputable if the task already left Disputed.\n" +
+        "  settle — Execute a recorded ruling (needs disputeId). Anyone may call it once a ruling exists and its window has passed. It hands the split to the escrow, which pays the client and the worker and closes the task as Settled, then returns both stakes. Reverts NotRuled before a ruling exists, ChallengePending while a challenge is open, RulingDelayNotPassed until the ruling delay has elapsed (three days by default, counted from the appeal when one was resolved), AlreadySettled, or NotDisputable if the task already left Disputed.\n" +
+        "  post_bond — Post ETH to the arbiter bond (needs amount). Arbiter only, gas plus the amount, held by the arbitration contract. A ruling is refused until the arbiter has enough free bond to cover the dispute: the larger of the minimum bond and the task amount times the bond rate. Reverts NotArbiter, or BondTooSmall on a zero amount.\n" +
+        "  challenge — Challenge a ruling inside its window (needs disputeId, amount). Client or worker only, and the challenge bond must be at least the arbiter bond tied up by this dispute. An open challenge stops settlement outright and puts the split in front of the appeal court, which is the contract owner. Reverts NotParty, NotRuled, ChallengeWindowClosed, ChallengeAlreadyOpen, AlreadyResolved or BondTooSmall.\n" +
+        "  resolve_appeal — The appeal court decides a challenged ruling (needs disputeId, clientBps). Owner only. clientBps is the CLIENT share, 0-10000. A changed split pays the challenger out of the arbiter bond; an upheld ruling pays the other party out of the challenge bond. After it, settlement waits out the ruling delay again. Reverts NoChallenge, AlreadyResolved or InvalidSplit.\n" +
         "  void — Release both stakes from a dispute that will not be settled by a ruling (needs disputeId). Two ways in: the arbiter or owner, once the task has already left Disputed by another route; or anyone, once the void window has passed since the dispute was created and no ruling was recorded. IMPORTANT: voiding returns the stakes only. The escrow task stays Disputed and still has to be settled separately (corven_task action 'settle_dispute'). A void is not a decision.\n" +
         "  get — Read a dispute: task id, disputant, ruling, split in basis points, when it was created, the evidence hash, both stakes and whether it is settled. Costs nothing.\n" +
         "  split_bps — Read the worker's share of a Split award in basis points. Costs nothing.\n" +
         "  void_window — Read the staleness window, in seconds, that has to pass before an unruled dispute can be voided by anyone, plus the contract's minimum and default. Costs nothing.\n\n" +
-        "WORKFLOW: create -> stake (both parties) -> rule (arbiter) -> settle. If no ruling ever comes, anyone can void after the window, then the escrow owner settles the task.\n\n" +
+        "WORKFLOW: create -> stake (both parties) -> post_bond (arbiter, once, before the first ruling) -> rule (arbiter) -> settle after the ruling delay. A party that believes the ruling is wrong calls challenge inside the window, and the owner answers with resolve_appeal. If no ruling ever comes, anyone can void after the window, then the escrow owner settles the task.\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
         "OUTPUT RULES:\n" +
         "- Present results as clean, readable text. Never show raw JSON.\n" +
@@ -209,10 +213,104 @@ export function registerArbitrationTools(server: McpServer): void {
           return formatTxResult(await waitAndFormat(hash));
         }
 
+        if (action === "post_bond") {
+          const amountWei = parseEther(args.amount || "0");
+          if (amountWei === 0n) {
+            return formatStructuredError(
+              "post_bond needs an amount.",
+              "CovenantArbitration.postArbiterBond reverts BondTooSmall on a zero value.",
+              "Pass the ETH to bond, for example amount: '0.01'.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Post " + formatEther(amountWei) + " ETH to the arbiter bond",
+              cost: formatEther(amountWei) + " ETH held by the arbitration contract, plus gas",
+              reason: "Only the arbiter can post it. The bond is what makes a ruling cost something: submitRuling refuses unless the free bond covers this dispute, and a ruling reversed on appeal pays the challenger out of it.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "postArbiterBond", [], amountWei);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "challenge") {
+          const disputeId = requireId(args.disputeId, "challenge");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          const needed = await readContract(arbAddress, ABI, "arbiterBondByDispute", [disputeId], { skipCache: true });
+          const neededWei = BigInt(needed);
+          const amountWei = parseEther(args.amount || "0");
+          if (amountWei < neededWei) {
+            return formatStructuredError(
+              `The challenge bond for dispute #${args.disputeId} is ${formatEther(neededWei)} ETH.`,
+              "challengeRuling reverts BondTooSmall below the bond the ruling tied up for this dispute, so escalating costs the challenger as much as the ruling is risking.",
+              `Pass amount: '${formatEther(neededWei)}' or more.`,
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Challenge the ruling on dispute #" + args.disputeId,
+              cost: formatEther(amountWei) + " ETH challenge bond, plus gas",
+              reason: "Only the client or the worker may challenge, and only inside the ruling window. While the challenge is open the ruling cannot be settled; the owner decides the appeal. A challenge that fails pays the other party out of your bond.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "challengeRuling", [disputeId], amountWei);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
+        if (action === "resolve_appeal") {
+          const disputeId = requireId(args.disputeId, "resolve_appeal");
+          if (disputeId instanceof Error) return formatError(disputeId);
+          const bps = args.clientBps;
+          if (bps === undefined || !Number.isInteger(bps) || bps < 0 || bps > 10000) {
+            return formatStructuredError(
+              "resolve_appeal needs clientBps between 0 and 10000.",
+              "resolveAppeal takes the client final share in basis points and reverts InvalidSplit above 10000.",
+              "Pass 10000 for the client in full, 0 for the worker in full, or a split in between.",
+              false
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Resolve the appeal on dispute #" + args.disputeId,
+              clientBps: bps,
+              workerBps: 10000 - bps,
+              cost: "0 ETH (gas only)",
+              reason: "Only the contract owner may call it, and only while a challenge is open. It sets the final split, releases the arbiter bond for this dispute, and settlement waits out the ruling delay again from now.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "resolveAppeal", [disputeId, bps]);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
         if (action === "get") {
           const disputeId = requireId(args.disputeId, "get");
           if (disputeId instanceof Error) return formatError(disputeId);
           const d = await readDispute(arbAddress, disputeId);
+          const [
+            ruledAt,
+            arbiterBondForDispute,
+            challengeOpenFlag,
+            challengerAddress,
+            challengeBondWei,
+            appealResolvedFlag,
+            finalBps,
+          ] = await Promise.all([
+            readContract(arbAddress, ABI, "ruledAt", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "arbiterBondByDispute", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "challengeOpen", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "challenger", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "challengeBond", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "appealResolved", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "finalClientBps", [disputeId], { skipCache: true }),
+          ]);
           if (BigInt(d.taskId) === 0n) {
             return formatStructuredError(
               `No dispute with id ${args.disputeId}.`,
@@ -234,6 +332,13 @@ export function registerArbitrationTools(server: McpServer): void {
             clientStakeEth: formatEther(BigInt(d.clientStake)),
             workerStakeEth: formatEther(BigInt(d.workerStake)),
             settled: Boolean(d.settled),
+            rulingRecordedAt: Number(ruledAt),
+            arbiterBondEth: formatEther(arbiterBondForDispute),
+            challengeOpen: Boolean(challengeOpenFlag),
+            challenger: challengerAddress,
+            challengeBondEth: formatEther(challengeBondWei),
+            appealResolved: Boolean(appealResolvedFlag),
+            finalClientBps: Number(finalBps),
           }, `Dispute #${disputeId}`);
         }
 

@@ -282,3 +282,48 @@ class TestArbitrationCalldata(OfflineChain, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestArbiterAuthorityCalldata(OfflineChain, unittest.TestCase):
+    """The three calls that make the arbiter's authority cost something.
+
+    Each one is checked by the selector it lands on and by what travels as a
+    call argument versus as value: a bond sent as an argument, or a dispute id
+    sent as value, would both encode cleanly and do the wrong thing.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sdk = CovenantSDKV5(SDKConfig(chain_id=31337, private_key=KEY))
+        self.stub = MagicMock()
+        self.sdk._send_transaction = lambda tx: "0x" + "ab" * 32  # noqa: SLF001
+        self.sdk._arbitration = self.stub  # noqa: SLF001
+
+    def _call(self, method: str, args: Tuple[Any, ...], contract_fn: str):
+        function = MagicMock()
+        function.build_transaction = MagicMock(side_effect=lambda tx: tx)
+        setattr(self.stub.functions, contract_fn, MagicMock(return_value=function))
+        getattr(self.sdk, method)(*args)
+        call_args = getattr(self.stub.functions, contract_fn).call_args
+        tx = function.build_transaction.call_args[0][0]
+        return call_args[0], tx
+
+    def test_post_arbiter_bond_sends_the_amount_as_value(self) -> None:
+        args, tx = self._call("post_arbiter_bond", (10**16,), "postArbiterBond")
+        self.assertEqual(args, ())
+        self.assertEqual(tx["value"], 10**16)
+
+    def test_challenge_ruling_keeps_the_id_out_of_the_value(self) -> None:
+        # Different magnitudes on purpose: swapped, this decodes as dispute 5.
+        args, tx = self._call("challenge_ruling", (4, 5), "challengeRuling")
+        self.assertEqual(args, (4,))
+        self.assertEqual(tx["value"], 5)
+
+    def test_resolve_appeal_takes_the_client_share(self) -> None:
+        args, _tx = self._call("resolve_appeal", (9, 7500), "resolveAppeal")
+        self.assertEqual(args, (9, 7500))
+
+    def test_the_calls_require_a_wallet(self) -> None:
+        sdk = CovenantSDKV5(SDKConfig(chain_id=31337))
+        with self.assertRaises(Exception):
+            sdk.post_arbiter_bond(1)

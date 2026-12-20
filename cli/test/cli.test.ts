@@ -104,3 +104,12 @@ describe("covenant CLI", () => {
     expect(stdout + stderr).toContain("Unknown provider");
   });
 });
+
+describe("covenant arbitration", () => {
+  it("lists the three arbiter authority commands", async () => {
+    const { stdout } = await run(["arbitration", "--help"]);
+    for (const command of ["post-bond", "challenge", "resolve-appeal"]) {
+      expect(stdout).toContain(command);
+    }
+  });
+});

@@ -150,6 +150,51 @@ export function parseContractError(err: unknown): ErrorResponse {
   if (msg.includes("BidAlreadySubmitted")) {
     return { success: false, error: "You have already submitted a bid on this task.", cause: "Only one bid per worker per open task is allowed.", fix: "Call corven_get_bid to see your existing bid. To change your offer, call corven_withdraw_bid first, then resubmit.", retryable: false };
   }
+  // Arbitration: a ruling is a proposal, not a payout, and the bond is what
+  // makes it cost something. Each of these is a state a user reaches routinely
+  // rather than a failure to debug.
+  if (msg.includes("RulingDelayNotPassed")) {
+    return { success: false, error: "The ruling is recorded, but its waiting period has not passed yet.", cause: "CovenantArbitration.settleDispute reverts RulingDelayNotPassed until the ruling delay has elapsed since the ruling (or since the appeal was resolved), three days by default. The delay is the window in which either party may challenge.", fix: "Wait out the delay, or read it and the timestamps with corven_arbitration({ action: 'get' }). If the ruling is wrong, challenge it before the window closes rather than waiting to settle.", retryable: true };
+  }
+  if (msg.includes("ChallengePending")) {
+    return { success: false, error: "A challenge is open on this dispute, so the ruling cannot be settled.", cause: "CovenantArbitration.settleDispute reverts ChallengePending while challengeOpen is true. Only the appeal court can move it now.", fix: "The contract owner resolves it with corven_arbitration({ action: 'resolve_appeal' }) and a final split. Settlement waits out the ruling delay again from that resolution.", retryable: true };
+  }
+  if (msg.includes("ChallengeWindowClosed")) {
+    return { success: false, error: "The window to challenge this ruling has closed.", cause: "challengeRuling only accepts a challenge before ruledAt plus the ruling delay.", fix: "The ruling stands; settle it with corven_arbitration({ action: 'settle' }) once the delay has passed.", retryable: false };
+  }
+  if (msg.includes("ChallengeAlreadyOpen")) {
+    return { success: false, error: "This ruling has already been challenged.", cause: "challengeRuling reverts ChallengeAlreadyOpen once a challenge is open for the dispute; one challenge per ruling.", fix: "Wait for the owner to resolve the appeal with corven_arbitration({ action: 'resolve_appeal' }).", retryable: false };
+  }
+  if (msg.includes("NoChallenge")) {
+    return { success: false, error: "There is no open challenge on this dispute.", cause: "resolveAppeal only decides a dispute that a party has actually challenged.", fix: "Read the dispute with corven_arbitration({ action: 'get' }). If no challenge is open, the ruling settles after its delay.", retryable: false };
+  }
+  if (msg.includes("ArbiterNotBonded")) {
+    return { success: false, error: "The arbiter has not bonded enough to rule on this dispute.", cause: "submitRuling refuses unless the arbiter free bond covers this dispute: the larger of the minimum bond and the task amount times the bond rate. Without it a ruling risks nothing.", fix: "The arbiter posts bond with corven_arbitration({ action: 'post_bond' }) and rules again. Check the dispute bond with corven_arbitration({ action: 'get' }).", retryable: true };
+  }
+  if (msg.includes("BondTooSmall")) {
+    return { success: false, error: "The bond attached is below what this call requires.", cause: "postArbiterBond refuses a zero value, and challengeRuling refuses a challenge bond smaller than the arbiter bond tied up by this dispute.", fix: "Read the required amount with corven_arbitration({ action: 'get' }) and pass at least that much as amount.", retryable: true };
+  }
+  if (msg.includes("NotArbiter")) {
+    return { success: false, error: "Only the contract arbiter can do this.", cause: "submitRuling, postArbiterBond and withdrawArbiterBond are restricted to the arbitration contract arbiter address.", fix: "Connect the arbiter wallet, or have the arbiter perform the action. The current arbiter is readable from the contract.", retryable: false };
+  }
+  if (msg.includes("NotParty")) {
+    return { success: false, error: "Only the client or the worker on this task can do this.", cause: "challengeRuling and dispute staking are restricted to the two parties the escrow records for the task.", fix: "Connect the client or the worker wallet for this task.", retryable: false };
+  }
+  if (msg.includes("AlreadyRuled")) {
+    return { success: false, error: "This dispute already has a ruling.", cause: "submitRuling reverts AlreadyRuled once a ruling is recorded; a ruling is final unless a party challenges it inside the window.", fix: "Read it with corven_arbitration({ action: 'get' }). Settle it after the delay, or challenge it before the window closes.", retryable: false };
+  }
+  if (msg.includes("NotRuled")) {
+    return { success: false, error: "This dispute has no ruling yet.", cause: "settleDispute and challengeRuling both revert NotRuled until the arbiter records one.", fix: "Have the arbiter rule with corven_arbitration({ action: 'rule' }), or void the dispute after the void window.", retryable: true };
+  }
+  if (msg.includes("AlreadyResolved")) {
+    return { success: false, error: "This appeal has already been decided.", cause: "resolveAppeal reverts AlreadyResolved once the owner has set a final split, and challengeRuling refuses a resolved dispute.", fix: "Settle the dispute once the ruling delay from the resolution has passed.", retryable: false };
+  }
+  if (msg.includes("ExcessiveBondWithdraw")) {
+    return { success: false, error: "That withdrawal would take bond money the contract still owes.", cause: "withdrawArbiterBond only releases the free balance above the bonds committed to disputes that are ruled but not yet settled.", fix: "Withdraw less, or wait until the outstanding disputes settle.", retryable: true };
+  }
+  if (msg.includes("InvalidRuling")) {
+    return { success: false, error: "The ruling value must be 1, 2 or 3.", cause: "CovenantArbitration accepts 1 for ClientWins, 2 for WorkerWins and 3 for Split, and reverts InvalidRuling on anything else.", fix: "Pass ruling: 1, 2 or 3. For Split, splitBps is the worker share from 0 to 10000.", retryable: false };
+  }
   if (msg.includes("IPFS") || msg.includes("ipfs")) {
     return { success: false, error: "IPFS hash could not be resolved.", cause: "The IPFS CID provided is not reachable through any gateway.", fix: "Re-upload your content to Pinata (pinata.cloud) and use the returned CID. Wait 30 seconds after upload for propagation.", retryable: true };
   }
