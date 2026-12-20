@@ -20,6 +20,7 @@ import { execFileSync } from "child_process";
 import { existsSync, rmSync } from "fs";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
+import { saveStore } from "./lib/store.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
 import {
@@ -66,11 +67,33 @@ interface VerificationJob {
   worker: Address;
   deliverableHash: string;
   repoUrl: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "retrying" | "completed" | "failed";
   result?: VerificationResult;
   startedAt?: number;
   completedAt?: number;
+  /** How many times verification has been attempted for this task. */
+  attempts: number;
+  /** Why the last attempt did not produce a verdict, in the verifier's words. */
+  reason?: string;
+  /** When the next attempt is due, for a job waiting on a fixable precondition. */
+  retryAt?: number;
 }
+
+/**
+ * Failures a worker or the client can fix, so another attempt can succeed.
+ *
+ * Everything else is terminal. A repository that does not build or whose tests
+ * fail is not in this list on purpose: the verifier scores it, it does not throw,
+ * and repeating the clone cannot change the answer.
+ */
+const RETRYABLE_FAILURES: Array<{ pattern: RegExp; why: string }> = [
+  { pattern: /is not registered/i, why: "the worker is not a registered agent yet; register it and the same submission can be verified" },
+  { pattern: /not in Submitted status/i, why: "the submission was not visible yet when the event was read; a later read usually sees it" },
+  { pattern: /Cannot resolve a repository/i, why: "no URL is recorded for this deliverable hash yet; a submission from the verifier's server can appear after this event" },
+];
+
+/** Delay before each retry, in order. Two retries, then the job is closed. */
+const RETRY_DELAYS_MS = [15_000, 45_000];
 
 interface VerificationResult {
   score: number;
@@ -156,6 +179,30 @@ export class AutoVerifier {
     this.limiter = new ConcurrencyLimiter(config.maxConcurrent || 5);
   }
 
+  /** Publish the job table so an operator can see why a task was not scored. */
+  private publishJobs(): void {
+    try {
+      const rows = Array.from(this.jobs.values())
+        .sort((a, b) => Number(b.taskId) - Number(a.taskId))
+        .slice(0, 50)
+        .map((j) => ({
+          taskId: Number(j.taskId),
+          worker: j.worker,
+          status: j.status,
+          attempts: j.attempts,
+          score: j.result?.score,
+          verdict: j.result?.verdict,
+          reason: j.reason,
+          retryAt: j.retryAt ? new Date(j.retryAt).toISOString() : undefined,
+          repoUrl: j.repoUrl || undefined,
+          updatedAt: j.completedAt ?? j.startedAt ?? Date.now(),
+        }));
+      saveStore("verifier_jobs", { updatedAt: Date.now(), running: this.running, jobs: rows });
+    } catch (e) {
+      console.error("[AutoVerifier] Could not publish the job table:", e);
+    }
+  }
+
   // ─── Lifecycle ──────────────────────────────────────────────
 
   async start(pollIntervalMs: number = 15000): Promise<void> {
@@ -217,6 +264,7 @@ export class AutoVerifier {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
     }
+    this.publishJobs();
     console.error("[AutoVerifier] Stopped.");
   }
 
@@ -259,8 +307,9 @@ export class AutoVerifier {
       taskId,
       worker,
       deliverableHash,
-      repoUrl: "", // Will be resolved from IPFS
+      repoUrl: "",
       status: "pending",
+      attempts: 0,
     };
 
     this.jobs.set(Number(taskId), job);
@@ -278,7 +327,10 @@ export class AutoVerifier {
 
   private async runVerification(job: VerificationJob): Promise<void> {
     job.status = "running";
-    job.startedAt = Date.now();
+    job.attempts += 1;
+    job.startedAt = job.startedAt ?? Date.now();
+    job.retryAt = undefined;
+    this.publishJobs();
 
     console.error(`[AutoVerifier] Verifying task ${job.taskId}...`);
 
@@ -324,15 +376,48 @@ export class AutoVerifier {
 
       job.status = "completed";
       job.result = result;
+      job.reason = undefined;
       job.completedAt = Date.now();
+      this.publishJobs();
 
       const duration = (job.completedAt - job.startedAt!) / 1000;
       console.error(`[AutoVerifier] Task ${job.taskId} verified: ${result.score}/100 (${result.verdict}) in ${duration.toFixed(1)}s`);
 
     } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      job.reason = reason;
+      const retryable = RETRYABLE_FAILURES.find((r) => r.pattern.test(reason));
+      const delay = RETRY_DELAYS_MS[job.attempts - 1];
+
+      // A precondition the worker can fix gets another attempt; a deliverable
+      // that cannot be scored does not. Retrying forever would burn the server's
+      // only verifier slot on a job that will never succeed, so the retries are
+      // bounded and the reason stays on the job either way.
+      if (retryable && delay !== undefined) {
+        job.status = "retrying";
+        job.retryAt = Date.now() + delay;
+        job.completedAt = undefined;
+        console.error(
+          `[AutoVerifier] Task ${job.taskId}: attempt ${job.attempts} failed (${reason}). ` +
+            `Retrying in ${Math.round(delay / 1000)}s because ${retryable.why}.`
+        );
+        this.publishJobs();
+        setTimeout(() => {
+          if (!this.running) return;
+          this.runVerification(job).catch((err) =>
+            console.error(`[AutoVerifier] Task ${job.taskId} retry failed to start:`, err)
+          );
+        }, delay);
+        return;
+      }
+
       job.status = "failed";
       job.completedAt = Date.now();
-      console.error(`[AutoVerifier] Task ${job.taskId} failed:`, e instanceof Error ? e.message : e);
+      console.error(
+        `[AutoVerifier] Task ${job.taskId} failed${retryable ? " (retries exhausted)" : ""}:`,
+        reason
+      );
+      this.publishJobs();
     }
   }
 
@@ -371,11 +456,12 @@ export class AutoVerifier {
     }
 
     throw new Error(
-      `Cannot resolve a repository for deliverable ${hash}. ` +
-        `The escrow stores only the hash, and this server has no recorded URL for it: ` +
-        `either the task was submitted from another machine, or it was submitted before the ` +
-        `submitter recorded URLs. Resubmit with corven_task({ action: 'submit', deliverableHash: '<github url>' }) ` +
-        `from the server that runs the verifier, or submit an IPFS CID.`
+      `Cannot resolve a repository for deliverable ${hash}: this submission was made on another server. ` +
+        `The escrow stores only keccak256(deliverable) — a bytes32 — and the URL that hash stands for is recorded ` +
+        `in the submitting server's local index, which this verifier cannot read. ` +
+        `An IPFS CID is the portable form: a CID is resolvable from any gateway, so submit that instead when the ` +
+        `verifier runs elsewhere. To verify this task here, have the worker resubmit from the server that runs the ` +
+        `verifier with corven_task({ action: 'submit', deliverableHash: '<github url>' }).`
     );
   }
 

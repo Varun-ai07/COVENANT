@@ -7,6 +7,7 @@ import { loadAbi, CONTRACTS } from "../config.js";
 import { readContract } from "../handlers/wallet.js";
 import { formatReadResult, formatError } from "../handlers/transactions.js";
 import { formatStructuredError } from "../lib/formatResponse.js";
+import { loadStore } from "../lib/store.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 const IDENTITY_ABI = loadAbi("AgentRegistry");
@@ -165,13 +166,19 @@ export function registerVerifyTools(server: McpServer): void {
         }
 
         if (action === "status") {
+          // The verifier publishes its job table, so an operator can see why a
+          // task was not scored without reading the server's stderr.
+          const table = loadStore<any>("verifier_jobs", { jobs: [] });
           return formatReadResult({
+            jobs: Array.isArray(table.jobs) ? table.jobs : [],
+            jobsUpdatedAt: table.updatedAt ? new Date(table.updatedAt).toISOString() : undefined,
             autoVerifier: "Off by default. Start the server with --auto-verify to run it; it polls every 15 seconds for TaskSubmitted events.",
             autoApprove: "Only with --auto-verify, and only when the verifier wallet is the escrow's verifier and the task's client: a passing verdict is signed and submitted, which lets the client release. Otherwise the client is told to approve.",
             autoReject: "Only with --auto-verify: a failing verdict is recorded; it does not move money.",
             manualReview: "Tasks scoring 40-69 are flagged for the client to review.",
             howItWorks: "Worker submits → event detected → static analysis → score → verdict signed by the escrow verifier → client releases.",
             note: "Nothing in this server moves escrow on a score alone, and nothing moves it at all unless --auto-verify was passed.",
+            retries: "A failure a worker can fix (unregistered worker, submission not yet visible, no URL recorded yet) is retried twice, 15s and 45s later; the reason stays on the job. A deliverable that cannot be scored is not retried.",
           }, "Verification System Status");
         }
 
