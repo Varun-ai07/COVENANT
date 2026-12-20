@@ -52,6 +52,20 @@
       ],
       "safeThreshold": 2,
       "escrowOwnershipTx": "0x02b0eddfe0f5f3c1ab052fd10abce5b47eae7e02bbd873c4701756aeab022db6"
+    },
+    {
+      "at": "2026-12-20",
+      "change": "escrow upgraded to the attestation submission surface",
+      "contract": "CovenantEscrow",
+      "proxy": "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61",
+      "implementation": "0x68DBC81C1F4A74fb974FC9F857D8aA224d5CE0b7",
+      "deployTx": "0x11cefab867286cfa16e02b60cbebeef841fb18e47b809254e769354ede06a7a4",
+      "safeTxHash": "0xfccb4e641545ffa56eed14b1c68d2df3f911a37525bce72cfd8a401d1e661fa4",
+      "tx": "0x3a0e7882b3c9c7cde39c116a903ca58d6337851f10131e3587ec315492fb9cef",
+      "why": "submitWork now takes a worker-signed attestation, so a bare bytes32 submission can no longer name work the worker did not do; the old selector reverts with AttestationRequired",
+      "order": "executed after covenant-mcp 3.1.7 was published, so a client on the registry is never the wrong one for the escrow",
+      "storageCheck": "no state added: identical layout to the previous implementation, 27 slots, __gap 45, TaskStorage and VerdictRecord unchanged",
+      "gasUsed": "4045267 deploy + 88312 Safe execution"
     }
   ],
   "owner": "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF"
