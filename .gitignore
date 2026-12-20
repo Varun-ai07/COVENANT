@@ -72,3 +72,4 @@ mcp/*.tgz
 
 # Python build artifacts
 *.egg-info/
+mcp/tools/covenant-init
