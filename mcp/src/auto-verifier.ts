@@ -541,13 +541,21 @@ export class AutoVerifier {
         throw new Error(`Task ${job.taskId} is not in Submitted status (status=${status})`);
       }
 
-      // Step 3: Resolve repo URL from deliverable hash
-      job.repoUrl = await this.resolveRepoUrl(job.deliverableHash);
+      // Step 3: the repository the worker attested. The escrow carries the
+      // submission itself now - repoUrl, path, key material and signature - so the
+      // chain is the record and this server's local index is only the older path.
+      // Reading it from the log first is what makes a submission from any server
+      // resolvable; the index lookup stays as the fallback for tasks submitted
+      // before the attestation surface.
+      const attestation = await this.resolveAttestation(job);
+      job.repoUrl =
+        attestation.repoUrl && attestation.repoUrl.length > 0
+          ? attestation.repoUrl
+          : await this.resolveRepoUrl(job.deliverableHash);
 
       // Step 3b: the commit the worker attested. Without it the clone below scores
       // the branch tip, so a worker could attest a reviewed commit, push another,
       // and be paid for the second.
-      const attestation = await this.resolveAttestation(job);
       job.attestation = attestation;
       job.commit = attestation.struct.commit.replace(/^0x/, "");
 
