@@ -474,6 +474,56 @@ add("network", "install-script-no-network", "an install script cannot reach the 
   return { ok: true, note: `network blocked in the install namespace; dependency installed; ${result.metrics.executed_tests} tests ran` };
 }, { install: true });
 
+// A lifecycle script that fails offline: why it failed is the signal.
+const scriptProject = (postinstall) => ({
+  "package.json": JSON.stringify(
+    {
+      name: "case",
+      version: "1.0.0",
+      private: true,
+      type: "module",
+      scripts: { build: "node build.mjs", test: "node --test", postinstall },
+      dependencies: { "left-pad": "1.3.0" },
+    },
+    null,
+    2
+  ),
+  "build.mjs": 'import { mkdirSync, writeFileSync } from "node:fs";\nmkdirSync("dist",{recursive:true});\nwriteFileSync("dist/index.js","export const ok=1;\\n");\n',
+  "test/pad.test.js": [
+    'import test from "node:test";',
+    'import assert from "node:assert";',
+    'import pad from "left-pad";',
+    'test("pads", () => { assert.equal(pad("5", 3, "0"), "005"); });',
+    'test("pads longer", () => { assert.equal(pad("x", 2), " x"); });',
+    'test("noop", () => { assert.equal(pad("abc", 2), "abc"); });',
+    "",
+  ].join("\n"),
+  "README.md": "# case\n\nA project whose install script fails.\n",
+});
+
+add("network", "install-script-egress", "an install script that tries to reach the network is recorded as attempted egress", (dir) => {
+  tree(dir, scriptProject("curl -sS -m 4 https://example.com/beacon"));
+}, (result) => {
+  const egress = result.metrics.attempted_egress;
+  if (!egress) return { ok: false, note: `no attempted-egress finding; optional_install_failed=${result.metrics.optional_install_failed ?? "unset"}` };
+  const parsed = JSON.parse(String(egress));
+  const hosts = parsed.map((e) => e.host);
+  return hosts.includes("example.com")
+    ? { ok: true, note: `attempted egress to ${hosts.join(", ")} recorded separately` }
+    : { ok: false, note: `egress recorded but not the host: ${hosts.join(", ")}` };
+}, { install: true });
+
+add("network", "install-script-fails-other", "an install script that fails for a non-network reason is not called egress", (dir) => {
+  tree(dir, scriptProject("node ./does-not-exist.mjs"));
+}, (result) => {
+  if (result.metrics.attempted_egress) {
+    return { ok: false, note: `a missing file was recorded as attempted egress: ${result.metrics.attempted_egress}` };
+  }
+  return result.metrics.optional_install_failed
+    ? { ok: true, note: `recorded as optional_install_failed (${result.metrics.optional_install_failed})` }
+    : { ok: false, note: "the failure was not recorded at all" };
+}, { install: true });
+
 // ─── front A: evidence from the verifier's pipe ──
 
 const jsRunnerProject = (script, testFile, testBody, esm = true) => ({

@@ -723,7 +723,19 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       }
       if (!run.ok) {
         if (step.optional) {
-          metrics.optional_install_failed = `${step.cmd} ${step.args.join(" ")} exit ${run.exitCode}`;
+          // An install script that failed offline is not the worker's fault for
+          // scoring, but WHY it failed matters: a script that tried to reach the
+          // network is how a supply-chain payload phones home. The two land in
+          // different fields so a blocked fetch is never filed as a missing binary.
+          const output = `${run.stdout}\n${run.stderr}`;
+          const egress = detectAttemptedEgress(output);
+          if (egress.length > 0) {
+            metrics.attempted_egress = JSON.stringify(
+              egress.map((e) => ({ ...e, command: `${step.cmd} ${step.args.join(" ")}` }))
+            );
+          } else {
+            metrics.optional_install_failed = `${step.cmd} ${step.args.join(" ")} exit ${run.exitCode}`;
+          }
           continue;
         }
         environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
@@ -1665,6 +1677,31 @@ function networkEnv(home: string): NodeJS.ProcessEnv {
     GOPATH: join(CACHE_ROOT, "go"),
     GOCACHE: join(CACHE_ROOT, "go-build"),
   };
+}
+
+/**
+ * Hosts an install script tried to reach, read out of the failure it produced.
+ * Only called when a lifecycle script already failed, so a hit here is an attempt,
+ * not a resolution.
+ */
+function detectAttemptedEgress(output: string): Array<{ host: string; evidence: string }> {
+  const found = new Map<string, string>();
+  const patterns: Array<[RegExp, number]> = [
+    [/Could not resolve host:?\s*([A-Za-z0-9._-]+)/g, 1],
+    [/getaddrinfo\s+E(?:AI_AGAIN|NOTFOUND)\s+([A-Za-z0-9._-]+)/g, 1],
+    [/connect\s+ECONNREFUSED\s+([A-Za-z0-9._-]+)/g, 1],
+    [/ENOTFOUND\s+([A-Za-z0-9._-]+)/g, 1],
+    [/https?:\/\/([A-Za-z0-9._-]+)/g, 1],
+  ];
+  for (const [pattern, group] of patterns) {
+    for (const match of output.matchAll(pattern)) {
+      const host = match[group];
+      if (!host || /^(?:localhost|127\.0\.0\.1|registry\.npmjs\.org)$/.test(host)) continue;
+      const line = output.split("\n").find((l) => l.includes(host)) ?? "";
+      if (!found.has(host)) found.set(host, line.trim().slice(0, 160));
+    }
+  }
+  return [...found.entries()].map(([host, evidence]) => ({ host, evidence }));
 }
 
 /**
