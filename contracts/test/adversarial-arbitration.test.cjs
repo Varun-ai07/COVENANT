@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers, upgrades, network } = require("hardhat");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * Adversarial sweep of CovenantArbitration V5.
@@ -68,7 +69,7 @@ describe("Adversarial — CovenantArbitration V5", function () {
     const deadline = (await now()) + HOUR + 120;
     await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
     const taskId = await escrow.taskCount();
-    if (submitted) await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    if (submitted) await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     await arbitration.connect(client).createDispute(taskId, ethers.ZeroHash);
     const disputeId = await arbitration.disputeCount();
     return { taskId, disputeId, deadline };

@@ -30,6 +30,12 @@ async function verdictDomain(escrow) {
  */
 async function signVerdict(escrow, verifier, { taskId, worker, deliverableHash, score, nonce, issuedAt }) {
   const now = (await ethers.provider.getBlock("latest")).timestamp;
+  // Since submissions carry an attestation, the deliverable a verdict must name is
+  // whatever the escrow stored at submission, not a hash the test made up. Callers
+  // that want to sign a verdict for a *different* deliverable still pass one.
+  if (deliverableHash === undefined) {
+    deliverableHash = (await escrow.getTask(taskId)).metaHash;
+  }
   const value = {
     taskId: BigInt(taskId),
     worker,

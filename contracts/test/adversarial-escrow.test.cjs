@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades, network } = require("hardhat");
 const { signVerdict, clientApproval } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * Adversarial sweep of CovenantEscrow V5.1.
@@ -124,7 +125,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       return id;
     }
 
-    await escrow.connect(worker).submitWork(id, META);
+    await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
     if (status === "Submitted") return id;
 
     if (status === "Completed") {
@@ -151,7 +152,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
    * status and never about a missing verdict.
    */
   const CALLS = {
-    submitWork: (id) => escrow.connect(worker).submitWork(id, META),
+    submitWork: async (id) => escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id))),
     completeTask: async (id) => {
       if ((await escrow.getTask(id)).status === BigInt(STATUS.Submitted)) await ensureVerdict(id);
       return escrow.connect(client).completeTask(id, await clientApproval(escrow, client, id));
@@ -305,7 +306,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       await fresh.setAuthorizedArbitration(clientSigner.address);
       const deadline = await deadlineFromNow();
       await fresh.connect(clientSigner).createTask(workerSigner.address, AMOUNT, deadline, META, { value: AMOUNT });
-      await fresh.connect(workerSigner).submitWork(1, META);
+      await fresh.connect(workerSigner).submitWork(1, ...(await attestationArgs(fresh, workerSigner, 1)));
       await fresh.connect(clientSigner).disputeTask(1);
 
       await expect(fresh.connect(clientSigner).settleDisputedTask(1, 10000))
@@ -397,7 +398,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const id = await escrow.taskCount();
       expect(await escrow.totalEscrowed()).to.equal(1);
 
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id);
       await escrow.connect(client).completeTask(id, await clientApproval(escrow, client, id));
       expect(await escrow.totalEscrowed()).to.equal(0);
@@ -447,7 +448,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const id = await escrow.taskCount();
 
       await network.provider.send("evm_setNextBlockTimestamp", [Number(deadline)]);
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       expect((await escrow.getTask(id)).status).to.equal(BigInt(STATUS.Submitted));
       await expect(escrow.connect(client).refundExpiredTask(id)).to.be.revertedWithCustomError(
         escrow,
@@ -476,7 +477,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
         const deadline = await deadlineFromNow();
         await escrow.connect(client).createTask(worker.address, 3, deadline, META, { value: 3 });
         const id = await escrow.taskCount();
-        await escrow.connect(worker).submitWork(id, META);
+        await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
         await escrow.connect(client).disputeTask(id);
 
         const before = await ethers.provider.getBalance(await escrow.getAddress());
@@ -529,7 +530,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       return id;
     }
 
@@ -689,13 +690,13 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       // The deliverable is replaced by a different one; the old verdict no longer
       // matches, so the escrow must refuse.
       const task = await escrow.getTask(id);
-      expect(task.metaHash).to.equal(META);
-      const other = ethers.keccak256(ethers.toUtf8Bytes("different deliverable"));
+      // The submission replaced the create-time hash with the attestation's, so the
+      // verdict above (signed over the new hash) is the one this task carries.
+      expect(task.metaHash).to.not.equal(META);
       // submitWork only runs from Funded, so this reverts: no silent replacement.
-      await expect(escrow.connect(worker).submitWork(id, other)).to.be.revertedWithCustomError(
-        escrow,
-        "NotFunded"
-      );
+      await expect(
+        escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)))
+      ).to.be.revertedWithCustomError(escrow, "NotFunded");
     });
   });
 
@@ -710,7 +711,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(client.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(client).submitWork(id, META);
+      await escrow.connect(client).submitWork(id, ...(await attestationArgs(escrow, client, id)));
       await ensureVerdict(id, 95);
       await escrow.connect(client).completeTask(id, await clientApproval(escrow, client, id));
 
@@ -725,7 +726,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id, 95);
       await escrow.connect(client).completeTask(id, await clientApproval(escrow, client, id));
       expect(await identity.reputationOf(worker.address)).to.be.gt(before);
@@ -772,7 +773,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id, 90);
 
       const sig = await clientApproval(escrow, client, id);
@@ -790,7 +791,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
         expect(await attempt(() => escrow.connect(client).completeTask(id, "0x" + "00".repeat(65))))
           .to.equal("NotSubmitted");
         expect(await attempt(() => escrow.connect(client).refundExpiredTask(id))).to.equal("NotClient");
-        expect(await attempt(() => escrow.connect(worker).submitWork(id, META))).to.equal("NotFunded");
+        expect(await attempt(async () => escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id))))).to.equal("NotFunded");
         expect(await attempt(() => escrow.connect(arbiter).settleDisputedTask(id, 5000)))
           .to.equal("NotDisputed");
       }
@@ -845,7 +846,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id, 90);
       await advancePast(deadline);
 
@@ -862,7 +863,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id, 90);
       await advancePast(deadline);
 
@@ -879,7 +880,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id, 90);
       const sig = await clientApproval(escrow, client, id);
       await advancePast(deadline);
@@ -896,7 +897,7 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       const deadline = await deadlineFromNow();
       await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, META, { value: AMOUNT });
       const id = await escrow.taskCount();
-      await escrow.connect(worker).submitWork(id, META);
+      await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
       await ensureVerdict(id, 90);
       const sig = await clientApproval(escrow, client, id);
       await advancePast(deadline);

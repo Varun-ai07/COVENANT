@@ -11,10 +11,21 @@
  *   fail     — fail a task
  */
 import { Command } from "commander";
-import { parseEther, type Address, isAddress } from "viem";
+import { parseEther, type Address, isAddress, type Hex } from "viem";
+import { readFileSync } from "node:fs";
+import {
+  KEY_SCHEME,
+  SUBMISSION_TYPES,
+  artifactHashOf,
+  attestationArgs,
+  encodeAttestation,
+  hashStruct,
+  structOf,
+  submissionDomain,
+} from "@covenant/shared-types";
 import * as readline from "node:readline";
 import { loadAbi, CONTRACTS } from "../config.js";
-import { getAccount } from "../config.js";
+import { getAccount, getPublicClient, getWalletClient } from "../config.js";
 import {
   completeAsClient,
   describeCompletionGate,
@@ -211,23 +222,78 @@ export function printTaskRecord(task: TaskRecord): void {
 // submit
 // ──────────────────────────────────────────────────────────────
 
-async function submit(taskId: string, deliverable: string): Promise<void> {
+async function submit(
+  taskId: string,
+  opts: { repo: string; commit: string; tree: string; key: string; path?: string }
+): Promise<void> {
   const id = requireTaskId(taskId);
+  const account = getAccount();
+  if (!account) throw new Error("No PRIVATE_KEY configured — a submission is signed by the worker");
 
-  await preWriteGuard(
-    `Submit deliverable for task #${id}.`,
-    "0"
-  );
+  await preWriteGuard(`Submit deliverable for task #${id}.`, "0");
+
+  // The attestation is the record: the commit, the repository and the tree that
+  // will be scored, signed by the worker. The escrow stores its hash and emits it,
+  // so a verifier on another machine can check the whole thing from the chain.
+  const keyText = readFileSync(opts.key, "utf-8").trim();
+  if (!keyText) throw new Error(`${opts.key} is empty`);
+  const keyMaterial = ("0x" + Buffer.from(keyText, "utf-8").toString("hex")) as Hex;
+  const keyScheme = keyText.includes("BEGIN PGP") ? KEY_SCHEME.openpgp : KEY_SCHEME.ssh;
+
+  const publicClient = getPublicClient();
+  const wallet = getWalletClient();
+  if (!wallet) throw new Error("No wallet client available");
+
+  const chainId = Number(await publicClient.getChainId());
+  const path = opts.path ?? "";
+  const struct = structOf({
+    taskId: BigInt(id),
+    chainId,
+    escrow: CONTRACTS.CovenantEscrow,
+    worker: account.address,
+    repoUrl: opts.repo,
+    commit: opts.commit,
+    path,
+    tree: artifactHashOf(opts.tree),
+    keyMaterial,
+    keyScheme,
+  });
+  const workerSignature = await wallet.signTypedData({
+    account,
+    domain: submissionDomain(struct.chainId, struct.escrow),
+    types: SUBMISSION_TYPES,
+    primaryType: "Submission",
+    message: {
+      version: struct.version,
+      taskId: struct.taskId,
+      chainId: BigInt(struct.chainId),
+      escrow: struct.escrow,
+      worker: struct.worker,
+      commit: struct.commit,
+      repoHash: struct.repoHash,
+      pathHash: struct.pathHash,
+      artifactHash: struct.artifactHash,
+      keyFingerprint: struct.keyFingerprint,
+      keyScheme: struct.keyScheme,
+      issuedAt: struct.issuedAt,
+    },
+  });
+  const attestation = encodeAttestation({ struct, repoUrl: opts.repo, path, keyMaterial, workerSignature });
+  const args = attestationArgs(attestation);
 
   printHeader("Submitting Work");
   printField("Task ID", String(id));
-  printField("Deliverable Hash", deliverable);
+  printField("Repository", opts.repo);
+  printField("Commit", opts.commit);
+  printField("Path", path || "(whole repository)");
+  printField("Commit key", keyScheme === KEY_SCHEME.openpgp ? "OpenPGP" : "SSH");
+  printField("Attestation", hashStruct(args.struct));
 
   const result = await writeContract(
     CONTRACTS.CovenantEscrow,
     ABI,
     "submitWork",
-    [BigInt(id), deliverable as `0x${string}`]
+    [BigInt(id), args.struct, args.repoUrl, args.path, args.keyMaterial, args.workerSignature]
   );
 
   printSuccess(`Work submitted — block ${result.blockNumber}`);
@@ -396,11 +462,15 @@ export function registerTaskCommand(parent: Command): void {
 
   task
     .command("submit <id>")
-    .description("Submit deliverable for a task")
-    .requiredOption("--hash <deliverableHash>", "Deliverable hash (bytes32)")
+    .description("Submit a deliverable: the commit, its repository and the tree that will be scored")
+    .requiredOption("--repo <url>", "HTTPS clone URL of the repository")
+    .requiredOption("--commit <sha>", "The commit that was delivered (40 hex characters)")
+    .requiredOption("--tree <sha>", "Tree id at commit:path — git rev-parse <commit>:<path>")
+    .requiredOption("--key <path>", "The public key that signed the commit (SSH or armored OpenPGP)")
+    .option("--path <subdir>", "Subtree that was delivered, for a monorepo")
     .action(async (id, opts) => {
       try {
-        await submit(id, opts.hash);
+        await submit(id, opts);
       } catch (e) {
         handleError(e);
       }

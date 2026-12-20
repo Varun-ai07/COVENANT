@@ -2,14 +2,27 @@
  * corven_task — Task lifecycle via CovenantSDK
  */
 import { z } from "zod";
-import { parseEther, formatEther, isAddress, type Address, keccak256, toBytes } from "viem";
+import { execFileSync } from "child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { homedir, tmpdir } from "os";
+import { join } from "path";
+import { parseEther, formatEther, isAddress, type Address, type Hex, keccak256, toBytes } from "viem";
 import { getSDK, getPublicClient, loadAbi, CONTRACTS } from "../config.js";
 import { formatTxResult, formatReadResult, formatError } from "../handlers/transactions.js";
 import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
 import { requireTaskId } from "../lib/clientErrors.js";
 import { notifyAgent } from "./corven-message.js";
 import { recordDeliverable } from "../lib/deliverables.js";
-import { encodeDeliverable, deliverableHashOf, recordDeliverable as recordAttestation } from "../lib/deliverable.js";
+import {
+  KEY_SCHEME,
+  SUBMISSION_TYPES,
+  artifactHashOf,
+  encodeAttestation,
+  hashStruct,
+  recordDeliverable as recordAttestation,
+  structOf,
+  submissionDomain,
+} from "../lib/deliverable.js";
 import type { TxResult } from "../types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -85,6 +98,12 @@ const schema = z.object({
   deliverableHash: z.string().optional(),
   /** The commit the worker delivered. The verdict covers this tree, not the tip. */
   commit: z.string().optional(),
+  /** Tree id at commit:path. Computed from the repository when omitted. */
+  tree: z.string().optional(),
+  /** Subtree that was delivered, for a monorepo. */
+  path: z.string().optional(),
+  /** Public key that signed the commit. Defaults to ~/.covenant/commit-key.pub. */
+  commitKey: z.string().optional(),
   // Verdict relay (action: submit_verdict). The signature is produced off-chain by
   // the escrow's verifier over the EIP-712 Verdict struct; the escrow only checks
   // that signature, so anyone may relay it.
@@ -102,6 +121,53 @@ const schema = z.object({
   status: z.enum(["created", "funded", "submitted", "completed", "failed", "disputed", "cancelled"]).optional().describe("Filter tasks by status (for list action)"),
   confirm: z.boolean().optional().default(false).describe('NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes.'),
 });
+
+
+/**
+ * The public key that signed the commit. Read from the worker's own file by
+ * default: a submission that names a key nobody holds is refused by the verifier,
+ * and a submission that names no key at all cannot prove authorship.
+ */
+function readCommitKey(explicitPath?: string): { keyMaterial: Hex; keyScheme: number } {
+  const path = explicitPath ?? join(homedir(), ".covenant", "commit-key.pub");
+  if (!existsSync(path)) {
+    throw new Error(
+      `no commit key at ${path}. A submission must name the public key that signed the commit: ` +
+        `put it there, or pass commitKey: '<path to the .pub file>'.`
+    );
+  }
+  const text = readFileSync(path, "utf-8").trim();
+  if (!text) throw new Error(`${path} is empty`);
+  const keyMaterial = ("0x" + Buffer.from(text, "utf-8").toString("hex")) as Hex;
+  const keyScheme = text.includes("BEGIN PGP") ? KEY_SCHEME.openpgp : KEY_SCHEME.ssh;
+  return { keyMaterial, keyScheme };
+}
+
+/**
+ * The tree id at commit:path. Fetched from the repository rather than taken on
+ * trust: the attestation commits to it, and the verifier recomputes it before it
+ * scores anything, so a wrong value would only cost the worker the job.
+ */
+function computeTreeId(repoUrl: string, commit: string, path: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "covenant-tree-"));
+  try {
+    execFileSync("git", ["init", "--quiet", dir], { stdio: "pipe", timeout: 30000 });
+    execFileSync("git", ["-C", dir, "fetch", "--quiet", "--depth", "1", repoUrl, commit], {
+      stdio: "pipe",
+      timeout: 60000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
+    });
+    const spec = path ? `${commit}:${path}` : `${commit}^{tree}`;
+    return execFileSync("git", ["-C", dir, "rev-parse", spec], { encoding: "utf-8", timeout: 15000 }).trim();
+  } catch (e) {
+    throw new Error(
+      `could not read the tree at ${commit}${path ? `:${path}` : ""} from ${repoUrl}: ` +
+        `${e instanceof Error ? e.message : String(e)}. Pass tree: '<tree id>' if you already have the repository.`
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 export function registerTaskTools(server: McpServer): void {
   server.registerTool(
@@ -263,12 +329,74 @@ export function registerTaskTools(server: McpServer): void {
           // against what the escrow holds. The submission index is recorded under
           // that same bytes32, so both records point at one submission.
           const taskIdBig = requireTaskId(args.taskId);
-          const attestation = encodeDeliverable({
-            repoUrl: args.deliverableHash || "",
-            commit: args.commit || "",
+          const repoUrl = args.deliverableHash || "";
+          if (!repoUrl) {
+            return formatStructuredError(
+              "submit needs deliverableHash (the repository URL).",
+              "The attestation names the repository, so there is nothing to submit without one.",
+              "Pass deliverableHash: 'https://github.com/you/repo' together with commit: '<40 hex>'.",
+              false
+            );
+          }
+          if (!args.commit) {
+            return formatStructuredError(
+              "submit needs commit.",
+              "A verdict covers one tree, and the tree is reached through a commit. Without one the verifier would score whatever the branch held at the time.",
+              "Pass commit: '<40 hex>' for the commit you are delivering.",
+              false
+            );
+          }
+          const { getAccount, getWalletClient } = await import("../config.js");
+          const account = getAccount();
+          const wallet = getWalletClient();
+          if (!account || !wallet) {
+            return formatStructuredError(
+              "A submission has to be signed by the worker.",
+              "The attestation carries an EIP-712 signature by the worker's key, and no wallet is configured.",
+              "Set PRIVATE_KEY in ~/.covenant/config.json.",
+              false
+            );
+          }
+          const publicClient = getPublicClient();
+          const chainId = Number(await publicClient.getChainId());
+          const path = args.path ?? "";
+          const { keyMaterial, keyScheme } = readCommitKey(args.commitKey);
+          const treeId = args.tree ?? computeTreeId(repoUrl, args.commit, path);
+          const struct = structOf({
+            taskId: taskIdBig,
+            chainId,
+            escrow: CONTRACTS.TaskEscrow as Address,
+            worker: account.address,
+            repoUrl,
+            commit: args.commit,
+            path,
+            artifactHash: artifactHashOf(treeId),
+            keyMaterial,
+            keyScheme,
           });
-          const deliverableHash = deliverableHashOf(attestation);
-          const hash = await sdk.submitWork(taskIdBig, deliverableHash);
+          const workerSignature = await wallet.signTypedData({
+            account,
+            domain: submissionDomain(struct.chainId, struct.escrow),
+            types: SUBMISSION_TYPES,
+            primaryType: "Submission",
+            message: {
+              version: struct.version,
+              taskId: struct.taskId,
+              chainId: BigInt(struct.chainId),
+              escrow: struct.escrow,
+              worker: struct.worker,
+              commit: struct.commit,
+              repoHash: struct.repoHash,
+              pathHash: struct.pathHash,
+              artifactHash: struct.artifactHash,
+              keyFingerprint: struct.keyFingerprint,
+              keyScheme: struct.keyScheme,
+              issuedAt: struct.issuedAt,
+            },
+          });
+          const attestation = encodeAttestation({ struct, repoUrl, path, keyMaterial, workerSignature });
+          const deliverableHash = hashStruct(struct);
+          const hash = await sdk.submitWork(taskIdBig, attestation);
           const result = await waitAndFormat(hash);
           if (result.status === "success") {
             const acct = (await import("../config.js")).getAccount();

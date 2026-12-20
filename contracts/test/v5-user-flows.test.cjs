@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { submitVerdict } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 const futureTimestamp = async (offsetSeconds = 86400) => {
   const block = await ethers.provider.getBlock("latest");
@@ -17,11 +18,11 @@ describe("V5 REAL USER FLOWS", function () {
 
     const deadline = await futureTimestamp(7 * 86400);
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     // Release requires a passing verifier verdict (fix/thesis).
     const [, , , , verifier] = await ethers.getSigners();
     await escrow.setVerifier(verifier.address);
-    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address, deliverableHash: ethers.ZeroHash, score: 88 });
+    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address,  score: 88 });
 
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const sig = await client.signMessage(ethers.getBytes(ethers.keccak256(ethers.solidityPacked(["uint256", "uint256", "address"], [1, chainId, await escrow.getAddress()]))));
@@ -69,7 +70,7 @@ describe("V5 REAL USER FLOWS", function () {
 
     const deadline = await futureTimestamp(7 * 86400);
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await escrow.connect(client).disputeTask(1);
     await arbitration.connect(client).createDispute(1, ethers.ZeroHash);
 
@@ -166,7 +167,7 @@ describe("V5 REAL USER FLOWS", function () {
       const taskId = BigInt(i + 1);
       const amount = BigInt(100 * (i + 1));
       await escrow.connect(client).createTask(worker.address, amount, deadline, ethers.ZeroHash, { value: amount });
-      await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+      await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     }
     // Batch settlement is gated the same way as completeTask.
     const [, , , , verifier] = await ethers.getSigners();
@@ -175,7 +176,7 @@ describe("V5 REAL USER FLOWS", function () {
       await submitVerdict(escrow, verifier, {
         taskId: BigInt(i + 1),
         worker: worker.address,
-        deliverableHash: ethers.ZeroHash,
+        
         score: 90,
       });
     }

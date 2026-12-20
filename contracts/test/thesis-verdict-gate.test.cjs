@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { signVerdict, submitVerdict, clientApproval, VERDICT_TYPES, verdictDomain } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct } = require("./helpers/attestation.cjs");
 
 /**
  * Fix 2 — the score must gate the money.
@@ -34,8 +35,10 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     await escrow
       .connect(client)
       .createTask(worker.address, AMOUNT, now + 2 * HOUR + 120, deliverableHash, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(1, deliverableHash);
-    return { taskId: 1n, deliverableHash };
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
+    // The submission replaces the create-time hash with the attestation's, and that
+    // is the value a verdict has to name.
+    return { taskId: 1n, deliverableHash: (await escrow.getTask(1)).metaHash };
   }
 
   it("refuses to release a task that has no verdict at all", async function () {
@@ -126,15 +129,15 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     const deliverable = ethers.keccak256(ethers.toUtf8Bytes("work"));
 
     await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, deliverable, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(1, deliverable);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, deliverable, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(2, deliverable);
+    await escrow.connect(worker).submitWork(2, ...(await attestationArgs(escrow, worker, 2)));
 
     // Verdict names task 1; task 2 must not accept it.
     const signed = await signVerdict(escrow, verifier, {
       taskId: 1,
       worker: worker.address,
-      deliverableHash: deliverable,
+      
       score: 95,
     });
     await expect(
@@ -237,12 +240,12 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     await bareEscrow
       .connect(client)
       .createTask(worker.address, AMOUNT, now + 2 * HOUR + 120, ethers.ZeroHash, { value: AMOUNT });
-    await bareEscrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await bareEscrow.connect(worker).submitWork(1, ...(await attestationArgs(bareEscrow, worker, 1)));
 
     const signed = await signVerdict(bareEscrow, verifier, {
       taskId: 1,
       worker: worker.address,
-      deliverableHash: ethers.ZeroHash,
+      
       score: 99,
     });
     await expect(
@@ -267,8 +270,8 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     await escrow
       .connect(client)
       .createTask(worker.address, AMOUNT, deadline, deliverable, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(1, deliverable);
-    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address, deliverableHash: deliverable, score: 100 });
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
+    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address,  score: 100 });
 
     await ethers.provider.send("evm_setNextBlockTimestamp", [deadline + 1]);
     const before = await ethers.provider.getBalance(worker.address);
@@ -303,11 +306,11 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     const now = (await ethers.provider.getBlock("latest")).timestamp;
     const deadline = now + 2 * HOUR;
     await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await submitVerdict(escrow, verifier, {
       taskId: 1,
       worker: worker.address,
-      deliverableHash: ethers.ZeroHash,
+      
       score: 68,
     });
 
@@ -321,11 +324,11 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     const now = (await ethers.provider.getBlock("latest")).timestamp;
     const deadline = now + 2 * HOUR;
     await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await submitVerdict(escrow, verifier, {
       taskId: 1,
       worker: worker.address,
-      deliverableHash: ethers.ZeroHash,
+      
       score: 100,
     });
 

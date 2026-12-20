@@ -36,6 +36,31 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         bytes32 metaHash;
     }
 
+    /// @notice What the worker delivered, in a form a stranger can check.
+    /// @dev Every field is recomputable from public data. `commit` and
+    ///      `artifactHash` come from the repository (the second is the tree id at
+    ///      commit:path), `repoHash` and `pathHash` are keccak of the strings the
+    ///      submission event carries, and `keyFingerprint` is sha256 of the commit
+    ///      key that event carries too. The event repeats the strings because they
+    ///      are the evidence: each one has to hash to the value stored here, so a
+    ///      submitter cannot put one repository in the event and another in the
+    ///      attestation. `worker` is the address whose key signs this struct, which
+    ///      is what ties the commit key to a CovenantIdentity.
+    struct SubmissionAttestation {
+        uint8 version;
+        uint256 taskId;
+        uint256 chainId;
+        address escrow;
+        address worker;
+        bytes20 commit;
+        bytes32 repoHash;
+        bytes32 pathHash;
+        bytes32 artifactHash;
+        bytes32 keyFingerprint;
+        uint8 keyScheme;
+        uint64 issuedAt;
+    }
+
     /// @notice The verifier's signed judgement about one submission.
     /// @dev `threshold` is the escrow's bar at the moment the verdict was accepted.
     ///      Judging against this snapshot rather than the live threshold means a
@@ -109,12 +134,27 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     bytes32 public constant REASON_TASK_FAILED = keccak256("TASK_FAILED");
     bytes32 public constant REASON_TASK_EXPIRED = keccak256("TASK_EXPIRED");
     bytes32 public constant REASON_DISPUTE_SETTLED = keccak256("DISPUTE_SETTLED");
+    bytes32 public constant REASON_VERDICT_REJECTED = keccak256("VERDICT_REJECTED");
 
     /// @notice EIP-712 type of a verdict. `deliverableHash` is the task's metaHash,
     ///         so a verdict for one submission can never release a different one.
     bytes32 public constant VERDICT_TYPEHASH = keccak256(
         "Verdict(uint256 taskId,address worker,bytes32 deliverableHash,uint16 score,uint256 nonce,uint64 issuedAt)"
     );
+
+    /// @notice EIP-712 type of a submission attestation, signed by the worker.
+    /// @dev Same domain as a verdict, different type, so a verdict signature can
+    ///      never be replayed as a submission and the other way round.
+    bytes32 public constant SUBMISSION_TYPEHASH = keccak256(
+        "Submission(uint8 version,uint256 taskId,uint256 chainId,address escrow,address worker,bytes20 commit,bytes32 repoHash,bytes32 pathHash,bytes32 artifactHash,bytes32 keyFingerprint,uint8 keyScheme,uint64 issuedAt)"
+    );
+
+    /// @notice Only attestation layout this contract accepts.
+    uint8 public constant ATTESTATION_VERSION = 1;
+    /// @notice An attestation older than this is refused at submission time.
+    uint256 public constant ATTESTATION_MAX_AGE = 1 days;
+    /// @notice Tolerated clock skew for an attestation stamped in the future.
+    uint256 public constant ATTESTATION_FUTURE_SKEW = 5 minutes;
 
     // ═══════════════════════════════════════════════════════════════
     // Events
@@ -123,6 +163,23 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     event TaskCreated(uint256 indexed taskId, address indexed client, bytes32 metaHash);
     event TaskFunded(uint256 indexed taskId, uint128 amount);
     event TaskSubmitted(uint256 indexed taskId, address indexed worker, bytes32 deliverableHash);
+    /// @notice The portable record of a submission.
+    /// @dev `attestation` is abi.encode(SubmissionAttestation) and hashes to
+    ///      `attestationHash`, which is also the task's metaHash and the value a
+    ///      verdict binds. `repoUrl`, `path` and `keyMaterial` are the evidence the
+    ///      hashes in the attestation commit to, and `workerSignature` is the
+    ///      worker's EIP-712 signature over it, so a verifier that was never part
+    ///      of this submission can check all of it from the log alone.
+    event SubmissionAttested(
+        uint256 indexed taskId,
+        address indexed worker,
+        bytes32 attestationHash,
+        bytes attestation,
+        string repoUrl,
+        string path,
+        bytes keyMaterial,
+        bytes workerSignature
+    );
     event TaskCompleted(uint256 indexed taskId, uint128 payout);
     event TaskFailed(uint256 indexed taskId, bytes32 reason);
     event TaskCancelled(uint256 indexed taskId);
@@ -172,6 +229,12 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error NotDisputed();
     error InvalidAmount();
     error EmptyBatch();
+    error AttestationRequired();
+    error InvalidAttestation();
+    error InvalidAttestationSignature();
+    error AttestationNotFresh();
+    error NoVerdict();
+    error VerdictPassed();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -264,15 +327,78 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         }
     }
 
-    function submitWork(uint256 taskId, bytes32 deliverableHash) external nonReentrant {
+    /// @notice Worker submits the deliverable with an attestation anyone can check.
+    /// @dev The previous signature took a bare bytes32, which recorded a hash of a
+    ///      string and proved nothing: a registered worker could name a public
+    ///      repository at a real commit, the verifier would clone it, and the escrow
+    ///      would pay for work the worker never did. Now the worker signs a struct
+    ///      that names the commit, the repository and the tree that will be scored,
+    ///      and the strings needed to check it travel in the event beside it.
+    function submitWork(
+        uint256 taskId,
+        SubmissionAttestation calldata att,
+        string calldata repoUrl,
+        string calldata path,
+        bytes calldata keyMaterial,
+        bytes calldata workerSignature
+    ) external nonReentrant {
         TaskStorage storage task = _tasks[taskId];
         if (task.status != TaskStatus.Funded) revert NotFunded();
         if (task.worker != msg.sender) revert NotWorker();
         if (block.timestamp > task.deadline) revert DeadlineExceeded();
 
+        _checkAttestation(att, taskId, repoUrl, path, keyMaterial, workerSignature);
+
+        bytes32 attestationHash = keccak256(abi.encode(att));
+
+        // CEI: state before the events, as everywhere else in this contract.
         task.status = TaskStatus.Submitted;
-        task.metaHash = deliverableHash;
-        emit TaskSubmitted(taskId, msg.sender, deliverableHash);
+        task.metaHash = attestationHash;
+
+        emit TaskSubmitted(taskId, msg.sender, attestationHash);
+        emit SubmissionAttested(
+            taskId,
+            msg.sender,
+            attestationHash,
+            abi.encode(att),
+            repoUrl,
+            path,
+            keyMaterial,
+            workerSignature
+        );
+    }
+
+    /// @notice The pre-attestation submission path. It refuses, by design.
+    /// @dev Kept so an old client gets a named error instead of a bare fallback
+    ///      revert. There is no way to submit without an attestation: a hash of a
+    ///      URL is derivable from the public URL itself, so accepting one would
+    ///      leave the authorship hole open for anyone who used the old call.
+    function submitWork(uint256, bytes32) external pure {
+        revert AttestationRequired();
+    }
+
+    /// @notice The EIP-712 digest a worker signs for a submission.
+    /// @dev Exposed so a client never has to reimplement the encoding, and so a
+    ///      third party can check a signature without trusting this contract's ABI.
+    function submissionDigest(SubmissionAttestation calldata att) public view returns (bytes32) {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                SUBMISSION_TYPEHASH,
+                att.version,
+                att.taskId,
+                att.chainId,
+                att.escrow,
+                att.worker,
+                att.commit,
+                att.repoHash,
+                att.pathHash,
+                att.artifactHash,
+                att.keyFingerprint,
+                att.keyScheme,
+                att.issuedAt
+            )
+        );
+        return _hashTypedDataV4(structHash);
     }
 
     /// @notice Release escrow to the worker.
@@ -492,6 +618,36 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         emit VerdictSubmitted(taskId, uint8(score), nonce, passed, task.metaHash);
     }
 
+    /// @notice Refund the client when the verifier recorded a failing verdict.
+    /// @dev The mirror of completeTask, and gated the same way: money moves only on
+    ///      a verdict the verifier signed. Permissionless relay is deliberate,
+    ///      because the signature is the authority, exactly as in submitVerdict.
+    ///      Without this a failing verdict recorded nothing but a number: failTask
+    ///      is limited to the owner, arbitration and settlement, so the verifier's
+    ///      own reject path reverted and the escrow kept the client's money until
+    ///      someone with another role intervened.
+    function rejectByVerdict(uint256 taskId) external nonReentrant returns (uint128 refunded) {
+        TaskStorage storage task = _tasks[taskId];
+        if (task.status != TaskStatus.Submitted) revert NotSubmitted();
+
+        VerdictRecord storage verdict = _verdicts[taskId];
+        if (verdictNonce[taskId] == 0) revert NoVerdict();
+        if (verdict.deliverableHash != task.metaHash) revert NoVerdict();
+        if (verdict.score >= verdict.threshold) revert VerdictPassed();
+
+        refunded = task.amount;
+
+        // CEI: state update before the external call
+        task.status = TaskStatus.Failed;
+        totalEscrowed -= refunded;
+        emit TaskFailed(taskId, REASON_VERDICT_REJECTED);
+
+        (bool success, ) = task.client.call{value: refunded}("");
+        require(success, "refund failed");
+
+        _applyReputation(task.worker, WORKER_FAILURE_PENALTY, REASON_TASK_FAILED);
+    }
+
     /// @notice The verdict currently on record for a task (all-zero when none).
     function getVerdict(uint256 taskId) external view returns (VerdictRecord memory) {
         return _verdicts[taskId];
@@ -653,6 +809,42 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     // ═══════════════════════════════════════════════════════════════
     // Internal helpers
     // ═══════════════════════════════════════════════════════════════
+
+    /// @dev Everything a submission has to satisfy before it becomes the task's
+    ///      deliverable. The strings are checked against the hashes rather than
+    ///      trusted: a submitter who puts one repository in the event and another
+    ///      in the attestation fails here, and so does a key that is not the one
+    ///      the attestation fingerprints.
+    ///      The signature is what makes the record portable. It is redundant while
+    ///      msg.sender is the worker, but a verifier who reads only the log has no
+    ///      msg.sender: the worker's signature over the struct is what tells that
+    ///      verifier the attestation came from the worker and not from whoever
+    ///      relayed the transaction.
+    function _checkAttestation(
+        SubmissionAttestation calldata att,
+        uint256 taskId,
+        string calldata repoUrl,
+        string calldata path,
+        bytes calldata keyMaterial,
+        bytes calldata workerSignature
+    ) internal view {
+        if (att.version != ATTESTATION_VERSION) revert InvalidAttestation();
+        if (att.taskId != taskId) revert InvalidAttestation();
+        if (att.chainId != block.chainid) revert InvalidAttestation();
+        if (att.escrow != address(this)) revert InvalidAttestation();
+        if (att.worker != msg.sender) revert InvalidAttestation();
+        if (att.commit == bytes20(0)) revert InvalidAttestation();
+        if (att.artifactHash == bytes32(0)) revert InvalidAttestation();
+        if (att.repoHash != keccak256(bytes(repoUrl))) revert InvalidAttestation();
+        if (att.pathHash != keccak256(bytes(path))) revert InvalidAttestation();
+        if (keyMaterial.length == 0) revert InvalidAttestation();
+        if (att.keyFingerprint != sha256(keyMaterial)) revert InvalidAttestation();
+        if (att.issuedAt > block.timestamp + ATTESTATION_FUTURE_SKEW) revert AttestationNotFresh();
+        if (att.issuedAt + ATTESTATION_MAX_AGE < block.timestamp) revert AttestationNotFresh();
+
+        address signer = ECDSAUpgradeable.recover(submissionDigest(att), workerSignature);
+        if (signer != att.worker) revert InvalidAttestationSignature();
+    }
 
     /// @dev Reverts unless the stored verdict matches the submitted deliverable and
     ///      clears the bar that was in force when the verdict was accepted (see

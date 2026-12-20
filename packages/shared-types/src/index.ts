@@ -426,3 +426,9 @@ export const CHAIN_CONFIGS: Record<number, ChainConfig> = {
     explorerUrl: "https://arbiscan.io",
   },
 };
+
+// ============================================================================
+// Submission attestation
+// ============================================================================
+
+export * from "./attestation.js";

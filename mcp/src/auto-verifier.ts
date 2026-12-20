@@ -14,7 +14,17 @@
  * - Input validation on all contract reads
  * - Graceful shutdown with cleanup
  */
-import { createPublicClient, createWalletClient, http, type Address, type Chain, type Hash, keccak256, toBytes } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  decodeAbiParameters,
+  http,
+  type Address,
+  type Chain,
+  type Hash,
+  keccak256,
+  toBytes,
+} from "viem";
 import { failoverTransport, rpcUrls, describeRpcServing } from "./lib/rpc-failover.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { execFileSync } from "child_process";
@@ -26,8 +36,15 @@ import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
 import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
-import { resolveAttestedDeliverable } from "./lib/deliverable.js";
+import {
+  attestationFromEvent,
+  hashStruct,
+  verifyAttestation,
+  type Attestation,
+  type SubmissionStruct,
+} from "./lib/deliverable.js";
 import { assertWorkerRegistered } from "./lib/worker-registration.js";
+import { verifyCommitSignature } from "./lib/commit-signature.js";
 import {
   VERDICT_THRESHOLD,
   VERDICT_TYPES,
@@ -97,6 +114,58 @@ const IDENTITY_ABI = [
   { "name": "isRegistered", "type": "function", "stateMutability": "view", "inputs": [{ "name": "agent", "type": "address" }], "outputs": [{ "name": "", "type": "bool" }] },
 ];
 
+
+/** The escrow's portable submission record. */
+const SUBMISSION_ATTESTED_EVENT = {
+  type: "event",
+  name: "SubmissionAttested",
+  inputs: [
+    { name: "taskId", type: "uint256", indexed: true },
+    { name: "worker", type: "address", indexed: true },
+    { name: "attestationHash", type: "bytes32", indexed: false },
+    { name: "attestation", type: "bytes", indexed: false },
+    { name: "repoUrl", type: "string", indexed: false },
+    { name: "path", type: "string", indexed: false },
+    { name: "keyMaterial", type: "bytes", indexed: false },
+    { name: "workerSignature", type: "bytes", indexed: false },
+  ],
+} as const;
+
+/** abi.decode of the struct the event carries. */
+function decodeSubmissionStruct(encoded: `0x${string}`): SubmissionStruct {
+  const values = decodeAbiParameters(
+    [
+      { type: "uint8" },
+      { type: "uint256" },
+      { type: "uint256" },
+      { type: "address" },
+      { type: "address" },
+      { type: "bytes20" },
+      { type: "bytes32" },
+      { type: "bytes32" },
+      { type: "bytes32" },
+      { type: "bytes32" },
+      { type: "uint8" },
+      { type: "uint64" },
+    ],
+    encoded
+  );
+  return {
+    version: Number(values[0]),
+    taskId: values[1] as bigint,
+    chainId: Number(values[2]),
+    escrow: values[3] as `0x${string}`,
+    worker: values[4] as `0x${string}`,
+    commit: values[5] as `0x${string}`,
+    repoHash: values[6] as `0x${string}`,
+    pathHash: values[7] as `0x${string}`,
+    artifactHash: values[8] as `0x${string}`,
+    keyFingerprint: values[9] as `0x${string}`,
+    keyScheme: Number(values[10]),
+    issuedAt: values[11] as bigint,
+  };
+}
+
 // ─── Types ───────────────────────────────────────────────────
 
 /**
@@ -134,6 +203,10 @@ interface VerificationJob {
   repoUrl: string;
   /** The commit the worker attested; the only tree a verdict may cover. */
   commit?: string;
+  /** The signed submission record, once it has been read and checked. */
+  attestation?: Attestation;
+  /** Block the submission was mined in, so its log can be read exactly. */
+  submissionBlock?: bigint;
   status: "pending" | "running" | "retrying" | "completed" | "failed";
   result?: VerificationResult;
   startedAt?: number;
@@ -385,13 +458,18 @@ export class AutoVerifier {
       if (!taskId || !worker || !deliverableHash) continue;
 
       // Queue verification
-      this.queueVerification(taskId, worker, `0x${deliverableHash.slice(2)}`);
+      this.queueVerification(taskId, worker, `0x${deliverableHash.slice(2)}`, event.blockNumber);
     }
   }
 
   // ─── Verification Queue ────────────────────────────────────
 
-  private async queueVerification(taskId: bigint, worker: Address, deliverableHash: string): Promise<void> {
+  private async queueVerification(
+    taskId: bigint,
+    worker: Address,
+    deliverableHash: string,
+    blockNumber?: bigint
+  ): Promise<void> {
     const job: VerificationJob = {
       taskId,
       worker,
@@ -399,6 +477,7 @@ export class AutoVerifier {
       repoUrl: "",
       status: "pending",
       attempts: 0,
+      submissionBlock: blockNumber,
     };
 
     this.jobs.set(Number(taskId), job);
@@ -447,10 +526,12 @@ export class AutoVerifier {
       // Step 3b: the commit the worker attested. Without it the clone below scores
       // the branch tip, so a worker could attest a reviewed commit, push another,
       // and be paid for the second.
-      job.commit = this.resolveAttestedCommit(job.taskId, job.deliverableHash, job.repoUrl);
+      const attestation = await this.resolveAttestation(job);
+      job.attestation = attestation;
+      job.commit = attestation.struct.commit.replace(/^0x/, "");
 
       // Step 4: Run verification pipeline
-      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit);
+      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation);
 
       // Step 5: Auto-approve or reject based on score
       if (this.walletClient) {
@@ -567,13 +648,75 @@ export class AutoVerifier {
    * that disagree mean the submission is not coherent, so it is refused rather
    * than resolved in favour of either one.
    */
-  private resolveAttestedCommit(taskId: bigint, hash: string, indexedUrl?: string): string {
-    const decoded = resolveAttestedDeliverable(taskId, hash);
-    assertSubmissionCoherent(taskId, decoded, indexedUrl);
-    return decoded.commit;
+  /**
+   * The signed submission record for a task, read from the escrow's own log.
+   *
+   * The log is the record: a verifier on another host has nothing else, and the
+   * local index is not consulted here on purpose. A submission that predates the
+   * escrow carrying attestations has no record to check, and guessing from a
+   * local file is how a worker gets paid for a repository they never touched.
+   */
+  private async resolveAttestation(job: VerificationJob): Promise<Attestation> {
+    const fromChain = await this.readAttestationLog(job);
+    if (!fromChain) {
+      throw new Error(
+        `task ${job.taskId}: no submission attestation is on record, so the deliverable cannot be resolved; the submission must carry one`
+      );
+    }
+    const decoded = { repoUrl: fromChain.repoUrl, commit: fromChain.struct.commit.replace(/^0x/, "") };
+    assertSubmissionCoherent(job.taskId, decoded, job.repoUrl);
+    const computed = hashStruct(fromChain.struct);
+    if (computed.toLowerCase() !== job.deliverableHash.toLowerCase()) {
+      throw new Error(
+        `task ${job.taskId}: the attestation in the submission log hashes to ${computed}, not to the on-chain ${job.deliverableHash}`
+      );
+    }
+    await verifyAttestation(fromChain);
+    return fromChain;
   }
 
-  private async verifyRepo(repoUrl: string, taskId: bigint, commit?: string): Promise<VerificationResult> {
+  /** The SubmissionAttested log for this task, if the escrow emitted one. */
+  private async readAttestationLog(job: VerificationJob): Promise<Attestation | null> {
+    if (job.submissionBlock === undefined) return null;
+    try {
+      const logs = await this.publicClient.getLogs({
+        address: COVENANT_ESCROW,
+        event: SUBMISSION_ATTESTED_EVENT,
+        args: { taskId: job.taskId },
+        fromBlock: job.submissionBlock,
+        toBlock: job.submissionBlock,
+      });
+      const log = logs[0];
+      if (!log) return null;
+      const args = log.args as unknown as {
+        attestation: `0x${string}`;
+        repoUrl: string;
+        path: string;
+        keyMaterial: `0x${string}`;
+        workerSignature: `0x${string}`;
+      };
+      return attestationFromEvent({
+        struct: decodeSubmissionStruct(args.attestation),
+        repoUrl: args.repoUrl,
+        path: args.path,
+        keyMaterial: args.keyMaterial,
+        workerSignature: args.workerSignature,
+      });
+    } catch (e) {
+      console.error(
+        `[AutoVerifier] Task ${job.taskId}: could not read the submission log:`,
+        e instanceof Error ? e.message : e
+      );
+      return null;
+    }
+  }
+
+  private async verifyRepo(
+    repoUrl: string,
+    taskId: bigint,
+    commit?: string,
+    attestation?: Attestation
+  ): Promise<VerificationResult> {
     // Validate URL (anchored; the clone below is shell-free)
     assertSafeRepoUrl(repoUrl);
 
@@ -603,6 +746,33 @@ export class AutoVerifier {
       const head = execFileSync("git", ["-C", tmpDir, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
       if (head.toLowerCase() !== commit.toLowerCase()) {
         throw new Error(`checked out ${head}, not the attested commit ${commit}`);
+      }
+
+      // The tree that was scored has to be the tree the attestation named. The
+      // commit id alone is not enough: this is the value a stranger recomputes
+      // with `git rev-parse <commit>:<path>` before trusting the record.
+      if (attestation) {
+        const spec = attestation.path ? `${commit}:${attestation.path}` : `${commit}^{tree}`;
+        const treeId = execFileSync("git", ["-C", tmpDir, "rev-parse", spec], {
+          encoding: "utf-8",
+          timeout: 15000,
+        }).trim();
+        const actual = keccak256(toBytes(treeId.toLowerCase()));
+        if (actual.toLowerCase() !== attestation.struct.artifactHash.toLowerCase()) {
+          throw new Error(
+            `the tree at ${spec} is ${actual}, not the ${attestation.struct.artifactHash} the attestation carries; refusing to score a different tree`
+          );
+        }
+
+        // And the commit has to be signed by the key the attestation names. A
+        // signature that verifies under some other key proves nothing about who
+        // wrote this work, so it is refused rather than noted.
+        verifyCommitSignature({
+          repoDir: tmpDir,
+          commit,
+          keyMaterial: attestation.keyMaterial,
+          keyScheme: attestation.struct.keyScheme,
+        });
       }
 
       const report = scoreRepository(tmpDir, {

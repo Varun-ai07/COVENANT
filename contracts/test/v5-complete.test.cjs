@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { submitVerdict } = require("./helpers/verdict.cjs");
+const { attestationArgs, hashStruct, submitAttested } = require("./helpers/attestation.cjs");
 
 describe("V5 CovenantIdentity", function () {
   let identity, owner, agent1, agent2, oracle;
@@ -149,24 +150,26 @@ describe("V5 CovenantEscrow", function () {
   it("should submit work", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    const deliverable = ethers.keccak256(ethers.toUtf8Bytes("deliverable"));
-    await escrow.connect(worker).submitWork(1, deliverable);
+    const { attestationHash } = await submitAttested(escrow, worker, 1);
     const task = await escrow.getTask(1);
-    expect(task.metaHash).to.equal(deliverable);
+    // The stored hash is the attestation's, not the create-time placeholder.
+    expect(task.metaHash).to.equal(attestationHash);
   });
 
   it("should reject submission by non-worker", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await expect(escrow.connect(client).submitWork(1, ethers.ZeroHash)).to.be.reverted;
+    await expect(
+      escrow.connect(client).submitWork(1, ...(await attestationArgs(escrow, client, 1)))
+    ).to.be.revertedWithCustomError(escrow, "NotWorker");
   });
 
   it("should complete task with client signature", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     // Since fix/thesis a release also needs a passing verifier verdict.
-    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address, deliverableHash: ethers.ZeroHash, score: 90 });
+    await submitVerdict(escrow, verifier, { taskId: 1, worker: worker.address,  score: 90 });
 
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const message = ethers.solidityPacked(["uint256", "uint256", "address"], [1, chainId, await escrow.getAddress()]);
@@ -182,7 +185,7 @@ describe("V5 CovenantEscrow", function () {
   it("should reject invalid signature", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
 
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const message = ethers.solidityPacked(["uint256", "uint256", "address"], [1, chainId, await escrow.getAddress()]);
@@ -210,7 +213,7 @@ describe("V5 CovenantEscrow", function () {
   it("should create dispute", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await escrow.connect(client).disputeTask(1);
     const task = await escrow.getTask(1);
     expect(task.status).to.equal(4);
@@ -281,7 +284,7 @@ describe("V5 CovenantArbitration", function () {
   it("should create dispute", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await arbitration.connect(client).createDispute(1, ethers.ZeroHash);
     expect(await arbitration.disputeCount()).to.equal(1);
   });
@@ -289,7 +292,7 @@ describe("V5 CovenantArbitration", function () {
   it("should stake for dispute", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await arbitration.connect(client).createDispute(1, ethers.ZeroHash);
     await arbitration.connect(client).stakeForDispute(1, { value: ethers.parseEther("0.01") });
     const dispute = await arbitration.getDispute(1);
@@ -299,7 +302,7 @@ describe("V5 CovenantArbitration", function () {
   it("should submit ruling", async function () {
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 86400;
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });
-    await escrow.connect(worker).submitWork(1, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(1, ...(await attestationArgs(escrow, worker, 1)));
     await arbitration.connect(client).createDispute(1, ethers.ZeroHash);
 
     const chainId = (await ethers.provider.getNetwork()).chainId;
