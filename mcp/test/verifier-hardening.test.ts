@@ -12,6 +12,8 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSafeRepoUrl, cloneRepo, scoreRepository, type VerificationResult } from "../src/lib/verify.js";
@@ -20,6 +22,20 @@ import { runIsolated } from "../src/lib/sandbox.js";
 
 const tests: Array<[string, () => Promise<void> | void]> = [];
 const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+
+// The package is tested two ways: inside the monorepo, and alone, the way the
+// verifier scores a materialised commit:mcp. A check that needs a sibling
+// package has to say it was skipped rather than fail, or a stranger's run dies
+// on our layout instead of on their code.
+const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = join(PKG_ROOT, "..");
+const sibling = (...parts: string[]) => join(REPO_ROOT, ...parts);
+const present = (path: string) => existsSync(path);
+const skipped: string[] = [];
+const skip = (name: string, why: string) => {
+  skipped.push(`${name} (${why})`);
+  console.log(`SKIP  ${name} — ${why}`);
+};
 
 test("accepts a normal repo URL", () => {
   assertSafeRepoUrl("https://github.com/Varun-ai07/COVENANT");
@@ -219,13 +235,19 @@ test("a read-only extra bind cannot be written from inside the sandbox", () => {
 // A live proof against the June deployment would look green and prove nothing.
 {
   const { BASE_SEPOLIA_ADDRESSES } = await import("../src/shared-types.js");
-  const record = JSON.parse(
-    readFileSync(join(process.cwd(), "..", "contracts", "v5", "deployed-addresses.baseSepolia.json"), "utf-8")
-  ) as { contracts: Record<string, string>; verifier?: string };
+  const recordPath = sibling("contracts", "v5", "deployed-addresses.baseSepolia.json");
+  const record = present(recordPath)
+    ? (JSON.parse(readFileSync(recordPath, "utf-8")) as { contracts: Record<string, string>; verifier?: string })
+    : null;
 
-  test("every address the harness ships matches the deployment record", () => {
+  if (!record) {
+    skip("every address the harness ships matches the deployment record", "contracts/ is not beside this package");
+    skip("the escrow the harness uses is the one in the deployment record", "contracts/ is not beside this package");
+  }
+
+  if (record) test("every address the harness ships matches the deployment record", () => {
     const mismatched: string[] = [];
-    for (const [name, address] of Object.entries(record.contracts)) {
+    for (const [name, address] of Object.entries(record!.contracts)) {
       const shipped = (BASE_SEPOLIA_ADDRESSES as Record<string, string | undefined>)[name];
       if (shipped && shipped.toLowerCase() !== String(address).toLowerCase()) {
         mismatched.push(`${name}: harness ${shipped} vs record ${address}`);
@@ -234,9 +256,9 @@ test("a read-only extra bind cannot be written from inside the sandbox", () => {
     assert.deepEqual(mismatched, [], `the harness ships addresses that are not the deployed ones: ${mismatched.join("; ")}`);
   });
 
-  test("the escrow the harness uses is the one in the deployment record", () => {
+  if (record) test("the escrow the harness uses is the one in the deployment record", () => {
     const shipped = (BASE_SEPOLIA_ADDRESSES as Record<string, string | undefined>).CovenantEscrow;
-    assert.equal(shipped?.toLowerCase(), String(record.contracts.CovenantEscrow).toLowerCase());
+    assert.equal(shipped?.toLowerCase(), String(record!.contracts.CovenantEscrow).toLowerCase());
   });
 }
 
@@ -245,15 +267,24 @@ test("a read-only extra bind cannot be written from inside the sandbox", () => {
 // A default that points at an older deployment is a green proof of the wrong
 // contract. The bot refuses to run without an explicit address.
 {
-  const { resolveEscrowAddress } = await import("../../agents/lib/escrow-config.js");
+  const escrowConfig = sibling("agents", "lib", "escrow-config.js");
+  const { resolveEscrowAddress } = present(escrowConfig)
+    ? await import(pathToFileURL(escrowConfig).href)
+    : { resolveEscrowAddress: null as null | ((env: NodeJS.ProcessEnv) => string) };
 
-  test("an unset escrow is refused", () => {
+  if (!resolveEscrowAddress) {
+    skip("an unset escrow is refused", "agents/ is not beside this package");
+    skip("a malformed escrow is refused", "agents/ is not beside this package");
+    skip("a set escrow is used as given", "agents/ is not beside this package");
+  }
+
+  if (resolveEscrowAddress) test("an unset escrow is refused", () => {
     assert.throws(() => resolveEscrowAddress({} as NodeJS.ProcessEnv), /COVENANT_ESCROW is not set/);
   });
-  test("a malformed escrow is refused", () => {
+  if (resolveEscrowAddress) test("a malformed escrow is refused", () => {
     assert.throws(() => resolveEscrowAddress({ COVENANT_ESCROW: "0x1234" } as NodeJS.ProcessEnv), /not an address/);
   });
-  test("a set escrow is used as given", () => {
+  if (resolveEscrowAddress) test("a set escrow is used as given", () => {
     const addr = "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61";
     assert.equal(resolveEscrowAddress({ COVENANT_ESCROW: addr } as NodeJS.ProcessEnv), addr);
   });
