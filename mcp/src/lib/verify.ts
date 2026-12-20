@@ -41,7 +41,8 @@
  * one network-bearing phase; it runs with a scrubbed environment and never
  * executes deliverable code (npm --ignore-scripts, no package build backends).
  */
-import { spawn, spawnSync } from "child_process";
+import { spawn } from "child_process";
+import { runCommand, runForOutput } from "./exec.js";
 import {
   existsSync,
   mkdirSync,
@@ -419,16 +420,11 @@ export async function cloneRepo(url: string, commit?: string): Promise<string> {
   }
   const tmpDir = mkdtempSync(join(tmpdir(), "covenant-verify-"));
   const env = networkEnv(tmpDir);
-  const git = (args: string[]) => {
-    const run = spawnSync("git", args, {
-      timeout: CLONE_TIMEOUT_MS,
-      env,
-      stdio: "pipe",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    if (run.error) throw run.error;
+  const git = async (args: string[]) => {
+    const run = await runCommand("git", args, { timeoutMs: CLONE_TIMEOUT_MS, env });
+    if (run.timedOut) throw new Error(`git ${args[0]} timed out`);
     if (run.status !== 0) {
-      const err = run.stderr ? run.stderr.toString().slice(0, 500) : "";
+      const err = run.stderr ? run.stderr.slice(0, 500) : "";
       throw new Error(`git ${args[0]} failed (${run.status}): ${err}`);
     }
     return run.stdout ? run.stdout.toString() : "";
@@ -446,9 +442,9 @@ export async function cloneRepo(url: string, commit?: string): Promise<string> {
 
 async function resolveHeadCommit(dir: string): Promise<string | null> {
   try {
-    const run = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { stdio: "pipe", timeout: 15000 });
+    const run = await runCommand("git", ["-C", dir, "rev-parse", "HEAD"], { timeoutMs: 15000 });
     if (run.status !== 0) return null;
-    const sha = (run.stdout || "").toString().trim();
+    const sha = run.stdout.trim();
     return COMMIT_RE.test(sha) ? sha : null;
   } catch {
     return null;
@@ -662,11 +658,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
 
   // ── the tree itself: deliverable hash and live credentials ─
   const deliverableHash = hashTree(dir);
-  const secretFindings = scanForSecrets(dir, files);
+  const secretFindings = await scanForSecrets(dir, files);
   metrics.secrets = secretFindings.length;
 
   // ── execution: install, build, test ───────────────────────
-  const plan = detectPlan(dir, files, options.install !== false);
+  const plan = await detectPlan(dir, files, options.install !== false);
   metrics.ecosystem = plan.ecosystem;
 
   let environmentError: string | null = null;
@@ -1276,7 +1272,7 @@ interface Plan {
  * "Declared" is the point: a test command that exists but is never invoked is not
  * evidence, so the gate runs the command the project says is its suite.
  */
-function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
+async function detectPlan(dir: string, files: string[], allowInstall: boolean): Promise<Plan> {
   const has = (name: string) => files.includes(name);
   const go = whichBinary("go");
 
@@ -1369,7 +1365,7 @@ function detectPlan(dir: string, files: string[], allowInstall: boolean): Plan {
   }
 
   if (has("pyproject.toml") || has("setup.py") || has("setup.cfg") || files.some((f) => f.endsWith(".py"))) {
-    return pythonPlan(dir, allowInstall);
+    return await pythonPlan(dir, allowInstall);
   }
 
   if (has("Makefile")) {
@@ -1542,7 +1538,7 @@ function pythonTestDeps(dir: string): { names: string[]; rejected: string | null
   return { names: [...found], rejected };
 }
 
-function pythonPlan(dir: string, allowInstall: boolean): Plan {
+async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   // The virtualenv holds only third-party tooling (pytest) and lives outside the
   // tree: inside it, a deliverable could ship .covenant/venv/bin/python and every
   // "pytest" run would be its own interpreter. The deliverable's package is never
@@ -1554,7 +1550,7 @@ function pythonPlan(dir: string, allowInstall: boolean): Plan {
   if (allowInstall && !existsSync(join(venv, "bin", "python"))) {
     try {
       mkdirSync(venv, { recursive: true });
-      spawnSync("python3", ["-m", "venv", venv], { timeout: 120_000, stdio: "pipe" });
+      await runCommand("python3", ["-m", "venv", venv], { timeoutMs: 120_000 });
     } catch {
       // the install step will report it
     }
@@ -1810,11 +1806,11 @@ async function committedVendoredDirs(dir: string): Promise<string[]> {
   // and a committed node_modules in it would be invisible. Only trust ls-files
   // when this directory is the root git is reporting for.
   try {
-    const root = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf-8", timeout: 10_000 });
-    const top = typeof root.stdout === "string" ? root.stdout.trim() : "";
+    const root = await runCommand("git", ["-C", dir, "rev-parse", "--show-toplevel"], { timeoutMs: 10_000 });
+    const top = root.stdout.trim();
     if (root.status === 0 && top && resolve(top) === resolve(dir)) {
-      const run = spawnSync("git", ["-C", dir, "ls-files"], { encoding: "utf-8", timeout: 10_000 });
-      if (run.status === 0 && typeof run.stdout === "string") {
+      const run = await runCommand("git", ["-C", dir, "ls-files"], { timeoutMs: 10_000 });
+      if (run.status === 0) {
         const tracked = run.stdout.split("\n");
         return FORBIDDEN_DIRS.filter((d) => tracked.some((f) => f.startsWith(`${d}/`) || f === d));
       }
@@ -2184,10 +2180,10 @@ async function ensureToolchain(): Promise<string | null> {
   try {
     mkdirSync(TOOLCHAIN_DIR, { recursive: true });
     writeFileSync(join(TOOLCHAIN_DIR, "package.json"), JSON.stringify({ name: "covenant-verifier-toolchain", private: true }));
-    const run = spawnSync(
+    const run = await runCommand(
       "npm",
       ["install", "--no-audit", "--no-fund", "--ignore-scripts", "vitest@3", "jest@29", "mocha@10"],
-      { cwd: TOOLCHAIN_DIR, timeout: 240_000, stdio: "pipe" }
+      { cwd: TOOLCHAIN_DIR, timeoutMs: 240_000 }
     );
     toolchainReady = run.status === 0 ? TOOLCHAIN_DIR : null;
     if (toolchainReady) toolchainBaseline = toolchainFingerprint();
@@ -2783,7 +2779,7 @@ function isPlaceholder(value: string): boolean {
  * The matched value is never repeated back: the report names where the leak is,
  * not what it is, because the report is stored, hashed and shown to both sides.
  */
-function scanForSecrets(dir: string, files: string[]): SecretFinding[] {
+async function scanForSecrets(dir: string, files: string[]): Promise<SecretFinding[]> {
   const findings: SecretFinding[] = [];
   // Dot files are skipped by walk(); a key in .envrc or .env.local is still a
   // key, so the scan walks every regular file instead.
@@ -2830,7 +2826,7 @@ function scanForSecrets(dir: string, files: string[]): SecretFinding[] {
       if (findings.length >= 50) return findings;
     }
   }
-  for (const env of trackedEnvFiles(dir)) {
+  for (const env of await trackedEnvFiles(dir)) {
     findings.push({
       file: env,
       line: 0,
@@ -2846,11 +2842,11 @@ function scanForSecrets(dir: string, files: string[]): SecretFinding[] {
  * files. Ask git what is tracked; fall back to the root listing for a tree that
  * is not a repository (the calibration fixtures).
  */
-function trackedEnvFiles(dir: string): string[] {
+async function trackedEnvFiles(dir: string): Promise<string[]> {
   const isEnv = (f: string) => /(^|\/)\.env(?:\.|$)/.test(f) && !/\.(?:example|sample|template)$/.test(f);
   try {
-    const run = spawnSync("git", ["-C", dir, "ls-files"], { encoding: "utf-8", timeout: 10_000 });
-    if (run.status === 0 && typeof run.stdout === "string") {
+    const run = await runCommand("git", ["-C", dir, "ls-files"], { timeoutMs: 10_000 });
+    if (run.status === 0) {
       return run.stdout.split("\n").map((f) => f.trim()).filter(isEnv);
     }
   } catch {

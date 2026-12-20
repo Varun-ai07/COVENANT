@@ -27,7 +27,7 @@ import {
 } from "viem";
 import { failoverTransport, rpcUrls, describeRpcServing } from "./lib/rpc-failover.js";
 import { privateKeyToAccount } from "viem/accounts";
-import { execFileSync } from "child_process";
+import { runCommand, runForOutput } from "./lib/exec.js";
 import { existsSync, rmSync } from "fs";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
@@ -761,18 +761,18 @@ export class AutoVerifier {
     try {
       // Clone (shallow, single branch, no prompts). Everything that executes the
       // worker's code afterwards runs inside lib/sandbox.ts.
-      execFileSync("git", ["clone", "--quiet", "--no-checkout", repoUrl, tmpDir], {
-        timeout: 60000,
+      const clone = await runCommand("git", ["clone", "--quiet", "--no-checkout", repoUrl, tmpDir], {
+        timeoutMs: 60000,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
-        stdio: "pipe",
       });
+      if (clone.status !== 0) throw new Error(`git clone failed: ${clone.stderr.trim().slice(0, 200)}`);
       if (!commit) throw new Error("no attested commit to check out");
-      execFileSync("git", ["-C", tmpDir, "checkout", "--quiet", commit], {
-        timeout: 60000,
+      const checkout = await runCommand("git", ["-C", tmpDir, "checkout", "--quiet", commit], {
+        timeoutMs: 60000,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
-        stdio: "pipe",
       });
-      const head = execFileSync("git", ["-C", tmpDir, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
+      if (checkout.status !== 0) throw new Error(`git checkout failed: ${checkout.stderr.trim().slice(0, 200)}`);
+      const head = (await runForOutput("git", ["-C", tmpDir, "rev-parse", "HEAD"])) ?? "";
       if (head.toLowerCase() !== commit.toLowerCase()) {
         throw new Error(`checked out ${head}, not the attested commit ${commit}`);
       }
@@ -782,10 +782,7 @@ export class AutoVerifier {
       // with `git rev-parse <commit>:<path>` before trusting the record.
       if (attestation) {
         const spec = attestation.path ? `${commit}:${attestation.path}` : `${commit}^{tree}`;
-        const treeId = execFileSync("git", ["-C", tmpDir, "rev-parse", spec], {
-          encoding: "utf-8",
-          timeout: 15000,
-        }).trim();
+        const treeId = (await runForOutput("git", ["-C", tmpDir, "rev-parse", spec], { timeoutMs: 15000 })) ?? "";
         const actual = keccak256(toBytes(treeId.toLowerCase()));
         if (actual.toLowerCase() !== attestation.struct.artifactHash.toLowerCase()) {
           throw new Error(
@@ -796,7 +793,7 @@ export class AutoVerifier {
         // And the commit has to be signed by the key the attestation names. A
         // signature that verifies under some other key proves nothing about who
         // wrote this work, so it is refused rather than noted.
-        verifyCommitSignature({
+        await verifyCommitSignature({
           repoDir: tmpDir,
           commit,
           keyMaterial: attestation.keyMaterial,
