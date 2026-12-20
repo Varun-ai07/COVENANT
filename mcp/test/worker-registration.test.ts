@@ -8,7 +8,7 @@
  * asserts that neither path carries its own copy of the check.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { assertWorkerRegistered } from "../src/lib/worker-registration.js";
@@ -59,21 +59,34 @@ test("an RPC failure is not read as registration", async () => {
 // ── Both paths share the one implementation ─────────────────────
 
 test("the auto-verifier calls the shared check and keeps no private copy", () => {
-  const src = readFileSync(join(here, "../../mcp/src/auto-verifier.ts"), "utf-8");
+  // From the package, not from a path that assumes the directory is named mcp.
+  const src = readFileSync(join(here, "../src/auto-verifier.ts"), "utf-8");
   assert.match(src, /import \{ assertWorkerRegistered \} from "\.\/lib\/worker-registration\.js"/);
   assert.match(src, /await assertWorkerRegistered\(/);
   assert.doesNotMatch(src, /functionName: "isRegistered"/);
 });
 
-test("the bot calls the shared check and keeps no private copy", () => {
-  const src = readFileSync(join(here, "../../agents/scripts/verifier-bot.ts"), "utf-8");
+const BOT = join(here, "..", "..", "agents", "scripts", "verifier-bot.ts");
+const hasBot = existsSync(BOT);
+const skipped: string[] = [];
+const skip = (name: string, why: string) => {
+  skipped.push(`${name} (${why})`);
+  console.log(`SKIP  ${name} — ${why}`);
+};
+if (!hasBot) {
+  skip("the bot calls the shared check and keeps no private copy", "agents/ is not beside this package");
+  skip("the bot refuses before it signs: the check precedes the wallet path", "agents/ is not beside this package");
+}
+
+if (hasBot) test("the bot calls the shared check and keeps no private copy", () => {
+  const src = readFileSync(BOT, "utf-8");
   assert.match(src, /import \{ assertWorkerRegistered \} from "\.\.\/\.\.\/mcp\/src\/lib\/worker-registration\.js"/);
   assert.match(src, /await assertWorkerRegistered\(/);
   assert.doesNotMatch(src, /functionName: "isRegistered"/);
 });
 
-test("the bot refuses before it signs: the check precedes the wallet path", () => {
-  const src = readFileSync(join(here, "../../agents/scripts/verifier-bot.ts"), "utf-8");
+if (hasBot) test("the bot refuses before it signs: the check precedes the wallet path", () => {
+  const src = readFileSync(BOT, "utf-8");
   const check = src.indexOf("await assertWorkerRegistered(");
   const sign = src.indexOf("walletClient.writeContract", check);
   assert.ok(check > 0, "check present");
