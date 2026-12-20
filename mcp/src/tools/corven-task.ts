@@ -2,7 +2,7 @@
  * corven_task — Task lifecycle via CovenantSDK
  */
 import { z } from "zod";
-import { execFileSync } from "child_process";
+import { runCommand, runForOutput } from "../lib/exec.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
@@ -148,17 +148,18 @@ function readCommitKey(explicitPath?: string): { keyMaterial: Hex; keyScheme: nu
  * trust: the attestation commits to it, and the verifier recomputes it before it
  * scores anything, so a wrong value would only cost the worker the job.
  */
-function computeTreeId(repoUrl: string, commit: string, path: string): string {
+async function computeTreeId(repoUrl: string, commit: string, path: string): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "covenant-tree-"));
   try {
-    execFileSync("git", ["init", "--quiet", dir], { stdio: "pipe", timeout: 30000 });
-    execFileSync("git", ["-C", dir, "fetch", "--quiet", "--depth", "1", repoUrl, commit], {
-      stdio: "pipe",
-      timeout: 60000,
+    await runCommand("git", ["init", "--quiet", dir], { timeoutMs: 30000 });
+    await runCommand("git", ["-C", dir, "fetch", "--quiet", "--depth", "1", repoUrl, commit], {
+      timeoutMs: 60000,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
     });
     const spec = path ? `${commit}:${path}` : `${commit}^{tree}`;
-    return execFileSync("git", ["-C", dir, "rev-parse", spec], { encoding: "utf-8", timeout: 15000 }).trim();
+    const tree = await runForOutput("git", ["-C", dir, "rev-parse", spec], { timeoutMs: 15000 });
+    if (!tree) throw new Error(`git could not resolve ${spec} in ${repoUrl}`);
+    return tree;
   } catch (e) {
     throw new Error(
       `could not read the tree at ${commit}${path ? `:${path}` : ""} from ${repoUrl}: ` +
@@ -361,7 +362,7 @@ export function registerTaskTools(server: McpServer): void {
           const chainId = Number(await publicClient.getChainId());
           const path = args.path ?? "";
           const { keyMaterial, keyScheme } = readCommitKey(args.commitKey);
-          const treeId = args.tree ?? computeTreeId(repoUrl, args.commit, path);
+          const treeId = args.tree ?? (await computeTreeId(repoUrl, args.commit, path));
           const struct = structOf({
             taskId: taskIdBig,
             chainId,
