@@ -324,6 +324,17 @@ export interface ScoreOptions {
   depth?: "quick" | "standard" | "deep";
   /** Install dependencies before building. Off for fixtures that ship none. */
   install?: boolean;
+  /**
+   * The paths the COMMIT contains, relative to the tree being scored.
+   *
+   * The tree gate has to answer "what did the commit ship", and a directory
+   * cannot answer that once anything has been built in it: a dist the verifier
+   * just produced looks exactly like a committed one. When the caller can read
+   * the commit (it has the clone), it passes the committed paths and the gate
+   * uses them. Without them the gate falls back to inspecting the directory,
+   * which is only sound for a tree nothing has built in.
+   */
+  committedFiles?: string[];
 }
 
 // ─── Policy ──────────────────────────────────────────────────
@@ -548,7 +559,9 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     };
   }
 
-  const shipped = committedVendoredDirs(dir);
+  const shipped = options.committedFiles
+    ? FORBIDDEN_DIRS.filter((d) => options.committedFiles!.some((f) => f === d || f.startsWith(`${d}/`)))
+    : committedVendoredDirs(dir);
   if (shipped.length > 0) {
     const deliverableHash = hashTree(dir);
     return {
@@ -1829,6 +1842,33 @@ function vendoredRunnerSpec(dir: string): { name: string; spec: string } | null 
  * the filesystem otherwise.
  */
 const FORBIDDEN_DIRS = ["node_modules", "dist", "build", ".covenant", "venv", ".venv"];
+/**
+ * The paths a commit contains, relative to the subtree that will be scored.
+ *
+ * `git ls-tree -r <commit>:<path>` is the only source that can tell a committed
+ * dist from one a build produced: it reads the commit, not the working
+ * directory, so it does not care what has been built since. This runs in the
+ * clone, before anything is built and before the subtree is materialised.
+ */
+export function committedPathsAt(repoDir: string, commit: string, path?: string): string[] {
+  const cleaned = (path ?? "").trim();
+  const spec = !cleaned || cleaned === "/" || cleaned === "." ? commit : `${commit}:${cleaned}`;
+  const prefix = !cleaned || cleaned === "/" || cleaned === "." ? "" : `${cleaned.replace(/\/$/, "")}/`;
+  const run = spawnSync("git", ["-C", repoDir, "ls-tree", "-r", "--name-only", spec], {
+    encoding: "utf-8",
+    timeout: 30_000,
+  });
+  if (run.status !== 0) {
+    throw new Error(
+      `could not read the committed tree at ${spec}: ${typeof run.stderr === "string" ? run.stderr.trim() : "git ls-tree failed"}`
+    );
+  }
+  return (typeof run.stdout === "string" ? run.stdout : "")
+    .split("\n")
+    .filter(Boolean)
+    .map((entry) => (prefix && entry.startsWith(prefix) ? entry.slice(prefix.length) : entry));
+}
+
 function committedVendoredDirs(dir: string): string[] {
   // `git ls-files` answers for the repository that encloses the directory, not
   // for the directory. A tree that is not itself a repository root — an unpacked
