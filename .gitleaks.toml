@@ -28,6 +28,24 @@ regexes = [
   '''^0x1930240Ab0c6D6a2d42733a4715067F355761DC1$''',
   # USDC (Base Sepolia) used by the multi-token escrow tests and config.
   '''^0xF55EFfBa88022Fb9C251B69e1934C4203c13b0e9$''',
+  # The Base Sepolia deployment of 2026-12-20: thirteen proxy addresses plus the
+  # deployer and verifier accounts. Public addresses, repeated in the deployment
+  # record, and they trip the generic-api-key heuristic on length alone.
+  '''^0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf$''',
+  '''^0x1764F36fe6b1181e168A8691E5fc2048Fa634B61$''',
+  '''^0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD$''',
+  '''^0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e$''',
+  '''^0xc05735483E687FeAa55A4969bd92bEEC29339921$''',
+  '''^0x6Fd03a63dF7534a65e0Fddf8854B5460152506F2$''',
+  '''^0xBA38Ee1b7132aC7A5F120F9c0D0b7316bCB0D988$''',
+  '''^0xC3fA6e58D951Bb170E124009B3b6513468DC87de$''',
+  '''^0x3D574639C9e45D4C72048E7955131B5af158b6d3$''',
+  '''^0xb7c4b001C082d1cedbD93aF41F3d3B8687E52FBE$''',
+  '''^0x4E513ca07639eB97196cBd68bca2C2d779938473$''',
+  '''^0x24C038325e00A0A4b3798C5cC42fB0b24899ffA1$''',
+  '''^0x2F23aC943379C48D9195c0168B7d5f229a2aCEC4$''',
+  '''^0x4749061B29e437D28B56fC7292DeF3276E7C1aF1$''',
+  '''^0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0$''',
   # Literal placeholders: the value is the string "...", not a credential.
   '''^(PINATA_API_KEY|PINATA_SECRET_KEY|ANTHROPIC_API_KEY|CLIENT_PRIVATE_KEY|WORKER_PRIVATE_KEY)=\.\.\.$''',
 ]
