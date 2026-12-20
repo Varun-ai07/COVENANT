@@ -84,7 +84,6 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     error ExcessiveWithdraw();
     error NotReputationAuthority();
     error ReputationDeltaTooLarge();
-    error StakeMismatch();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -109,7 +108,7 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         // The argument is kept for the published ABI; when a caller passes one it
         // must match the value, so a client can never believe it staked something
         // other than what it sent.
-        if (stake != 0 && stake != uint96(msg.value)) revert StakeMismatch();
+        if (stake != 0 && stake != uint96(msg.value)) revert InsufficientStake();
 
         // A deactivated agent that registers again used to lose its first stake:
         // the record was overwritten while totalStaked kept counting the old ETH,
