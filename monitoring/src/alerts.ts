@@ -7,7 +7,8 @@
  * 2. New dispute filed
  * 3. Agent deactivated with stake > 0.05 ETH
  * 4. Subgraph sync lag > 500 blocks
- * 5. Stake slashed (any amount)
+ * 5. Reputation penalty (any decrease), with the reason the contract wrote
+ * 6. Dispute stake slashed at settlement (the loser's forfeited share)
  *
  * Usage:
  *   tsx src/alerts.ts           # one-shot check
@@ -16,6 +17,7 @@
 
 import {
   createPublicClient, http, formatEther } from "viem";
+import { describeReputationChange, slashFromRelease } from "./slash-signal.js";
 
 /**
  * Decoded event log. viem hands watchers a log whose `args` are the decoded
@@ -177,6 +179,14 @@ async function checkRecentDisputes(handler: AlertHandler = fireAlert) {
 // Continuous watch mode (event-driven)
 // ---------------------------------------------------------------------------
 
+
+export {
+  REPUTATION_REASONS,
+  reasonLabel,
+  describeReputationChange,
+  slashFromRelease,
+} from "./slash-signal.js";
+
 function watchAlerts() {
   const client = createPublicClient({ chain: baseSepolia, transport: http(RPC_URL) });
 
@@ -247,6 +257,97 @@ function watchAlerts() {
           data: { agent: args.agent },
           timestamp: ts(),
         });
+      }
+    },
+  });
+
+  // Watch reputation penalties. V5 writes a negative delta with the reason that
+  // caused it (TASK_FAILED, TASK_EXPIRED, DISPUTE_SETTLED), so a decrease is
+  // attributable without inventing a threshold.
+  client.watchContractEvent({
+    address: CONTRACTS.AgentRegistry,
+    abi: agentRegistryAbi,
+    eventName: "ReputationUpdated",
+    onLogs(logs) {
+      for (const log of logs) {
+        const args = eventArgs(log);
+        const described = describeReputationChange(
+          args.previousReputation as bigint,
+          args.newReputation as bigint,
+          args.delta as bigint,
+          args.reason as string
+        );
+        if (!described.penalty) continue;
+        fireAlert({
+          level: "CRITICAL",
+          source: "AgentRegistry",
+          message: `Reputation penalty: ${described.delta} for ${described.reason} (${described.previous} -> ${described.next})`,
+          data: {
+            agent: args.agent,
+            delta: described.delta,
+            reason: described.reason,
+            previous: described.previous,
+            next: described.next,
+          },
+          timestamp: ts(),
+        });
+      }
+    },
+  });
+
+  // Watch dispute stake slashes. V5 emits no slash event, so each staker's
+  // stake is tracked from DisputeStaked and compared with the payout that
+  // staker receives in DisputeSettled, which names the client and the worker.
+  const stakedByDispute = new Map<string, Map<string, bigint>>();
+  const trackStake = (disputeId: unknown, staker: unknown, amount: unknown) => {
+    const key = String(disputeId);
+    const byStaker = stakedByDispute.get(key) ?? new Map<string, bigint>();
+    const who = String(staker).toLowerCase();
+    byStaker.set(who, (byStaker.get(who) ?? 0n) + BigInt(amount as bigint));
+    stakedByDispute.set(key, byStaker);
+    return byStaker;
+  };
+  client.watchContractEvent({
+    address: CONTRACTS.DisputeResolution,
+    abi: disputeResolutionAbi,
+    eventName: "DisputeStaked",
+    onLogs(logs) {
+      for (const log of logs) {
+        const args = eventArgs(log);
+        trackStake(args.disputeId, args.staker, args.amount);
+      }
+    },
+  });
+  client.watchContractEvent({
+    address: CONTRACTS.DisputeResolution,
+    abi: disputeResolutionAbi,
+    eventName: "DisputeSettled",
+    onLogs(logs) {
+      for (const log of logs) {
+        const args = eventArgs(log);
+        const byStaker = stakedByDispute.get(String(args.disputeId));
+        if (!byStaker) continue;
+        const client = String(args.client).toLowerCase();
+        const worker = String(args.worker).toLowerCase();
+        const clientSlash = slashFromRelease(byStaker.get(client) ?? 0n, args.clientPayout as bigint);
+        const workerSlash = slashFromRelease(byStaker.get(worker) ?? 0n, args.workerPayout as bigint);
+        const slashed = clientSlash > 0n ? clientSlash : workerSlash;
+        if (slashed === 0n) continue;
+        const loser = clientSlash > 0n ? client : worker;
+        fireAlert({
+          level: "CRITICAL",
+          source: "DisputeResolution",
+          message: `Dispute stake slashed: ${formatEther(slashed)} ETH forfeited by ${loser} on dispute #${args.disputeId}`,
+          data: {
+            disputeId: String(args.disputeId),
+            loser,
+            slashed: formatEther(slashed) + " ETH",
+            clientPayout: formatEther(args.clientPayout as bigint) + " ETH",
+            workerPayout: formatEther(args.workerPayout as bigint) + " ETH",
+          },
+          timestamp: ts(),
+        });
+        stakedByDispute.delete(String(args.disputeId));
       }
     },
   });
