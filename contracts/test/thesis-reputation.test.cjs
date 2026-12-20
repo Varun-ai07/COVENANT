@@ -35,6 +35,7 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
       { kind: "uups" }
     );
     await escrow.setAuthorizedArbitration(await arbitration.getAddress());
+    await arbitration.connect(arbiter).postArbiterBond({ value: ethers.parseEther("1") });
 
     // Only the escrow may move a score.
     await identity.setReputationAuthority(await escrow.getAddress());
@@ -110,6 +111,8 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
     const rulingSig = await arbiter.signMessage(ethers.getBytes(rulingHash));
     await arbitration.connect(arbiter).submitRuling(1, 1, 0, rulingSig); // ClientWins
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(1);
 
     // client wins outright: worker -100, client +10
@@ -131,6 +134,8 @@ describe("Thesis fix 1 — reputation moves with task outcomes", function () {
     const rulingSig = await arbiter.signMessage(ethers.getBytes(rulingHash));
     await arbitration.connect(arbiter).submitRuling(1, 2, 0, rulingSig); // WorkerWins
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(1);
 
     expect(await identity.reputationOf(worker.address)).to.equal(550n);

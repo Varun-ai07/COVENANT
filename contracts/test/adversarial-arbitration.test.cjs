@@ -56,6 +56,7 @@ describe("Adversarial — CovenantArbitration V5", function () {
       { kind: "uups" }
     );
     await escrow.setAuthorizedArbitration(await arbitration.getAddress());
+    await arbitration.connect(arbiter).postArbiterBond({ value: ethers.parseEther("1") });
   });
 
   async function now() {
@@ -200,14 +201,19 @@ describe("Adversarial — CovenantArbitration V5", function () {
       await rule(disputeId, RULING.ClientWins, 0);
       await escrow.connect(owner).settleDisputedTask(taskId, 5000);
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await expect(arbitration.connect(stranger).settleDispute(disputeId))
         .to.be.revertedWithCustomError(arbitration, "NotDisputable");
 
       const before = await ethers.provider.getBalance(await arbitration.getAddress());
-      expect(before).to.equal(2n * MIN_STAKE);
+      // Two stakes, plus the arbiter bond this contract is holding on purpose.
+      expect(before).to.equal(2n * MIN_STAKE + (await arbitration.arbiterBond()));
 
       await arbitration.connect(arbiter).voidDispute(disputeId);
-      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      // The stakes are back with their owners; the only money left here is the
+      // arbiter bond, which this contract holds on purpose.
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
       expect(await arbitration.totalStaked()).to.equal(0);
     });
 
@@ -217,15 +223,23 @@ describe("Adversarial — CovenantArbitration V5", function () {
       await arbitration.connect(worker).stakeForDispute(disputeId, { value: MIN_STAKE });
       await rule(disputeId, RULING.WorkerWins, 0);
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await arbitration.connect(stranger).settleDispute(disputeId);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await expect(arbitration.connect(stranger).settleDispute(disputeId))
         .to.be.revertedWithCustomError(arbitration, "AlreadySettled");
-      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      // The stakes are back with their owners; the only money left here is the
+      // arbiter bond, which this contract holds on purpose.
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
       expect(await arbitration.totalStaked()).to.equal(0);
     });
 
     it("settle before a ruling is refused", async function () {
       const { disputeId } = await disputedTask();
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await expect(arbitration.connect(stranger).settleDispute(disputeId))
         .to.be.revertedWithCustomError(arbitration, "NotRuled");
     });
@@ -239,12 +253,16 @@ describe("Adversarial — CovenantArbitration V5", function () {
       await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
       await arbitration.connect(worker).stakeForDispute(second, { value: MIN_STAKE });
       await rule(disputeId, RULING.ClientWins, 0);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await arbitration.connect(stranger).settleDispute(disputeId);
 
       // The second dispute's stakes are not stranded: the task is Settled, so the
       // duplicate can be voided and its stake returns.
       await arbitration.connect(arbiter).voidDispute(second);
-      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      // The stakes are back with their owners; the only money left here is the
+      // arbiter bond, which this contract holds on purpose.
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
       expect(await arbitration.totalStaked()).to.equal(0);
       expect((await escrow.getTask(taskId)).status).to.equal(BigInt(STATUS.Settled));
     });
@@ -263,6 +281,8 @@ describe("Adversarial — CovenantArbitration V5", function () {
 
       const clientBefore = await ethers.provider.getBalance(client.address);
       const workerBefore = await ethers.provider.getBalance(worker.address);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       const tx = await arbitration.connect(stranger).settleDispute(disputeId);
       const receipt = await tx.wait();
       void receipt;
@@ -276,7 +296,9 @@ describe("Adversarial — CovenantArbitration V5", function () {
       expect(workerGain, "worker keeps the remainder of its stake").to.equal(workerStake - slash);
       // Every wei in the escrow and in both stakes lands somewhere.
       expect(clientGain + workerGain).to.equal(AMOUNT + clientStake + workerStake);
-      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      // The stakes are back with their owners; the only money left here is the
+      // arbiter bond, which this contract holds on purpose.
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
     });
 
     it("a split award returns both stakes untouched", async function () {
@@ -289,6 +311,8 @@ describe("Adversarial — CovenantArbitration V5", function () {
 
       const clientBefore = await ethers.provider.getBalance(client.address);
       const workerBefore = await ethers.provider.getBalance(worker.address);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await arbitration.connect(stranger).settleDispute(disputeId);
       // A 6000 bps worker split means the client takes 4000 bps of the escrow.
       const clientEscrow = (AMOUNT * 4000n) / 10000n;
@@ -305,6 +329,8 @@ describe("Adversarial — CovenantArbitration V5", function () {
       await rule(disputeId, RULING.WorkerWins, 0);
 
       const workerBefore = await ethers.provider.getBalance(worker.address);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await arbitration.connect(stranger).settleDispute(disputeId);
       const slash = (MIN_STAKE * 5000n) / 10000n;
       // The worker also receives the escrow itself, so only the stake part is checked.
@@ -377,7 +403,9 @@ describe("Adversarial — CovenantArbitration V5", function () {
       expect((await ethers.provider.getBalance(client.address)) - clientBefore).to.equal(MIN_STAKE);
       expect((await ethers.provider.getBalance(worker.address)) - workerBefore).to.equal(MIN_STAKE);
       expect(await arbitration.totalStaked()).to.equal(0);
-      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0);
+      // The stakes are back with their owners; the only money left here is the
+      // arbiter bond, which this contract holds on purpose.
+      expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
       expect((await arbitration.getDispute(disputeId)).clientStake).to.equal(0);
 
       expect((await escrow.getTask(taskId)).status).to.equal(BigInt(STATUS.Disputed));
@@ -386,6 +414,8 @@ describe("Adversarial — CovenantArbitration V5", function () {
 
       // No ruling is on record, so a settlement attempt is refused for that reason
       // first: a voided unruled dispute can never be settled.
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await expect(arbitration.connect(stranger).settleDispute(disputeId))
         .to.be.revertedWithCustomError(arbitration, "NotRuled");
     });
@@ -400,6 +430,8 @@ describe("Adversarial — CovenantArbitration V5", function () {
 
       await expect(arbitration.connect(stranger).voidDispute(disputeId))
         .to.be.revertedWithCustomError(arbitration, "NotArbiter");
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
       await arbitration.connect(stranger).settleDispute(disputeId);
       expect(await arbitration.totalStaked()).to.equal(0);
     });

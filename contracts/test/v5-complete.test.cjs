@@ -275,6 +275,7 @@ describe("V5 CovenantArbitration", function () {
     arbitration = await upgrades.deployProxy(ArbitrationFactory, [escrow.target, arbiter.address], { kind: "uups" });
     await arbitration.waitForDeployment();
     await escrow.setAuthorizedArbitration(arbitration.target);
+    await arbitration.connect(arbiter).postArbiterBond({ value: ethers.parseEther("1") });
   });
 
   it("should create dispute", async function () {

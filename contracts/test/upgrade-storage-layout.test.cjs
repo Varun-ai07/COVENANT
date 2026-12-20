@@ -95,10 +95,32 @@ describe("UUPS storage layout", function () {
       "arbiter@304+0",
       "totalStaked@305+0",
       "disputeVoidWindow@306+0",
-      "__gap@307+0",
+      "arbiterBondByDispute@307+0",
+      "ruledAt@308+0",
+      "challenger@309+0",
+      "challengeBond@310+0",
+      "challengeOpen@311+0",
+      "finalClientBps@312+0",
+      "appealResolved@313+0",
+      "appealResolvedAt@314+0",
+      "bondsHeld@315+0",
+      "arbiterBond@316+0",
+      "committedBonds@317+0",
+      "rulingDelay@318+0",
+      "minArbiterBond@319+0",
+      "arbiterBondBps@320+0",
+      "__gap@321+0",
     ]);
-    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)48_storage");
-    expect(307 + 48).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)34_storage");
+    // The footprint is the invariant, not the gap number: whatever a future change
+    // appends must come out of the gap, so the last slot of the contract is where
+    // it always was. Adding a field without shrinking the gap fails here.
+    const gapStart = 321;
+    const gapSize = Number(/t_array\(t_uint256\)(\d+)_storage/.exec(own[own.length - 1].type)[1]);
+    expect(gapStart + gapSize).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
+    // 301..306 are the six slots that existed before the arbiter fields, and the
+    // gap is the last entry, so everything in between is appended contiguously.
+    expect(gapStart).to.equal(307 + (own.length - 7));
   });
 
   it("no two fields share a slot without packing, and no slot is reused", async function () {
