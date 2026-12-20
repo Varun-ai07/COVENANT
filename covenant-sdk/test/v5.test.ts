@@ -55,6 +55,20 @@ describe("CovenantSDKV5", () => {
     expect(request.value).toBe(10_000_000_000_000_000n);
   });
 
+  it("withdraws bond as an argument, never as value", async () => {
+    const { publicClient, walletClient, writeContract } = fakeClients();
+    const sdk = new CovenantSDKV5({ chainId: 84532, publicClient, walletClient });
+
+    await sdk.withdrawArbiterBond(3n);
+
+    const request = writeContract.mock.calls[0][0] as unknown as Record<string, unknown>;
+    expect(request.functionName).toBe("withdrawArbiterBond");
+    // The bond is already held by the contract: sending it as value would try
+    // to pay it in again rather than take it out.
+    expect(request.args).toEqual([3n]);
+    expect(request.value).toBeUndefined();
+  });
+
   it("challenges a ruling with the dispute id and the bond as value", async () => {
     const { publicClient, walletClient, writeContract } = fakeClients();
     const sdk = new CovenantSDKV5({ chainId: 84532, publicClient, walletClient });
@@ -85,6 +99,7 @@ describe("CovenantSDKV5", () => {
     const { publicClient } = fakeClients();
     const sdk = new CovenantSDKV5({ chainId: 84532, publicClient });
     await expect(sdk.postArbiterBond(1n)).rejects.toThrow(/Wallet client required/);
+    await expect(sdk.withdrawArbiterBond(1n)).rejects.toThrow(/Wallet client required/);
     await expect(sdk.challengeRuling(1n, 1n)).rejects.toThrow(/Wallet client required/);
     await expect(sdk.resolveAppeal(1n, 5000)).rejects.toThrow(/Wallet client required/);
   });
@@ -154,7 +169,7 @@ describe("documented method surface", () => {
     expect(publicMethods).toHaveLength(34);
   });
 
-  it("CovenantSDKV5 exposes 103 public methods", () => {
+  it("CovenantSDKV5 exposes 104 public methods", () => {
     const names = new Set<string>();
     let proto: object | null = CovenantSDKV5.prototype;
     while (proto && proto !== Object.prototype) {
@@ -167,7 +182,8 @@ describe("documented method surface", () => {
     );
     // 96 before; +4 arbitration and record methods: voidDispute, splitBpsOf,
     // disputeVoidWindow, disputeRecord. +3 arbiter authority: postArbiterBond,
-    // challengeRuling, resolveAppeal.
-    expect(publicMethods).toHaveLength(103);
+    // challengeRuling, resolveAppeal. +1 the withdrawal that keeps the bond
+    // from being stranded: withdrawArbiterBond.
+    expect(publicMethods).toHaveLength(104);
   });
 });

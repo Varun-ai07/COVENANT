@@ -258,6 +258,26 @@ export class CovenantSDKV5 {
   }
 
   /**
+   * Withdraw bond that no outstanding dispute needs. Arbiter only.
+   *
+   * The contract releases only the balance above the bonds committed to
+   * disputes that are ruled but not yet settled, and reverts
+   * ExcessiveBondWithdraw past it. The amount is an argument here, not value:
+   * the bond is already held by the contract.
+   */
+  async withdrawArbiterBond(amount: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "withdrawArbiterBond",
+      args: [amount],
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
+  /**
    * Challenge a ruling inside its window. Client or worker only.
    *
    * The bond must be at least the arbiter bond this dispute tied up. While the

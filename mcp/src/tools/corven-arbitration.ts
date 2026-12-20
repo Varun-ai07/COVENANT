@@ -29,7 +29,7 @@ async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
 }
 
 const schema = z.object({
-  action: z.enum(["create", "stake", "rule", "settle", "void", "get", "split_bps", "void_window", "post_bond", "challenge", "resolve_appeal"]),
+  action: z.enum(["create", "stake", "rule", "settle", "void", "get", "split_bps", "void_window", "post_bond", "withdraw_bond", "challenge", "resolve_appeal"]),
   taskId: z.number().optional().describe("Escrow task id (action: create)"),
   disputeId: z.number().optional().describe("Dispute id (stake, rule, settle, void, get, split_bps)"),
   evidenceHash: z.string().optional().describe("bytes32 hash of the evidence bundle (action: create)"),
@@ -54,6 +54,7 @@ export function registerArbitrationTools(server: McpServer): void {
         "  rule — Record the arbiter's ruling (needs disputeId, ruling 1/2/3, splitBps). Gas only. Only the arbiter address may call it, and the ruling must carry the arbiter's own signature; the connected wallet signs it when the caller is the arbiter. For Split, splitBps is the WORKER's share (0-10000); ClientWins is 10000 client basis points and WorkerWins is 0. Reverts AlreadyRuled, AlreadySettled or InvalidSplit.\n" +
         "  settle — Execute a recorded ruling (needs disputeId). Anyone may call it once a ruling exists and its window has passed. It hands the split to the escrow, which pays the client and the worker and closes the task as Settled, then returns both stakes. Reverts NotRuled before a ruling exists, ChallengePending while a challenge is open, RulingDelayNotPassed until the ruling delay has elapsed (three days by default, counted from the appeal when one was resolved), AlreadySettled, or NotDisputable if the task already left Disputed.\n" +
         "  post_bond — Post ETH to the arbiter bond (needs amount). Arbiter only, gas plus the amount, held by the arbitration contract. A ruling is refused until the arbiter has enough free bond to cover the dispute: the larger of the minimum bond and the task amount times the bond rate. Reverts NotArbiter, or BondTooSmall on a zero amount.\n" +
+        "  withdraw_bond — Take back bond that no dispute needs (needs amount). Arbiter only. The contract releases only the balance above the bonds committed to disputes that are ruled but not yet settled; the tool reads that first and tells you which disputes hold the rest. Reverts NotArbiter, or ExcessiveBondWithdraw past the free balance.\n" +
         "  challenge — Challenge a ruling inside its window (needs disputeId, amount). Client or worker only, and the challenge bond must be at least the arbiter bond tied up by this dispute. An open challenge stops settlement outright and puts the split in front of the appeal court, which is the contract owner. Reverts NotParty, NotRuled, ChallengeWindowClosed, ChallengeAlreadyOpen, AlreadyResolved or BondTooSmall.\n" +
         "  resolve_appeal — The appeal court decides a challenged ruling (needs disputeId, clientBps). Owner only. clientBps is the CLIENT share, 0-10000. A changed split pays the challenger out of the arbiter bond; an upheld ruling pays the other party out of the challenge bond. After it, settlement waits out the ruling delay again. Reverts NoChallenge, AlreadyResolved or InvalidSplit.\n" +
         "  void — Release both stakes from a dispute that will not be settled by a ruling (needs disputeId). Two ways in: the arbiter or owner, once the task has already left Disputed by another route; or anyone, once the void window has passed since the dispute was created and no ruling was recorded. IMPORTANT: voiding returns the stakes only. The escrow task stays Disputed and still has to be settled separately (corven_task action 'settle_dispute'). A void is not a decision.\n" +
@@ -236,6 +237,51 @@ export function registerArbitrationTools(server: McpServer): void {
           return formatTxResult(await waitAndFormat(hash));
         }
 
+        if (action === "withdraw_bond") {
+          const amountWei = parseEther(args.amount || "0");
+          if (amountWei === 0n) {
+            return formatStructuredError(
+              "withdraw_bond needs an amount.",
+              "Pass the ETH to withdraw from the free part of the bond.",
+              "Read the free balance with corven_arbitration({ action: 'get' }) on the disputes holding it, or start with a small amount.",
+              false
+            );
+          }
+          const [bondRaw, committedRaw, countRaw] = await Promise.all([
+            readContract(arbAddress, ABI, "arbiterBond", [], { skipCache: true }),
+            readContract(arbAddress, ABI, "committedBonds", [], { skipCache: true }),
+            readContract(arbAddress, ABI, "disputeCount", [], { skipCache: true }),
+          ]);
+          const bondWei = BigInt(bondRaw);
+          const committedWei = BigInt(committedRaw);
+          const freeWei = bondWei > committedWei ? bondWei - committedWei : 0n;
+          if (amountWei > freeWei) {
+            const open = await openBondDisputes(arbAddress, BigInt(countRaw));
+            return formatStructuredError(
+              `Only ${formatEther(freeWei)} ETH of the ${formatEther(bondWei)} ETH bond is free to withdraw.`,
+              `${formatEther(committedWei)} ETH is committed to ${open.length === 1 ? "one dispute" : `${open.length} disputes`} that ${open.length === 1 ? "is" : "are"} ruled but not yet settled` +
+                (open.length ? ` (#${open.map((d) => d.id).join(", #")}).` : ".") +
+                " withdrawArbiterBond releases only the balance above those commitments and reverts ExcessiveBondWithdraw past it.",
+              `Withdraw ${formatEther(freeWei)} ETH or less, or settle the outstanding disputes first.`,
+              true
+            );
+          }
+          if (!args.confirm) {
+            return formatReadResult({
+              confirmationRequired: true,
+              action: "Withdraw " + formatEther(amountWei) + " ETH from the arbiter bond",
+              amount: formatEther(amountWei) + " ETH",
+              bondEth: formatEther(bondWei),
+              committedEth: formatEther(committedWei),
+              freeAfterEth: formatEther(freeWei - amountWei),
+              reason: "Only the arbiter can withdraw, and only the part of the bond no ruled-but-unsettled dispute needs. The rest stays until those disputes settle or their appeals resolve.",
+              toProceed: "Call corven_arbitration again with confirm: true",
+            }, "CONFIRMATION REQUIRED");
+          }
+          const hash = await write(arbAddress, "withdrawArbiterBond", [amountWei]);
+          return formatTxResult(await waitAndFormat(hash));
+        }
+
         if (action === "challenge") {
           const disputeId = requireId(args.disputeId, "challenge");
           if (disputeId instanceof Error) return formatError(disputeId);
@@ -378,6 +424,37 @@ export function registerArbitrationTools(server: McpServer): void {
       }
     }
   );
+}
+
+/**
+ * The disputes currently holding part of the arbiter bond, so a refused
+ * withdrawal can name them instead of reporting a number. Reads are bounded: a
+ * contract with thousands of disputes would cost more RPC calls than the
+ * sentence is worth, so the scan stops and says so.
+ */
+async function openBondDisputes(
+  address: Address,
+  disputeCount: bigint,
+  limit = 200
+): Promise<Array<{ id: string; wei: bigint }>> {
+  const total = Number(disputeCount);
+  const first = Math.max(1, total - limit + 1);
+  const ids: bigint[] = [];
+  for (let id = first; id <= total; id++) ids.push(BigInt(id));
+  const open: Array<{ id: string; wei: bigint }> = [];
+  for (let i = 0; i < ids.length; i += 25) {
+    const batch = ids.slice(i, i + 25);
+    const bonds = await Promise.all(
+      batch.map((id) =>
+        readContract(address, ABI, "arbiterBondByDispute", [id], { skipCache: true })
+      )
+    );
+    batch.forEach((id, index) => {
+      const wei = BigInt(bonds[index] as bigint);
+      if (wei > 0n) open.push({ id: String(id), wei });
+    });
+  }
+  return open;
 }
 
 function requireId(value: number | undefined, action: string): bigint | Error {

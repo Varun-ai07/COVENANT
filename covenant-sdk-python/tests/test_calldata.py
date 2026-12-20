@@ -313,6 +313,13 @@ class TestArbiterAuthorityCalldata(OfflineChain, unittest.TestCase):
         self.assertEqual(args, ())
         self.assertEqual(tx["value"], 10**16)
 
+    def test_withdraw_arbiter_bond_passes_the_amount_as_an_argument(self) -> None:
+        args, tx = self._call("withdraw_arbiter_bond", (3,), "withdrawArbiterBond")
+        self.assertEqual(args, (3,))
+        # the bond is already held by the contract; anything but zero value
+        # here would pay it in again instead of taking it out
+        self.assertEqual(tx.get("value", 0), 0)
+
     def test_challenge_ruling_keeps_the_id_out_of_the_value(self) -> None:
         # Different magnitudes on purpose: swapped, this decodes as dispute 5.
         args, tx = self._call("challenge_ruling", (4, 5), "challengeRuling")
@@ -327,3 +334,5 @@ class TestArbiterAuthorityCalldata(OfflineChain, unittest.TestCase):
         sdk = CovenantSDKV5(SDKConfig(chain_id=31337))
         with self.assertRaises(Exception):
             sdk.post_arbiter_bond(1)
+        with self.assertRaises(Exception):
+            sdk.withdraw_arbiter_bond(1)

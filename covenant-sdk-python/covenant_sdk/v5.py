@@ -219,6 +219,20 @@ class CovenantSDKV5:
         )
         return self._send_transaction(tx)
 
+    def withdraw_arbiter_bond(self, amount: int) -> str:
+        """Withdraw wei of arbiter bond that no outstanding dispute needs.
+
+        Arbiter only. The contract releases only the balance above the bonds
+        committed to disputes that are ruled but not yet settled, and reverts
+        ExcessiveBondWithdraw past it. ``amount`` is an argument here, not
+        value: the bond is already held by the contract.
+        """
+        self._require_wallet()
+        tx = self._arbitration.functions.withdrawArbiterBond(
+            amount
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
     def challenge_ruling(self, dispute_id: int, amount: int) -> str:
         """Challenge a ruling inside its window. Client or worker only.
 

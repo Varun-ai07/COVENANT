@@ -6,6 +6,7 @@
  *   rule        — submit an arbiter ruling
  *   settle      — settle a dispute once its ruling window has passed
  *   post-bond   — post the bond the arbiter needs before it may rule
+ *   withdraw-bond — take back the bond no outstanding dispute needs
  *   challenge   — challenge a ruling inside its window
  *   resolve-appeal — the owner decides a challenged ruling
  *   get         — get dispute details
@@ -174,6 +175,68 @@ async function postArbiterBond(amountEth: string): Promise<void> {
   );
 
   printSuccess(`Arbiter bond posted — block ${result.blockNumber}`);
+}
+
+// ──────────────────────────────────────────────────────────────
+// withdraw-bond
+// ──────────────────────────────────────────────────────────────
+
+/** Disputes currently holding part of the bond, so a refusal can name them. */
+async function openBondDisputes(disputeCount: bigint, limit = 200): Promise<string[]> {
+  const total = Number(disputeCount);
+  const first = Math.max(1, total - limit + 1);
+  const open: string[] = [];
+  for (let id = first; id <= total; id++) {
+    const wei = (await readContract(
+      CONTRACTS.CovenantArbitration,
+      ABI,
+      "arbiterBondByDispute",
+      [BigInt(id)]
+    )) as bigint;
+    if (wei > 0n) open.push(`#${id} (${formatEther(wei)} ETH)`);
+  }
+  return open;
+}
+
+async function withdrawArbiterBond(amountEth: string): Promise<void> {
+  const amount = parseFloat(amountEth);
+  if (isNaN(amount) || amount <= 0) throw new Error("Withdrawal must be a positive ETH value");
+
+  const [bond, committed, count] = (await Promise.all([
+    readContract(CONTRACTS.CovenantArbitration, ABI, "arbiterBond", []),
+    readContract(CONTRACTS.CovenantArbitration, ABI, "committedBonds", []),
+    readContract(CONTRACTS.CovenantArbitration, ABI, "disputeCount", []),
+  ])) as [bigint, bigint, bigint];
+
+  const free = bond > committed ? bond - committed : 0n;
+  const amountWei = parseEther(amountEth);
+  if (amountWei > free) {
+    const open = await openBondDisputes(count);
+    throw new Error(
+      `Only ${formatEther(free)} ETH of the ${formatEther(bond)} ETH bond is free to withdraw: ` +
+        `${formatEther(committed)} ETH is committed to ruled-but-unsettled disputes` +
+        (open.length ? ` ${open.join(", ")}` : "") +
+        ". Settle those first, or withdraw less."
+    );
+  }
+
+  await preWriteGuard(
+    `Withdraw ${amountEth} ETH of the arbiter bond. ${formatEther(committed)} ETH stays committed to outstanding disputes.`,
+    "0"
+  );
+
+  printHeader("Withdrawing Arbiter Bond");
+  printField("Amount", `${amountEth} ETH`);
+  printField("Committed", `${formatEther(committed)} ETH`);
+
+  const result = await writeContract(
+    CONTRACTS.CovenantArbitration,
+    ABI,
+    "withdrawArbiterBond",
+    [amountWei]
+  );
+
+  printSuccess(`Arbiter bond withdrawn — block ${result.blockNumber}`);
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -366,6 +429,18 @@ export function registerArbitrationCommand(parent: Command): void {
     .action(async (opts) => {
       try {
         await postArbiterBond(opts.amount);
+      } catch (e) {
+        handleError(e);
+      }
+    });
+
+  arb
+    .command("withdraw-bond")
+    .description("Withdraw bond no outstanding dispute needs (arbiter only)")
+    .requiredOption("--amount <eth>", "ETH to withdraw from the free balance")
+    .action(async (opts) => {
+      try {
+        await withdrawArbiterBond(opts.amount);
       } catch (e) {
         handleError(e);
       }

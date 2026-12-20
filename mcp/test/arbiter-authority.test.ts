@@ -32,7 +32,7 @@ test("the arbitration tool exposes post_bond, challenge and resolve_appeal", () 
   const [tool] = captureRegistration();
   assert.equal(tool?.name, "corven_arbitration");
   const actions = tool!.config.inputSchema.action.options;
-  for (const action of ["post_bond", "challenge", "resolve_appeal"]) {
+  for (const action of ["post_bond", "withdraw_bond", "challenge", "resolve_appeal"]) {
     assert.ok(actions.includes(action), `${action} is not a listed action: ${actions.join(", ")}`);
   }
 });
@@ -43,6 +43,8 @@ test("the tool text says what the bond, the challenge and the appeal do", () => 
   assert.match(text, /post_bond/);
   assert.match(text, /Arbiter only/);
   assert.match(text, /challenge/);
+  assert.match(text, /withdraw_bond/);
+  assert.match(text, /which disputes hold the rest/);
   assert.match(text, /resolve_appeal/);
   assert.match(text, /Owner only/);
 });
@@ -113,6 +115,13 @@ test("the older arbitration reverts still read as sentences", () => {
   assert.match(notArbiter.error, /Only the contract arbiter/);
   const excessive = parseContractError(new Error("reverted with custom error 'ExcessiveBondWithdraw()'"));
   assert.match(excessive.error, /bond money the contract still owes/);
+});
+
+test("a withdrawal past the free balance is retryable and names the ceiling", () => {
+  const parsed = parseContractError(new Error("reverted with custom error 'ExcessiveBondWithdraw()'"));
+  assert.match(parsed.error, /bond money the contract still owes/);
+  assert.match(parsed.fix, /Withdraw less|settle/);
+  assert.equal(parsed.retryable, true);
 });
 
 let failed = 0;
