@@ -32,7 +32,10 @@ const escrow = new ethers.Contract(escrowAddr, [
   "function taskCount() view returns (uint256)",
   "function verdictNonce(uint256) view returns (uint256)",
 ], client);
-const identity = new ethers.Contract(identityAddr, ["function isRegistered(address) view returns (bool)"], client);
+const identity = new ethers.Contract(identityAddr, [
+  "function isRegistered(address) view returns (bool)",
+  "function register(uint96,bytes32) payable",
+], client);
 
 // The deploy wiring must point at the key we hold, or every verdict is refused.
 const wired = await escrow.verifier();
@@ -40,7 +43,7 @@ check(wired.toLowerCase() === verifier.address.toLowerCase(), "the escrow verifi
 
 for (const [who, name] of [[client, "client"], [worker, "worker"]]) {
   if (!(await identity.isRegistered(who.address))) {
-    const tx = await identity.connect(who)["register(uint96,bytes32)"](ethers.parseEther("0.001"), ethers.id(name), { value: ethers.parseEther("0.001") });
+    const tx = await identity.connect(who).register(ethers.parseEther("0.001"), ethers.id(name), { value: ethers.parseEther("0.001") });
     await tx.wait();
   }
 }
