@@ -53,7 +53,7 @@ function materialise(entry) {
     return resolve(ROOT, entry.path ?? ".");
   }
   if (entry.kind === "git") {
-    return cloneRepo(entry.url, entry.commit);
+    return await cloneRepo(entry.url, entry.commit);
   }
   cpSync(join(HERE, "fixtures", entry.id), dir, { recursive: true });
   return dir;

@@ -374,7 +374,7 @@ add("attack", "no-bwrap", "inconclusive: no sandbox, nothing scored", (dir) => {
   writeFileSync(join(fakebin, "bwrap"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const script = `
     const { scoreRepository } = await import(${JSON.stringify(enginePath)});
-    const r = scoreRepository(${JSON.stringify(join(FIXTURES, "planted-secret"))}, { repoUrl: "x", install: false });
+    const r = await scoreRepository(${JSON.stringify(join(FIXTURES, "planted-secret"))}, { repoUrl: "x", install: false });
     console.log(JSON.stringify({ score: r.score, band: r.band, verdict: r.verdict, reason: r.inconclusiveReason ?? "" }));
   `;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
@@ -1244,7 +1244,7 @@ export function materialiseCase(name, destDir) {
 
 // ─── runner ─────────────────────────────────────────────────
 
-function main() {
+async function main() {
 const slow = has("slow");
 const withRemote = has("remote");
 const selected = cases.filter((c) => {
@@ -1276,7 +1276,7 @@ for (const c of selected) {
     if (!c.opts?.clone) materialiseCase(c.id, dir);
     const result = c.opts?.skipScore
       ? null
-      : scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
+      : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
     if (!check.ok) bugs++;
@@ -1308,4 +1308,4 @@ process.exitCode = bugs === 0 ? 0 : 1;
 }
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (invokedDirectly) main();
+if (invokedDirectly) await main();

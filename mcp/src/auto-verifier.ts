@@ -804,7 +804,7 @@ export class AutoVerifier {
         });
       }
 
-      const report = scoreRepository(tmpDir, {
+      const report = await scoreRepository(tmpDir, {
         repoUrl,
         commit,
         requirements: `task ${taskId}`,

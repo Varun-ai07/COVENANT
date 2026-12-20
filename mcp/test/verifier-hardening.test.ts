@@ -38,13 +38,12 @@ test("rejects a URL with a query or fragment appended", () => {
   assert.throws(() => assertSafeRepoUrl("https://github.com/a/b;rm -rf /"));
 });
 
-test("cloneRepo with an injection URL never runs the payload", () => {
+test("cloneRepo with an injection URL never runs the payload", async () => {
   const marker = "/tmp/covenant-pwned";
   if (existsSync(marker)) rmSync(marker, { force: true });
-  // cloneRepo validates synchronously and throws before spawning anything, so
-  // this is assert.throws. The old assert.rejects waited for a promise that was
-  // never returned and failed on the sync throw instead of on the payload.
-  assert.throws(() => cloneRepo("https://github.com/a/b$(touch /tmp/covenant-pwned)"));
+  // cloneRepo is async now, but the refusal still has to happen before anything
+  // runs: the URL is validated first and the payload never executes.
+  await assert.rejects(() => cloneRepo("https://github.com/a/b$(touch /tmp/covenant-pwned)"));
   assert.equal(existsSync(marker), false, "the payload executed on the verifier host");
 });
 

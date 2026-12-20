@@ -337,7 +337,7 @@ class VerifierBot {
 
     if (isUrl) {
       engine.assertSafeRepoUrl(target);
-      clone = engine.cloneRepo(target, options.commit);
+      clone = await engine.cloneRepo(target, options.commit);
       dir = clone;
     }
 

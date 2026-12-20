@@ -41,7 +41,7 @@
  * one network-bearing phase; it runs with a scrubbed environment and never
  * executes deliverable code (npm --ignore-scripts, no package build backends).
  */
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import {
   existsSync,
   mkdirSync,
@@ -63,7 +63,7 @@ import { parseEvidence } from "./evidence.js";
 import { DECLARATION_PATH, judgeDeclaredEvidence, parseDeclaration, type EvidenceDeclaration } from "./evidence-hatch.js";
 import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
-import { runIsolated, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
+import { runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -412,7 +412,7 @@ export function assertSafeRepoUrl(url: string): void {
  * tree every time. Without one, the default branch tip is used and the resolved
  * commit is recorded in the evidence instead.
  */
-export function cloneRepo(url: string, commit?: string): string {
+export async function cloneRepo(url: string, commit?: string): Promise<string> {
   assertSafeRepoUrl(url);
   if (commit !== undefined && !COMMIT_RE.test(commit)) {
     throw new Error(`Invalid commit: expected a 7-40 character hex sha`);
@@ -444,7 +444,7 @@ export function cloneRepo(url: string, commit?: string): string {
   return tmpDir;
 }
 
-function resolveHeadCommit(dir: string): string | null {
+async function resolveHeadCommit(dir: string): Promise<string | null> {
   try {
     const run = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { stdio: "pipe", timeout: 15000 });
     if (run.status !== 0) return null;
@@ -470,7 +470,7 @@ export async function verifyProject(
 
   const repoDir = await cloneRepo(repoUrl, options.commit);
   try {
-    const result = scoreRepository(repoDir, { repoUrl, requirements, commit: options.commit, depth });
+    const result = await scoreRepository(repoDir, { repoUrl, requirements, commit: options.commit, depth });
     if (result.verdict === "partial") {
       addToReviewQueue(result, `verify-${Date.now()}`, "auto-verify");
     }
@@ -486,7 +486,7 @@ export async function verifyProject(
  * Score an already-materialised tree. No clone, no network beyond dependency
  * resolution, so the calibration corpus can score a fixture directory directly.
  */
-export function scoreRepository(dir: string, options: ScoreOptions = {}): VerificationResult {
+export async function scoreRepository(dir: string, options: ScoreOptions = {}): Promise<VerificationResult> {
   const depth = options.depth ?? "standard";
   const requirements = options.requirements ?? "";
   const repoUrl = options.repoUrl ?? dir;
@@ -525,11 +525,11 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). The tree supplies its own test runner.`,
       recommendations: ["Depend on the runner from the registry, not a local path, and resubmit"],
       evidenceHash: createHash("sha256")
-        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, runner: vendoredRunner }))
+        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: await resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, runner: vendoredRunner }))
         .digest("hex"),
       engineVersion: ENGINE_VERSION,
       repoUrl,
-      commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
       metrics: { runner: vendoredRunner.name },
       deliverableHash,
       commands: [],
@@ -539,7 +539,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     };
   }
 
-  const shipped = committedVendoredDirs(dir);
+  const shipped = await committedVendoredDirs(dir);
   if (shipped.length > 0) {
     const deliverableHash = hashTree(dir);
     return {
@@ -560,11 +560,11 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). The tree ships ${shipped.join(", ")}.`,
       recommendations: [`Remove ${shipped.join(", ")} from the tree and resubmit`],
       evidenceHash: createHash("sha256")
-        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, shipped }))
+        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: await resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, shipped }))
         .digest("hex"),
       engineVersion: ENGINE_VERSION,
       repoUrl,
-      commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
       metrics: { shipped: shipped.join(",") },
       deliverableHash,
       commands: [],
@@ -599,11 +599,11 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). No sandbox is available, so nothing was executed.`,
       recommendations: ["Install bubblewrap (bwrap) on the verifier host, or run the verifier where it exists"],
       evidenceHash: createHash("sha256")
-        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, sandbox: false }))
+        .update(canonicalJson({ engine: ENGINE_VERSION, repoUrl, commit: await resolveHeadCommit(dir) ?? options.commit ?? null, deliverableHash, sandbox: false }))
         .digest("hex"),
       engineVersion: ENGINE_VERSION,
       repoUrl,
-      commit: resolveHeadCommit(dir) ?? options.commit ?? null,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
       metrics: { sandbox: "none" },
       deliverableHash,
       commands: [],
@@ -716,8 +716,8 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
         ...(step.env ? { env: step.env } : {}),
       };
       const run = step.network
-        ? runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
-        : runIsolated(step.cmd, step.args, sandboxOptions);
+        ? await runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
+        : await runIsolatedAsync(step.cmd, step.args, sandboxOptions);
       commands.push(commandEvidence("install", step, run));
       if (!run.namespaced) {
         environmentError = `dependency install cannot run without the install namespace (${run.stderr || "bubblewrap is unavailable"})`;
@@ -747,7 +747,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
 
     if (plan.build) {
       beforeBuild = snapshotTree(dir);
-      const run = runInSandbox(plan.build, BUILD_TIMEOUT_MS);
+      const run = await runInSandbox(plan.build, BUILD_TIMEOUT_MS);
       buildOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("build", plan.build, run));
       build = {
@@ -793,7 +793,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       // out.wasm next to a source file that does not parse must not pass. An
       // artefact only carries the gate for an ecosystem the verifier has no
       // compiler for; where it can compile, it does.
-      const compiled = compileSources(dir, plan);
+      const compiled = await compileSources(dir, plan);
       const proven = compiled === true || (compiled === null && artefacts.length > 0);
       if (trivial || !proven) {
         build = {
@@ -840,7 +840,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       // with its own token, and judges the result from that tally.
       // The declaration the tree brought. Its command runs here, not above.
       const token = randomBytes(16).toString("hex");
-      const run = runIsolated(declaration.command[0]!, declaration.command.slice(1), {
+      const run = await runIsolatedAsync(declaration.command[0]!, declaration.command.slice(1), {
         cwd: dir,
         timeoutMs: TEST_TIMEOUT_MS,
         evidence: true,
@@ -879,7 +879,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       // outside the tree. stdout is a claim; the reporter file is evidence.
       const runner = recognisedRunner;
       const usesToolchain = runner === "vitest-json" || runner === "jest-json" || runner === "mocha-json";
-      const tampered = usesToolchain && ensureToolchain() !== null && !toolchainIntact();
+      const tampered = usesToolchain && await ensureToolchain() !== null && !toolchainIntact();
       if (tampered) {
         tests = {
           id: "tests_execute",
@@ -889,7 +889,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
           reason:
             "the runner the verifier installed no longer matches what it installed, so no result from it can be trusted and the deliverable is not scored",
         };
-      } else if (runner && usesToolchain && !ensureToolchain()) {
+      } else if (runner && usesToolchain && !await ensureToolchain()) {
         tests = {
           id: "tests_execute",
           passed: false,
@@ -904,8 +904,8 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
         // to rewrite, and a runner that prints a summary without emitting events
         // executed nothing.
         const token = randomBytes(16).toString("hex");
-        const command = evidenceCommand(plan, runner, token);
-        const run = runIsolated(command.cmd, command.args, {
+        const command = await evidenceCommand(plan, runner, token);
+        const run = await runIsolatedAsync(command.cmd, command.args, {
           cwd: command.cwd,
           timeoutMs: TEST_TIMEOUT_MS,
           ...(command.binds ? { extraBinds: command.binds } : {}),
@@ -962,7 +962,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       } else {
         // A script that delegates (a monorepo root, make, go, cargo, maven) has no
         // reporter we can point at a file, so this path still reads the summary.
-        const run = runInSandbox(plan.test, TEST_TIMEOUT_MS);
+        const run = await runInSandbox(plan.test, TEST_TIMEOUT_MS);
         testOutput = `${run.stdout}\n${run.stderr}`;
         commands.push(commandEvidence("test", plan.test, run));
         const tally = tallyTests(testOutput, plan.family);
@@ -1143,7 +1143,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
       canonicalJson({
         engine: ENGINE_VERSION,
         repoUrl,
-        commit: options.commit ?? resolveHeadCommit(dir) ?? null,
+        commit: options.commit ?? await resolveHeadCommit(dir) ?? null,
         deliverableHash,
         score,
         band,
@@ -1167,7 +1167,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     evidenceHash,
     engineVersion: ENGINE_VERSION,
     repoUrl,
-    commit: options.commit ?? resolveHeadCommit(dir) ?? null,
+    commit: options.commit ?? await resolveHeadCommit(dir) ?? null,
     metrics,
     deliverableHash,
     commands,
@@ -1655,13 +1655,13 @@ function whichBinary(name: string): string {
  * environment (no key), no network, a hard wall-clock timeout, and only the cloned
  * tree writable.
  */
-function runInSandbox(command: Command, timeoutMs: number) {
+async function runInSandbox(command: Command, timeoutMs: number): Promise<ReturnType<typeof runIsolatedAsync> extends Promise<infer R> ? R : never> {
   // The node that runs the verifier is not always under /usr (a CI runner
   // installs it under /opt, nvm keeps it under $HOME), and the sandbox binds
   // only system paths. Without this, a command invoked by absolute node path
   // fails with ENOENT inside the namespace while the same command works outside.
   const nodeDir = dirname(whichBinary("node") ?? process.execPath);
-  return runIsolated(command.cmd, command.args, {
+  return runIsolatedAsync(command.cmd, command.args, {
     cwd: command.cwd,
     timeoutMs,
     ...(command.binds ? { extraBinds: command.binds } : {}),
@@ -1684,26 +1684,26 @@ interface RunResult {
  * inherited secrets — and with script execution disabled, so no deliverable code
  * runs here. Everything that executes the deliverable goes through the sandbox.
  */
-function runWithNetwork(command: Command, timeoutMs: number): RunResult {
+async function runWithNetwork(command: Command, timeoutMs: number): Promise<RunResult> {
   const home = mkdtempSync(join(tmpdir(), "covenant-install-home-"));
   try {
     const env = networkEnv(home);
-    const run = spawnSync(command.cmd, command.args, {
-      cwd: command.cwd,
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
-      env,
-      stdio: "pipe",
-      maxBuffer: 16 * 1024 * 1024,
+    return await new Promise<RunResult>((resolve) => {
+      const child = spawn(command.cmd, command.args, { cwd: command.cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      }, timeoutMs);
+      child.stdout?.on("data", (c: Buffer) => { stdout += c.toString(); });
+      child.stderr?.on("data", (c: Buffer) => { stderr += c.toString(); });
+      child.on("close", (code: number | null) => {
+        clearTimeout(timer);
+        resolve({ ok: code === 0 && !timedOut, exitCode: code, timedOut, stdout, stderr });
+      });
     });
-    const timedOut = !!(run.error && (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT");
-    return {
-      ok: run.status === 0 && !timedOut,
-      exitCode: run.status,
-      timedOut,
-      stdout: run.stdout ? run.stdout.toString() : "",
-      stderr: run.stderr ? run.stderr.toString() : "",
-    };
   } finally {
     try {
       rmSync(home, { recursive: true, force: true });
@@ -1803,7 +1803,7 @@ function vendoredRunnerSpec(dir: string): { name: string; spec: string } | null 
  * the filesystem otherwise.
  */
 const FORBIDDEN_DIRS = ["node_modules", "dist", "build", ".covenant", "venv", ".venv"];
-function committedVendoredDirs(dir: string): string[] {
+async function committedVendoredDirs(dir: string): Promise<string[]> {
   // `git ls-files` answers for the repository that encloses the directory, not
   // for the directory. A tree that is not itself a repository root — an unpacked
   // archive inside someone's checkout — would come back with no tracked files,
@@ -1903,7 +1903,7 @@ function isTrivialBuild(script: string): boolean {
  */
 let lastCompileError = "";
 
-function compileSources(dir: string, plan: Plan): boolean | null {
+async function compileSources(dir: string, plan: Plan): Promise<boolean | null> {
   const sources = walkAll(dir).filter(
     (f) => !/^(?:node_modules|\.git|dist|build|out|target|coverage)\//.test(f) && !/\.(?:test|spec)\./.test(f)
   );
@@ -1924,12 +1924,12 @@ function compileSources(dir: string, plan: Plan): boolean | null {
     // the host and mount its directory read-only.
     const nodeBin = whichBinary("node") ?? process.execPath;
     const nodeDir = dirname(nodeBin);
-    const check = (files: string[]) =>
-      runInSandbox(
+    const check = async (files: string[]) =>
+      await runInSandbox(
         { cmd: nodeBin, args: ["--check", ...files], cwd: dir, binds: [dir], roBinds: [nodeDir] },
         90_000
       );
-    const run = check(js.map((f) => join(dir, f)));
+    const run = await check(js.map((f) => join(dir, f)));
     if (run.ok) return true;
     // Node 20 treats a .js file as CommonJS unless package.json says "module",
     // so `export` in an untagged .js file fails --check there even though the
@@ -1943,7 +1943,7 @@ function compileSources(dir: string, plan: Plan): boolean | null {
         writeFileSync(to, readFileSync(join(dir, f)));
         return to;
       });
-      const retry = check(copies);
+      const retry = await check(copies);
       lastCompileError = retry.ok ? "" : `${retry.stderr || retry.stdout}`.slice(0, 300);
       return retry.ok;
     } finally {
@@ -1957,7 +1957,7 @@ function compileSources(dir: string, plan: Plan): boolean | null {
     if (!goBin) return null;
     // Same module cache and environment the plan's own build uses: without the
     // cache this compile fails offline and an honest crate looks unbuilt.
-    const run = runInSandbox(
+    const run = await runInSandbox(
       {
         cmd: goBin,
         args: ["build", "./..."],
@@ -1974,7 +1974,7 @@ function compileSources(dir: string, plan: Plan): boolean | null {
     // `cargo build` on an already-built tree changes nothing, so the artefact
     // scan sees no output even though the crate compiles. Check it ourselves.
     const cargoBin = whichBinary("cargo") ?? "cargo";
-    const run = runInSandbox(
+    const run = await runInSandbox(
       {
         cmd: cargoBin,
         args: ["check", "--offline"],
@@ -1991,12 +1991,12 @@ function compileSources(dir: string, plan: Plan): boolean | null {
   const tsconfig = join(dir, "tsconfig.json");
   const tsc = join(dir, "node_modules", ".bin", "tsc");
   if (existsSync(tsconfig) && existsSync(tsc)) {
-    const run = runInSandbox({ cmd: tsc, args: ["--noEmit"], cwd: dir, binds: [dir] }, 180_000);
+    const run = await runInSandbox({ cmd: tsc, args: ["--noEmit"], cwd: dir, binds: [dir] }, 180_000);
     return run.ok;
   }
   const py = sources.filter((f) => f.endsWith(".py") && !/^tests?\//.test(f)).slice(0, 200);
   if (py.length > 0) {
-    const run = runInSandbox(
+    const run = await runInSandbox(
       { cmd: "python3", args: ["-m", "py_compile", ...py.map((f) => join(dir, f))], cwd: dir, binds: [dir] },
       120_000
     );
@@ -2173,7 +2173,7 @@ function toolchainIntact(): boolean {
   return toolchainBaseline === toolchainFingerprint();
 }
 
-function ensureToolchain(): string | null {
+async function ensureToolchain(): Promise<string | null> {
   if (toolchainReady !== undefined) return toolchainReady;
   const bin = (name: string) => join(TOOLCHAIN_DIR, "node_modules", ".bin", name);
   if (existsSync(bin("vitest")) && existsSync(bin("jest")) && existsSync(bin("mocha"))) {
@@ -2206,7 +2206,7 @@ const EVIDENCE_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "
  * the tree configures can move it: a reporter named on the command line wins
  * over the project's config, and fd 3 belongs to the verifier.
  */
-function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): Command {
+async function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): Promise<Command> {
   const env: Record<string, string> = {
     COVENANT_EVIDENCE_FD: "3",
     COVENANT_EVIDENCE_TOKEN: token,
@@ -2230,7 +2230,7 @@ function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): Command
       env: { ...env, PYTHONPATH: EVIDENCE_DIR },
     };
   }
-  const toolchain = ensureToolchain() ?? "";
+  const toolchain = await ensureToolchain() ?? "";
   const bin = (name: string) => join(toolchain, "node_modules", ".bin", name);
   const owned = { roBinds: [toolchain, ...roBinds], env };
   if (kind === "vitest-json") {
