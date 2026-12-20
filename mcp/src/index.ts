@@ -16,7 +16,7 @@
 import { createServer } from "./server.js";
 import { createStdioTransport } from "./transports/stdio.js";
 import { startHttpServer } from "./transports/http.js";
-import { CHAIN, HTTP_PORT, getConnectedChainId, validateConfig } from "./config.js";
+import { HTTP_PORT, validateConfig } from "./config.js";
 import { AutoVerifier } from "./auto-verifier.js";
 import { eventWatcher } from "./lib/event-watcher.js";
 
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
     // the RPC disagree, and when the chain is not the one the verifier can sign
     // for (it builds its transactions on Base Sepolia). Without a key it runs
     // read-only and cannot move escrow.
-    const signingKey = await autoVerifySigningKey();
+    const signingKey = autoVerifySigningKey();
     autoVerifier = new AutoVerifier({
       rpcUrl: process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org",
       privateKey: signingKey,
@@ -102,39 +102,14 @@ async function main(): Promise<void> {
 /**
  * The key the auto-verifier may sign with, or undefined to keep it read-only.
  *
- * Two conditions, both checked against the live RPC:
- *   - the RPC must serve the chain the server is configured for, and
- *   - that chain must be the one the verifier builds its transactions on
- *     (Base Sepolia, 84532).
- * A mismatch is reported, never papered over: signing for the wrong chain id
- * produces a transaction the node rejects, and a verdict nobody can verify.
+ * The chain decision lives in the verifier itself now: it resolves the chain from
+ * the RPC and refuses to sign when that is not the configured one, so this only
+ * decides whether a key is offered at all.
  */
-async function autoVerifySigningKey(): Promise<string | undefined> {
+function autoVerifySigningKey(): string | undefined {
   const key = process.env.PRIVATE_KEY || undefined;
   if (!key) {
     console.error("[AutoVerifier] No PRIVATE_KEY: running read-only, it cannot record verdicts.");
-    return undefined;
-  }
-  let rpcChainId: number;
-  try {
-    rpcChainId = await getConnectedChainId();
-  } catch (e) {
-    console.error("[AutoVerifier] Cannot read the RPC's chain id, refusing to sign:", e);
-    return undefined;
-  }
-  if (rpcChainId !== CHAIN.id) {
-    console.error(
-      `[AutoVerifier] Refusing to sign: the configured chain is ${CHAIN.id} but the RPC serves ${rpcChainId}. ` +
-        `Point RPC_URL at the configured chain, or the chain id at the RPC. Running read-only.`
-    );
-    return undefined;
-  }
-  if (rpcChainId !== 84532) {
-    console.error(
-      `[AutoVerifier] Refusing to sign on chain ${rpcChainId}: this verifier signs Base Sepolia (84532) transactions. ` +
-        `Running read-only so no verdict is signed for the wrong chain id.`
-    );
-    return undefined;
   }
   return key;
 }

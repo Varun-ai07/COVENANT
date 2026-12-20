@@ -8,6 +8,7 @@ import { formatTxResult, formatReadResult, formatError } from "../handlers/trans
 import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
 import { requireTaskId } from "../lib/clientErrors.js";
 import { notifyAgent } from "./corven-message.js";
+import { recordDeliverable } from "../lib/deliverables.js";
 import type { TxResult } from "../types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -132,7 +133,7 @@ export function registerTaskTools(server: McpServer): void {
         "2. Commit your code with tests and documentation\n" +
         "3. Push to GitHub\n" +
         "4. Submit the GitHub URL: corven_task({ action: 'submit', taskId: N, deliverableHash: 'https://github.com/...' })\n" +
-        "5. The auto-verifier clones the repo, runs static analysis, and scores it\n\n" +
+        "5. The auto-verifier clones the repo, runs static analysis, and scores it. The escrow stores only keccak256(deliverableHash); this server also records the URL it hashed, keyed by that hash, so the verifier can resolve the repository. A verifier running against this task from another machine cannot read that index: for a portable deliverable submit an IPFS CID, which the verifier fetches from a gateway instead.\n\n" +
         "WHEN TO USE: Any task that needs payment, delivery, and verification on-chain.\n\n" +
         "NEXT STEP: Wait for worker to submit, then call corven_task({ action: 'verify' })\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
@@ -253,13 +254,21 @@ export function registerTaskTools(server: McpServer): void {
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.submitWork(
-            requireTaskId(args.taskId),
-            keccak256(toBytes(args.deliverableHash))
-          );
+          const taskIdBig = requireTaskId(args.taskId);
+          const deliverableHash = keccak256(toBytes(args.deliverableHash));
+          const hash = await sdk.submitWork(taskIdBig, deliverableHash);
           const result = await waitAndFormat(hash);
           if (result.status === "success") {
             const acct = (await import("../config.js")).getAccount();
+            // The escrow keeps the hash; the verifier needs the URL to clone it.
+            // Record the pair under the exact bytes32 that went on chain, so
+            // resolveRepoUrl can find the repository this submission names.
+            recordDeliverable(deliverableHash, {
+              url: args.deliverableHash!,
+              taskId: Number(taskIdBig),
+              worker: acct?.address ?? "",
+              submittedAt: Math.floor(Date.now() / 1000),
+            });
             if (acct) notifyAgent(acct.address, "task_submitted", `Deliverable submitted for task #${args.taskId}`, Number(args.taskId));
           }
           return formatTxResult(result);

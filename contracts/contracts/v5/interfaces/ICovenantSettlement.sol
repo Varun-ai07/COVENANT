@@ -8,11 +8,13 @@ interface ICovenantSettlement {
     event ReceiptSettled(uint256 indexed receiptId, address indexed payer, address indexed payee, uint128 amount);
     event BatchReceiptSettled(uint256 indexed batchId, uint256 receiptCount);
 
+    /// @dev Three arguments, ETH only: the implementation has no token
+    ///      parameter, and a fourth argument here selects a function that does
+    ///      not exist on the contract.
     function createStream(
         address payee,
         uint128 ratePerSecond,
-        uint32 duration,
-        address token
+        uint32 duration
     ) external payable returns (uint256 streamId);
 
     function withdrawStream(uint256 streamId) external;
