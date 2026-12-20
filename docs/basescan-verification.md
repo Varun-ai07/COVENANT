@@ -1,8 +1,14 @@
 # Basescan verification record
 
-Status: **not verified yet**. One attempt was made on the escrow implementation and the
-verification form hung on submit, so every row below is still unverified. This file is the
-per-contract record the work continues from.
+Status: **one of thirteen verified**. The escrow implementation
+`0xA242d5151307c9a70Ac1699E34C35Bde771c332f` is verified as an exact match on
+sepolia.basescan.org. The other twelve implementations and all thirteen proxies are not.
+
+The form route needs a Cloudflare Turnstile solve on each submission. It solved once, which is
+how escrow landed, and then failed on five consecutive sessions (three in one session, two on
+fresh leases), so the remaining twelve cannot be driven through the form. An Etherscan API V2
+key turns them into one command each; the apiURL is already pointed at V2 in
+`contracts/hardhat.config.cjs`.
 
 Every implementation below was compiled with solc 0.8.24+commit.e11b9ed9, optimizer enabled,
 runs 1, and is behind a UUPS ERC1967 proxy. The Standard-Json-Input for each contract is
@@ -12,7 +18,7 @@ settings and sources match the build exactly.
 | contract | proxy | implementation | impl bytes | proxy verified | impl verified |
 | --- | --- | --- | --- | --- | --- |
 | CovenantIdentity | `0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf` | `0x943137008098a372887D1f2aeAfDBFBADE96050c` | 9676 | no | no |
-| CovenantEscrow | `0x1764F36fe6b1181e168A8691E5fc2048Fa634B61` | `0xA242d5151307c9a70Ac1699E34C35Bde771c332f` | 15960 | no | no |
+| CovenantEscrow | `0x1764F36fe6b1181e168A8691E5fc2048Fa634B61` | `0xA242d5151307c9a70Ac1699E34C35Bde771c332f` | 15960 | no | **yes, exact match** |
 | CovenantSettlement | `0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD` | `0x90BF83feE36fF8A3500E8Ec2244324D6c2bFB53b` | 9843 | no | no |
 | CovenantArbitration | `0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e` | `0xDF094F902C966B678F32C13495B4CE5c72731a90` | 9773 | no | no |
 | CovenantAttestation | `0xc05735483E687FeAa55A4969bd92bEEC29339921` | `0x5b59159AfFd4c3e5572cffF9aA97a5616C6bae69` | 6587 | no | no |
