@@ -22,6 +22,7 @@ import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
 import { loadStore, saveStore } from "./lib/store.js";
 import { writeWithRetry } from "./lib/retry-write.js";
+import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
 import { resolveAttestedDeliverable } from "./lib/deliverable.js";
@@ -215,6 +216,8 @@ export class AutoVerifier {
   /** The chain the RPC serves, resolved at start; every write is signed for it. */
   private chain: Chain;
   private limiter: ConcurrencyLimiter;
+  /** One signer, one write at a time: two jobs must never take the same nonce. */
+  private writes = new SignerQueue();
   private jobs: Map<number, VerificationJob> = new Map();
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private lastProcessedBlock: bigint = 0n;
@@ -310,7 +313,13 @@ export class AutoVerifier {
     console.error(`[AutoVerifier] Wallet: ${this.walletClient ? "configured" : "read-only"}`);
 
     // Get current block as starting point
-    this.lastProcessedBlock = await this.publicClient.getBlockNumber();
+    // Start behind the tip, not at it. A task submitted while the RPC was
+    // failing was never seen: the poll resumed past its event and the task sat
+    // Submitted with nobody looking. A lookback window catches what was missed
+    // without replaying the whole chain.
+    const tip = await this.publicClient.getBlockNumber();
+    const lookback = BigInt(process.env.COVENANT_LOOKBACK_BLOCKS ?? 300);
+    this.lastProcessedBlock = tip > lookback ? tip - lookback : 0n;
 
     // Poll for events
     this.pollInterval = setInterval(async () => {
@@ -679,20 +688,30 @@ export class AutoVerifier {
         message,
       });
 
-      const hash = await this.walletClient.writeContract({
-        address: COVENANT_ESCROW,
-        abi: ESCROW_ABI,
-        functionName: "submitVerdict",
-        args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
-        chain: this.chain,
-        account: this.walletClient.account,
-      });
+      const walletClient = this.walletClient;
+      const hash = await sendSerialised<Hash>(
+        this.writes,
+        () =>
+          walletClient.writeContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "submitVerdict",
+            args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
+            chain: this.chain,
+            account: walletClient.account,
+          }),
+        { onRetry: (n, err) => console.error(`[AutoVerifier] Task ${job.taskId}: verdict write lost a nonce race (attempt ${n}), resending: ${err instanceof Error ? err.message : err}`) }
+      );
 
       job.verdictTx = hash;
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
-      console.error(`[AutoVerifier] Task ${job.taskId}: verdict submission failed:`, e instanceof Error ? e.message : e);
+      // A verdict that did not reach the chain is a task that can never be paid.
+      console.error(
+        `[AutoVerifier] Task ${job.taskId}: VERDICT NOT ON CHAIN. The score is real and the money cannot move without it: ${e instanceof Error ? e.message : e}`
+      );
+      notifyAgent(job.worker, "verification_pending", `Task #${job.taskId} was scored but the verdict could not be recorded on chain, so payment cannot release. The verifier is retrying.`, Number(job.taskId));
       return false;
     }
   }
@@ -785,14 +804,16 @@ export class AutoVerifier {
     });
     const walletClient = this.walletClient;
     const write = await writeWithRetry(() =>
-      walletClient.writeContract({
-        address: COVENANT_ESCROW,
-        abi: ESCROW_ABI,
-        functionName: "completeTask",
-        args: [job.taskId, signature],
-        chain: this.chain,
-        account: walletClient.account,
-      })
+      sendSerialised(this.writes, () =>
+        walletClient.writeContract({
+          address: COVENANT_ESCROW,
+          abi: ESCROW_ABI,
+          functionName: "completeTask",
+          args: [job.taskId, signature],
+          chain: this.chain,
+          account: walletClient.account,
+        })
+      )
     );
     if (!write.ok) throw write.error instanceof Error ? write.error : new Error(String(write.error));
     console.error(`[AutoVerifier] Task ${job.taskId} completed on resume. TX: ${write.value}`);
@@ -849,14 +870,16 @@ export class AutoVerifier {
         const walletClient = this.walletClient;
         const write = await writeWithRetry(
           () =>
-            walletClient.writeContract({
-              address: COVENANT_ESCROW,
-              abi: ESCROW_ABI,
-              functionName: "completeTask",
-              args: [job.taskId, signature],
-              chain: this.chain,
-              account: walletClient.account,
-            }),
+            sendSerialised(this.writes, () =>
+              walletClient.writeContract({
+                address: COVENANT_ESCROW,
+                abi: ESCROW_ABI,
+                functionName: "completeTask",
+                args: [job.taskId, signature],
+                chain: this.chain,
+                account: walletClient.account,
+              })
+            ),
           { onAttempt: (n, kind, err) => console.error(`[AutoVerifier] Task ${job.taskId}: completion attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`) }
         );
         if (!write.ok) {
@@ -874,14 +897,17 @@ export class AutoVerifier {
         // failTask requires: authorizedArbitration OR authorizedSettlement OR owner
         // Check if our wallet is authorized
         const reason = keccak256(toBytes(`Verification failed: score ${result.score}/100`));
-        const hash = await this.walletClient.writeContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "failTask",
-          args: [job.taskId, reason],
-          chain: this.chain,
-          account: this.walletClient.account,
-        });
+        const failClient = this.walletClient;
+        const hash = await sendSerialised(this.writes, () =>
+          failClient.writeContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "failTask",
+            args: [job.taskId, reason],
+            chain: this.chain,
+            account: failClient.account,
+          })
+        );
 
         console.error(`[AutoVerifier] Task ${job.taskId} REJECTED (${result.score}/100). TX: ${hash}`);
         notifyAgent(taskClient, "task_rejected", `Task #${job.taskId} auto-rejected (${result.score}/100). Deliverable did not meet quality threshold.`, Number(job.taskId));
