@@ -26,10 +26,14 @@ export interface SandboxResult {
   stderr: string;
   exitCode: number | null;
   timedOut: boolean;
+  /** true when the command printed more than the 16MB pipe limit and was killed */
+  outputLimit: boolean;
   /** true when the command ran under bubblewrap with a separate network namespace */
   networkIsolated: boolean;
   /** true when the command ran under bubblewrap at all */
   namespaced: boolean;
+  /** what the child wrote to the evidence pipe (fd 3), when one was opened */
+  evidence?: string;
 }
 
 let bwrapProbe: boolean | null = null;
@@ -50,13 +54,120 @@ export function sandboxAvailable(): boolean {
   return bwrapProbe;
 }
 
+/**
+ * The install namespace: bubblewrap, the same read-only system binds and the
+ * same empty environment as runIsolated, but with the network left reachable
+ * (dependency resolution needs it) and the host's home, keys and /var/tmp still
+ * out of reach. A package's build backend runs here, not on the host.
+ */
+export function runIsolatedWithNetwork(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    extraBinds?: string[];
+    extraRoBinds?: string[];
+    /** Extra environment for the child, on top of the clean base. */
+    env?: Record<string, string>;
+  }
+): SandboxResult {
+  if (!sandboxAvailable()) {
+    return {
+      ok: false,
+      stdout: "",
+      stderr: "bubblewrap is not available, so the install cannot be sandboxed",
+      exitCode: null,
+      timedOut: false,
+      outputLimit: false,
+      networkIsolated: false,
+      namespaced: false,
+    };
+  }
+  const { cwd, timeoutMs } = options;
+  const home = mkdtempSync(join(tmpdir(), "covenant-install-home-"));
+  try {
+    const bwrapArgs = [
+      "--unshare-pid",
+      "--unshare-ipc",
+      "--unshare-uts",
+      "--unshare-user",
+      "--die-with-parent",
+      "--new-session",
+      "--clearenv",
+      "--ro-bind", "/usr", "/usr",
+      "--ro-bind", "/bin", "/bin",
+      "--ro-bind", "/sbin", "/sbin",
+      "--ro-bind", "/lib", "/lib",
+      ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []),
+      ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
+      ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
+      ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
+      // Toolchains reach their compilers through /etc/alternatives (cc -> gcc-12).
+      // Without it the symlink dangles inside the namespace and rustc reports
+      // "linker `cc` not found" on a host that has a working compiler.
+      ...(existsSync("/etc/alternatives") ? ["--ro-bind", "/etc/alternatives", "/etc/alternatives"] : []),
+      ...(existsSync("/etc/hosts") ? ["--ro-bind", "/etc/hosts", "/etc/hosts"] : []),
+      ...(existsSync("/etc/resolv.conf") ? ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"] : []),
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--tmpfs", "/tmp",
+      "--bind", cwd, cwd,
+      "--bind", home, home,
+      ...(options.extraBinds ?? []).flatMap((p) => ["--bind", p, p]),
+      // Read-only: a directory the deliverable's code can write to is a directory
+      // it can replace the next task's runner with. Only the report directory
+      // outside the tree is writable.
+      ...(options.extraRoBinds ?? []).flatMap((p) => ["--ro-bind", p, p]),
+      "--chdir", cwd,
+      "--setenv", "PATH", SANDBOX_PATH,
+      "--setenv", "HOME", home,
+      "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
+      "--setenv", "PIP_NO_INPUT", "1",
+      "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+      "--setenv", "GIT_TERMINAL_PROMPT", "0",
+      "--setenv", "GIT_ASKPASS", "echo",
+      "--setenv", "npm_config_cache", join(home, ".npm"),
+      "--setenv", "npm_config_update_notifier", "false",
+      "--setenv", "npm_config_fund", "false",
+      "--setenv", "npm_config_audit", "false",
+      "--setenv", "CI", "true",
+      ...Object.entries(options.env ?? {}).flatMap(([k, v]) => ["--setenv", k, String(v)]),
+      "--",
+      command,
+      ...args,
+    ];
+    const proc = spawnSync("bwrap", bwrapArgs, {
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      stdio: "pipe",
+      maxBuffer: 16 * 1024 * 1024,
+      env: { PATH: SANDBOX_PATH },
+    });
+    return toResult(proc, true, false);
+  } finally {
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
 /** A PATH that exists on a normal Linux box, never inherited from the parent. */
 const SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 export function runIsolated(
   command: string,
   args: string[],
-  options: { cwd: string; timeoutMs: number }
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    extraBinds?: string[];
+    extraRoBinds?: string[];
+    /** Open a fourth pipe on fd 3 and return what the child wrote to it. */
+    evidence?: boolean;
+    /** Extra environment for the child, on top of the clean base. */
+    env?: Record<string, string>;
+  }
 ): SandboxResult {
   const { cwd, timeoutMs } = options;
   const home = mkdtempSync(join(tmpdir(), "covenant-sandbox-home-"));
@@ -72,6 +183,7 @@ export function runIsolated(
     npm_config_audit: "false",
     CI: "true",
     NODE_ENV: "test",
+    ...(options.env ?? {}),
   };
 
   const namespaced = sandboxAvailable();
@@ -92,6 +204,10 @@ export function runIsolated(
         ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
         ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
         ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
+      // Toolchains reach their compilers through /etc/alternatives (cc -> gcc-12).
+      // Without it the symlink dangles inside the namespace and rustc reports
+      // "linker `cc` not found" on a host that has a working compiler.
+      ...(existsSync("/etc/alternatives") ? ["--ro-bind", "/etc/alternatives", "/etc/alternatives"] : []),
         // Name resolution: without /etc/hosts a runner that resolves `localhost`
         // (vitest starts a Vite server) fails with EAI_AGAIN and a working suite
         // looks broken. The file is bound read-only; the network namespace is
@@ -102,6 +218,11 @@ export function runIsolated(
         "--tmpfs", "/tmp",
         "--bind", cwd, cwd,
         "--bind", home, home,
+        ...(options.extraBinds ?? []).flatMap((p) => ["--bind", p, p]),
+        // Read-only: a directory the deliverable's code can write to is a
+        // directory it can replace the next task's runner with. Only the report
+        // directory outside the tree is writable.
+        ...(options.extraRoBinds ?? []).flatMap((p) => ["--ro-bind", p, p]),
         "--chdir", cwd,
         ...Object.entries(cleanEnv).flatMap(([k, v]) => ["--setenv", k, String(v)]),
         "--",
@@ -111,21 +232,24 @@ export function runIsolated(
       const proc = spawnSync("bwrap", bwrapArgs, {
         timeout: timeoutMs,
         killSignal: "SIGKILL",
-        stdio: "pipe",
+        // fd 3 is the evidence pipe: the runner's reporter writes JSON lines to
+        // it, and the verifier reads them. It is a descriptor, not a path, so the
+        // deliverable cannot rewrite the results after the run.
+        stdio: options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : "pipe",
         maxBuffer: 16 * 1024 * 1024,
         env: { PATH: SANDBOX_PATH },
       });
-      result = toResult(proc, true, true);
+      result = toResult(proc, true, true, options.evidence === true);
     } else {
       const proc = spawnSync(command, args, {
         cwd,
         timeout: timeoutMs,
         killSignal: "SIGKILL",
-        stdio: "pipe",
+        stdio: options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : "pipe",
         maxBuffer: 16 * 1024 * 1024,
         env: cleanEnv,
       });
-      result = toResult(proc, false, false);
+      result = toResult(proc, false, false, options.evidence === true);
     }
   } finally {
     try {
@@ -136,17 +260,29 @@ export function runIsolated(
   return result;
 }
 
-function toResult(proc: ReturnType<typeof spawnSync>, namespaced: boolean, networkIsolated: boolean): SandboxResult {
+function toResult(
+  proc: ReturnType<typeof spawnSync>,
+  namespaced: boolean,
+  networkIsolated: boolean,
+  withEvidence = false
+): SandboxResult {
   const stdout = proc.stdout ? proc.stdout.toString() : "";
   const stderr = proc.stderr ? proc.stderr.toString() : "";
+  const evidence = withEvidence ? String(proc.output?.[3] ?? "") : undefined;
+  const code = (proc.error as NodeJS.ErrnoException | undefined)?.code;
+  // ENOBUFS is the pipe limit, not a clock: the child was killed for printing too
+  // much, and reporting that as a timeout would misdescribe what happened.
+  const outputLimit = code === "ENOBUFS";
   const timedOut =
-    !!(proc.error && (proc.error as NodeJS.ErrnoException).code === "ETIMEDOUT") || proc.signal === "SIGKILL";
+    (code === "ETIMEDOUT" || proc.signal === "SIGKILL") && !outputLimit;
   return {
     ok: proc.status === 0,
     stdout,
     stderr,
+    ...(evidence === undefined ? {} : { evidence }),
     exitCode: proc.status,
     timedOut,
+    outputLimit,
     networkIsolated,
     namespaced,
   };

@@ -42,7 +42,7 @@ const schema = z.object({
   metadataRoot: z.string().optional().describe("bytes32 metadata root for action 'update'"),
   amount: z.string().optional().describe("ETH amount for 'stake' (sent) and 'unstake' (withdrawn)"),
   expiry: z.number().optional().describe("Unix expiry for capability_grant; must be in the future"),
-  valueLimit: z.string().optional().describe("Spend ceiling in wei for capability_grant"),
+  valueLimit: z.string().optional().describe("Spend ceiling for capability_grant: wei as an integer, or ETH as a decimal"),
   confirm: z.boolean().optional().default(false).describe('NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes.'),
   query: z.string().optional(),
   offset: z.number().optional(),
@@ -328,11 +328,28 @@ export function registerAgentTools(server: McpServer): void {
           const capHash = args.capability.startsWith("0x")
             ? (args.capability as `0x${string}`)
             : keccak256(toBytes(args.capability));
+          // valueLimit is a spend ceiling in wei. A decimal is read as ETH:
+          // BigInt("0.01") threw a bare TypeError.
+          let valueLimitWei = 0n;
+          if (args.valueLimit) {
+            try {
+              valueLimitWei = args.valueLimit.includes(".")
+                ? parseEther(args.valueLimit)
+                : BigInt(args.valueLimit);
+            } catch {
+              return formatStructuredError(
+                "Invalid valueLimit.",
+                "valueLimit is the capability's spend ceiling: pass wei as an integer, or ETH as a decimal.",
+                'Pass valueLimit as "10000000000000000" (wei) or "0.01" (ETH).',
+                false
+              );
+            }
+          }
           const hash = await sdk.grantCapability(
             (args.address as Address) || acct.address,
             capHash,
             args.expiry,
-            BigInt(args.valueLimit || "0")
+            valueLimitWei
           );
           return formatTxResult(await waitAndFormat(hash));
         }

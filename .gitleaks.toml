@@ -15,6 +15,15 @@ description = "Reviewed false positives"
 
 # Allowlist entries match the detected value itself.
 regexes = [
+  # The verifier's own calibration fixtures, by exact value. planted-secret/ and
+  # broken-deliverable/ exist to prove the engine's secret scan fires, and the
+  # matrix documents this JWT as deliberately not caught. A real credential of the
+  # same shape still trips the scan: these match these values only.
+  '''^AKIAQ3EGRH7Y2K4MNPZX$''',
+  '''MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun''',
+  '''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U$''',
+
   # Hardhat's well-known local-development private keys. These values fund
   # accounts on an ephemeral 31337 chain and are intentionally pinned in proof
   # and offline test code. Only these exact fixture values are suppressed.

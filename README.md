@@ -258,7 +258,7 @@ A dispute has one exit. `settleDisputedTask` requires status `Disputed`, pays th
 
 `mcp/src/lib/verify.ts` runs two layers, because an average of nine greps put a README-only repository at 68 and `octocat/Hello-World` at 68, two points under the gate, while this repo scored 81. A junk deliverable was one cosmetic point from being paid.
 
-**Gates (binary).** The deliverable must build, a declared test command must run, the executed tests must pass, the suite must contain real assertions, the repository must contain real logic, and the tests must touch the repository's own code. Failing any gate drops it into the fail band. Nothing averages away a missing test suite.
+**Gates (binary).** The deliverable must build, a declared test command must run, the executed tests must pass, the suite must contain real assertions, the repository must contain real logic, the tests must touch the repository's own code, and the tree must carry no live credential. Failing any gate drops it into the fail band. Nothing averages away a missing test suite, and the secrets gate carries no weight to earn: a leaked key fails the deliverable however clean the rest of it is.
 
 **Signals (weighted, capped).** Only a repository that cleared every gate is ranked, inside the 80 to 100 band, on executed work plus structure, documentation, security and hygiene, the soft ones capped at 20 points together.
 
@@ -270,7 +270,7 @@ A dispute has one exit. `settleDisputedTask` requires status `Disputed`, pays th
 
 The release threshold is 70 and a repository that clears every gate scores from 80, so the two numbers never disagree in practice: a gate-cleared deliverable is releasable, a gate-failed one is not.
 
-`npm run calibrate` scores a labelled corpus (four real projects at pinned commits, eight junk fixtures) and fails when a bad case scores above 39, a good case below 80, or the gap between them drops under 30. The calibration README also lists what the verifier still cannot tell apart, including a suite copied from the same repository and a build script that exits 0 without compiling.
+`npm run calibrate` scores a labelled corpus (four real projects at pinned commits, twelve junk fixtures) and fails when a bad case scores above 39, a good case below 80, or the gap between them drops under 30. The report it returns carries a SHA-256 of the deliverable tree, every command the run executed with its exit code and output, and the file and line of every credential it found, so a verdict can be re-read later without re-running anything. The calibration README also lists what the verifier still cannot tell apart, including a suite copied from the same repository and a build script that exits 0 without compiling.
 
 ## The tools
 

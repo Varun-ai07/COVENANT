@@ -114,24 +114,35 @@ export const futureTimestampSchema = z
 
 /**
  * Sanitizes error messages before returning to clients.
- * Removes sensitive information like:
- * - Filesystem paths
- * - Ethereum addresses
- * - Potential private key fragments
+ *
+ * Only secrets are removed. An earlier version rewrote every "/" to a path
+ * marker, which turned "scored 60/100" into "60[PATH]", every URL into
+ * "https:[PATH]" and the one hint a reader needed into noise, then cut the
+ * message at 300 characters. Addresses are public on chain and are the thing a
+ * caller needs to check a result against, so they stay too.
+ *
+ * What is removed: anything shaped like a private key, a mnemonic-length hex
+ * blob, or a bearer/JWT credential.
  */
 export function sanitizeErrorMessage(msg: string): string {
   let sanitized = msg;
 
-  // Remove filesystem paths (Unix and Windows style)
-  sanitized = sanitized.replace(/\/[^\s:]+/g, "[PATH]");
-  sanitized = sanitized.replace(/[A-Z]:\\[^\s:]+/gi, "[PATH]");
+  // Private keys: 64 hex characters, with or without the 0x prefix. The old
+  // pattern skipped the 0x-prefixed form, which is the one that is actually
+  // printed.
+  sanitized = sanitized.replace(/0x[a-fA-F0-9]{64}\b/g, "0x[REDACTED]");
+  sanitized = sanitized.replace(/\b[a-fA-F0-9]{64}\b/g, "[REDACTED]");
 
-  // Remove Ethereum addresses (keep 0x prefix for readability)
-  sanitized = sanitized.replace(/0x[a-fA-F0-9]{40}/g, "0x[ADDRESS]");
+  // Bearer tokens and JWTs (three base64url segments).
+  sanitized = sanitized.replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}/gi, "Bearer [REDACTED]");
+  sanitized = sanitized.replace(/\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}/g, "[REDACTED]");
 
-  // Remove potential private key fragments (64 hex chars without 0x)
-  sanitized = sanitized.replace(/(?<!0x)[a-fA-F0-9]{64}/g, "[REDACTED]");
+  // A very long message is cut, but at a length that keeps the contract's own
+  // revert reason and the failing call intact, and the cut is labelled.
+  const LIMIT = 2000;
+  if (sanitized.length > LIMIT) {
+    sanitized = `${sanitized.slice(0, LIMIT)}… (message truncated, ${sanitized.length} characters total)`;
+  }
 
-  // Truncate to prevent information leakage via long messages
-  return sanitized.slice(0, 300);
+  return sanitized;
 }

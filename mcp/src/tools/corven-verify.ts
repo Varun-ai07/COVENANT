@@ -2,13 +2,15 @@
  * corven_verify — Deep verification with on-chain attestation
  */
 import { z } from "zod";
-import { fileURLToPath } from "url";
-import { dirname, join } from "path";
+import { keccak256, toBytes, type Address } from "viem";
+import { loadAbi, CONTRACTS } from "../config.js";
+import { readContract } from "../handlers/wallet.js";
 import { formatReadResult, formatError } from "../handlers/transactions.js";
+import { formatStructuredError } from "../lib/formatResponse.js";
+import { loadStore } from "../lib/store.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const IDENTITY_ABI = loadAbi("AgentRegistry");
 
 const schema = z.object({
   action: z.enum(["deep", "capability", "reputation", "result", "pending", "status"]),
@@ -17,6 +19,7 @@ const schema = z.object({
   depth: z.enum(["quick", "standard", "deep"]).optional().default("standard"),
   agentAddress: z.string().optional(),
   capabilityHash: z.string().optional(),
+  threshold: z.number().optional().describe("Minimum reputation for the reputation action (default 0)"),
 });
 
 export function registerVerifyTools(server: McpServer): void {
@@ -33,11 +36,12 @@ export function registerVerifyTools(server: McpServer): void {
         "  capability — Verify agent has specific capability\n" +
         "  reputation — Verify agent reputation meets threshold\n" +
         "  result — Get verification result by evidence hash\n\n" +
-        "HOW IT WORKS (automatic, no user action needed):\n" +
+        "EXPERIMENTAL: the verifier is experimental and is being hardened. Treat its score as one input, not a decision. Do not let a verdict be the only thing gating a payment: read the deliverable yourself before you release or reject money.\n\n" +
+        "HOW IT WORKS (the background step is opt-in with --auto-verify; off by default):\n" +
         "1. Worker submits deliverable → TaskSubmitted event fires\n" +
         "2. Auto-verifier detects event → clones repo → runs checks → scores (0-100)\n" +
-        "3. Score >= 70: Auto-approves, worker paid automatically\n" +
-        "4. Score < 40: Auto-rejects, worker can dispute\n" +
+        "3. Score >= 70: a verifier-signed verdict is recorded (only with --auto-verify, and only when the verifier wallet is the escrow's verifier and the task's client). A recorded verdict lets the client release; it does not move money on its own.\n" +
+        "4. Score < 40: a failing verdict is recorded; the worker can dispute\n" +
         "5. Score 40-69: Flagged for your review — read the repo and decide\n\n" +
         "FOR BORDERLINE CASES (40-69):\n" +
         "Clone the repo yourself, read the code, compare against task requirements.\n" +
@@ -83,23 +87,70 @@ export function registerVerifyTools(server: McpServer): void {
 
         if (action === "capability") {
           if (!agentAddress || !capabilityHash) {
-            return formatError(new Error("agentAddress and capabilityHash required"));
+            return formatStructuredError(
+              "capability needs agentAddress and capabilityHash.",
+              "Both identify the grant being checked: which agent, and which capability.",
+              "Pass agentAddress as a 0x address and capabilityHash as either a capability name or a bytes32 hash.",
+              false
+            );
           }
-          // Read from CovenantAttestation
+          // Read the grant the identity actually stores. This used to answer
+          // verified: true for any hash at all, including one never granted,
+          // which is a false statement about money-moving permission.
+          const capHash = capabilityHash.startsWith("0x")
+            ? (capabilityHash as `0x${string}`)
+            : keccak256(toBytes(capabilityHash));
+          const cap = (await readContract(
+            CONTRACTS.AgentRegistry,
+            IDENTITY_ABI,
+            "getCapability",
+            [agentAddress as Address, capHash]
+          )) as any;
+          const storedHash: string = cap?.capabilityHash ?? "0x" + "0".repeat(64);
+          const granted = storedHash !== "0x" + "0".repeat(64);
+          const expiry = Number(cap?.expiry ?? 0);
+          const valueLimit = (cap?.valueLimit ?? 0n) as bigint;
+          const revoked = Boolean(cap?.revoked);
+          const now = Math.floor(Date.now() / 1000);
+          const expired = granted && expiry > 0 && expiry <= now;
+          const verified = granted && !revoked && !expired;
+
           return formatReadResult({
             agent: agentAddress,
-            capabilityHash,
-            verified: true,
-            note: "Capability verification uses ZK proofs. Full implementation requires on-chain call.",
-          }, "Capability Verification");
+            capability: capabilityHash,
+            capabilityHash: capHash,
+            granted,
+            revoked,
+            expired,
+            expiry: expiry > 0 ? new Date(expiry * 1000).toISOString() : null,
+            valueLimitWei: valueLimit.toString(),
+            verified,
+            basis: granted
+              ? "Read from CovenantIdentity.getCapability for this agent and hash."
+              : "CovenantIdentity.getCapability holds no record for this agent and hash, so the capability was never granted.",
+          }, `Capability ${verified ? "VERIFIED" : "NOT VERIFIED"}`);
         }
 
         if (action === "reputation") {
-          if (!agentAddress) return formatError(new Error("agentAddress required"));
+          if (!agentAddress) {
+            return formatStructuredError(
+              "reputation needs agentAddress.",
+              "The score belongs to one agent address.",
+              "Pass agentAddress as a 0x address.",
+              false
+            );
+          }
+          const score = Number(
+            await readContract(CONTRACTS.AgentRegistry, IDENTITY_ABI, "reputationOf", [agentAddress as Address])
+          );
+          const threshold = args.threshold ?? 0;
           return formatReadResult({
             agent: agentAddress,
-            note: "Reputation verification uses Merkle proofs. Full implementation requires on-chain call.",
-          }, "Reputation Verification");
+            reputation: score,
+            threshold,
+            meetsThreshold: score >= threshold,
+            basis: "Read from CovenantIdentity.reputationOf. This is the on-chain score, not a zero-knowledge proof of it.",
+          }, `Reputation ${score}${threshold ? ` (threshold ${threshold})` : ""}`);
         }
 
         if (action === "result") {
@@ -111,17 +162,24 @@ export function registerVerifyTools(server: McpServer): void {
         if (action === "pending") {
           return formatReadResult({
             note: "Check corven_task({ action: 'list' }) for tasks in 'Submitted' status. These need verification. For each, call corven_verify({ action: 'deep', repoUrl: '...' }) to run the full verification pipeline.",
-            workflow: "1. corven_task list → find Submitted tasks  2. For each: corven_verify deep  3. If score >= 70: corven_task verify success=true  4. If score < 40: corven_task verify success=false  5. If 40-69: review manually",
+            workflow: "1. corven_task list → find Submitted tasks  2. For each: corven_verify deep  3. If score >= 70: read the deliverable, then corven_task verify success=true  4. If score < 40: corven_task verify success=false  5. If 40-69: review manually. The verifier is experimental and being hardened: its score is one input, not the only thing that should gate a payment.",
           }, "Pending Verifications");
         }
 
         if (action === "status") {
+          // The verifier publishes its job table, so an operator can see why a
+          // task was not scored without reading the server's stderr.
+          const table = loadStore<any>("verifier_jobs", { jobs: [] });
           return formatReadResult({
-            autoVerifier: "Running in background. Polls every 15 seconds for TaskSubmitted events.",
-            autoApprove: "Tasks scoring >= 70 are auto-approved and worker is paid.",
-            autoReject: "Tasks scoring < 40 are auto-rejected.",
-            manualReview: "Tasks scoring 40-69 are flagged for client AI review.",
-            howItWorks: "Worker submits → Event detected → Static analysis → Score → Auto-decide or flag.",
+            jobs: Array.isArray(table.jobs) ? table.jobs : [],
+            jobsUpdatedAt: table.updatedAt ? new Date(table.updatedAt).toISOString() : undefined,
+            autoVerifier: "Off by default. Start the server with --auto-verify to run it; it polls every 15 seconds for TaskSubmitted events.",
+            autoApprove: "Only with --auto-verify, and only when the verifier wallet is the escrow's verifier and the task's client: a passing verdict is signed and submitted, which lets the client release. Otherwise the client is told to approve.",
+            autoReject: "Only with --auto-verify: a failing verdict is recorded; it does not move money.",
+            manualReview: "Tasks scoring 40-69 are flagged for the client to review.",
+            howItWorks: "Worker submits → event detected → static analysis → score → verdict signed by the escrow verifier → client releases.",
+            note: "Nothing in this server moves escrow on a score alone, and nothing moves it at all unless --auto-verify was passed. The verifier is experimental and is being hardened: its verdict should not be the only thing gating a payment.",
+            retries: "A failure a worker can fix (unregistered worker, submission not yet visible, no URL recorded yet) is retried twice, 15s and 45s later; the reason stays on the job. A deliverable that cannot be scored is not retried.",
           }, "Verification System Status");
         }
 

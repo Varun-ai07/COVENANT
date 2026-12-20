@@ -52,10 +52,10 @@ export function registerRouterTools(server: McpServer): void {
         "Batch multiple contract calls in one transaction via COVENANTRouter on COVENANT.\n" +
         "ACTIONS:\n" +
         "  multicall   — Execute 2-10 contract calls atomically. Each call needs target (address), data (hex calldata), and optional value.\n" +
-        "  quickstart  — Register as agent AND create a task in a single transaction. One-shot for fresh wallets.\n" +
+        "  quickstart  — NOT AVAILABLE on this deployment: it calls the V5 contracts with V1 selectors, and no V5 router is deployed to fix that. Use corven_agent({ action: 'register' }) and corven_task({ action: 'create' }).\n" +
         "WORKFLOW: Encode your calls, then batch them here. Up to 10 calls per batch.\n" +
         "WHEN TO USE: When you need multiple on-chain state changes to happen atomically, or to save gas on multiple sequential operations.\n\n" +
-        "NEXT STEP: After quickstart, wait for worker submission then verify with corven_task({ action: 'verify' })\n\n" +
+        "NEXT STEP: For a single call, use the tool that owns it. For several, encode them here and send one multicall.\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
         "OUTPUT RULES:\n" +
         "- Present results as clean, readable text. Never show raw JSON.\n" +
@@ -96,12 +96,15 @@ export function registerRouterTools(server: McpServer): void {
               );
             }
             const { calls } = parsed.data;
-            const totalValue = calls.reduce((sum, c) => sum + parseFloat(c.value || "0"), 0);
+            // COVENANTRouter.multicall reverts WrongTotalValue unless msg.value
+            // equals the sum of the calls' own values, so sum in wei.
+            const totalValueWei = calls.reduce((sum, c) => sum + parseEther(c.value || "0"), 0n);
+            const totalValue = formatEther(totalValueWei);
             if (!params.confirm) {
               return formatReadResult({
                 confirmationRequired: true,
                 action: "Execute batch of " + calls.length + " contract calls",
-                cost: totalValue > 0 ? totalValue + " ETH total value" : "Gas only",
+                cost: totalValueWei > 0n ? totalValue + " ETH total value" : "Gas only",
                 reason: "Atomic execution of multiple contract operations",
                 toProceed: "Call corven_router again with confirm: true",
               }, "CONFIRMATION REQUIRED");
@@ -118,57 +121,26 @@ export function registerRouterTools(server: McpServer): void {
                   value: BigInt(c.value || "0"),
                 })),
               ],
-              totalValue > 0 ? parseEther(String(totalValue)) : undefined
+              totalValueWei > 0n ? totalValueWei : undefined
             );
 
             return formatTxResult(result);
           }
 
           case "quickstart": {
-            const parsed = quickstartSchema.safeParse({
-              name: params.name,
-              capabilities: params.capabilities,
-              worker: params.worker,
-              payment: params.payment,
-              deadline: params.deadline,
-              descriptionHash: params.descriptionHash,
-            });
-            if (!parsed.success) {
-              return formatStructuredError(
-                "Invalid input for quickstart.",
-                parsed.error.issues.map((e) => e.message).join("; "),
-                "Provide name, capabilities, worker, payment, deadline, descriptionHash.",
-                true
-              );
-            }
-            const { name, capabilities, worker, payment, deadline, descriptionHash } = parsed.data;
-            const paymentWei = parseEther(payment);
-            if (!params.confirm) {
-              return formatReadResult({
-                confirmationRequired: true,
-                action: "Register agent AND create task in one transaction",
-                cost: formatEther(paymentWei) + " ETH task payment",
-                reason: "Registers agent and locks payment in escrow",
-                toProceed: "Call corven_router again with confirm: true",
-              }, "CONFIRMATION REQUIRED");
-            }
-
-            const result = await executeOrPrepare(
-              CONTRACTS.COVENANTRouter as Address,
-              ROUTER_ABI,
-              "registerAndCreateTask",
-              [
-                name,
-                capabilities,
-                worker as Address,
-                BigInt(payment),
-                BigInt(deadline),
-                descriptionHash,
-              ],
-              paymentWei
-            );
-
-            return formatTxResult(result);
+            // The June router's registerAndCreateTask calls the registry and the
+            // escrow with V1 selectors - register(string,string[]) and
+            // createTask(address,uint256,uint256,string) - which the V5
+            // contracts do not have. No V5 router is deployed, so there is
+            // nothing to point this at and the transaction can only revert.
+            // Say so instead of building it.
+            return formatReadResult({
+              info: "Quickstart is not available on this deployment.",
+              reason:
+                "COVENANTRouter.registerAndCreateTask calls the V5 contracts with V1 function selectors, so the task call reverts, and no V5 router is deployed. Multicall on the same router works and is unchanged.",
+              instead:
+                "corven_agent({ action: 'register' }) then corven_task({ action: 'create' }) - two transactions, same result.",
+            }, "Quickstart — Not Available");
           }
 
           default:

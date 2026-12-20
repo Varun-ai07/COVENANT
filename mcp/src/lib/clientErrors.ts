@@ -24,6 +24,9 @@ export interface ClientError {
 }
 
 const ABI_MISSING = /not found on ABI|does not exist in the ABI|AbiFunctionNotFound|not a function in the ABI/i;
+// The contract answered and refused. This is not a connectivity problem: the
+// node is reachable, the call arrived, and the chain said no.
+const REVERT = /execution reverted|reverted with|reverted for|reverted: |ContractFunctionExecutionError|ContractFunctionRevertedError|revert [A-Z][A-Za-z]*\(/i;
 const NO_CONTRACT = /returned no data|is not a contract|ContractFunctionExecutionError: The contract function .* reverted with no data|code is "0x"|no code at/i;
 const CHAIN_MISMATCH = /chain.*(mismatch|does not match|id: )|ChainMismatchError|different chain/i;
 const TIMEOUT = /timed out|timeout|ETIMEDOUT|AbortError|request took too long/i;
@@ -31,8 +34,31 @@ const NETWORK = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|EHOSTUNREACH|fetch 
 const BAD_NUMBER = /Cannot convert .* to a BigInt|not a valid BigInt|Invalid BigInt|SyntaxError.*BigInt/i;
 
 function message(error: unknown): string {
-  if (error instanceof Error) return `${error.name}: ${error.message}`;
+  if (error instanceof Error) {
+    // viem hangs the whole request (addresses, args, a docs URL) off `message`.
+    // `shortMessage` is the one line that says what went wrong.
+    const short = (error as { shortMessage?: string }).shortMessage;
+    return short ? `${error.name}: ${short} :: ${error.message}` : `${error.name}: ${error.message}`;
+  }
   return String(error);
+}
+
+/**
+ * The reason a contract gave for refusing, without the surrounding request dump.
+ * Falls back to the first line of the message, never to the whole dump.
+ */
+function revertReason(error: unknown, raw: string): string {
+  const short = (error as { shortMessage?: string })?.shortMessage;
+  if (short && /revert/i.test(short)) {
+    const m = short.match(/reverted with (?:reason: )?(.+)$/i) || short.match(/reverted for: (.+)$/i);
+    return (m ? m[1] : short).trim().replace(/^["']|["']$/g, "").slice(0, 300);
+  }
+  const m = raw.match(/reverted with (?:reason: )?(.+?)(?:\n|$)/i) || raw.match(/reverted for: (.+?)(?:\n|$)/i);
+  if (m) return m[1].trim().replace(/^["']|["']$/g, "").slice(0, 300);
+  // A custom error name is the contract's own reason, e.g. NotCreatable().
+  const custom = raw.match(/\b([A-Z][A-Za-z0-9_]*)\(\)/);
+  if (custom) return custom[1];
+  return raw.split("\n")[0].slice(0, 300);
 }
 
 /**
@@ -44,11 +70,14 @@ export function describeClientError(error: unknown, context = ""): ClientError {
   if (error instanceof ClientInputError) return error.clientError;
   const raw = message(error);
   const where = context ? ` while ${context}` : "";
+  // One line of detail is enough to diagnose; the full dump carries the whole
+  // request and is what leaked raw JSON-RPC bodies into tool output.
+  const detail = raw.split("\n")[0].slice(0, 200);
 
   if (ABI_MISSING.test(raw)) {
     return {
       error: `This MCP build does not have the function the call needs${where}.`,
-      cause: `The bundled ABI is older than the deployed contract. Raw error: ${raw.slice(0, 200)}`,
+      cause: `The bundled ABI is older than the deployed contract. Raw error: ${detail}`,
       fix: "Rebuild the package (npm run build) so the ABI manifest matches the deployment, and reinstall the MCP server if it is already wired into a host.",
       retryable: false,
     };
@@ -56,7 +85,7 @@ export function describeClientError(error: unknown, context = ""): ClientError {
   if (NO_CONTRACT.test(raw)) {
     return {
       error: `No COVENANT contract answered at the configured address${where}.`,
-      cause: `The address has no code on the chain the RPC serves, which almost always means the RPC and the address manifest point at different networks. Raw error: ${raw.slice(0, 200)}`,
+      cause: `The address has no code on the chain the RPC serves, which almost always means the RPC and the address manifest point at different networks. Raw error: ${detail}`,
       fix: "Check RPC_URL and the contract addresses together: the addresses must be the ones deployed on the chain the RPC reports. corven_status prints both.",
       retryable: false,
     };
@@ -64,7 +93,7 @@ export function describeClientError(error: unknown, context = ""): ClientError {
   if (CHAIN_MISMATCH.test(raw)) {
     return {
       error: `The wallet and the RPC are on different chains${where}.`,
-      cause: `A write was signed for one chain id and sent to another. Raw error: ${raw.slice(0, 200)}`,
+      cause: `A write was signed for one chain id and sent to another. Raw error: ${detail}`,
       fix: "Point PRIVATE_KEY's wallet and RPC_URL at the same network, then retry.",
       retryable: false,
     };
@@ -72,15 +101,28 @@ export function describeClientError(error: unknown, context = ""): ClientError {
   if (TIMEOUT.test(raw)) {
     return {
       error: `The RPC did not answer in time${where}.`,
-      cause: `The request timed out before the node replied. Raw error: ${raw.slice(0, 200)}`,
+      cause: `The request timed out before the node replied. Raw error: ${detail}`,
       fix: "Retry. If it keeps timing out, use a different RPC_URL or raise RPC_TIMEOUT_MS.",
       retryable: true,
+    };
+  }
+  if (REVERT.test(raw)) {
+    const reason = revertReason(error, raw);
+    return {
+      error: `The contract rejected this call${where}: ${reason}`,
+      cause:
+        `The node is reachable and the transaction reached the contract, which refused it. ` +
+        `This is not a connectivity failure. Contract reason: ${reason}`,
+      fix:
+        "Read the state the call depends on (the task's status, the caller's role, the wallet's balance or allowance) and change what you send. " +
+        "The same call will be refused again until that state changes.",
+      retryable: false,
     };
   }
   if (NETWORK.test(raw)) {
     return {
       error: `Cannot reach the RPC${where}.`,
-      cause: `The connection to the node failed, so nothing was sent. Raw error: ${raw.slice(0, 200)}`,
+      cause: `The connection to the node failed, so nothing was sent. Raw error: ${detail}`,
       fix: "Check RPC_URL is reachable from this machine (a local node has to be running), then retry.",
       retryable: true,
     };
@@ -88,14 +130,14 @@ export function describeClientError(error: unknown, context = ""): ClientError {
   if (BAD_NUMBER.test(raw)) {
     return {
       error: `A number in the request was not a whole number${where}.`,
-      cause: `Task ids and amounts must be decimal integers. Raw error: ${raw.slice(0, 200)}`,
+      cause: `Task ids and amounts must be decimal integers. Raw error: ${detail}`,
       fix: "Pass taskId as a plain integer string such as \"12\", not a hex value, a decimal fraction or an exponent.",
       retryable: false,
     };
   }
   return {
     error: `The call failed${where}.`,
-    cause: raw.slice(0, 300),
+    cause: raw.split("\n")[0].slice(0, 300),
     fix: "Verify the parameters (addresses as full 42-character 0x values, ETH as decimal strings), and check the wallet holds enough ETH for gas.",
     retryable: true,
   };

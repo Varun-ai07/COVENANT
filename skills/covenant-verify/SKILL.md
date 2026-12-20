@@ -2,13 +2,15 @@
 name: covenant-verify
 description: |
   Universal project verification skill for COVENANT protocol.
-  3-stage verification pipeline: automated gatekeeper → deep analysis → on-chain attestation.
+  Gates, then signals: a deliverable that fails a gate cannot be paid, and one
+  that clears them is ranked and signed into an on-chain verdict.
   Use when verifying a worker's submitted deliverable.
 ---
 
 # COVENANT Verify Skill — Production Verification
 
-3-stage verification pipeline for COVENANT protocol tasks.
+Verification for COVENANT protocol tasks: binary gates, weighted signals, a
+verdict the escrow releases money against.
 
 ## Usage
 
@@ -16,41 +18,72 @@ description: |
 /covenant-verify <github-url> [--depth quick|standard|deep] [--requirements "task requirements"]
 ```
 
-## 3-Stage Pipeline
+## How a deliverable is scored
 
-### Stage 1: Automated Gatekeeper (instant)
-- Lint check (ESLint, Prettier)
-- Build check (compiles without errors)
-- Test check (tests exist and pass)
-- Security scan (eval, innerHTML, SQL injection)
-- Secret detection (hardcoded keys, .env files)
+The pipeline is the engine in `mcp/src/lib/verify.ts`, the same one the MCP's
+`corven_verify` tool and the background auto-verifier run. It has two layers.
 
-### Stage 2: Deep Analysis (30s-2min)
-- Code quality (LOC, complexity, any types, TODOs)
-- Architecture (file structure, modules, dependencies)
-- Security deep scan (XSS, child_process, patterns)
-- Performance (bundle size, large files)
-- Testing quality (coverage, assertions)
-- Documentation (README, code comments)
-- LLM analysis (deep mode only — smart contract checks)
+### Gates (binary, disqualifying)
 
-### Stage 3: On-Chain Attestation
-- Generate evidence hash (SHA256)
-- Store report on IPFS
-- Record verification on CovenantAttestation contract
+The deliverable must:
 
-## Scoring
+- build (its declared build or compile step exits 0)
+- run a declared test command that executes at least one test
+- pass every executed test
+- carry real assertions (12 or more, trivial `assert(true)` filtered out)
+- contain real logic (60+ logic lines across at least two source files)
+- have tests that touch the repository's own code (at least half the test files)
+- carry no live credential (AWS keys, private-key blocks, provider tokens,
+  committed `.env` files); a finding names the file and line, never the value
 
-| Dimension | Weight |
-|-----------|--------|
-| Stage 1: Gatekeeper | 33% |
-| Stage 2: Deep Analysis | 33% |
-| Stage 3: Attestation | 33% |
+Failing any gate puts the deliverable in the fail band, whatever the rest of the
+tree looks like. Nothing averages a missing test suite or a leaked key away.
 
-**Verdict:**
-- Score ≥ 70: PASS
-- Score ≥ 40: PARTIAL
-- Score < 40: FAIL
+### Signals (weighted, capped, pass band only)
+
+A deliverable that cleared every gate is ranked inside the 80-100 band on
+executed work (test and assertion volume) plus structure, documentation,
+security and hygiene, the soft signals capped at 20 points together.
+
+## Scoring and verdict
+
+| Score | Band | What happens |
+|---|---|---|
+| 0 to 39 | fail | a gate failed; the deliverable did not prove itself |
+| 40 to 69 | undetermined | the verifier could not decide (quick depth, infrastructure); a human looks, nothing releases |
+| 80 to 100 | pass | every gate passed; signals rank it inside the band |
+
+The release threshold is 70 (`VERDICT_THRESHOLD`, mirroring the escrow's
+`verificationThreshold`). A gate-cleared deliverable scores from 80 and a
+gate-failed one at most 39, so the band and the threshold cannot disagree: there
+is no score between 70 and 79 to argue about.
+
+The report carries the engine version, the SHA-256 of the deliverable tree, every
+command the run executed with its exit code and output, the findings by file and
+line, and an evidence hash over all of it. A verdict is the EIP-712 signature the
+escrow's verifier address puts over `(taskId, worker, deliverableHash, score,
+nonce, issuedAt)`; without that key the run stops at `not_submitted`.
+
+## Output
+
+```json
+{
+  "score": 96,
+  "band": "pass",
+  "verdict": "pass",
+  "gates": [{ "id": "build", "passed": true, "detail": "npm run build -> exit 0" }],
+  "signals": [{ "id": "test_volume", "points": 4.9, "max": 6, "detail": "134 executed tests" }],
+  "deliverableHash": "<sha256 of the tree>",
+  "evidenceHash": "<sha256 over gates, signals, metrics and the tree hash>",
+  "commands": [{ "step": "test", "command": "npm test", "exitCode": 0, "output": "..." }],
+  "secretFindings": [],
+  "recommendations": ["..."]
+}
+```
+
+`npm run calibrate` scores a labelled corpus (four real projects, eleven junk
+fixtures) and fails when a bad case scores above 39, a good case below 80, or the
+margin drops under 30.
 
 ## Examples
 

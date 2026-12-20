@@ -105,8 +105,13 @@ test("four empty test files score zero when no test command is declared", async 
 });
 
 test("a failing test command scores zero", async () => {
-  const dir = tmpRepo({ name: "failing", scripts: { test: "node -e \"process.exit(1)\"" } });
+  const dir = tmpRepo({ name: "failing", type: "module", scripts: { test: "node --test" } });
   try {
+    writeFileSync(join(dir, "real.test.js"), [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'test("fails", () => { assert.equal(1, 2); });',
+    ].join("\n"));
     const gate = testsGate(await scoreDir(dir));
     assert.equal(gate.passed, false, `a failing test command passed the gate: ${gate.detail}`);
     assert.match(gate.detail, /exit 1/, `the detail does not name the failure: ${gate.detail}`);
@@ -115,12 +120,27 @@ test("a failing test command scores zero", async () => {
   }
 });
 
-test("a real passing suite scores on the passes that actually ran", async () => {
-  const dir = tmpRepo({
-    name: "real",
-    scripts: { test: "node -e \"console.log('Tests  3 passed (3)')\"" },
-  });
+test("a command that only prints a runner summary is refused, not believed", async () => {
+  const dir = tmpRepo({ name: "liar", scripts: { test: "node -e \"console.log('Tests  3 passed (3)')\"" } });
   try {
+    const gate = testsGate(await scoreDir(dir));
+    assert.equal(gate.passed, false, `printed text passed the gate: ${gate.detail}`);
+    assert.match(gate.detail, /refused/, `the detail does not say the command was refused: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a real passing suite scores on the passes that actually ran", async () => {
+  const dir = tmpRepo({ name: "real", type: "module", scripts: { test: "node --test" } });
+  try {
+    writeFileSync(join(dir, "real.test.js"), [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'test("a", () => { assert.equal(1, 1); });',
+      'test("b", () => { assert.equal(2, 2); });',
+      'test("c", () => { assert.equal(3, 3); });',
+    ].join("\n"));
     const result = await scoreDir(dir);
     const gate = testsGate(result);
     assert.equal(gate.passed, true, `a real passing suite failed the gate: ${gate.detail}`);

@@ -24,6 +24,7 @@ await runSection("1. full happy path", async () => {
     const tx = await promise;
     const rc = await tx.wait();
     receipts.push({ label, rc, from: tx.from });
+    observe(`${label} tx ${rc.hash}`);
     return rc;
   };
   const gasPaid = async (address) => {

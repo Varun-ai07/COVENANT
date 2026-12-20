@@ -17,10 +17,19 @@ function ensureDir(): void {
 
 // Try to load SQLite store
 let sqliteStore: any = null;
+/**
+ * SQLite when it can actually open, JSON otherwise.
+ *
+ * Importing the module is not the test: a tree without a compiled
+ * better-sqlite3 loads the module and then fails on every write, and every read
+ * comes back empty. That is a store that looks fine and remembers nothing, so
+ * the probe is a real open.
+ */
 try {
-  sqliteStore = require("./sqlite-store.js");
+  const mod = require("./sqlite-store.js") as typeof import("./sqlite-store.js");
+  sqliteStore = typeof mod.isAvailable === "function" && mod.isAvailable() ? mod : null;
 } catch {
-  // SQLite not available, use JSON fallback
+  sqliteStore = null;
 }
 
 /**

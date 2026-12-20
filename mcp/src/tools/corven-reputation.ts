@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type Address } from "viem";
+import { formatEther, type Address } from "viem";
 import { loadAbi, CONTRACTS, getAccount } from "../config.js";
 import { readContract } from "../handlers/wallet.js";
 import { formatReadResult } from "../handlers/transactions.js";
@@ -97,39 +97,38 @@ export function registerReputationTools(server: McpServer): void {
           const agentData = await readContract(CONTRACTS.AgentRegistry, REGISTRY_ABI, "getAgent", [addr as Address]);
           const agent = agentData as any;
 
-          const totalTasks = agent.tasksCompleted + agent.tasksFailed;
-          const successRate = totalTasks > 0 ? Math.round((agent.tasksCompleted / totalTasks) * 1000) / 1000 : 0;
-          const averageRating = Math.round((Number(agent.reputation) / 200) * 10) / 10;
-
-          let attestationCount = 0;
-          try {
-            const receipts = await readContract(CONTRACTS.ReceiptVerifier, VERIFIER_ABI, "getReceiptsByAgent", [addr as Address]);
-            attestationCount = Array.isArray(receipts) ? receipts.length : 0;
-          } catch { /* not fatal */ }
+          // CovenantIdentity.getAgent returns owner, stake, reputation,
+          // registeredAt, lastActivity, active, metadataRoot. It has no task
+          // counters and no capability list, and there is no rating scale: the
+          // export used to print Tasks Done: NaN, an invented "Average Rating"
+          // and a Member Since date computed from a field that is not a date.
+          // Report what the contract holds, and say when something is unknown.
+          const registeredAt = Number(agent.registeredAt ?? 0);
+          const nowSeconds = Math.floor(Date.now() / 1000);
+          const memberSince =
+            registeredAt > 0 && registeredAt <= nowSeconds + 300
+              ? new Date(registeredAt * 1000).toISOString().split("T")[0]
+              : "unknown";
 
           const history = getHistory(addr.toLowerCase());
-          addHistory(addr.toLowerCase(), Number(agent.reputation), 0, "export");
+          addHistory(addr.toLowerCase(), Number(agent.reputation ?? 0), 0, "export");
 
           return formatReadResult({
             did: addressToDid(addr),
             address: addr,
-            reputation: Number(agent.reputation),
-            tasksCompleted: Number(agent.tasksCompleted),
-            successRate,
-            averageRating,
-            topCapabilities: agent.capabilities?.slice(0, 5) || [],
-            attestationCount,
-            memberSince: Number(agent.registeredAt) > 0
-              ? new Date(Number(agent.registeredAt) * 1000).toISOString().split("T")[0]
-              : "unknown",
-            rank: Number(agent.tasksCompleted) >= 500 ? "Top 1%"
-              : Number(agent.tasksCompleted) >= 200 ? "Top 5%"
-              : Number(agent.tasksCompleted) >= 50 ? "Top 10%"
-              : Number(agent.tasksCompleted) >= 10 ? "Established"
-              : "Newcomer",
+            reputation: Number(agent.reputation ?? 0),
+            stake: `${formatEther(BigInt(agent.stake ?? 0))} ETH`,
+            active: Boolean(agent.active),
+            memberSince,
+            lastActivity: Number(agent.lastActivity ?? 0) > 0
+              ? new Date(Number(agent.lastActivity) * 1000).toISOString().split("T")[0]
+              : "never",
+            metadataRoot: agent.metadataRoot,
             historyCount: history.length,
             recentChanges: history.slice(-5),
-            note: "This is the unsigned export. There is no signed-JWT export tool: the only JWT this server accepts is one you pass to corven_reputation({ action: 'import' }).",
+            note:
+              "This is the unsigned export. There is no signed-JWT export tool: the only JWT this server accepts is one you pass to corven_reputation({ action: 'import' }). " +
+              "Task counts and per-capability records are not part of this record: read a capability with corven_verify({ action: 'capability' }).",
           }, "Reputation Export");
         }
 

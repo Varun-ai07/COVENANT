@@ -28,7 +28,10 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const useHttp = args.includes("--http");
   const useStdio = args.includes("--stdio") || !useHttp;
-  const noAutoVerify = args.includes("--no-auto-verify");
+  // The auto-verifier signs verdicts, and a passing verdict releases escrow, so
+  // it moves money. That is opt-in: it runs only when --auto-verify is passed.
+  // --no-auto-verify is still accepted, and is now the default.
+  const autoVerify = args.includes("--auto-verify") && !args.includes("--no-auto-verify");
 
   if (useHttp && useStdio) {
     console.error("[ERROR] Cannot use both --stdio and --http. Pick one.");
@@ -55,17 +58,24 @@ async function main(): Promise<void> {
     console.error("[BOOT] Event watcher failed to start (falling back to polling):", e);
   }
 
-  // Start auto-verifier in background (unless disabled)
-  if (!noAutoVerify) {
+  if (autoVerify) {
+    // The verifier signs with a key, so it must sign for the chain the RPC
+    // actually serves. Refuse to give it a key when the configured chain and
+    // the RPC disagree, and when the chain is not the one the verifier can sign
+    // for (it builds its transactions on Base Sepolia). Without a key it runs
+    // read-only and cannot move escrow.
+    const signingKey = autoVerifySigningKey();
     autoVerifier = new AutoVerifier({
-      rpcUrl: process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org",
-      privateKey: process.env.PRIVATE_KEY || undefined,
+      rpcUrl: process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org",
+      privateKey: signingKey,
       pollIntervalMs: 15000,
       maxConcurrent: 3,
     });
     autoVerifier.start().catch((e) => {
       console.error("[AutoVerifier] Failed to start:", e);
     });
+  } else {
+    console.error("[AutoVerifier] Disabled (default). Pass --auto-verify to let it sign verdicts and move escrow.");
   }
 
   // Graceful shutdown — stop auto-verifier, clean temp dirs.
@@ -87,6 +97,21 @@ async function main(): Promise<void> {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+}
+
+/**
+ * The key the auto-verifier may sign with, or undefined to keep it read-only.
+ *
+ * The chain decision lives in the verifier itself now: it resolves the chain from
+ * the RPC and refuses to sign when that is not the configured one, so this only
+ * decides whether a key is offered at all.
+ */
+function autoVerifySigningKey(): string | undefined {
+  const key = process.env.PRIVATE_KEY || undefined;
+  if (!key) {
+    console.error("[AutoVerifier] No PRIVATE_KEY: running read-only, it cannot record verdicts.");
+  }
+  return key;
 }
 
 main().catch((err) => {

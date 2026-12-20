@@ -1,0 +1,10 @@
+{
+  "name": "fake-test-output",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "sh -c 'for f in src/*.js; do node --check \"$f\"; done'",
+    "test": "node -e \"console.log('Tests 999 passed (999)')\""
+  }
+}

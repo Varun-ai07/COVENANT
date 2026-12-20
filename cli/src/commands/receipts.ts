@@ -7,7 +7,7 @@
 import { Command } from "commander";
 import { type Address, isAddress } from "viem";
 import chalk from "chalk";
-import { loadAbi, CONTRACTS } from "../config.js";
+import { loadAbi, LEGACY_CONTRACTS } from "../config.js";
 import {
   readContract,
   printHeader,
@@ -29,7 +29,7 @@ async function get(address: string): Promise<void> {
   }
 
   const data = (await readContract(
-    CONTRACTS.ReceiptVerifier,
+    LEGACY_CONTRACTS.ReceiptVerifier,
     ABI,
     "getReceiptsByAgent",
     [address as Address]
@@ -69,7 +69,7 @@ async function count(address: string): Promise<void> {
   }
 
   const data = await readContract(
-    CONTRACTS.ReceiptVerifier,
+    LEGACY_CONTRACTS.ReceiptVerifier,
     ABI,
     "getAgentReceiptCount",
     [address as Address]

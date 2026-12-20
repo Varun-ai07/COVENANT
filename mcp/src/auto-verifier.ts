@@ -14,14 +14,20 @@
  * - Input validation on all contract reads
  * - Graceful shutdown with cleanup
  */
-import { createPublicClient, createWalletClient, http, type Address, type Hash, keccak256, toBytes } from "viem";
-import { baseSepolia } from "viem/chains";
+import { createPublicClient, createWalletClient, http, type Address, type Chain, type Hash, keccak256, toBytes } from "viem";
+import { failoverTransport, rpcUrls, describeRpcServing } from "./lib/rpc-failover.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { execFileSync } from "child_process";
 import { existsSync, rmSync } from "fs";
-import { CONTRACTS } from "./config.js";
+import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
+import { lookupDeliverable } from "./lib/deliverables.js";
+import { loadStore, saveStore } from "./lib/store.js";
+import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
+import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
+import { resolveAttestedDeliverable } from "./lib/deliverable.js";
+import { assertWorkerRegistered } from "./lib/worker-registration.js";
 import {
   VERDICT_THRESHOLD,
   VERDICT_TYPES,
@@ -34,6 +40,19 @@ import {
 // ─── Configuration ───────────────────────────────────────────
 
 const COVENANT_ESCROW = CONTRACTS.TaskEscrow as Address;
+/** Completions that could not be written, keyed by task id. */
+const PENDING_STORE = "pending_completions";
+const TASK_STATUS_SUBMITTED = 3;
+
+interface PendingCompletion {
+  taskId: number;
+  worker: string;
+  score: number;
+  verdictTx?: string;
+  reason: string;
+  kind: string;
+  at: number;
+}
 const COVENANT_IDENTITY = CONTRACTS.AgentRegistry as Address;
 
 const ESCROW_ABI = [
@@ -49,6 +68,25 @@ const ESCROW_ABI = [
   { "name": "submitVerdict", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "score", "type": "uint16" }, { "name": "nonce", "type": "uint256" }, { "name": "issuedAt", "type": "uint64" }, { "name": "verifierSignature", "type": "bytes" }], "outputs": [{ "name": "passed", "type": "bool" }] },
   { "name": "hasPassingVerdict", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "bool" }] },
   { "name": "verdictNonce", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "uint256" }] },
+  {
+    "name": "getVerdict",
+    "type": "function",
+    "stateMutability": "view",
+    "inputs": [{ "name": "taskId", "type": "uint256" }],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple",
+        "components": [
+          { "name": "score", "type": "uint8" },
+          { "name": "issuedAt", "type": "uint64" },
+          { "name": "nonce", "type": "uint256" },
+          { "name": "deliverableHash", "type": "bytes32" },
+          { "name": "threshold", "type": "uint8" }
+        ]
+      }
+    ]
+  },
   { "name": "verifier", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "address" }] },
   { "name": "verificationThreshold", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "uint8" }] },
   { "type": "event", "name": "VerdictSubmitted", "inputs": [{ "name": "taskId", "type": "uint256", "indexed": true }, { "name": "score", "type": "uint8", "indexed": false }, { "name": "nonce", "type": "uint256", "indexed": false }, { "name": "passed", "type": "bool", "indexed": false }, { "name": "deliverableHash", "type": "bytes32", "indexed": false }] },
@@ -61,16 +99,70 @@ const IDENTITY_ABI = [
 
 // ─── Types ───────────────────────────────────────────────────
 
+/**
+ * The two records of a submission have to agree. The attestation is what the
+ * escrow's hash commits to; the submission index is what the verifier uses to
+ * find the repository. If they name different repositories the submission is not
+ * coherent, and scoring either one would be a guess.
+ */
+export function assertSubmissionCoherent(
+  taskId: bigint | number,
+  attested: { repoUrl: string; commit: string },
+  indexedUrl?: string
+): void {
+  if (indexedUrl && attested.repoUrl && indexedUrl !== attested.repoUrl) {
+    throw new Error(
+      `task ${taskId}: the submission index names ${indexedUrl} but the attestation names ${attested.repoUrl}; refusing to score either`
+    );
+  }
+}
+
+/**
+ * Whether a fresh score replaces the verdict already on chain. A passing verdict
+ * is never lowered; a below-bar one is replaced only by a higher score.
+ */
+export function verdictDecision(recorded: number, threshold: number, next: number): "record" | "keep-passing" | "keep-higher" {
+  if (recorded >= threshold) return "keep-passing";
+  if (next <= recorded) return "keep-higher";
+  return "record";
+}
+
 interface VerificationJob {
   taskId: bigint;
   worker: Address;
   deliverableHash: string;
   repoUrl: string;
-  status: "pending" | "running" | "completed" | "failed";
+  /** The commit the worker attested; the only tree a verdict may cover. */
+  commit?: string;
+  status: "pending" | "running" | "retrying" | "completed" | "failed";
   result?: VerificationResult;
   startedAt?: number;
   completedAt?: number;
+  /** How many times verification has been attempted for this task. */
+  attempts: number;
+  /** Why the last attempt did not produce a verdict, in the verifier's words. */
+  reason?: string;
+  /** The verdict transaction, once it is on chain. */
+  verdictTx?: string;
+  /** When the next attempt is due, for a job waiting on a fixable precondition. */
+  retryAt?: number;
 }
+
+/**
+ * Failures a worker or the client can fix, so another attempt can succeed.
+ *
+ * Everything else is terminal. A repository that does not build or whose tests
+ * fail is not in this list on purpose: the verifier scores it, it does not throw,
+ * and repeating the clone cannot change the answer.
+ */
+const RETRYABLE_FAILURES: Array<{ pattern: RegExp; why: string }> = [
+  { pattern: /is not registered/i, why: "the worker is not a registered agent yet; register it and the same submission can be verified" },
+  { pattern: /not in Submitted status/i, why: "the submission was not visible yet when the event was read; a later read usually sees it" },
+  { pattern: /Cannot resolve a repository/i, why: "no URL is recorded for this deliverable hash yet; a submission from the verifier's server can appear after this event" },
+];
+
+/** Delay before each retry, in order. Two retries, then the job is closed. */
+const RETRY_DELAYS_MS = [15_000, 45_000];
 
 interface VerificationResult {
   score: number;
@@ -120,7 +212,13 @@ class ConcurrencyLimiter {
 export class AutoVerifier {
   private publicClient: any;
   private walletClient?: any;
+  private rpcUrl: string;
+  private privateKey?: string;
+  /** The chain the RPC serves, resolved at start; every write is signed for it. */
+  private chain: Chain;
   private limiter: ConcurrencyLimiter;
+  /** One signer, one write at a time: two jobs must never take the same nonce. */
+  private writes = new SignerQueue();
   private jobs: Map<number, VerificationJob> = new Map();
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private lastProcessedBlock: bigint = 0n;
@@ -135,38 +233,100 @@ export class AutoVerifier {
     maxConcurrent?: number;
     scoreThreshold?: number;
   } = {}) {
-    const rpcUrl = config.rpcUrl || process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
+    this.rpcUrl = config.rpcUrl || process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org";
+    this.privateKey = config.privateKey;
+    // The chain is the configured one, and every write is signed for it. The
+    // wallet client is built in start(), once the RPC has said which chain it
+    // actually serves: a hardcoded baseSepolia signed every verdict for the
+    // wrong chain id on any other network.
+    this.chain = CHAIN;
 
+    // Every endpoint, in order, with a log line naming the one that answered.
+    const urls = rpcUrls();
     this.publicClient = createPublicClient({
-      chain: baseSepolia,
-      transport: http(rpcUrl),
+      chain: this.chain,
+      transport: (config: unknown) =>
+        failoverTransport(
+          urls.map((u) => http(u, { timeout: 15_000 })(config as never)),
+          urls
+        ) as never,
     });
-
-    if (config.privateKey) {
-      const account = privateKeyToAccount(config.privateKey as `0x${string}`);
-      this.walletClient = createWalletClient({
-        account,
-        chain: baseSepolia,
-        transport: http(rpcUrl),
-      });
-    }
 
     this.threshold = config.scoreThreshold ?? VERDICT_THRESHOLD;
     this.limiter = new ConcurrencyLimiter(config.maxConcurrent || 5);
+  }
+
+  /** Publish the job table so an operator can see why a task was not scored. */
+  private publishJobs(): void {
+    try {
+      const rows = Array.from(this.jobs.values())
+        .sort((a, b) => Number(b.taskId) - Number(a.taskId))
+        .slice(0, 50)
+        .map((j) => ({
+          taskId: Number(j.taskId),
+          worker: j.worker,
+          status: j.status,
+          attempts: j.attempts,
+          score: j.result?.score,
+          verdict: j.result?.verdict,
+          reason: j.reason,
+          retryAt: j.retryAt ? new Date(j.retryAt).toISOString() : undefined,
+          repoUrl: j.repoUrl || undefined,
+          updatedAt: j.completedAt ?? j.startedAt ?? Date.now(),
+        }));
+      saveStore("verifier_jobs", { updatedAt: Date.now(), running: this.running, jobs: rows });
+    } catch (e) {
+      console.error("[AutoVerifier] Could not publish the job table:", e);
+    }
   }
 
   // ─── Lifecycle ──────────────────────────────────────────────
 
   async start(pollIntervalMs: number = 15000): Promise<void> {
     if (this.running) return;
-    this.running = true;
 
+    // Resolve the chain from the RPC, and only sign when it is the configured
+    // one. A mismatch is reported and the verifier runs read-only: a verdict
+    // signed for another chain id is a verdict nobody can verify, and the
+    // transaction would be rejected by the node anyway.
+    let rpcChainId: number;
+    try {
+      rpcChainId = await this.publicClient.getChainId();
+    } catch (e) {
+      console.error("[AutoVerifier] Cannot read the RPC's chain id; refusing to sign:", e);
+      return;
+    }
+    if (rpcChainId !== CHAIN.id) {
+      console.error(
+        `[AutoVerifier] Refusing to sign: configured chain is ${CHAIN.id}, the RPC serves ${rpcChainId}. Running read-only.`
+      );
+      this.privateKey = undefined;
+    } else {
+      this.chain = await getConnectedChain();
+    }
+    if (this.privateKey) {
+      const account = privateKeyToAccount(this.privateKey as `0x${string}`);
+      this.walletClient = createWalletClient({
+        account,
+        chain: this.chain,
+        transport: http(this.rpcUrl),
+      });
+    }
+
+    this.running = true;
     console.error("[AutoVerifier] Starting...");
+    console.error(`[AutoVerifier] Chain: ${this.chain.id}`);
     console.error(`[AutoVerifier] Poll interval: ${pollIntervalMs}ms`);
     console.error(`[AutoVerifier] Wallet: ${this.walletClient ? "configured" : "read-only"}`);
 
     // Get current block as starting point
-    this.lastProcessedBlock = await this.publicClient.getBlockNumber();
+    // Start behind the tip, not at it. A task submitted while the RPC was
+    // failing was never seen: the poll resumed past its event and the task sat
+    // Submitted with nobody looking. A lookback window catches what was missed
+    // without replaying the whole chain.
+    const tip = await this.publicClient.getBlockNumber();
+    const lookback = BigInt(process.env.COVENANT_LOOKBACK_BLOCKS ?? 300);
+    this.lastProcessedBlock = tip > lookback ? tip - lookback : 0n;
 
     // Poll for events
     this.pollInterval = setInterval(async () => {
@@ -178,7 +338,13 @@ export class AutoVerifier {
       }
     }, pollIntervalMs);
 
-    console.error("[AutoVerifier] Started. Waiting for TaskSubmitted events...");
+    console.error(`[AutoVerifier] Started. Waiting for TaskSubmitted events... (rpc: ${describeRpcServing()})`);
+
+    // A previous run may have signed a verdict and then failed to complete the
+    // task. That money is still in escrow; finish it before taking new work.
+    void this.resumePendingCompletions().catch((e) =>
+      console.error("[AutoVerifier] Could not resume pending completions:", e instanceof Error ? e.message : e)
+    );
   }
 
   stop(): void {
@@ -187,6 +353,7 @@ export class AutoVerifier {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
     }
+    this.publishJobs();
     console.error("[AutoVerifier] Stopped.");
   }
 
@@ -229,8 +396,9 @@ export class AutoVerifier {
       taskId,
       worker,
       deliverableHash,
-      repoUrl: "", // Will be resolved from IPFS
+      repoUrl: "",
       status: "pending",
+      attempts: 0,
     };
 
     this.jobs.set(Number(taskId), job);
@@ -248,22 +416,17 @@ export class AutoVerifier {
 
   private async runVerification(job: VerificationJob): Promise<void> {
     job.status = "running";
-    job.startedAt = Date.now();
+    job.attempts += 1;
+    job.startedAt = job.startedAt ?? Date.now();
+    job.retryAt = undefined;
+    this.publishJobs();
 
     console.error(`[AutoVerifier] Verifying task ${job.taskId}...`);
 
     try {
-      // Step 1: Validate worker is registered
-      const isRegistered = await this.publicClient.readContract({
-        address: COVENANT_IDENTITY,
-        abi: IDENTITY_ABI,
-        functionName: "isRegistered",
-        args: [job.worker],
-      }) as boolean;
-
-      if (!isRegistered) {
-        throw new Error(`Worker ${job.worker} is not registered`);
-      }
+      // Step 1: the worker must be a registered, staked agent. Shared with the
+      // bot so the two signing paths cannot disagree about who may be paid.
+      await assertWorkerRegistered(this.publicClient as never, COVENANT_IDENTITY as `0x${string}`, job.worker as `0x${string}`);
 
       // Step 2: Validate task exists and is in Submitted status
       const task = await this.publicClient.readContract({
@@ -281,8 +444,13 @@ export class AutoVerifier {
       // Step 3: Resolve repo URL from deliverable hash
       job.repoUrl = await this.resolveRepoUrl(job.deliverableHash);
 
+      // Step 3b: the commit the worker attested. Without it the clone below scores
+      // the branch tip, so a worker could attest a reviewed commit, push another,
+      // and be paid for the second.
+      job.commit = this.resolveAttestedCommit(job.taskId, job.deliverableHash, job.repoUrl);
+
       // Step 4: Run verification pipeline
-      const result = await this.verifyRepo(job.repoUrl, job.taskId);
+      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit);
 
       // Step 5: Auto-approve or reject based on score
       if (this.walletClient) {
@@ -294,27 +462,69 @@ export class AutoVerifier {
 
       job.status = "completed";
       job.result = result;
+      job.reason = undefined;
       job.completedAt = Date.now();
+      this.publishJobs();
 
       const duration = (job.completedAt - job.startedAt!) / 1000;
       console.error(`[AutoVerifier] Task ${job.taskId} verified: ${result.score}/100 (${result.verdict}) in ${duration.toFixed(1)}s`);
 
     } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      job.reason = reason;
+      const retryable = RETRYABLE_FAILURES.find((r) => r.pattern.test(reason));
+      const delay = RETRY_DELAYS_MS[job.attempts - 1];
+
+      // A precondition the worker can fix gets another attempt; a deliverable
+      // that cannot be scored does not. Retrying forever would burn the server's
+      // only verifier slot on a job that will never succeed, so the retries are
+      // bounded and the reason stays on the job either way.
+      if (retryable && delay !== undefined) {
+        job.status = "retrying";
+        job.retryAt = Date.now() + delay;
+        job.completedAt = undefined;
+        console.error(
+          `[AutoVerifier] Task ${job.taskId}: attempt ${job.attempts} failed (${reason}). ` +
+            `Retrying in ${Math.round(delay / 1000)}s because ${retryable.why}.`
+        );
+        this.publishJobs();
+        setTimeout(() => {
+          if (!this.running) return;
+          this.runVerification(job).catch((err) =>
+            console.error(`[AutoVerifier] Task ${job.taskId} retry failed to start:`, err)
+          );
+        }, delay);
+        return;
+      }
+
       job.status = "failed";
       job.completedAt = Date.now();
-      console.error(`[AutoVerifier] Task ${job.taskId} failed:`, e instanceof Error ? e.message : e);
+      console.error(
+        `[AutoVerifier] Task ${job.taskId} failed${retryable ? " (retries exhausted)" : ""}:`,
+        reason
+      );
+      this.publishJobs();
     }
   }
 
   // ─── Repo URL Resolution ───────────────────────────────────
 
   private async resolveRepoUrl(hash: string): Promise<string> {
-    // If hash looks like a GitHub URL, use it directly
+    // 1. A literal URL (older submissions put the URL in the bytes32 as-is).
     if (hash.startsWith("https://github.com/")) {
       return hash;
     }
 
-    // Try IPFS gateway
+    // 2. The URL this server recorded for exactly this hash when the worker
+    //    submitted through corven_task. This is the path a tool submission
+    //    takes: the escrow stores keccak256(url), and the index maps it back.
+    const recorded = lookupDeliverable(hash);
+    if (recorded?.url) {
+      console.error(`[AutoVerifier] Deliverable ${hash.slice(0, 10)}… resolved from the submission index: ${recorded.url}`);
+      return recorded.url;
+    }
+
+    // 3. An IPFS CID whose document names the repository.
     try {
       const response = await fetch(`https://gateway.pinata.cloud/ipfs/${hash}`, {
         signal: AbortSignal.timeout(10000),
@@ -326,12 +536,19 @@ export class AutoVerifier {
       }
     } catch {}
 
-    // Fallback: treat the hash as a URL
+    // 4. Fallback: treat the hash as a URL.
     if (hash.startsWith("http")) {
       return hash;
     }
 
-    throw new Error(`Cannot resolve repo URL from hash: ${hash.slice(0, 20)}...`);
+    throw new Error(
+      `Cannot resolve a repository for deliverable ${hash}: this submission was made on another server. ` +
+        `The escrow stores only keccak256(deliverable) — a bytes32 — and the URL that hash stands for is recorded ` +
+        `in the submitting server's local index, which this verifier cannot read. ` +
+        `An IPFS CID is the portable form: a CID is resolvable from any gateway, so submit that instead when the ` +
+        `verifier runs elsewhere. To verify this task here, have the worker resubmit from the server that runs the ` +
+        `verifier with corven_task({ action: 'submit', deliverableHash: '<github url>' }).`
+    );
   }
 
   // ─── Verification Runner ───────────────────────────────────
@@ -344,7 +561,19 @@ export class AutoVerifier {
    * static greps of its own and the tool averaged nine of its own, which is how
    * the same repository could be a pass in one place and a partial in the other.
    */
-  private async verifyRepo(repoUrl: string, taskId: bigint): Promise<VerificationResult> {
+  /**
+   * The commit from the submission attestation, checked against the hash the
+   * escrow holds AND against the URL the submission index recorded. Two records
+   * that disagree mean the submission is not coherent, so it is refused rather
+   * than resolved in favour of either one.
+   */
+  private resolveAttestedCommit(taskId: bigint, hash: string, indexedUrl?: string): string {
+    const decoded = resolveAttestedDeliverable(taskId, hash);
+    assertSubmissionCoherent(taskId, decoded, indexedUrl);
+    return decoded.commit;
+  }
+
+  private async verifyRepo(repoUrl: string, taskId: bigint, commit?: string): Promise<VerificationResult> {
     // Validate URL (anchored; the clone below is shell-free)
     assertSafeRepoUrl(repoUrl);
 
@@ -360,14 +589,25 @@ export class AutoVerifier {
     try {
       // Clone (shallow, single branch, no prompts). Everything that executes the
       // worker's code afterwards runs inside lib/sandbox.ts.
-      execFileSync("git", ["clone", "--depth", "1", "--single-branch", repoUrl, tmpDir], {
+      execFileSync("git", ["clone", "--quiet", "--no-checkout", repoUrl, tmpDir], {
         timeout: 60000,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
         stdio: "pipe",
       });
+      if (!commit) throw new Error("no attested commit to check out");
+      execFileSync("git", ["-C", tmpDir, "checkout", "--quiet", commit], {
+        timeout: 60000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
+        stdio: "pipe",
+      });
+      const head = execFileSync("git", ["-C", tmpDir, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
+      if (head.toLowerCase() !== commit.toLowerCase()) {
+        throw new Error(`checked out ${head}, not the attested commit ${commit}`);
+      }
 
       const report = scoreRepository(tmpDir, {
         repoUrl,
+        commit,
         requirements: `task ${taskId}`,
       });
 
@@ -418,13 +658,32 @@ export class AutoVerifier {
         args: [job.taskId],
       })) as bigint;
 
+      // A recorded verdict below the bar must not make an honest task unsolvable,
+      // and a passing verdict must never be lowered.
+      let nonce = previousNonce;
+      if (previousNonce > 0n) {
+        const previous = (await this.publicClient.readContract({
+          address: COVENANT_ESCROW,
+          abi: ESCROW_ABI,
+          functionName: "getVerdict",
+          args: [job.taskId],
+        })) as { score: number; threshold: number };
+        const decision = verdictDecision(Number(previous.score), Number(previous.threshold), result.score);
+        if (decision !== "record") {
+          console.error(
+            `[AutoVerifier] Task ${job.taskId}: keeping the recorded verdict (${previous.score}/${previous.threshold}); not replacing it with ${result.score}/100 (${decision}).`
+          );
+          return true;
+        }
+      }
+
       const chainId = await this.publicClient.getChainId();
       const message = buildVerdictMessage({
         taskId: job.taskId,
         worker: job.worker,
         deliverableHash: job.deliverableHash as `0x${string}`,
         score: result.score,
-        nonce: nextNonce(previousNonce),
+        nonce: nextNonce(nonce),
         issuedAt: BigInt(Math.floor(Date.now() / 1000)),
       });
 
@@ -436,21 +695,135 @@ export class AutoVerifier {
         message,
       });
 
-      const hash = await this.walletClient.writeContract({
-        address: COVENANT_ESCROW,
-        abi: ESCROW_ABI,
-        functionName: "submitVerdict",
-        args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
-        chain: baseSepolia,
-        account: this.walletClient.account,
-      });
+      const walletClient = this.walletClient;
+      const hash = await sendSerialised<Hash>(
+        this.writes,
+        () =>
+          walletClient.writeContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "submitVerdict",
+            args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
+            chain: this.chain,
+            account: walletClient.account,
+          }),
+        { onRetry: (n, err) => console.error(`[AutoVerifier] Task ${job.taskId}: verdict write lost a nonce race (attempt ${n}), resending: ${err instanceof Error ? err.message : err}`) }
+      );
 
+      job.verdictTx = hash;
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
-      console.error(`[AutoVerifier] Task ${job.taskId}: verdict submission failed:`, e instanceof Error ? e.message : e);
+      // A verdict that did not reach the chain is a task that can never be paid.
+      console.error(
+        `[AutoVerifier] Task ${job.taskId}: VERDICT NOT ON CHAIN. The score is real and the money cannot move without it: ${e instanceof Error ? e.message : e}`
+      );
+      notifyAgent(job.worker, "verification_pending", `Task #${job.taskId} was scored but the verdict could not be recorded on chain, so payment cannot release. The verifier is retrying.`, Number(job.taskId));
       return false;
     }
+  }
+
+  /**
+   * A completion that could not be written. The verdict is already on chain and
+   * the money is still in escrow, so this is not "handled": it is written down
+   * with the task id and the verdict transaction, logged where an operator will
+   * see it, and retried on the next start.
+   */
+  private recordPendingCompletion(
+    job: VerificationJob,
+    result: VerificationResult,
+    kind: string,
+    error: unknown
+  ): void {
+    const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
+    store[String(job.taskId)] = {
+      taskId: Number(job.taskId),
+      worker: job.worker,
+      score: result.score,
+      verdictTx: job.verdictTx,
+      reason: error instanceof Error ? error.message : String(error),
+      kind,
+      at: Math.floor(Date.now() / 1000),
+    };
+    saveStore(PENDING_STORE, store);
+    console.error(
+      `[AutoVerifier] Task ${job.taskId} IS NOT COMPLETED: the verdict is on chain (${job.verdictTx ?? "tx unknown"}) and the money is still in escrow. ` +
+        `${kind} failure: ${error instanceof Error ? error.message : String(error)}. ` +
+        `Recorded in ${PENDING_STORE}; it will be retried on the next start, and a human can finish it with completeTask(${job.taskId}) signed by the client.`
+    );
+  }
+
+  /**
+   * Finish what a previous run could not. A completion is idempotent from this
+   * side: the escrow refuses it once the task is no longer Submitted, so a
+   * resumed attempt cannot pay twice.
+   */
+  private async resumePendingCompletions(): Promise<void> {
+    const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
+    const pending = Object.values(store);
+    if (!pending.length) return;
+    console.error(`[AutoVerifier] Resuming ${pending.length} unfinished completion(s).`);
+    for (const entry of pending) {
+      const job: VerificationJob = {
+        taskId: BigInt(entry.taskId),
+        worker: entry.worker as Address,
+        deliverableHash: "",
+        repoUrl: "",
+        status: "retrying",
+        attempts: 0,
+        verdictTx: entry.verdictTx,
+      };
+      try {
+        const task = (await this.publicClient.readContract({
+          address: COVENANT_ESCROW,
+          abi: ESCROW_ABI,
+          functionName: "getTask",
+          args: [job.taskId],
+        })) as readonly [Address, Address, bigint, number, number, number, `0x${string}`];
+        const status = Number(task[4]);
+        if (status !== TASK_STATUS_SUBMITTED) {
+          console.error(`[AutoVerifier] Pending completion for task ${entry.taskId} is no longer needed (status ${status}); dropping it.`);
+          delete store[String(entry.taskId)];
+          saveStore(PENDING_STORE, store);
+          continue;
+        }
+        await this.completeSigned(job);
+        delete store[String(entry.taskId)];
+        saveStore(PENDING_STORE, store);
+        console.error(`[AutoVerifier] Pending completion for task ${entry.taskId} finished on resume.`);
+      } catch (e) {
+        console.error(
+          `[AutoVerifier] Pending completion for task ${entry.taskId} still not finished: ${e instanceof Error ? e.message : e}. It stays recorded.`
+        );
+      }
+    }
+  }
+
+  /** The client-signed completion, with the same retry rule as the live path. */
+  private async completeSigned(job: VerificationJob): Promise<void> {
+    if (!this.walletClient?.account) throw new Error("no wallet configured");
+    const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
+    const chainId = await this.publicClient.getChainId();
+    const rawMessage = `0x${pad32(job.taskId)}${pad32(chainId)}${COVENANT_ESCROW.toLowerCase().slice(2)}`;
+    const signature = await this.walletClient.signMessage({
+      account: this.walletClient.account,
+      message: { raw: keccak256(rawMessage as `0x${string}`) },
+    });
+    const walletClient = this.walletClient;
+    const write = await writeWithRetry(() =>
+      sendSerialised(this.writes, () =>
+        walletClient.writeContract({
+          address: COVENANT_ESCROW,
+          abi: ESCROW_ABI,
+          functionName: "completeTask",
+          args: [job.taskId, signature],
+          chain: this.chain,
+          account: walletClient.account,
+        })
+      )
+    );
+    if (!write.ok) throw write.error instanceof Error ? write.error : new Error(String(write.error));
+    console.error(`[AutoVerifier] Task ${job.taskId} completed on resume. TX: ${write.value}`);
   }
 
   // ─── Auto-Decision ─────────────────────────────────────────
@@ -493,7 +866,7 @@ export class AutoVerifier {
         // Generate proper ECDSA signature matching contract's expected format:
         // keccak256(abi.encodePacked(taskId, chainid, address(this)))
         const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
-        const chainId = await this.publicClient.getChainId();
+        const chainId = await readWithRetry<number>(() => this.publicClient.getChainId());
         const rawMessage = `0x${pad32(job.taskId)}${pad32(chainId)}${COVENANT_ESCROW.toLowerCase().slice(2)}`;
         const messageHash = keccak256(rawMessage as `0x${string}`);
         const signature = await this.walletClient.signMessage({
@@ -501,14 +874,28 @@ export class AutoVerifier {
           message: { raw: messageHash },
         });
 
-        const hash = await this.walletClient.writeContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "completeTask",
-          args: [job.taskId, signature],
-          chain: baseSepolia,
-          account: this.walletClient.account,
-        });
+        const walletClient = this.walletClient;
+        const write = await writeWithRetry(
+          () =>
+            sendSerialised(this.writes, () =>
+              walletClient.writeContract({
+                address: COVENANT_ESCROW,
+                abi: ESCROW_ABI,
+                functionName: "completeTask",
+                args: [job.taskId, signature],
+                chain: this.chain,
+                account: walletClient.account,
+              })
+            ),
+          { onAttempt: (n, kind, err) => console.error(`[AutoVerifier] Task ${job.taskId}: completion attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`) }
+        );
+        if (!write.ok) {
+          // The verdict is on chain and the money is still in escrow. Say so, keep
+          // the task resumable, and do not report it as handled.
+          this.recordPendingCompletion(job, result, write.kind, write.error);
+          return;
+        }
+        const hash = write.value;
 
         console.error(`[AutoVerifier] Task ${job.taskId} APPROVED (${result.score}/100). TX: ${hash}`);
         notifyAgent(taskClient, "task_approved", `Task #${job.taskId} auto-approved (${result.score}/100). Payment released to worker. TX: ${hash}`, Number(job.taskId));
@@ -517,14 +904,17 @@ export class AutoVerifier {
         // failTask requires: authorizedArbitration OR authorizedSettlement OR owner
         // Check if our wallet is authorized
         const reason = keccak256(toBytes(`Verification failed: score ${result.score}/100`));
-        const hash = await this.walletClient.writeContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "failTask",
-          args: [job.taskId, reason],
-          chain: baseSepolia,
-          account: this.walletClient.account,
-        });
+        const failClient = this.walletClient;
+        const hash = await sendSerialised(this.writes, () =>
+          failClient.writeContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "failTask",
+            args: [job.taskId, reason],
+            chain: this.chain,
+            account: failClient.account,
+          })
+        );
 
         console.error(`[AutoVerifier] Task ${job.taskId} REJECTED (${result.score}/100). TX: ${hash}`);
         notifyAgent(taskClient, "task_rejected", `Task #${job.taskId} auto-rejected (${result.score}/100). Deliverable did not meet quality threshold.`, Number(job.taskId));
