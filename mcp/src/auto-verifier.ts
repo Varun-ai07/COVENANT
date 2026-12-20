@@ -399,7 +399,7 @@ export class AutoVerifier {
     // Submitted with nobody looking. A lookback window catches what was missed
     // without replaying the whole chain.
     const tip = await this.publicClient.getBlockNumber();
-    const lookback = BigInt(process.env.COVENANT_LOOKBACK_BLOCKS ?? 300);
+    const lookback = BigInt(process.env.COVENANT_LOOKBACK_BLOCKS ?? 6000);
     this.lastProcessedBlock = tip > lookback ? tip - lookback : 0n;
 
     // Poll for events
@@ -504,6 +504,26 @@ export class AutoVerifier {
     console.error(`[AutoVerifier] Verifying task ${job.taskId}...`);
 
     try {
+      // Do not spend a clone and a suite on a task that already has its answer.
+      // A lookback window re-delivers events for tasks that were finished while
+      // the loop was down, and scoring those again is work with no outcome.
+      const live = await readWithRetry(
+        () =>
+          this.publicClient.readContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "getTask",
+            args: [job.taskId],
+          }) as Promise<readonly [Address, Address, bigint, number, number, number, `0x${string}`]>
+      ).catch(() => null);
+      if (live && Number(live[4]) !== TASK_STATUS_SUBMITTED) {
+        console.error(`[AutoVerifier] Task ${job.taskId}: status ${Number(live[4])}, not Submitted; nothing to verify.`);
+        job.status = "completed";
+        job.reason = `already at status ${Number(live[4])}`;
+        this.publishJobs();
+        return;
+      }
+
       // Step 1: the worker must be a registered, staked agent. Shared with the
       // bot so the two signing paths cannot disagree about who may be paid.
       await assertWorkerRegistered(this.publicClient as never, COVENANT_IDENTITY as `0x${string}`, job.worker as `0x${string}`);
