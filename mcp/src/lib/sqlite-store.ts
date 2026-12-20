@@ -38,6 +38,23 @@ function getDb(): Database.Database {
 }
 
 /**
+ * True when the native binding loads and the database opens.
+ *
+ * The module can import cleanly while its compiled binding is missing, which is
+ * the normal state of a fresh clone. Reads then silently return the default and
+ * writes throw, so a caller that trusts the import gets an empty store that
+ * never persists anything. store.ts asks this instead of trusting the import.
+ */
+export function isAvailable(): boolean {
+  try {
+    getDb();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Load a value from the store. Returns defaultValue if not found.
  */
 export function loadStore<T>(name: string, defaultValue: T): T {
