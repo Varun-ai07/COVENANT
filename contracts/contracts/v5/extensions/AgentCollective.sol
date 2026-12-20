@@ -226,6 +226,11 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         return (c.members.length, c.totalFund, c.launched);
     }
 
+    /// @dev The escrow refunds an expired task to its client, which is this
+    ///      contract. Without a receive hook that transfer fails and the money
+    ///      stays locked in the escrow.
+    receive() external payable {}
+
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
     function pause() external onlyOwner { _pause(); }

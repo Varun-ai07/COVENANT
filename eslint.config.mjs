@@ -33,10 +33,35 @@ export default tseslint.config(
       "proof/**",
       // The calibration runner is plain ESM run by node as well.
       "verifier/**",
+
     ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
+  {
+    // The standing money harness: plain ESM run by node against a chain, not part
+    // of the TypeScript packages. Linted with the node globals it actually uses,
+    // rather than ignored, so a genuine mistake in it still fails CI.
+    files: ["audit/**/*.mjs"],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: "module",
+      globals: {
+        console: "readonly",
+        process: "readonly",
+        Buffer: "readonly",
+        URL: "readonly",
+        TextEncoder: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        fetch: "readonly",
+        AbortSignal: "readonly",
+      },
+    },
+    rules: {
+      "no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
+    },
+  },
   {
     files: ["**/*.ts"],
     languageOptions: {

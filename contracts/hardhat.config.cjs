@@ -32,6 +32,27 @@ const config = {
   },
   etherscan: {
     apiKey: process.env.BASESCAN_API_KEY || "",
+    // Without this the toolbox verifies against etherscan.io and every Base
+    // Sepolia verification fails with "not supported". The key is a free
+    // Basescan account key, which is what https://sepolia.basescan.org issues.
+    customChains: [
+      {
+        network: "baseSepolia",
+        chainId: 84532,
+        urls: {
+          apiURL: "https://api-sepolia.basescan.org/api",
+          browserURL: "https://sepolia.basescan.org",
+        },
+      },
+      {
+        network: "base",
+        chainId: 8453,
+        urls: {
+          apiURL: "https://api.basescan.org/api",
+          browserURL: "https://basescan.org",
+        },
+      },
+    ],
   },
 };
 

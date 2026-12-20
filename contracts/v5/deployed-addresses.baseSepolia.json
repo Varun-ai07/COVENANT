@@ -1,0 +1,32 @@
+{
+  "network": "baseSepolia",
+  "chainId": 84532,
+  "deployer": "0x4749061B29e437D28B56fC7292DeF3276E7C1aF1",
+  "verifier": "0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0",
+  "deployedAt": "2026-12-20T09:42:21.647Z",
+  "deploymentType": "UUPS Proxy",
+  "contracts": {
+    "CovenantIdentity": "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf",
+    "CovenantEscrow": "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61",
+    "CovenantSettlement": "0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD",
+    "CovenantArbitration": "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e",
+    "CovenantAttestation": "0xc05735483E687FeAa55A4969bd92bEEC29339921",
+    "CovenantGovernance": "0x6Fd03a63dF7534a65e0Fddf8854B5460152506F2",
+    "TrainingMarketplace": "0xBA38Ee1b7132aC7A5F120F9c0D0b7316bCB0D988",
+    "GrantProgram": "0xC3fA6e58D951Bb170E124009B3b6513468DC87de",
+    "InsurancePool": "0x3D574639C9e45D4C72048E7955131B5af158b6d3",
+    "RevisionManager": "0xb7c4b001C082d1cedbD93aF41F3d3B8687E52FBE",
+    "MultiTokenEscrow": "0x4E513ca07639eB97196cBd68bca2C2d779938473",
+    "ParallelTaskBatch": "0x24C038325e00A0A4b3798C5cC42fB0b24899ffA1",
+    "AgentCollective": "0x2F23aC943379C48D9195c0168B7d5f229a2aCEC4"
+  },
+  "authorities": {
+    "verifier": "0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0",
+    "reputationAuthority": "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61",
+    "authorizedArbitration": "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e",
+    "authorizedSettlement": "0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD",
+    "verificationThreshold": 70
+  },
+  "gasUsed": "3314580",
+  "ethSpent": "0.000160374306589823"
+}
