@@ -19,8 +19,17 @@ import {
   computeV5MatchScore,
 } from "../src/lib/match-score.js";
 
-const tests: Array<[string, () => void]> = [];
-const test = (name: string, fn: () => void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 test("documented weights are 30/20/15/55", () => {
   assert.deepEqual(DOCUMENTED_WEIGHTS, { capability: 30, successRate: 20, price: 15, reputation: 55 });
@@ -141,16 +150,3 @@ test("V5 scores stay inside 0..100", () => {
   assert.equal(computeV5MatchScore({ capabilityMatch: 9, stakeCompetitiveness: 9, reputation: 9 }), 1);
   assert.equal(computeV5MatchScore({ capabilityMatch: -9, stakeCompetitiveness: -9, reputation: -9 }), 0);
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    fn();
-    console.log(`PASS  ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`FAIL  ${name}\n      ${(err as Error).message}`);
-  }
-}
-console.log(`\n${tests.length - failed}/${tests.length} checks passed`);
-if (failed > 0) process.exit(1);

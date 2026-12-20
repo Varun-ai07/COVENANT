@@ -19,8 +19,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { committedPathsAt, scoreRepository } from "../src/lib/verify.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 function repoWith(files: Record<string, string>): { dir: string; commit: string } {
   const dir = mkdtempSync(join(tmpdir(), "covenant-tree-"));
@@ -114,16 +123,3 @@ test("the committed paths are read relative to the attested subtree", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`PASS  ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`FAIL  ${name}\n      ${(err as Error).message}`);
-  }
-}
-console.log(`\n${tests.length - failed}/${tests.length} checks passed`);
-process.exit(failed > 0 ? 1 : 0);

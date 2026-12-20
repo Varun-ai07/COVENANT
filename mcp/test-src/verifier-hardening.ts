@@ -17,11 +17,22 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSafeRepoUrl, cloneRepo, scoreRepository, type VerificationResult } from "../src/lib/verify.js";
-import { AutoVerifier } from "../src/auto-verifier.js";
+import { AutoVerifier, assertSubmissionCoherent, verdictDecision } from "../src/auto-verifier.js";
+import { recordDeliverable, deliverableHashOf, resolveAttestedDeliverable } from "../src/lib/deliverable.js";
+import { BASE_SEPOLIA_ADDRESSES } from "../src/shared-types.js";
 import { runIsolated } from "../src/lib/sandbox.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>, skipWhy?: string) => {
+  nodeTest(name, skipWhy ? { skip: skipWhy } : {}, async () => {
+    await fn();
+  });
+};
 
 // The package is tested two ways: inside the monorepo, and alone, the way the
 // verifier scores a materialised commit:mcp. A check that needs a sibling
@@ -31,10 +42,8 @@ const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = join(PKG_ROOT, "..");
 const sibling = (...parts: string[]) => join(REPO_ROOT, ...parts);
 const present = (path: string) => existsSync(path);
-const skipped: string[] = [];
 const skip = (name: string, why: string) => {
-  skipped.push(`${name} (${why})`);
-  console.log(`SKIP  ${name} — ${why}`);
+  nodeTest(name, { skip: why }, () => {});
 };
 
 test("accepts a normal repo URL", () => {
@@ -125,33 +134,20 @@ test("a package.json with no build script does not pass the build gate", async (
   assert.equal(gate.passed, false, "a repository with nothing to build passed the build gate");
 });
 
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`PASS  ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`FAIL  ${name}\n      ${(err as Error).message}`);
-  }
-}
 // ── verdict replacement ──────────────────────────────────────
 // A recorded verdict below the bar must not make an honest task unsolvable, and
 // a passing verdict must never be lowered.
-{
-  const { verdictDecision } = await import("../src/auto-verifier.js");
-  test("a below-bar verdict is replaced by a higher score", () => {
-    assert.equal(verdictDecision(39, 70, 88), "record");
-  });
-  test("a below-bar verdict is not replaced by a lower or equal score", () => {
-    assert.equal(verdictDecision(39, 70, 35), "keep-higher");
-    assert.equal(verdictDecision(39, 70, 39), "keep-higher");
-  });
-  test("a passing verdict is never replaced, even by a higher score", () => {
-    assert.equal(verdictDecision(88, 70, 95), "keep-passing");
-    assert.equal(verdictDecision(70, 70, 99), "keep-passing");
-  });
-}
+test("a below-bar verdict is replaced by a higher score", () => {
+  assert.equal(verdictDecision(39, 70, 88), "record");
+});
+test("a below-bar verdict is not replaced by a lower or equal score", () => {
+  assert.equal(verdictDecision(39, 70, 35), "keep-higher");
+  assert.equal(verdictDecision(39, 70, 39), "keep-higher");
+});
+test("a passing verdict is never replaced, even by a higher score", () => {
+  assert.equal(verdictDecision(88, 70, 95), "keep-passing");
+  assert.equal(verdictDecision(70, 70, 99), "keep-passing");
+});
 
 
 // ── the runner's directory is not writable by the code it scores ──
@@ -183,112 +179,94 @@ test("a read-only extra bind cannot be written from inside the sandbox", () => {
 // there, so a worker could attest a reviewed commit, push another, and be paid
 // for the second. The target now comes from the attestation and must match the
 // hash the escrow holds.
-{
-  const { recordDeliverable, deliverableHashOf, resolveAttestedDeliverable } = await import("../src/lib/deliverable.js");
-  const url = "https://github.com/worker/delivered";
-  const commitA = "a".repeat(40);
-  const attestation = `covenant://repo?url=${encodeURIComponent(url)}&commit=${commitA}`;
+const attestedUrl = "https://github.com/worker/delivered";
+const commitA = "a".repeat(40);
+const attestationA = `covenant://repo?url=${encodeURIComponent(attestedUrl)}&commit=${commitA}`;
 
-  test("the attested commit is the one that gets scored", () => {
-    recordDeliverable(9_001, attestation);
-    const resolved = resolveAttestedDeliverable(9_001n, deliverableHashOf(attestation));
-    assert.equal(resolved.commit, commitA);
-    assert.equal(resolved.repoUrl, url);
-  });
-  test("a hash that is not the attestation's is refused", () => {
-    recordDeliverable(9_002, attestation);
-    assert.throws(() => resolveAttestedDeliverable(9_002n, "0x" + "11".repeat(32)), /hashes to/);
-  });
-  test("an attestation with no commit is refused", () => {
-    const noCommit = `covenant://repo?url=${encodeURIComponent(url)}&commit=`;
-    recordDeliverable(9_003, noCommit);
-    assert.throws(() => resolveAttestedDeliverable(9_003n, deliverableHashOf(noCommit)), /carries no commit/);
-  });
-  test("a task with no attestation is refused", () => {
-    assert.throws(() => resolveAttestedDeliverable(9_004n, "0x" + "22".repeat(32)), /no submission attestation/);
-  });
-}
+test("the attested commit is the one that gets scored", () => {
+  recordDeliverable(9_001, attestationA);
+  const resolved = resolveAttestedDeliverable(9_001n, deliverableHashOf(attestationA));
+  assert.equal(resolved.commit, commitA);
+  assert.equal(resolved.repoUrl, attestedUrl);
+});
+test("a hash that is not the attestation's is refused", () => {
+  recordDeliverable(9_002, attestationA);
+  assert.throws(() => resolveAttestedDeliverable(9_002n, "0x" + "11".repeat(32)), /hashes to/);
+});
+test("an attestation with no commit is refused", () => {
+  const noCommit = `covenant://repo?url=${encodeURIComponent(attestedUrl)}&commit=`;
+  recordDeliverable(9_003, noCommit);
+  assert.throws(() => resolveAttestedDeliverable(9_003n, deliverableHashOf(noCommit)), /carries no commit/);
+});
+test("a task with no attestation is refused", () => {
+  assert.throws(() => resolveAttestedDeliverable(9_004n, "0x" + "22".repeat(32)), /no submission attestation/);
+});
 
 // ── one submission, two records, one truth ──────────────────
 // The attestation is what the escrow's hash commits to; the submission index is
 // how the verifier finds the repository. If they disagree, neither is preferred.
-{
-  const { assertSubmissionCoherent } = await import("../src/auto-verifier.js");
-  const attested = { repoUrl: "https://github.com/worker/delivered", commit: "b".repeat(40) };
+const coherentAttested = { repoUrl: "https://github.com/worker/delivered", commit: "b".repeat(40) };
 
-  test("matching records are coherent", () => {
-    assert.doesNotThrow(() => assertSubmissionCoherent(1n, attested, attested.repoUrl));
-  });
-  test("a missing index entry is not a disagreement", () => {
-    assert.doesNotThrow(() => assertSubmissionCoherent(1n, attested, undefined));
-  });
-  test("an index entry naming another repository is refused", () => {
-    assert.throws(
-      () => assertSubmissionCoherent(1n, attested, "https://github.com/worker/other"),
-      /refusing to score either/
-    );
-  });
-}
+test("matching records are coherent", () => {
+  assert.doesNotThrow(() => assertSubmissionCoherent(1n, coherentAttested, coherentAttested.repoUrl));
+});
+test("a missing index entry is not a disagreement", () => {
+  assert.doesNotThrow(() => assertSubmissionCoherent(1n, coherentAttested, undefined));
+});
+test("an index entry naming another repository is refused", () => {
+  assert.throws(
+    () => assertSubmissionCoherent(1n, coherentAttested, "https://github.com/worker/other"),
+    /refusing to score either/
+  );
+});
 
 
 // ── the harness reads the shipped deployment, not a stale table ──
 // A live proof against the June deployment would look green and prove nothing.
-{
-  const { BASE_SEPOLIA_ADDRESSES } = await import("../src/shared-types.js");
-  const recordPath = sibling("contracts", "v5", "deployed-addresses.baseSepolia.json");
-  const record = present(recordPath)
-    ? (JSON.parse(readFileSync(recordPath, "utf-8")) as { contracts: Record<string, string>; verifier?: string })
-    : null;
+const deploymentRecordPath = sibling("contracts", "v5", "deployed-addresses.baseSepolia.json");
+const deploymentRecord = present(deploymentRecordPath)
+  ? (JSON.parse(readFileSync(deploymentRecordPath, "utf-8")) as { contracts: Record<string, string>; verifier?: string })
+  : null;
+const noRecord = deploymentRecord ? undefined : "contracts/ is not beside this package";
 
-  if (!record) {
-    skip("every address the harness ships matches the deployment record", "contracts/ is not beside this package");
-    skip("the escrow the harness uses is the one in the deployment record", "contracts/ is not beside this package");
-  }
-
-  if (record) test("every address the harness ships matches the deployment record", () => {
-    const mismatched: string[] = [];
-    for (const [name, address] of Object.entries(record!.contracts)) {
-      const shipped = (BASE_SEPOLIA_ADDRESSES as Record<string, string | undefined>)[name];
-      if (shipped && shipped.toLowerCase() !== String(address).toLowerCase()) {
-        mismatched.push(`${name}: harness ${shipped} vs record ${address}`);
-      }
+test("every address the harness ships matches the deployment record", () => {
+  const mismatched: string[] = [];
+  for (const [name, address] of Object.entries(deploymentRecord!.contracts)) {
+    const shipped = (BASE_SEPOLIA_ADDRESSES as Record<string, string | undefined>)[name];
+    if (shipped && shipped.toLowerCase() !== String(address).toLowerCase()) {
+      mismatched.push(`${name}: harness ${shipped} vs record ${address}`);
     }
-    assert.deepEqual(mismatched, [], `the harness ships addresses that are not the deployed ones: ${mismatched.join("; ")}`);
-  });
+  }
+  assert.deepEqual(mismatched, [], `the harness ships addresses that are not the deployed ones: ${mismatched.join("; ")}`);
+}, noRecord);
 
-  if (record) test("the escrow the harness uses is the one in the deployment record", () => {
-    const shipped = (BASE_SEPOLIA_ADDRESSES as Record<string, string | undefined>).CovenantEscrow;
-    assert.equal(shipped?.toLowerCase(), String(record!.contracts.CovenantEscrow).toLowerCase());
-  });
-}
+test("the escrow the harness uses is the one in the deployment record", () => {
+  const shipped = (BASE_SEPOLIA_ADDRESSES as Record<string, string | undefined>).CovenantEscrow;
+  assert.equal(shipped?.toLowerCase(), String(deploymentRecord!.contracts.CovenantEscrow).toLowerCase());
+}, noRecord);
 
 
 // ── no default escrow ───────────────────────────────────────
 // A default that points at an older deployment is a green proof of the wrong
 // contract. The bot refuses to run without an explicit address.
-{
-  const escrowConfig = sibling("agents", "lib", "escrow-config.js");
-  const { resolveEscrowAddress } = present(escrowConfig)
-    ? await import(pathToFileURL(escrowConfig).href)
-    : { resolveEscrowAddress: null as null | ((env: NodeJS.ProcessEnv) => string) };
+const escrowConfigPath = sibling("agents", "lib", "escrow-config.js");
+const noEscrowConfig = present(escrowConfigPath) ? undefined : "agents/ is not beside this package";
+type EscrowResolver = (env: NodeJS.ProcessEnv) => string;
+// Loaded inside the check body, not at module level: the sibling is optional, and
+// a top-level await here would delay the rest of the registrations.
+const loadEscrowResolver = async (): Promise<EscrowResolver> =>
+  ((await import(pathToFileURL(escrowConfigPath).href)) as { resolveEscrowAddress: EscrowResolver }).resolveEscrowAddress;
 
-  if (!resolveEscrowAddress) {
-    skip("an unset escrow is refused", "agents/ is not beside this package");
-    skip("a malformed escrow is refused", "agents/ is not beside this package");
-    skip("a set escrow is used as given", "agents/ is not beside this package");
-  }
-
-  if (resolveEscrowAddress) test("an unset escrow is refused", () => {
-    assert.throws(() => resolveEscrowAddress({} as NodeJS.ProcessEnv), /COVENANT_ESCROW is not set/);
-  });
-  if (resolveEscrowAddress) test("a malformed escrow is refused", () => {
-    assert.throws(() => resolveEscrowAddress({ COVENANT_ESCROW: "0x1234" } as NodeJS.ProcessEnv), /not an address/);
-  });
-  if (resolveEscrowAddress) test("a set escrow is used as given", () => {
-    const addr = "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61";
-    assert.equal(resolveEscrowAddress({ COVENANT_ESCROW: addr } as NodeJS.ProcessEnv), addr);
-  });
-}
-
-console.log(`\n${tests.length - failed}/${tests.length} checks passed`);
-if (failed > 0) process.exit(1);
+test("an unset escrow is refused", async () => {
+  const resolveEscrowAddress = await loadEscrowResolver();
+  assert.throws(() => resolveEscrowAddress({} as NodeJS.ProcessEnv), /COVENANT_ESCROW is not set/);
+}, noEscrowConfig);
+test("a malformed escrow is refused", async () => {
+  const resolveEscrowAddress = await loadEscrowResolver();
+  assert.throws(() => resolveEscrowAddress({ COVENANT_ESCROW: "0x1234" } as NodeJS.ProcessEnv), /not an address/);
+}, noEscrowConfig);
+test("a set escrow is used as given", async () => {
+  const resolveEscrowAddress = await loadEscrowResolver();
+  const addr = "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61";
+  assert.equal(resolveEscrowAddress({ COVENANT_ESCROW: addr } as NodeJS.ProcessEnv), addr);
+}, noEscrowConfig);

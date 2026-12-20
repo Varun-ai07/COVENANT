@@ -182,12 +182,15 @@ export class RPCCache {
 // Singleton instance
 export const rpcCache = new RPCCache();
 
-// Cleanup interval (every 5 minutes)
+// Cleanup interval (every 5 minutes). Unref'd: a housekeeping timer must not
+// keep a process alive on its own, or every consumer that imports this module
+// (a test run, a one-shot CLI call) hangs after its work is done.
 if (typeof setInterval !== "undefined") {
-  setInterval(() => {
+  const sweep = setInterval(() => {
     const cleaned = rpcCache.cleanup();
     if (cleaned > 0) {
       console.error(`[Cache] Cleaned ${cleaned} expired entries`);
     }
   }, 5 * 60 * 1000);
+  if (typeof sweep.unref === "function") sweep.unref();
 }
