@@ -42,7 +42,7 @@ export default tseslint.config(
     // The standing money harness: plain ESM run by node against a chain, not part
     // of the TypeScript packages. Linted with the node globals it actually uses,
     // rather than ignored, so a genuine mistake in it still fails CI.
-    files: ["audit/**/*.mjs"],
+    files: ["audit/**/*.mjs", "monitoring/scripts/**/*.mjs"],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",

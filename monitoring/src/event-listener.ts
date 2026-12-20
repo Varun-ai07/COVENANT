@@ -1,15 +1,19 @@
 /**
- * Contract event listener — subscribes to all 5 v2 contracts on Base Sepolia
+ * Contract event listener — subscribes to the five V5 contracts on Base Sepolia
  * using viem's watchContractEvent. Logs events to stdout with timestamps.
- * Supports filtering by event name via CLI args.
+ *
+ * Event names are the V5 ones, not the V2 names this service was written
+ * against: V5 renamed DisputeFiled to DisputeCreated, dropped StakeSlashed and
+ * TaskRecorded from the identity contract, and reshaped AgentRegistered from
+ * (agent, did, timestamp) to (agent, stake).
  *
  * Usage:
- *   tsx src/event-listener.ts                          # all events
+ *   tsx src/event-listener.ts                          # all events, live
  *   tsx src/event-listener.ts --filter TaskCompleted   # only TaskCompleted
- *   tsx src/event-listener.ts --filter TaskCompleted,DisputeFiled
+ *   tsx src/event-listener.ts --from-block 42000000    # backfill, then live
  */
 
-import { createPublicClient, http, formatEther } from "viem";
+import { createPublicClient, decodeEventLog, http, formatEther } from "viem";
 import { baseSepolia } from "viem/chains";
 import {
   CONTRACTS,
@@ -27,6 +31,16 @@ import {
 // ---------------------------------------------------------------------------
 // CLI parsing
 // ---------------------------------------------------------------------------
+
+/** `--from-block N` backfills from N; `--once` exits after the backfill. */
+function parseBackfill(): { fromBlock: bigint | null; once: boolean } {
+  const idx = process.argv.indexOf("--from-block");
+  const raw = idx === -1 ? null : process.argv[idx + 1];
+  return {
+    fromBlock: raw ? BigInt(raw) : null,
+    once: process.argv.includes("--once"),
+  };
+}
 
 function parseFilters(): Set<string> | null {
   const idx = process.argv.indexOf("--filter");
@@ -67,9 +81,10 @@ const watches: WatchConfig[] = [
       "AgentRegistered",
       "ReputationUpdated",
       "AgentDeactivated",
-      "StakeAdded",
-      "StakeSlashed",
-      "TaskRecorded",
+      "StakeIncreased",
+      "StakeWithdrawn",
+      "CapabilityGranted",
+      "CapabilityRevoked",
     ],
   },
   {
@@ -79,31 +94,33 @@ const watches: WatchConfig[] = [
     events: [
       "TaskCreated",
       "TaskFunded",
-      "WorkSubmitted",
+      "TaskSubmitted",
       "TaskCompleted",
       "TaskFailed",
       "TaskDisputed",
-      "MilestoneCompleted",
-      "SubtaskCreated",
+      "TaskSettled",
+      "RefundIssued",
+      "VerdictSubmitted",
+      "TaskClaimedByWorker",
     ],
   },
   {
     name: "ReceiptVerifier",
     address: CONTRACTS.ReceiptVerifier,
     abi: receiptVerifierAbi,
-    events: ["ReceiptCreated", "ReceiptInvalidated"],
+    events: ["AttestationIssued", "AttestationRevoked", "IssuerRegistered", "SchemaRegistered"],
   },
   {
     name: "InsurancePool",
     address: CONTRACTS.InsurancePool,
     abi: insurancePoolAbi,
-    events: ["MemberJoined", "ClaimFiled", "ClaimPaid", "PoolDeposited"],
+    events: ["MemberJoined", "PremiumPaid", "ClaimFiled", "ClaimApproved", "ClaimPaid"],
   },
   {
     name: "DisputeResolution",
     address: CONTRACTS.DisputeResolution,
     abi: disputeResolutionAbi,
-    events: ["DisputeFiled", "DisputeResolved"],
+    events: ["DisputeCreated", "DisputeStaked", "DisputeRuled", "DisputeSettled", "DisputeVoided"],
   },
 ];
 
@@ -131,10 +148,70 @@ async function main() {
     transport: http(RPC_URL),
   });
 
+  const { fromBlock, once } = parseBackfill();
+
   console.log(`[${ts()}] COVENANT Event Listener — Base Sepolia`);
   console.log(`[${ts()}] RPC: ${RPC_URL}`);
   if (filters) console.log(`[${ts()}] Filtering: ${[...filters].join(", ")}`);
   console.log("─".repeat(80));
+
+  // Backfill first. Two constraints shape this: a public RPC refuses a getLogs
+  // range wider than a few hundred blocks, and a monitor that cannot read the
+  // past cannot tell a quiet period from a broken subscription. So it walks the
+  // range in small chunks, one unfiltered getLogs per chunk per contract, and
+  // decodes each log against that contract's ABI. A log that does not decode is
+  // counted and reported rather than silently dropped.
+  if (fromBlock !== null) {
+    const head = await client.getBlockNumber();
+    const CHUNK = 200n;
+    const PARALLEL = 6;
+    let seen = 0;
+    let undecoded = 0;
+    for (const watch of watches) {
+      const ranges: Array<[bigint, bigint]> = [];
+      for (let start = fromBlock; start <= head; start += CHUNK) {
+        const end = start + CHUNK - 1n > head ? head : start + CHUNK - 1n;
+        ranges.push([start, end]);
+      }
+      for (let i = 0; i < ranges.length; i += PARALLEL) {
+        const batch = ranges.slice(i, i + PARALLEL);
+        const results = await Promise.all(
+          batch.map(([from, to]) => client.getLogs({ address: watch.address, fromBlock: from, toBlock: to }))
+        );
+        for (const logs of results) {
+          for (const log of logs) {
+            let decoded: { eventName: string; args: Record<string, unknown> } | null = null;
+            try {
+              const parsed = decodeEventLog({
+                abi: watch.abi as never,
+                data: log.data,
+                topics: log.topics,
+              }) as unknown as { eventName: string; args: Record<string, unknown> };
+              decoded = { eventName: parsed.eventName, args: parsed.args };
+            } catch {
+              undecoded++;
+              continue;
+            }
+            if (filters && !filters.has(decoded.eventName)) continue;
+            if (!watch.events.includes(decoded.eventName)) continue;
+            console.log(
+              formatEvent(watch.name, decoded.eventName, {
+                ...decoded.args,
+                tx: log.transactionHash,
+                block: String(log.blockNumber),
+              })
+            );
+            seen++;
+          }
+        }
+      }
+    }
+    console.log(
+      `[${ts()}] Backfilled ${seen} event(s) from block ${fromBlock} to ${head}` +
+        (undecoded ? `; ${undecoded} log(s) did not decode against the ABI` : "")
+    );
+    if (once) return;
+  }
 
   const watchEvent = (client as unknown as { watchContractEvent: WatchContractEvent })
     .watchContractEvent.bind(client);

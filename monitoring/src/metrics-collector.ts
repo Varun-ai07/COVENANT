@@ -101,7 +101,8 @@ export interface ProtocolMetrics {
   totalAgents: bigint;
   // Escrow
   totalTasks: bigint;
-  accumulatedFees: bigint;
+  /** Value sitting in the escrow, which is what the V2 accumulatedFees approximated. */
+  totalEscrowed: bigint;
   // Receipts
   totalReceipts: bigint;
   // Insurance
@@ -134,7 +135,7 @@ export async function collectOnChainMetrics(): Promise<ProtocolMetrics> {
   const [
     totalAgents,
     totalTasks,
-    accumulatedFees,
+    totalEscrowed,
     totalReceipts,
     poolBalance,
     memberCount,
@@ -144,27 +145,27 @@ export async function collectOnChainMetrics(): Promise<ProtocolMetrics> {
     client.readContract({
       address: CONTRACTS.AgentRegistry,
       abi: agentRegistryAbi,
-      functionName: "agentCount",
+      functionName: "totalAgents",
     }),
     client.readContract({
       address: CONTRACTS.TaskEscrow,
       abi: taskEscrowAbi,
-      functionName: "taskCounter",
+      functionName: "taskCount",
     }),
     client.readContract({
       address: CONTRACTS.TaskEscrow,
       abi: taskEscrowAbi,
-      functionName: "accumulatedFees",
+      functionName: "totalEscrowed",
     }),
     client.readContract({
       address: CONTRACTS.ReceiptVerifier,
       abi: receiptVerifierAbi,
-      functionName: "receiptCount",
+      functionName: "attestationCount",
     }),
     client.readContract({
       address: CONTRACTS.InsurancePool,
       abi: insurancePoolAbi,
-      functionName: "totalPoolBalance",
+      functionName: "poolBalance",
     }),
     client.readContract({
       address: CONTRACTS.InsurancePool,
@@ -174,19 +175,19 @@ export async function collectOnChainMetrics(): Promise<ProtocolMetrics> {
     client.readContract({
       address: CONTRACTS.InsurancePool,
       abi: insurancePoolAbi,
-      functionName: "claimCounter",
+      functionName: "claimCount",
     }),
     client.readContract({
       address: CONTRACTS.DisputeResolution,
       abi: disputeResolutionAbi,
-      functionName: "disputeCounter",
+      functionName: "disputeCount",
     }),
   ]);
 
   return {
     totalAgents: totalAgents as bigint,
     totalTasks: totalTasks as bigint,
-    accumulatedFees: accumulatedFees as bigint,
+    totalEscrowed: totalEscrowed as bigint,
     totalReceipts: totalReceipts as bigint,
     poolBalance: poolBalance as bigint,
     memberCount: memberCount as bigint,
@@ -273,7 +274,7 @@ export function displayMetrics(m: ProtocolMetrics) {
   console.log("═".repeat(60));
   console.log(`  Agents Registered     : ${m.totalAgents}`);
   console.log(`  Tasks Created         : ${m.totalTasks}`);
-  console.log(`  Accumulated Fees      : ${formatEther(m.accumulatedFees)} ETH`);
+  console.log(`  Escrowed Value        : ${formatEther(m.totalEscrowed)} ETH`);
   console.log(`  Receipts Issued       : ${m.totalReceipts}`);
   console.log(`  Insurance Pool Balance: ${formatEther(m.poolBalance)} ETH`);
   console.log(`  Insurance Members     : ${m.memberCount}`);

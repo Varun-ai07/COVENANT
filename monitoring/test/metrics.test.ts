@@ -29,15 +29,18 @@ const {
   displayMetrics,
 } = await import("../src/metrics-collector.js");
 
+// The V5 view names, which is what the collector must ask for: the V2 names it
+// used to call (agentCount, taskCounter, receiptCount, totalPoolBalance,
+// claimCounter, disputeCounter) do not exist on the contracts deployed now.
 const COUNTS: Record<string, bigint> = {
-  agentCount: 12n,
-  taskCounter: 40n,
-  accumulatedFees: 1_500_000_000_000_000n,
-  receiptCount: 33n,
-  totalPoolBalance: 2_000_000_000_000_000_000n,
+  totalAgents: 12n,
+  taskCount: 40n,
+  totalEscrowed: 1_500_000_000_000_000n,
+  attestationCount: 33n,
+  poolBalance: 2_000_000_000_000_000_000n,
   memberCount: 7n,
-  claimCounter: 2n,
-  disputeCounter: 5n,
+  claimCount: 2n,
+  disputeCount: 5n,
 };
 
 beforeEach(() => {
@@ -60,7 +63,7 @@ describe("collectOnChainMetrics", () => {
     expect(readContract).toHaveBeenCalledTimes(8);
     expect(metrics.totalAgents).toBe(12n);
     expect(metrics.totalTasks).toBe(40n);
-    expect(metrics.accumulatedFees).toBe(1_500_000_000_000_000n);
+    expect(metrics.totalEscrowed).toBe(1_500_000_000_000_000n);
     expect(metrics.totalReceipts).toBe(33n);
     expect(metrics.poolBalance).toBe(2_000_000_000_000_000_000n);
     expect(metrics.memberCount).toBe(7n);
