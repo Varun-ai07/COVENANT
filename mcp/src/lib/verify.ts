@@ -2014,11 +2014,13 @@ const RUNNER_TOKENS =
  * vitest and then prints a summary it did not earn.
  */
 function startsWithRunner(script: string): boolean {
-  const first = script.split(/&&|;|\|\|/)[0].trim();
-  const rest = runnerTokens(first).join(" ");
-  if (!RUNNER_TOKENS.test(rest)) return false;
-  // A command that chains its own summary after the runner is not a runner run.
-  return !/node\s+-e|console\.log/.test(script);
+  // A chain is refused whatever follows the runner: the verifier runs the runner
+  // and nothing else, so a second command is either dead weight or a summary the
+  // project prints for itself. Only a single command can be judged by its runner.
+  const segments = script.split(/&&|\|\||;/).map((s) => s.trim()).filter(Boolean);
+  if (segments.length !== 1) return false;
+  const rest = runnerTokens(segments[0]!).join(" ");
+  return RUNNER_TOKENS.test(rest);
 }
 
 /** File shapes only a compiler or bundler produces. */
