@@ -143,7 +143,9 @@ await runSection("1. full happy path", async () => {
   const verdict = await submitVerdict(wallets().deployer, {
     taskId,
     worker: worker.address,
-    deliverableHash: ethers.id(REPO),
+    // The deliverable a verdict must name is what the escrow stored at submission:
+    // the attestation's hash, not a hash the proof recomputes from the URL.
+    deliverableHash: (await taskRecord(taskId)).metaHash,
     score: verdictScore,
   });
   console.log(`  [tx] escrow.submitVerdict -> ${verdict.hash}`);

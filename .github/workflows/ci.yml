@@ -94,6 +94,35 @@ jobs:
       - name: Publish tarball check (npm pack --dry-run only)
         run: npm run check:pack
 
+
+  proof:
+    name: Proof scripts against a local node
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: npm ci
+      # The proof drives the MCP server and the CLI through their built output,
+      # and section 5 imports the Python SDK, so both have to exist first.
+      - name: Build every workspace package
+        run: npm run build
+      - name: Install the Python SDK
+        run: pip install -e ./covenant-sdk-python
+      # Five sections on a freshly deployed local chain. Each asserts what the
+      # product promises, so a script that has drifted from the contract fails
+      # the build instead of quietly printing a green line. Nothing else in CI
+      # runs these: they were the one surface where a stale address or a stale
+      # selector could sit unnoticed.
+      - name: Run the proofs
+        run: node proof/run.mjs
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest

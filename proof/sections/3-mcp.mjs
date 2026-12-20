@@ -74,10 +74,15 @@ await runSection("3. MCP server over stdio", async () => {
   );
 
   const countBefore = await escrow.taskCount();
+  // The tool refuses to default a deadline, and it is right to: a default here
+  // escrows money against terms the caller never set. The script supplies one.
+  const { provider } = await import("../lib/chain.mjs");
+  const deadline = Number((await provider().getBlock("latest")).timestamp) + 4200;
   const created = await call("corven_task", {
     action: "create",
     worker: worker.address,
     payment: "0.1",
+    deadline,
     confirm: true,
     descriptionHash: "proof-task",
   });
