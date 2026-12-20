@@ -21,6 +21,9 @@ const CONTRACTS = join(ROOT, "contracts");
 const args = process.argv.slice(2);
 const netIdx = args.indexOf("--network");
 const NETWORK = netIdx >= 0 ? args[netIdx + 1] : "local";
+// Optional suite filter, so a slow chain can run one suite per invocation.
+const onlyIdx = args.indexOf("--only");
+const ONLY = onlyIdx >= 0 ? args[onlyIdx + 1] : "";
 const IS_LOCAL = NETWORK === "local";
 
 const RPC = IS_LOCAL ? "http://127.0.0.1:8545" : (process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org");
@@ -129,12 +132,13 @@ try {
     return true;
   };
   const results = [];
+  const wanted = (name) => !ONLY || name.includes(ONLY);
   const flowMissing = IS_LOCAL ? [] : missing(["COVENANT_DEPLOYER_KEY", "COVENANT_CLIENT_KEY", "COVENANT_WORKER_KEY", "COVENANT_FOURTH_KEY", "COVENANT_FIFTH_KEY", "COVENANT_SIXTH_KEY", "COVENANT_SEVENTH_KEY"]);
-  results.push(["contract money path", flowMissing.length ? skip("contract money path", flowMissing) : runSuite("contract money path", "flow.mjs", env)]);
+  if (wanted("contract money path")) results.push(["contract money path", flowMissing.length ? skip("contract money path", flowMissing) : runSuite("contract money path", "flow.mjs", env)]);
   const mcpMissing = IS_LOCAL ? [] : missing(["COVENANT_CLIENT_KEY"]);
-  results.push(["MCP tool path", mcpMissing.length ? skip("MCP tool path", mcpMissing) : runSuite("MCP tool path", "mcp-check.mjs", env)]);
+  if (wanted("MCP tool path")) results.push(["MCP tool path", mcpMissing.length ? skip("MCP tool path", mcpMissing) : runSuite("MCP tool path", "mcp-check.mjs", env)]);
   const verMissing = IS_LOCAL ? [] : missing(["COVENANT_CLIENT_KEY", "COVENANT_WORKER_KEY", "COVENANT_VERIFIER_KEY"]);
-  results.push(["verifier path", verMissing.length ? skip("verifier path", verMissing) : runSuite("verifier path", "verifier-check.mjs", env)]);
+  if (wanted("verifier path")) results.push(["verifier path", verMissing.length ? skip("verifier path", verMissing) : runSuite("verifier path", "verifier-check.mjs", env)]);
 
   console.log("\n=== summary ===");
   for (const [name, ok] of results) console.log(`  ${ok ? "PASS" : "FAIL"}  ${name}`);
