@@ -15,7 +15,7 @@
  *
  * Neither path substitutes for running the verifier on a host that holds no key.
  */
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { existsSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -154,6 +154,144 @@ export function runIsolatedWithNetwork(
 
 /** A PATH that exists on a normal Linux box, never inherited from the parent. */
 const SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/**
+ * The same sandboxed step, without blocking the event loop.
+ *
+ * runIsolated uses spawnSync, which holds the whole process for the length of the
+ * sandboxed command. A real repository takes minutes, so while a verification runs
+ * the MCP server serves nothing at all: a client polling task state sees a server
+ * that looks hung. This variant spawns asynchronously with the same arguments, the
+ * same fd-3 evidence pipe and the same exit-status semantics, so callers that can
+ * await get the identical result without freezing everything else.
+ */
+export async function runIsolatedAsync(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    extraBinds?: string[];
+    extraRoBinds?: string[];
+    evidence?: boolean;
+    env?: Record<string, string>;
+  }
+): Promise<SandboxResult> {
+  const { cwd, timeoutMs } = options;
+  const home = mkdtempSync(join(tmpdir(), "covenant-sandbox-home-"));
+  const cleanEnv: NodeJS.ProcessEnv = {
+    PATH: SANDBOX_PATH,
+    HOME: home,
+    npm_config_cache: join(home, ".npm"),
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
+    CI: "true",
+    NODE_ENV: "test",
+    ...(options.env ?? {}),
+  };
+  const namespaced = sandboxAvailable();
+
+  try {
+    const stdio: ("ignore" | "pipe")[] = options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
+    const child = namespaced
+      ? spawn("bwrap", bwrapArguments(command, args, options, cwd, home, cleanEnv), { stdio, env: { PATH: SANDBOX_PATH } })
+      : spawn(command, args, { cwd, stdio, env: cleanEnv });
+
+    let stdout = "";
+    let stderr = "";
+    let evidence = "";
+    let outputLimit = false;
+    const LIMIT = 16 * 1024 * 1024;
+    const collect = (chunk: Buffer, into: "out" | "err" | "ev") => {
+      if (into === "out") stdout += chunk.toString();
+      else if (into === "err") stderr += chunk.toString();
+      else evidence += chunk.toString();
+      if (stdout.length + stderr.length + evidence.length > LIMIT) {
+        outputLimit = true;
+        child.kill("SIGKILL");
+      }
+    };
+    child.stdout?.on("data", (c: Buffer) => collect(c, "out"));
+    child.stderr?.on("data", (c: Buffer) => collect(c, "err"));
+    if (options.evidence) child.stdio[3]?.on("data", (c: Buffer) => collect(c as Buffer, "ev"));
+
+    const timedOut = await new Promise<boolean>((resolve) => {
+      let fired = false;
+      const timer = setTimeout(() => {
+        fired = true;
+        // The group, not just the child: a runner that forks leaves its children
+        // behind, and --new-session makes the child a group leader, so this reaches
+        // all of them.
+        try {
+          if (namespaced) process.kill(-child.pid!, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      }, timeoutMs);
+      child.on("close", () => {
+        clearTimeout(timer);
+        resolve(fired);
+      });
+    });
+
+    return {
+      ok: !timedOut && !outputLimit && child.exitCode === 0,
+      exitCode: child.exitCode,
+      stdout,
+      stderr,
+      evidence: options.evidence ? evidence : undefined,
+      timedOut,
+      outputLimit,
+      namespaced,
+    } as SandboxResult;
+  } finally {
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+/** The bwrap argv for one sandboxed step, shared by the sync and async paths. */
+function bwrapArguments(
+  command: string,
+  args: string[],
+  options: { cwd: string; extraBinds?: string[]; extraRoBinds?: string[]; env?: Record<string, string> },
+  cwd: string,
+  home: string,
+  cleanEnv: NodeJS.ProcessEnv
+): string[] {
+  return [
+    "--unshare-all",
+    "--die-with-parent",
+    "--new-session",
+    "--clearenv",
+    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/bin", "/bin",
+    "--ro-bind", "/sbin", "/sbin",
+    "--ro-bind", "/lib", "/lib",
+    ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []),
+    ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
+    ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
+    ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
+    ...(existsSync("/etc/alternatives") ? ["--ro-bind", "/etc/alternatives", "/etc/alternatives"] : []),
+    ...(existsSync("/etc/hosts") ? ["--ro-bind", "/etc/hosts", "/etc/hosts"] : []),
+    ...(existsSync("/etc/resolv.conf") ? ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"] : []),
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--tmpfs", "/tmp",
+    "--bind", cwd, cwd,
+    "--bind", home, home,
+    ...(options.extraBinds ?? []).flatMap((p) => ["--bind", p, p]),
+    ...(options.extraRoBinds ?? []).flatMap((p) => ["--ro-bind", p, p]),
+    "--chdir", cwd,
+    ...Object.entries(cleanEnv).flatMap(([k, v]) => ["--setenv", k, String(v)]),
+    "--",
+    command,
+    ...args,
+  ];
+}
 
 export function runIsolated(
   command: string,
