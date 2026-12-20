@@ -56,12 +56,14 @@ async function localChain() {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline && !(await rpcAlive())) await sleep(500);
     if (!(await rpcAlive())) throw new Error(`hardhat node did not start:\n${log.slice(-1500)}`);
-    const deployer = ethers.HDNodeWallet.fromPhrase(
-      "test test test test test test test test test test test junk", undefined, "m/44'/60'/0'/0/0"
-    ).address;
+    const MNEMONIC = "test test test test test test test test test test test junk";
+    const deployer = ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, "m/44'/60'/0'/0/0").address;
+    // A separate account, so the local run proves a deployment whose arbiter is
+    // not the deployer, the same shape a real chain has to use.
+    const arbiter = ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, "m/44'/60'/0'/0/8").address;
     const out = spawnSync("npx", ["hardhat", "run", "scripts/deploy-full.cjs", "--network", "localhost"], {
       cwd: CONTRACTS,
-      env: { ...process.env, VERIFIER_ADDRESS: deployer },
+      env: { ...process.env, VERIFIER_ADDRESS: deployer, ARBITER_ADDRESS: arbiter },
       encoding: "utf8",
     });
     if (out.status !== 0) throw new Error(`deploy failed:\n${(out.stdout || "") + (out.stderr || "")}`.slice(-2500));

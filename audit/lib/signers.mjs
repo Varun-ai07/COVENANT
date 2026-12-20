@@ -52,6 +52,18 @@ export function verifierWallet() {
   return new ethers.Wallet(key.startsWith("0x") ? key : `0x${key}`, provider());
 }
 
+/**
+ * The key that rules disputes. On a real chain it is its own key, never the
+ * deployer: a deployer that can also rule every dispute can take any escrow
+ * that reaches Disputed.
+ */
+export function arbiterWallet() {
+  if (isLocal()) return wallet(8);
+  const key = process.env.COVENANT_ARBITER_KEY;
+  if (!key) throw new Error("COVENANT_ARBITER_KEY is unset: the ruling has to be signed by arbitration.arbiter");
+  return new ethers.Wallet(key.startsWith("0x") ? key : `0x${key}`, provider());
+}
+
 /** Basescan link for a hash, when the chain is a Base network. */
 export function explorerBase() {
   const id = Number(process.env.COVENANT_CHAIN_ID || 31337);

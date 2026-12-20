@@ -26,7 +26,8 @@
     "authorizedArbitration": "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e",
     "authorizedSettlement": "0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD",
     "verificationThreshold": 70,
-    "arbiter": "0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3"
+    "arbiter": "0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3",
+    "owner": "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF"
   },
   "gasUsed": "3314580",
   "ethSpent": "0.000160374306589823",
@@ -37,6 +38,21 @@
       "from": "0x4749061B29e437D28B56fC7292DeF3276E7C1aF1",
       "to": "0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3",
       "tx": "0xdd0f157d01414ffa3e751218517899b24522939e267af0c468c7560bf9f6df79"
+    },
+    {
+      "at": "2026-12-20",
+      "change": "ownership of all 13 proxies moved from the deployer EOA to a 2-of-3 Safe",
+      "from": "0x4749061B29e437D28B56fC7292DeF3276E7C1aF1",
+      "to": "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF",
+      "safeDeployment": "0x36b23b4c68a5f8c60952acc1fadb17b25b845be20b95d413ff093ddc2b3047a3",
+      "safeOwners": [
+        "0x354898296a136b606ca40a18Ef2c795dAE019b6F",
+        "0x521132E5E62faA7aDA36fF7bd870138829D03B13",
+        "0xaDdA9875152d1E85006852caf0E71b5D6047aA4b"
+      ],
+      "safeThreshold": 2,
+      "escrowOwnershipTx": "0x02b0eddfe0f5f3c1ab052fd10abce5b47eae7e02bbd873c4701756aeab022db6"
     }
-  ]
+  ],
+  "owner": "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF"
 }

@@ -120,15 +120,42 @@ async function main() {
   const endBalance = await ethers.provider.getBalance(deployer.address);
   const spent = startBalance - endBalance;
   const deployedContracts = Object.fromEntries(Object.entries(addresses).filter(([k]) => !k.startsWith("__")));
+
+  // Hand every proxy to the owner of record. On a real chain that is a Safe, so a
+  // deployment never stays under the deployer's single key, which could otherwise
+  // settle any dispute, upgrade any proxy and pause escrow on its own.
+  let owner = deployer.address;
+  if (process.env.OWNER_ADDRESS) {
+    owner = ethers.getAddress(process.env.OWNER_ADDRESS);
+    if (owner.toLowerCase() !== deployer.address.toLowerCase()) {
+      const ownable = ["function owner() view returns (address)", "function transferOwnership(address)"];
+      for (const [name, address] of Object.entries(deployedContracts)) {
+        const c = new ethers.Contract(address, ownable, deployer);
+        const tx = await c.transferOwnership(owner);
+        const rc = await tx.wait();
+        gasUsed += rc.gasUsed;
+        console.log(`  ${("owner " + name).padEnd(32)} ${tx.hash}  gas ${rc.gasUsed}`);
+      }
+      for (const [name, address] of Object.entries(deployedContracts)) {
+        const actual = await new ethers.Contract(address, ownable, deployer).owner();
+        if (actual.toLowerCase() !== owner.toLowerCase()) {
+          throw new Error(`ownership handover failed: ${name} owner is ${actual}, expected ${owner}`);
+        }
+        console.log(`  ok owner.${name} = ${actual}`);
+      }
+    }
+  }
   const record = {
     network: network.name,
     chainId: Number((await ethers.provider.getNetwork()).chainId),
     deployer: deployer.address,
+    owner,
     verifier,
     deployedAt: new Date().toISOString(),
     deploymentType: "UUPS Proxy",
     contracts: deployedContracts,
     authorities: {
+      owner,
       verifier,
       arbiter,
       reputationAuthority: addresses.CovenantEscrow,

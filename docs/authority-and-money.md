@@ -12,7 +12,7 @@ State as of the Base Sepolia deployment recorded in
 
 | Role | Holder on Base Sepolia | How it is set |
 | --- | --- | --- |
-| Proxy owner (all 13 proxies) | deployer EOA `0x4749061B29e437D28B56fC7292DeF3276E7C1aF1` | set at deployment, transferable by `transferOwnership` |
+| Proxy owner (all 13 proxies) | Safe `0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF`, 2-of-3 | transferred from the deployer EOA on 20 Dec |
 | Arbiter | `0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3` (separate key, rotated from the deployer) | `CovenantArbitration.setArbiter`, `onlyOwner` |
 | Verifier | `0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0` | `CovenantEscrow.setVerifier`, `onlyOwner` |
 | Client / worker | whoever opens and takes a task | — |
@@ -47,6 +47,20 @@ Consequences:
 - The arbiter, or the owner, can void a dispute once the task has left
   `Disputed` by another route.
 
+## The owner is a Safe now
+
+On 20 Dec the deployer EOA `0x4749061B29e437D28B56fC7292DeF3276E7C1aF1` transferred ownership of
+all 13 proxies to the Safe `0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF`, a 2-of-3
+with three fresh signer keys that are none of the deployer and not the arbiter.
+The Safe was proven able to act before the deployer lost the ability: it
+executed `pause`+`unpause` on escrow and `setArbiter` on arbitration, and after
+the handover the deployer's `pause()` and `transferOwnership()` both revert with
+`Ownable: caller is not the owner`. The deployer key now holds no authority over
+any proxy: it cannot settle a dispute, upgrade, pause or reclaim ownership.
+`deploy-full.cjs` takes `OWNER_ADDRESS` and hands every proxy over at the end of
+a deployment, asserting each new owner, so a fresh deployment does not stay under
+one key either.
+
 ## What the proxy owner can do
 
 The owner outranks the arbiter on money:
@@ -80,6 +94,8 @@ money.
 3. **A dispute delay before payout.** A ruling that pays out only after a delay
    longer than the challenge window gives the other party a route to escalate.
 
-Until (1) and (2) are done, the deployment should be described as a testnet
-deployment operated by one key, not as escrow that is safe for third-party
-funds.
+(1) is done for this deployment: the owner is a 2-of-3 Safe. (2) is not: the
+arbiter is still a single key, so a rogue arbiter can still direct any disputed
+escrow to a party it controls. Until (2) and (3) are done, this is a testnet
+deployment that is no longer run by one key, but its disputes are still decided
+by one.

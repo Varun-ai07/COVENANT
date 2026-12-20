@@ -31,7 +31,8 @@ const body = async (addresses) => {
   process.env.PROOF_SETTLEMENT = addresses.CovenantSettlement;
 
   const { contracts, submitVerdict, taskRecord, clientApproval } = await import("../proof/lib/seed.mjs");
-  const { wallets, wallet } = await import("./lib/signers.mjs");
+  const { wallets, wallet, arbiterWallet } = await import("./lib/signers.mjs");
+  const arbiter = arbiterWallet();
   const { p, identity, escrow, arbitration, settlement } = contracts();
   const { deployer, client, worker, fourth } = wallets();
   const fifth = wallet(4);
@@ -95,10 +96,22 @@ const body = async (addresses) => {
   const stB = await arbitration.connect(client).stakeForDispute(disputeB, { value: ethers.parseEther("0.001") });
   await stB.wait(); h("B4 arbitration.stakeForDispute (0.001 ETH)", stB);
 
+  const onChainArbiter = await arbitration.arbiter();
+  check(onChainArbiter === arbiter.address, "the arbiter is its own key, not the deployer", arbiter.address, `${onChainArbiter}${onChainArbiter === deployer.address ? " (the deployer)" : ""}`);
+
   const rulingMsg = ethers.solidityPackedKeccak256(["uint256", "uint8", "uint16", "uint256", "address"], [disputeB, 1, 0, chainId, arbAddr]);
-  const rulingSig = await deployer.signMessage(ethers.getBytes(rulingMsg));
-  const rlB = await arbitration.connect(deployer).submitRuling(disputeB, 1, 0, rulingSig);
-  await rlB.wait(); h("B5 arbitration.submitRuling (ClientWins)", rlB);
+  // The owner cannot rule, even holding the proxy: only the arbiter key can.
+  let ownerRuleErr = "";
+  try {
+    const badSig = await deployer.signMessage(ethers.getBytes(rulingMsg));
+    const bad = await arbitration.connect(deployer).submitRuling(disputeB, 1, 0, badSig);
+    await bad.wait();
+  } catch (e) { ownerRuleErr = (e.shortMessage || e.message || "").slice(0, 120); }
+  check(ownerRuleErr.length > 0, "the proxy owner cannot submit a ruling", "submitRuling reverts for a non-arbiter", ownerRuleErr || "it succeeded");
+
+  const rulingSig = await arbiter.signMessage(ethers.getBytes(rulingMsg));
+  const rlB = await arbitration.connect(arbiter).submitRuling(disputeB, 1, 0, rulingSig);
+  await rlB.wait(); h("B5 arbitration.submitRuling (ClientWins, arbiter key)", rlB);
 
   const clientBeforeB = await p.getBalance(client.address);
   const settleB = await arbitration.connect(deployer).settleDispute(disputeB);
