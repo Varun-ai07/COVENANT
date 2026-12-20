@@ -45,8 +45,21 @@ const before = snapshot();
 for (let i = 0; i < steps; i++) {
   await runIsolatedAsync("sh", ["-c", "echo step"], { cwd: "/tmp", timeoutMs: 20000 });
 }
-await new Promise((r) => setTimeout(r, 500));
-const after = snapshot();
+// A sandbox that has just been reaped can still have a process finishing its
+// exit, so the counts are read once they settle rather than 500ms later. The
+// wait is bounded: a leak does not settle, it only grows.
+const started = Date.now();
+let after = snapshot();
+while (Date.now() - started < 15_000) {
+  const settled =
+    after.processes <= before.processes &&
+    after.zombies <= before.zombies &&
+    after.namespaces <= before.namespaces;
+  if (settled) break;
+  await new Promise((r) => setTimeout(r, 250));
+  after = snapshot();
+}
+const settleMs = Date.now() - started;
 
 const delta = {
   processes: after.processes - before.processes,
@@ -55,6 +68,7 @@ const delta = {
 };
 const report = {
   steps,
+  settleMs,
   before,
   after,
   delta,
