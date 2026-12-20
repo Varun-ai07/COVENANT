@@ -45,6 +45,7 @@ import {
 } from "./lib/deliverable.js";
 import { assertWorkerRegistered } from "./lib/worker-registration.js";
 import { verifyCommitSignature } from "./lib/commit-signature.js";
+import { resolveAttestedDeliverable } from "./lib/deliverable.js";
 import {
   VERDICT_THRESHOLD,
   VERDICT_TYPES,
