@@ -1,6 +1,8 @@
 import { ethers } from "ethers";
 import { provider } from "./chain.mjs";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { schemeOf } from "../../mcp/dist/lib/commit-signature.js";
 
 /**
  * The attestation a submission needs, for the proof scripts.
@@ -33,6 +35,31 @@ export const SUBMISSION_TYPES = {
 };
 
 export const KEY_SCHEME = { openpgp: 1, ssh: 2 };
+
+/**
+ * Which scheme signed a commit, read out of the commit itself.
+ *
+ * The attestation's scheme byte is not a label a caller gets to choose: it says
+ * which kind of key a verifier must use to check the commit, so it has to come
+ * from the commit object. A GitHub commit signed with an uploaded GPG key is
+ * openpgp (1); one signed with an ssh key is ssh (2). The detector is the
+ * product's own, imported from the built verifier, so the proof cannot drift
+ * from what the verifier will do with the same bytes.
+ */
+export function commitSignatureScheme(repoDir, commit) {
+  const object = execFileSync("git", ["-C", repoDir, "cat-file", "-p", commit], { encoding: "utf8", timeout: 30000 });
+  // A signature header is one line plus every following line indented by a
+  // single space, so it is read line by line rather than by a regex over the
+  // whole object: the armor's own blank line is stored as a line of one space,
+  // which makes "everything up to the blank line" cut in the wrong place.
+  const lines = object.split("\n");
+  const start = lines.findIndex((l) => l.startsWith("gpgsig ") || l.startsWith("gpgsig-sha256 "));
+  if (start < 0) return { scheme: null, armor: null };
+  const parts = [lines[start].replace(/^gpgsig(-sha256)? /, "")];
+  for (let i = start + 1; i < lines.length && lines[i].startsWith(" "); i++) parts.push(lines[i].slice(1));
+  const armor = parts.join("\n").trim();
+  return { scheme: schemeOf(armor), armor };
+}
 
 export function fakeGitIds(seed = "repo") {
   const hex = (label) => ethers.keccak256(ethers.toUtf8Bytes(`${label}:${seed}`)).slice(2, 42);
@@ -70,7 +97,9 @@ export async function attestationArgs(escrow, signer, taskId, overrides = {}) {
     pathHash: ethers.keccak256(ethers.toUtf8Bytes(path)),
     artifactHash: ethers.keccak256(ethers.toUtf8Bytes(tree)),
     keyFingerprint: sha256Hex(keyMaterial),
-    keyScheme: KEY_SCHEME.ssh,
+    // Synthetic sections have no commit object, so they declare their scheme;
+    // anything built on a real commit derives it (see commitSignatureScheme).
+    keyScheme: overrides.keyScheme ?? KEY_SCHEME.ssh,
     issuedAt: BigInt(overrides.issuedAt ?? now),
   };
   const signature = await signer.signTypedData(await submissionDomain(escrow), SUBMISSION_TYPES, struct);

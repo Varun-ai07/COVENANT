@@ -27,6 +27,8 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ethers } from "ethers";
+import { verifyCommitSignature } from "../../mcp/dist/lib/commit-signature.js";
+import { commitSignatureScheme } from "../../proof/lib/attestation.mjs";
 import {
   SUBMISSION_TYPES,
   artifactHashOf,
@@ -46,7 +48,10 @@ const abi = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "u
 const escrowAbi = abi("../../mcp/src/abis/CovenantEscrow.json").abi ?? abi("../../mcp/src/abis/CovenantEscrow.json");
 const identityAbi = abi("../../mcp/src/abis/CovenantIdentity.json").abi ?? abi("../../mcp/src/abis/CovenantIdentity.json");
 
-const provider = new ethers.JsonRpcProvider(RPC, undefined, { batchMaxCount: 1 });
+// cacheTimeout 0: the refusals below are real transactions that revert on chain
+// and still consume a nonce. With a cached nonce the next send reuses one and
+// the node answers NONCE_EXPIRED, which reads like a broken flow and is not.
+const provider = new ethers.JsonRpcProvider(RPC, undefined, { batchMaxCount: 1, cacheTimeout: 0 });
 const key = (name) => {
   const v = (process.env[name] ?? "").trim();
   if (!v) throw new Error(`${name} is not set`);
@@ -140,8 +145,22 @@ async function main() {
   const localDir = process.env.LIVE_REPO_DIR;
   const repoUrl = localDir ? `file://${localDir}` : `https://github.com/${LIVE_REPO}`;
   const dir = localDir ?? mkdtempSync(join(tmpdir(), "covenant-live-"));
-  const commitKey = join(mkdtempSync(join(tmpdir(), "covenant-key-")), "commit-key");
-  execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-C", "covenant-live-e2e", "-f", commitKey], { stdio: "pipe" });
+  // The commit is signed with an OpenPGP key by default: that is what a worker
+  // actually produces when they sign on GitHub with an uploaded GPG key, and it
+  // is the scheme the verifier must be given. LIVE_COMMIT_KEY=<ssh key path>
+  // switches to the ssh variant.
+  const sshKeyPath = process.env.LIVE_COMMIT_KEY;
+  const gpgHome = mkdtempSync(join(tmpdir(), "covenant-gnupg-"));
+  const gpg = (args, input) =>
+    execFileSync("gpg", ["--homedir", gpgHome, "--batch", "--yes", ...args], { stdio: "pipe", input, timeout: 60000 });
+  let signingKeyFingerprint = null;
+  if (!sshKeyPath) {
+    gpg(["--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", "covenant live <live@corvenlabs.org>", "ed25519", "sign", "1y"]);
+    const cols = gpg(["--with-colons", "--list-keys"]).toString();
+    const line = cols.split("\n").find((l) => l.startsWith("fpr:"));
+    if (!line) throw new Error("gpg did not report a fingerprint for the key it just made");
+    signingKeyFingerprint = line.split(":")[9];
+  }
   if (!localDir) {
     const token = process.env.GITHUB_TOKEN ?? "";
     const cloneUrl = token ? `https://x-access-token:${token}@github.com/${LIVE_REPO}.git` : repoUrl;
@@ -157,19 +176,32 @@ async function main() {
     `# live end-to-end\n\nA signed commit exists so a stranger can clone it and check the attestation.\n\nrun ${new Date().toISOString()} ${Math.random().toString(36).slice(2)}\n`
   );
   execFileSync("git", ["-C", dir, "add", "live-e2e/README.md"], { stdio: "pipe" });
+  const signArgs = sshKeyPath
+    ? ["-c", "gpg.format=ssh", "-c", `user.signingkey=${sshKeyPath}`]
+    : ["-c", "gpg.program=gpg", "-c", `user.signingkey=${signingKeyFingerprint}`, "-c", "commit.gpgsign=true"];
   execFileSync(
     "git",
-    ["-C", dir, "-c", "user.name=covenant-live", "-c", "user.email=live@corvenlabs.org", "-c", "gpg.format=ssh", "-c", `user.signingkey=${commitKey}`, "commit", "-S", "-m", "live end-to-end: a signed commit to attest"],
-    { stdio: "pipe" }
+    ["-C", dir, "-c", "user.name=covenant-live", "-c", "user.email=live@corvenlabs.org", ...signArgs, "commit", "-S", "-m", "live end-to-end: a signed commit to attest"],
+    { stdio: "pipe", env: { ...process.env, GNUPGHOME: gpgHome }, timeout: 60000 }
   );
   if (!localDir) execFileSync("git", ["-C", dir, "push", "--quiet", "origin", branch], { stdio: "pipe", timeout: 120000 });
   const commit = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const object = execFileSync("git", ["-C", dir, "cat-file", "-p", commit], { encoding: "utf8" });
-  if (!object.includes("gpgsig")) throw new Error("the commit came out unsigned");
+
+  // The scheme comes out of the commit, never out of this script: the verifier
+  // reads the same bytes and refuses an attestation whose scheme disagrees.
+  const { scheme, armor } = commitSignatureScheme(dir, commit);
+  if (!armor) throw new Error("the commit came out unsigned, so no attestation can bind its author");
+  const keyMaterial = sshKeyPath
+    ? `0x${Buffer.from(readFileSync(sshKeyPath, "utf8").trim(), "utf8").toString("hex")}`
+    : `0x${Buffer.from(gpg(["--armor", "--export", signingKeyFingerprint]).toString().trim(), "utf8").toString("hex")}`;
+
+  // Check it here, with the verifier's own code, before any gas is spent: the
+  // key in the attestation must verify this commit under this scheme.
+  verifyCommitSignature({ repoDir: dir, commit, keyMaterial, keyScheme: scheme });
+  record("commit signature verified locally", `scheme ${scheme} (${scheme === 1 ? "openpgp" : "ssh"}), key ${keyMaterial.slice(0, 26)}...`);
   const path = "live-e2e";
   const treeId = execFileSync("git", ["-C", dir, "rev-parse", `${commit}:${path}`], { encoding: "utf8" }).trim();
-  const keyMaterial = `0x${Buffer.from(readFileSync(`${commitKey}.pub`, "utf8").trim(), "utf8").toString("hex")}`;
-  record("signed commit pushed", `${repoUrl} branch ${branch} commit ${commit}`);
+record("signed commit pushed", `${repoUrl} branch ${branch} commit ${commit}`);
   record("tree at the attested path", `${path} -> ${treeId}`);
 
   step("2. a registered worker, and a task funded with the contract's minimum");
@@ -201,7 +233,7 @@ async function main() {
       path,
       artifactHash: artifactHashOf(treeId),
       keyMaterial,
-      keyScheme: 2, // ssh
+      keyScheme: scheme,
       issuedAt: issuedAt ?? Math.floor(Date.now() / 1000),
     });
     const signer = signerKey === worker ? worker : new ethers.Wallet(signerKey, provider);
