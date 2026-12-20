@@ -115,6 +115,25 @@ jobs:
         run: npm run build
       - name: Install the Python SDK
         run: pip install -e ./covenant-sdk-python
+      # artifacts/ is gitignored, so a fresh runner has no compiled contracts and
+      # the preflight dies before section 1. npm run build only builds the four JS
+      # workspaces. contracts/ is not a root workspace either, so its toolchain is
+      # installed on its own.
+      # Same lockfile, same git+ssh dependency as the contracts job: rewrite it to
+      # https before installing, because runners have no SSH key.
+      - name: Allow public git dependencies over https
+        run: |
+          git config --global url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+      - name: Install the contracts toolchain
+        run: npm ci --prefix contracts
+      # Delete first: a stale artifact from an earlier contract version passes the
+      # preflight while proving bytecode nobody deployed today. The runner has
+      # none, and this keeps it that way even if a cache is restored later.
+      - name: Compile the contracts from scratch
+        run: |
+          rm -rf contracts/artifacts contracts/cache
+          npm --prefix contracts run compile
       # Five sections on a freshly deployed local chain. Each asserts what the
       # product promises, so a script that has drifted from the contract fails
       # the build instead of quietly printing a green line. Nothing else in CI
