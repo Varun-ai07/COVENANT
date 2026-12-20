@@ -101,7 +101,7 @@ await runSection("1. full happy path", async () => {
     // The verifier engine scores a tree. Section 1 scores this branch itself:
     // the code that is being released is the code under test.
     const { scoreRepository } = await import("../../mcp/dist/lib/verify.js");
-    verification = scoreRepository(ROOT, {
+    verification = await scoreRepository(ROOT, {
       repoUrl: ROOT,
       requirements: "A working agent-task escrow protocol",
       depth: "standard",

@@ -13,7 +13,7 @@
  * to trust, so a verifier that used it would accept a commit signed by any key in
  * its own keychain.
  */
-import { spawnSync } from "child_process";
+import { runCommand } from "./exec.js";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -35,11 +35,8 @@ const PGP_ARMOR = "-----BEGIN PGP SIGNATURE-----";
  * The commit object as git stores it: headers, a blank line, then the message.
  * The `gpgsig` header holds the signature and is not part of what was signed.
  */
-export function readCommitObject(repoDir: string, commit: string): { payload: string; signature: string | null } {
-  const result = spawnSync("git", ["-C", repoDir, "cat-file", "commit", commit], {
-    encoding: "utf-8",
-    timeout: 15000,
-  });
+export async function readCommitObject(repoDir: string, commit: string): Promise<{ payload: string; signature: string | null }> {
+  const result = await runCommand("git", ["-C", repoDir, "cat-file", "commit", commit], { timeoutMs: 15000 });
   if (result.status !== 0) {
     throw new Error(`cannot read commit ${commit}: ${(result.stderr || "").trim() || "git cat-file failed"}`);
   }
@@ -85,13 +82,13 @@ export function schemeOf(armor: string): number {
  * Verify a commit's signature against the key material the attestation carries.
  * Throws with the verifier's own words when it does not check out.
  */
-export function verifyCommitSignature(input: {
+export async function verifyCommitSignature(input: {
   repoDir: string;
   commit: string;
   keyMaterial: Hex;
   keyScheme: number;
-}): void {
-  const { payload, signature } = readCommitObject(input.repoDir, input.commit);
+}): Promise<void> {
+  const { payload, signature } = await readCommitObject(input.repoDir, input.commit);
   if (!signature) {
     throw new Error(`commit ${input.commit} carries no signature, so its author cannot be checked`);
   }
@@ -114,12 +111,11 @@ export function verifyCommitSignature(input: {
       // One principal, one key, namespaced to git. The key comes from the
       // attestation, so nothing in the host's ~/.ssh can make this pass.
       writeFileSync(join(dir, "allowed_signers"), `covenant namespaces="git" ${key}\n`);
-      const result = spawnSync(
+      const result = await runCommand(
         "ssh-keygen",
         ["-Y", "verify", "-f", join(dir, "allowed_signers"), "-I", "covenant", "-n", "git", "-s", join(dir, "signature")],
-        { input: payload, encoding: "utf-8", timeout: 15000 }
+        { input: payload, timeoutMs: 15000 }
       );
-      if (result.error) throw new Error(`ssh-keygen is not available: ${result.error.message}`);
       if (result.status !== 0) {
         throw new Error(
           `commit ${input.commit} is not signed by the key the attestation names: ${(result.stderr || "").trim() || "signature refused"}`
@@ -130,19 +126,17 @@ export function verifyCommitSignature(input: {
 
     if (scheme === SIGNATURE_SCHEMES.openpgp) {
       const home = join(dir, "gnupg");
-      const imported = spawnSync("gpg", ["--homedir", dir, "--batch", "--import"], {
+      const imported = await runCommand("gpg", ["--homedir", dir, "--batch", "--import"], {
         input: key,
-        encoding: "utf-8",
-        timeout: 15000,
+        timeoutMs: 15000,
       });
-      if (imported.error) throw new Error(`gpg is not available: ${imported.error.message}`);
       if (imported.status !== 0) {
         throw new Error(`the attestation's OpenPGP key could not be read: ${(imported.stderr || "").trim()}`);
       }
-      const result = spawnSync(
+      const result = await runCommand(
         "gpg",
         ["--homedir", dir, "--batch", "--no-tty", "--verify", join(dir, "signature"), join(dir, "payload")],
-        { encoding: "utf-8", timeout: 15000 }
+        { timeoutMs: 15000 }
       );
       if (result.status !== 0) {
         throw new Error(
