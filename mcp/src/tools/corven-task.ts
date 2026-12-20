@@ -123,7 +123,7 @@ export function registerTaskTools(server: McpServer): void {
         "  list — List all tasks.\n" +
         "  submit_milestone — Legacy milestone submission (no V5 escrow equivalent; reverts on CovenantEscrow).\n" +
         "  verify_milestone — Legacy milestone approval (no V5 escrow equivalent; reverts on CovenantEscrow).\n\n" +
-        "VERDICT GATE: CovenantEscrow will not release money for a task until a verifier-signed verdict whose score clears the escrow threshold is recorded for it. 'verify' and 'claim' both check this first and explain the gap instead of letting the call revert. Read the current state with action 'verdict'.\n\n" +
+        "VERDICT GATE: CovenantEscrow will not release money for a task until a verifier-signed verdict whose score clears the escrow threshold is recorded for it. 'verify' and 'claim' both check this first and explain the gap instead of letting the call revert. Read the current state with action 'verdict'. The escrow requiring a verdict does not make the verifier's score a reason to pay: the verifier is experimental and is being hardened, and its verdict should not be the only thing gating a payment.\n\n" +
         "WORKFLOW: create -> fund -> submit -> (verdict recorded) -> verify (client) or claim (worker, after deadline)\n" +
         "STATUS VALUES: None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.\n" +
         "NO DEFAULT AMOUNTS: task.create will not invent a payment, a deadline, a description hash or a deliverable hash. Each is required and each is refused with the field name when missing, so nothing is spent or recorded that the caller did not give.\n" +
@@ -133,7 +133,7 @@ export function registerTaskTools(server: McpServer): void {
         "2. Commit your code with tests and documentation\n" +
         "3. Push to GitHub\n" +
         "4. Submit the GitHub URL: corven_task({ action: 'submit', taskId: N, deliverableHash: 'https://github.com/...' })\n" +
-        "5. The auto-verifier clones the repo, runs static analysis, and scores it. The escrow stores only keccak256(deliverableHash); this server also records the URL it hashed, keyed by that hash, so the verifier can resolve the repository. A verifier running against this task from another machine cannot read that index: for a portable deliverable submit an IPFS CID, which the verifier fetches from a gateway instead.\n\n" +
+        "5. The auto-verifier clones the repo, runs static analysis, and scores it. That verifier is experimental and is being hardened: its score is one input, and it should not be the only thing gating a payment. The escrow stores only keccak256(deliverableHash); this server also records the URL it hashed, keyed by that hash, so the verifier can resolve the repository. A verifier running against this task from another machine cannot read that index: for a portable deliverable submit an IPFS CID, which the verifier fetches from a gateway instead.\n\n" +
         "WHEN TO USE: Any task that needs payment, delivery, and verification on-chain.\n\n" +
         "NEXT STEP: Wait for worker to submit, then call corven_task({ action: 'verify' })\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +

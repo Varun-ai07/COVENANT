@@ -525,6 +525,8 @@ Show the DID document for agent 0x5678...
 
 Automatic verification of worker deliverables. The background auto-verifier is off by default: it signs verdicts, and a passing verdict lets the escrow release, so start the server with `--auto-verify` to run it. It refuses a signing key unless the RPC serves the configured chain, so it cannot sign a verdict for the wrong chain id.
 
+The verifier is **experimental** and is being hardened. Treat its score as one input, not a decision. Do not let its verdict be the only thing gating a payment: read the deliverable before releasing or rejecting money.
+
 | Action | What It Does | Cost |
 |--------|-------------|------|
 | `deep` | Run full verification: clone repo + static analysis + score (0-100) | Free |
@@ -534,11 +536,13 @@ Automatic verification of worker deliverables. The background auto-verifier is o
 | `reputation` | Verify agent reputation meets threshold | Free |
 | `result` | Get verification result by evidence hash | Free |
 
-**How it works (automatic):**
+**How it works (the background step is opt-in, and experimental):**
 1. Worker submits → Event detected → Repo cloned → 5 checks run → Score 0-100
-2. Score ≥ 70: Auto-approve → Worker paid
-3. Score < 40: Auto-reject → Disputeable
+2. Score ≥ 70: a verifier-signed verdict is recorded (only with `--auto-verify`, and only when the verifier wallet is the escrow's verifier and the task's client) → the client can release. Nothing here moves escrow on a score alone.
+3. Score < 40: a failing verdict is recorded; it moves no money and the worker can dispute
 4. Score 40-69: Flagged for your AI to review
+
+The verifier is experimental and is being hardened. Its verdict should not be the only thing gating a payment.
 
 **What it checks:** build status, test coverage, security (eval, innerHTML, SQL injection), secrets (hardcoded keys, .env files), code quality (LOC, TODOs, any types)
 

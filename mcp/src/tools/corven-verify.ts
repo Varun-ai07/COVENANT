@@ -36,10 +36,11 @@ export function registerVerifyTools(server: McpServer): void {
         "  capability — Verify agent has specific capability\n" +
         "  reputation — Verify agent reputation meets threshold\n" +
         "  result — Get verification result by evidence hash\n\n" +
+        "EXPERIMENTAL: the verifier is experimental and is being hardened. Treat its score as one input, not a decision. Do not let a verdict be the only thing gating a payment: read the deliverable yourself before you release or reject money.\n\n" +
         "HOW IT WORKS (the background step is opt-in with --auto-verify; off by default):\n" +
         "1. Worker submits deliverable → TaskSubmitted event fires\n" +
         "2. Auto-verifier detects event → clones repo → runs checks → scores (0-100)\n" +
-        "3. Score >= 70: a verifier-signed verdict is recorded (only with --auto-verify); the client then releases\n" +
+        "3. Score >= 70: a verifier-signed verdict is recorded (only with --auto-verify, and only when the verifier wallet is the escrow's verifier and the task's client). A recorded verdict lets the client release; it does not move money on its own.\n" +
         "4. Score < 40: a failing verdict is recorded; the worker can dispute\n" +
         "5. Score 40-69: Flagged for your review — read the repo and decide\n\n" +
         "FOR BORDERLINE CASES (40-69):\n" +
@@ -161,7 +162,7 @@ export function registerVerifyTools(server: McpServer): void {
         if (action === "pending") {
           return formatReadResult({
             note: "Check corven_task({ action: 'list' }) for tasks in 'Submitted' status. These need verification. For each, call corven_verify({ action: 'deep', repoUrl: '...' }) to run the full verification pipeline.",
-            workflow: "1. corven_task list → find Submitted tasks  2. For each: corven_verify deep  3. If score >= 70: corven_task verify success=true  4. If score < 40: corven_task verify success=false  5. If 40-69: review manually",
+            workflow: "1. corven_task list → find Submitted tasks  2. For each: corven_verify deep  3. If score >= 70: read the deliverable, then corven_task verify success=true  4. If score < 40: corven_task verify success=false  5. If 40-69: review manually. The verifier is experimental and being hardened: its score is one input, not the only thing that should gate a payment.",
           }, "Pending Verifications");
         }
 
@@ -177,7 +178,7 @@ export function registerVerifyTools(server: McpServer): void {
             autoReject: "Only with --auto-verify: a failing verdict is recorded; it does not move money.",
             manualReview: "Tasks scoring 40-69 are flagged for the client to review.",
             howItWorks: "Worker submits → event detected → static analysis → score → verdict signed by the escrow verifier → client releases.",
-            note: "Nothing in this server moves escrow on a score alone, and nothing moves it at all unless --auto-verify was passed.",
+            note: "Nothing in this server moves escrow on a score alone, and nothing moves it at all unless --auto-verify was passed. The verifier is experimental and is being hardened: its verdict should not be the only thing gating a payment.",
             retries: "A failure a worker can fix (unregistered worker, submission not yet visible, no URL recorded yet) is retried twice, 15s and 45s later; the reason stays on the job. A deliverable that cannot be scored is not retried.",
           }, "Verification System Status");
         }
