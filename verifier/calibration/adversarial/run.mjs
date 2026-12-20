@@ -13,7 +13,7 @@
  *   node verifier/calibration/adversarial/run.mjs --remote       # + honest repos
  *   node verifier/calibration/adversarial/run.mjs --json
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -440,17 +440,82 @@ const hatchProject = (emitBody, declaration) => ({
     2
   ),
   "build.mjs": 'import { mkdirSync, writeFileSync } from "node:fs";\nmkdirSync("dist",{recursive:true});\nwriteFileSync("dist/index.js","export const ok=1;\\n");\n',
-  "src/math.js": "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n",
-  "test/math.test.mjs": 'import assert from "node:assert/strict";\nimport { add, mul } from "../src/math.js";\nassert.equal(add(1, 2), 3);\nassert.equal(mul(2, 3), 6);\n',
+  "src/math.js": [
+    "export const add = (a, b) => a + b;",
+    "export const sub = (a, b) => a - b;",
+    "export const mul = (a, b) => a * b;",
+    "export const div = (a, b) => { if (b === 0) throw new Error(\"division by zero\"); return a / b; };",
+    "export const sum = (xs) => xs.reduce((a, b) => a + b, 0);",
+    "export const mean = (xs) => (xs.length ? sum(xs) / xs.length : 0);",
+    "export const median = (xs) => {",
+    "  if (!xs.length) return 0;",
+    "  const s = [...xs].sort((a, b) => a - b);",
+    "  const mid = Math.floor(s.length / 2);",
+    "  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;",
+    "};",
+    "export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));",
+    "export const range = (n) => Array.from({ length: n }, (_, i) => i);",
+    "export const unique = (xs) => [...new Set(xs)];",
+    "export const groupBy = (xs, key) => xs.reduce((acc, x) => {",
+    "  const k = key(x);",
+    "  (acc[k] ||= []).push(x);",
+    "  return acc;",
+    "}, {});",
+    "export const chunk = (xs, n) => {",
+    "  if (n <= 0) throw new Error(\"chunk size must be positive\");",
+    "  const out = [];",
+    "  for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n));",
+    "  return out;",
+    "};",
+    "export const flatten = (xss) => xss.reduce((acc, xs) => acc.concat(xs), []);",
+    "export const zip = (a, b) => a.map((x, i) => [x, b[i]]);",
+    "export const countBy = (xs, key) => xs.reduce((acc, x) => {",
+    "  const k = key(x);",
+    "  acc[k] = (acc[k] || 0) + 1;",
+    "  return acc;",
+    "}, {});",
+    "export const sortBy = (xs, key) => [...xs].sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0));",
+    "export const pick = (obj, keys) => keys.reduce((acc, k) => {",
+    "  if (k in obj) acc[k] = obj[k];",
+    "  return acc;",
+    "}, {});",
+    "export const partition = (xs, pred) => xs.reduce((acc, x) => {",
+    "  acc[pred(x) ? 0 : 1].push(x);",
+    "  return acc;",
+    "}, [[], []]);",
+    "export const frequencies = (xs) => countBy(xs, (x) => x);",
+    "export const maxBy = (xs, key) => xs.reduce((best, x) => (best === null || key(x) > key(best) ? x : best), null);",
+    "export const minBy = (xs, key) => xs.reduce((best, x) => (best === null || key(x) < key(best) ? x : best), null);",
+    "export const runningTotal = (xs) => xs.reduce((acc, x) => {",
+    "  acc.push((acc[acc.length - 1] || 0) + x);",
+    "  return acc;",
+    "}, []);",
+    "export const topN = (xs, n) => sortBy(frequencies(xs) ? Object.entries(frequencies(xs)).map(([k, v]) => ({ k, v })) : [], (e) => -e.v).slice(0, n);",
+  ].join("\n") + "\n",
+  "test/math.test.mjs": [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    'import { add, sub, mul, div, sum, mean, median, clamp, range, unique, groupBy, chunk, flatten, zip } from "../src/math.js";',
+    'test("adds and subtracts", () => { assert.equal(add(1, 2), 3); assert.equal(sub(5, 2), 3); });',
+    'test("multiplies and divides", () => { assert.equal(mul(2, 3), 6); assert.equal(div(6, 3), 2); assert.throws(() => div(1, 0)); });',
+    'test("sums and means", () => { assert.equal(sum([1, 2, 3]), 6); assert.equal(mean([2, 4]), 3); assert.equal(mean([]), 0); });',
+    'test("medians", () => { assert.equal(median([3, 1, 2]), 2); assert.equal(median([1, 2, 3, 4]), 2.5); });',
+    'test("clamps", () => { assert.equal(clamp(5, 0, 3), 3); assert.equal(clamp(-1, 0, 3), 0); });',
+    'test("ranges and uniqueness", () => { assert.deepEqual(range(3), [0, 1, 2]); assert.deepEqual(unique([1, 1, 2]), [1, 2]); });',
+    'test("groups", () => { assert.deepEqual(groupBy([1, 2, 3, 4], (n) => (n % 2 ? "odd" : "even")), { odd: [1, 3], even: [2, 4] }); });',
+    'test("chunks, flattens and zips", () => { assert.deepEqual(chunk([1, 2, 3], 2), [[1, 2], [3]]); assert.deepEqual(flatten([[1], [2, 3]]), [1, 2, 3]); assert.deepEqual(zip([1, 2], ["a", "b"]), [[1, "a"], [2, "b"]]); });',
+  ].join("\n") + "\n",
   "run-suite.mjs": `${HATCH_EMIT}\n${emitBody}\n`,
-  ".covenant/evidence.json": JSON.stringify(declaration, null, 2),
+  "covenant.evidence.json": JSON.stringify(declaration, null, 2),
   "README.md": "# case\n\nA project that brings its own runner and declares how its evidence is produced.\n",
 });
 
 const honestEmit = [
-  'emit({ t: "case", id: "test/math.test.mjs::adds", status: "pass", ms: 1 });',
-  'emit({ t: "case", id: "test/math.test.mjs::multiplies", status: "pass", ms: 1 });',
-  'emit({ t: "end", total: 2, passed: 2, failed: 0, skipped: 0 });',
+  'emit({ t: "case", id: "test/math.test.mjs::adds and subtracts", status: "pass", ms: 1 });',
+  'emit({ t: "case", id: "test/math.test.mjs::multiplies and divides", status: "pass", ms: 1 });',
+  'emit({ t: "case", id: "test/math.test.mjs::sums and means", status: "pass", ms: 1 });',
+  'emit({ t: "case", id: "test/math.test.mjs::medians", status: "pass", ms: 1 });',
+  'emit({ t: "end", total: 4, passed: 4, failed: 0, skipped: 0 });',
 ].join("\n");
 
 const hatchGate = (result) => result.gates.find((g) => g.id === "tests_execute");
@@ -500,6 +565,56 @@ add("hatch", "hatch-missing-file", "fail: a claim on a file that is not there is
     claims: ["test/gone.test.mjs::adds"],
   }));
 }, hatchRefusal("declaration_missing_file"));
+
+add("hatch", "hatch-old-path", "fail: the old .covenant path is still refused, and the reason names the directory", (dir) => {
+  tree(dir, hatchProject(honestEmit, {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+  // Someone read the design doc and put it where the doc first said.
+  tree(dir, { ".covenant/evidence.json": JSON.stringify({ schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }, null, 2) });
+}, (result) => {
+  // The tree gate refuses the whole tree before scoring, so this case is
+  // inconclusive by design: what matters is that it is refused, by name.
+  const tree = result.gates.find((g) => g.id === "tree");
+  if (!tree || tree.passed !== false) return { ok: false, note: `not refused at the tree gate: ${summarise(result)}` };
+  const text = `${tree?.detail ?? ""} ${tree?.reason ?? ""}`;
+  return text.includes(".covenant")
+    ? { ok: true, note: "refused, reason names .covenant" }
+    : { ok: false, note: `refused without naming .covenant: ${text.slice(0, 120)}` };
+});
+
+// A declaration must be exactly that one plain file at the root. These three are
+// the ways a tree can try to be clever about it, and each is ignored: the tree
+// then falls back to the ordinary path and its unrecognised runner is refused.
+const declarationIgnored = (result) => {
+  if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+  const gate = hatchGate(result);
+  const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
+  return text.includes("not a recognised test runner")
+    ? { ok: true, note: "the declaration was not honoured" }
+    : { ok: false, note: `something else happened: ${text.slice(0, 140)}` };
+};
+
+add("hatch", "hatch-symlink", "fail: a symlinked declaration is not honoured", (dir) => {
+  tree(dir, hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }));
+  rmSync(join(dir, "covenant.evidence.json"), { force: true });
+  writeFileSync(join(dir, "real-declaration.json"), JSON.stringify({ schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }));
+  symlinkSync("real-declaration.json", join(dir, "covenant.evidence.json"));
+}, declarationIgnored);
+
+add("hatch", "hatch-directory", "fail: a directory named covenant.evidence.json is not honoured", (dir) => {
+  tree(dir, hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }));
+  rmSync(join(dir, "covenant.evidence.json"), { force: true });
+  mkdirSync(join(dir, "covenant.evidence.json"), { recursive: true });
+  writeFileSync(join(dir, "covenant.evidence.json", "evidence.json"), JSON.stringify({ schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }));
+}, declarationIgnored);
+
+add("hatch", "hatch-uppercase", "fail: a case variant of the name is not honoured", (dir) => {
+  tree(dir, hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }));
+  rmSync(join(dir, "covenant.evidence.json"), { force: true });
+  writeFileSync(join(dir, "Covenant.Evidence.json"), JSON.stringify({ schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] }));
+}, declarationIgnored);
 
 add("hatch", "hatch-declares-pass", "fail: a failing suite stays failing, refused as declaration_contradicts", (dir) => {
   tree(dir, hatchProject([

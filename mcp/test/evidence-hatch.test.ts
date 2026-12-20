@@ -2,10 +2,10 @@
  * The escape hatch, negatives first.
  *
  * A tree that brings its own runner declares how its evidence is produced in
- * .covenant/evidence.json. The declaration chooses the channel, never the
- * result: the verifier runs the command itself, holds the pipe and the token,
- * and decides from its own tally. Each of these cases is one way a declaration
- * could try to be more than that, and each must be refused by name.
+ * covenant.evidence.json at the repository root. The declaration chooses the
+ * channel, never the result: the verifier runs the command itself, holds the
+ * pipe and the token, and decides from its own tally. Each of these cases is
+ * one way a declaration could be more than that, and each must be refused by name.
  */
 import assert from "node:assert/strict";
 import { parseDeclaration, judgeDeclaredEvidence, fileOf } from "../src/lib/evidence-hatch.js";

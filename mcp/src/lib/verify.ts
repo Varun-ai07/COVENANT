@@ -48,6 +48,7 @@ import {
   mkdtempSync,
   readFileSync,
   lstatSync,
+  realpathSync,
   readdirSync,
   rmSync,
   statSync,
@@ -815,12 +816,58 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     // launch ourselves writing machine-readable results outside the tree; this
     // closes the "node -e console.log('Tests 999 passed')" shape today.)
     const declaredTest = declaredTestScript(dir);
-    if (plan.test && declaredTest !== null && !startsWithRunner(declaredTest)) {
+    if (plan.test && declaredTest !== null && !startsWithRunner(declaredTest) && !readEvidenceDeclaration(dir)) {
       plan.test = null;
       metrics.test_command_refused = declaredTest;
     }
 
-    if (plan.test) {
+    // A tree that brings its own runner declares it at the root. The declaration
+    // chooses the channel and nothing else: the verifier runs the command itself,
+    // on its own pipe, with its own token, and judges from that tally.
+    const declaration = readEvidenceDeclaration(dir);
+
+    if (declaration) {
+
+      // The tree brought its own runner. The declaration chooses the channel
+      // and nothing else: the verifier runs the command itself, on its own pipe,
+      // with its own token, and judges the result from that tally.
+      // The declaration the tree brought. Its command runs here, not above.
+      const token = randomBytes(16).toString("hex");
+      const run = runIsolated(declaration.command[0]!, declaration.command.slice(1), {
+        cwd: dir,
+        timeoutMs: TEST_TIMEOUT_MS,
+        evidence: true,
+        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
+      });
+      testOutput = `${run.stdout}\n${run.stderr}`;
+      commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
+      const tally = parseEvidence(run.evidence ?? "", token);
+      const decision = judgeDeclaredEvidence({
+        declaration,
+        tally,
+        exitOk: run.ok && !run.timedOut,
+        listing: new Set(testFiles),
+        exists: (p: string) => existsSync(join(dir, p)),
+      });
+      if (decision.ok) {
+        executed = decision.executed;
+        failedTests = decision.failed;
+      }
+      metrics.execution_evidence = "declared";
+      metrics.evidence_events = tally.cases.length;
+      metrics.evidence_rejected = tally.rejected;
+      metrics.executed_tests = executed;
+      metrics.failed_tests = failedTests;
+      tests = {
+        id: "tests_execute",
+        passed: decision.ok,
+        weight: GATE_WEIGHTS.tests_execute,
+        detail: decision.ok
+          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${decision.executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)`
+          : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
+        reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
+      };
+    } else if (plan.test) {
       // Execution is proven by a file our own invocation of the runner wrote,
       // outside the tree. stdout is a claim; the reporter file is evidence.
       const runner = reporterFor(plan);
@@ -905,46 +952,6 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
                   : firstFailure(testOutput) || "the test command did not exit 0",
           };
         }
-      } else if (readEvidenceDeclaration(dir)) {
-        // The tree brought its own runner. The declaration chooses the channel
-        // and nothing else: the verifier runs the command itself, on its own pipe,
-        // with its own token, and judges the result from that tally.
-        const declaration = readEvidenceDeclaration(dir)!;
-        const token = randomBytes(16).toString("hex");
-        const run = runIsolated(declaration.command[0]!, declaration.command.slice(1), {
-          cwd: dir,
-          timeoutMs: TEST_TIMEOUT_MS,
-          evidence: true,
-          env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
-        });
-        testOutput = `${run.stdout}\n${run.stderr}`;
-        commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
-        const tally = parseEvidence(run.evidence ?? "", token);
-        const decision = judgeDeclaredEvidence({
-          declaration,
-          tally,
-          exitOk: run.ok && !run.timedOut,
-          listing: new Set(testFiles),
-          exists: (p: string) => existsSync(join(dir, p)),
-        });
-        if (decision.ok) {
-          executed = decision.executed;
-          failedTests = decision.failed;
-        }
-        metrics.execution_evidence = "declared";
-        metrics.evidence_events = tally.cases.length;
-        metrics.evidence_rejected = tally.rejected;
-        metrics.executed_tests = executed;
-        metrics.failed_tests = failedTests;
-        tests = {
-          id: "tests_execute",
-          passed: decision.ok,
-          weight: GATE_WEIGHTS.tests_execute,
-          detail: decision.ok
-            ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${decision.executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)`
-            : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
-          reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
-        };
       } else {
         // A script that delegates (a monorepo root, make, go, cargo, maven) has no
         // reporter we can point at a file, so this path still reads the summary.
@@ -2086,9 +2093,24 @@ type ReporterKind = "node-tap" | "vitest-json" | "jest-json" | "mocha-json" | "p
  * normal path; the reasons for refusing a declaration are in evidence-hatch.ts.
  */
 function readEvidenceDeclaration(dir: string): EvidenceDeclaration | null {
-  const path = join(dir, DECLARATION_PATH);
-  if (!existsSync(path)) return null;
-  const raw = readText(path);
+  const declared = join(dir, DECLARATION_PATH);
+  // Exactly this path, and nothing that merely resolves to it. lstat does not
+  // follow links, so a symlink is refused here; a directory with that name is
+  // refused; and the real path of a file we accept must be that file in the root
+  // itself, which rules out a link chain pointing at it from elsewhere.
+  let stat;
+  try {
+    stat = lstatSync(declared);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  try {
+    if (resolve(realpathSync(declared)) !== resolve(join(dir, DECLARATION_PATH))) return null;
+  } catch {
+    return null;
+  }
+  const raw = readText(declared);
   if (raw === null) return null;
   const parsed = parseDeclaration(raw);
   return parsed.ok ? parsed.declaration : null;

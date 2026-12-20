@@ -5,7 +5,7 @@
  * wrapper script, ava, bun, a shell suite — emits no events on the verifier's
  * pipe, and fail-closed refuses it. That is the safe direction but it makes an
  * honest project impossible to score, so a tree may declare how its evidence is
- * produced in `.covenant/evidence.json`:
+ * produced in `covenant.evidence.json` at its root:
  *
  *   { "schema": "covenant.evidence.v1",
  *     "command": ["node", "./scripts/run-suite.mjs"],
@@ -24,7 +24,17 @@
  *   5. declaration_contradicts  the declaration says pass and the tally says no
  */
 
-export const DECLARATION_PATH = ".covenant/evidence.json";
+/**
+ * The declaration lives at the repository root, as one named file.
+ *
+ * It used to be .covenant/evidence.json, and the tree gate refuses .covenant
+ * outright: those paths can carry a prebuilt artefact or a fake tool, and a
+ * directory exception - even one narrowed to a single filename - tells every
+ * later contributor that the directory is a place to put things. One named file
+ * at the root is an exception of exactly one path, and it is visible in a diff.
+ * .covenant stays refused, and a tree that ships it still fails.
+ */
+export const DECLARATION_PATH = "covenant.evidence.json";
 
 export interface EvidenceDeclaration {
   schema: "covenant.evidence.v1";
