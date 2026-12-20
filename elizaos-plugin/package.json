@@ -1,6 +1,6 @@
 {
   "name": "@covenant/elizaos-plugin",
-  "version": "3.1.6",
+  "version": "3.1.7",
   "description": "COVENANT Protocol plugin for ElizaOS - agent economy tools",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
