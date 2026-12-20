@@ -60,4 +60,4 @@ __all__ = [
     "DEFAULT_RPC_URLS",
 ]
 
-__version__ = "3.1.5"
+__version__ = "3.1.6"
