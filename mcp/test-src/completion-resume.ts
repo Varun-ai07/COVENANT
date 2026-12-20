@@ -11,8 +11,17 @@ import assert from "node:assert/strict";
 import { AutoVerifier } from "../src/auto-verifier.js";
 import { loadStore, saveStore } from "../src/lib/store.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 const STORE = "pending_completions";
 const TASK = 991234n;
@@ -84,16 +93,3 @@ test("a task that is no longer Submitted is dropped, not paid twice", async () =
   const left = loadStore<Record<string, unknown>>(STORE, {});
   assert.equal(left[String(TASK)], undefined);
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\ncompletion-resume: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);

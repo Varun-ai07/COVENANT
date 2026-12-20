@@ -14,8 +14,17 @@ import { dirname, join } from "node:path";
 import { assertWorkerRegistered } from "../src/lib/worker-registration.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 const IDENTITY = "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf" as const;
 const WORKER = "0x5260956747Aff01B7f487057a3AB562E9Aff4873" as const;
@@ -68,10 +77,8 @@ test("the auto-verifier calls the shared check and keeps no private copy", () =>
 
 const BOT = join(here, "..", "..", "agents", "scripts", "verifier-bot.ts");
 const hasBot = existsSync(BOT);
-const skipped: string[] = [];
 const skip = (name: string, why: string) => {
-  skipped.push(`${name} (${why})`);
-  console.log(`SKIP  ${name} — ${why}`);
+  nodeTest(name, { skip: why }, () => {});
 };
 if (!hasBot) {
   skip("the bot calls the shared check and keeps no private copy", "agents/ is not beside this package");
@@ -92,16 +99,3 @@ if (hasBot) test("the bot refuses before it signs: the check precedes the wallet
   assert.ok(check > 0, "check present");
   assert.ok(sign > check, "the registration check sits before any write");
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\nworker-registration: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);

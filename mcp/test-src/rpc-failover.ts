@@ -8,8 +8,17 @@
 import assert from "node:assert/strict";
 import { failoverTransport, rpcUrls, describeRpcServing } from "../src/lib/rpc-failover.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 const client = (behaviour: () => Promise<unknown>, calls: string[], tag: string) => ({
   async request() {
@@ -54,16 +63,3 @@ test("more than one endpoint is always configured", () => {
   const urls = rpcUrls();
   assert.ok(urls.length >= 2, `only ${urls.length} endpoint(s)`);
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\nrpc-failover: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);

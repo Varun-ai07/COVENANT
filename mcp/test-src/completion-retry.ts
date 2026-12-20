@@ -10,8 +10,17 @@
 import assert from "node:assert/strict";
 import { classifyWriteError, writeWithRetry } from "../src/lib/retry-write.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 const dead = () => new Error("RPC Request failed.\n\nURL: https://sepolia.base.org\n\nDetails: connect ECONNREFUSED 127.0.0.1:8545");
 const revert = () => Object.assign(new Error("The contract function \"completeTask\" reverted."), { details: "execution reverted" });
@@ -70,16 +79,3 @@ test("a dead endpoint that never comes back gives up with the task still unhandl
   assert.equal(calls, 4, "bounded, not infinite");
   assert.equal(result.attempts, 4);
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\ncompletion-retry: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);

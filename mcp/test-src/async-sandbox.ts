@@ -5,12 +5,13 @@
  * verification runs the MCP server answers nothing. runIsolatedAsync must produce
  * the same result - stdout, stderr, exit status, and the fd-3 evidence lines - and
  * must not block: a timer has to fire while the sandboxed command is running.
+ *
+ * Every check is a node:test subtest, so `node --test` is the form that runs it and
+ * each check keeps the name it had when this file was run by hand.
  */
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { runIsolatedAsync } from "../src/lib/sandbox.js";
-
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
 
 const opts = { cwd: "/tmp", timeoutMs: 15000 };
 
@@ -42,7 +43,9 @@ test("a timeout kills the step and says so", async () => {
 
 test("the event loop keeps running while the sandboxed command does", async () => {
   let ticks = 0;
-  const timer = setInterval(() => { ticks++; }, 50);
+  const timer = setInterval(() => {
+    ticks++;
+  }, 50);
   const r = await runIsolatedAsync("sleep", ["1"], opts);
   clearInterval(timer);
   assert.equal(r.exitCode, 0);
@@ -60,16 +63,3 @@ test("two steps can be in flight at once", async () => {
   assert.equal(b.exitCode, 0);
   assert.ok(elapsed < 1900, `the two steps were serialised: ${elapsed}ms`);
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\nasync-sandbox: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);

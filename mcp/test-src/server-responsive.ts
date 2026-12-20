@@ -7,33 +7,52 @@
  * looks hung. This test drives the real MCP server over an in-memory transport:
  * one tool call starts a verification, and a second tool call is served and
  * returns while that verification is still running.
+ *
+ * The measurement is unchanged from the hand-run version: the help call is timed
+ * on its own, and it is only meaningful because the verification it overlaps is
+ * still in flight when the help call returns. node:test runs the checks in a file
+ * one at a time, so nothing else in this process competes with either call; other
+ * files run in their own processes.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { registerVerifyTools } from "../src/tools/corven-verify.js";
 import { registerCovenantHelpTools } from "../src/tools/covenant-help.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
-
 /** A small but real tree: the verification has to do actual work to overlap. */
 function makeTree(): string {
   const dir = mkdtempSync(join(tmpdir(), "covenant-responsive-"));
   mkdirSync(join(dir, "src"), { recursive: true });
   mkdirSync(join(dir, "test"), { recursive: true });
-  writeFileSync(join(dir, "package.json"), JSON.stringify({
-    name: "case", version: "1.0.0", private: true, type: "module",
-    scripts: { build: "node --check src/index.js", test: "node --test" },
-  }, null, 2));
-  writeFileSync(join(dir, "src", "index.js"), "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n");
-  writeFileSync(join(dir, "test", "index.test.js"),
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify(
+      {
+        name: "case",
+        version: "1.0.0",
+        private: true,
+        type: "module",
+        scripts: { build: "node --check src/index.js", test: "node --test" },
+      },
+      null,
+      2
+    )
+  );
+  writeFileSync(
+    join(dir, "src", "index.js"),
+    "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n"
+  );
+  writeFileSync(
+    join(dir, "test", "index.test.js"),
     'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add, mul } from "../src/index.js";\n' +
-    'test("adds", () => { assert.equal(add(1, 2), 3); });\ntest("multiplies", () => { assert.equal(mul(2, 3), 6); });\n');
+      'test("adds", () => { assert.equal(add(1, 2), 3); });\ntest("multiplies", () => { assert.equal(mul(2, 3), 6); });\n'
+  );
   return dir;
 }
 
@@ -55,7 +74,10 @@ test("another tool call is served while a verification runs", async () => {
   const client = await connect();
   try {
     const started = Date.now();
-    const verification = client.callTool({ name: "corven_verify", arguments: { action: "deep", target: dir, depth: "quick" } });
+    const verification = client.callTool({
+      name: "corven_verify",
+      arguments: { action: "deep", target: dir, depth: "quick" },
+    });
     // Give the verification a moment to be genuinely in flight.
     await new Promise((r) => setTimeout(r, 150));
     const helpStart = Date.now();
@@ -76,18 +98,3 @@ test("another tool call is served while a verification runs", async () => {
     open.length = 0;
   }
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\nserver-responsive: ${tests.length - failed}/${tests.length} passed`);
-// The MCP server keeps transport handles open by design; this file proves a
-// property and then exits rather than waiting for the loop to drain.
-process.exit(failed ? 1 : 0);

@@ -11,8 +11,17 @@
 import assert from "node:assert/strict";
 import { SignerQueue, sendSerialised, isNonceSymptom } from "../src/lib/write-queue.js";
 
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
+// Every check is a node:test subtest, so the runner emits one TAP line per check
+// with the name it already had. `node --test` is the form the verifier executes;
+// a chain of `tsx test/x.test.ts && ...` is a loader, not a runner, so the engine
+// refused to run it at all.
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
 
 /** A wallet that hands out nonces the way a node does: next unused, one at a time. */
 function node() {
@@ -114,16 +123,3 @@ test("a rejected write does not poison the queue for the next one", async () => 
   const ok = await sendSerialised(queue, async () => "0xafter");
   assert.equal(ok, "0xafter");
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\nwrite-queue: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);
