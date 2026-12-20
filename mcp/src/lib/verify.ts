@@ -381,7 +381,16 @@ const INSTALL_TIMEOUT_MS = 240_000;
 const BUILD_TIMEOUT_MS = 180_000;
 const TEST_TIMEOUT_MS = 300_000;
 
-/** Shared package caches. They change how fast a run is, never what it installs. */
+/**
+ * Shared package caches: one directory each for npm, pip, go, cargo, maven and
+ * gradle, reused between runs.
+ *
+ * NOT fixed, on purpose. A stale or poisoned entry here can change what a build
+ * resolves, which is the same class of bug as the per-tree virtualenv that used to
+ * be reused: the result of a run depending on what an earlier run left behind.
+ * Wiping them per run would make every verification a full download, and how slow
+ * the verifier is for every user is a decision, not a bug fix. Named here so the
+ * risk is written down where the code that has it lives. */
 const CACHE_ROOT = join(tmpdir(), "covenant-verify-cache");
 
 // ─── Clone ───────────────────────────────────────────────────
@@ -1547,7 +1556,24 @@ function pythonPlan(dir: string, allowInstall: boolean): Plan {
   // tree: inside it, a deliverable could ship .covenant/venv/bin/python and every
   // "pytest" run would be its own interpreter. The deliverable's package is never
   // installed either, so no build backend of theirs runs.
-  const venv = join(tmpdir(), `covenant-venv-${createHash("sha256").update(dir).digest("hex").slice(0, 12)}`);
+  // Per run, not per tree. A venv keyed by the tree is found again by the next run,
+  // so the same tree proves different things depending on what a previous run left
+  // in the temp directory: with one cached the build runs, without it the
+  // interpreter is missing and the build fails. Two runs of one tree must not be
+  // able to share an environment, and a score must not depend on a cache nobody
+  // knows exists.
+  const venv = join(tmpdir(), `covenant-venv-${randomBytes(12).toString("hex")}`);
+  if (allowInstall) {
+    // Removed when this process exits, so a scoring run leaves nothing behind for
+    // the next one to inherit. Best effort: a leaked temp venv is not a failure.
+    process.once("exit", () => {
+      try {
+        rmSync(venv, { recursive: true, force: true });
+      } catch {
+        /* nothing to clean */
+      }
+    });
+  }
   // Created on the host, then bound into both namespaces: a virtualenv inside the
   // tree could be shipped by the deliverable, and one inside the namespace's
   // tmpfs would not survive the install step.
