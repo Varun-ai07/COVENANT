@@ -27,8 +27,8 @@ import {
 } from "viem";
 import { failoverTransport, rpcUrls, describeRpcServing } from "./lib/rpc-failover.js";
 import { privateKeyToAccount } from "viem/accounts";
-import { execFileSync } from "child_process";
-import { existsSync, rmSync } from "fs";
+import { execFileSync, spawn } from "child_process";
+import { existsSync, mkdirSync, rmSync } from "fs";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
 import { loadStore, saveStore } from "./lib/store.js";
@@ -73,11 +73,15 @@ interface PendingCompletion {
 }
 const COVENANT_IDENTITY = CONTRACTS.AgentRegistry as Address;
 
-const ESCROW_ABI = [
+export const ESCROW_ABI = [
   { "type": "event", "name": "TaskSubmitted", "inputs": [{ "name": "taskId", "type": "uint256", "indexed": true }, { "name": "worker", "type": "address", "indexed": true }, { "name": "deliverableHash", "type": "bytes32", "indexed": false }] },
   { "type": "event", "name": "TaskCreated", "inputs": [{ "name": "taskId", "type": "uint256", "indexed": true }, { "name": "client", "type": "address", "indexed": true }, { "name": "metaHash", "type": "bytes32", "indexed": false }] },
   { "name": "getTask", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "client", "type": "address" }, { "name": "worker", "type": "address" }, { "name": "amount", "type": "uint128" }, { "name": "deadline", "type": "uint32" }, { "name": "status", "type": "uint8" }, { "name": "disputeCount", "type": "uint8" }, { "name": "metaHash", "type": "bytes32" }] },
   { "name": "completeTask", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "clientSignature", "type": "bytes" }], "outputs": [] },
+  // The call the loop uses to move money on a failing verdict. Permissionless,
+  // gated by the escrow on the task being Submitted, a verdict on record for
+  // the current metaHash, and that verdict scoring below its threshold.
+  { "name": "rejectByVerdict", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "refunded", "type": "uint128" }] },
   { "name": "failTask", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "reason", "type": "bytes32" }], "outputs": [] },
   { "name": "taskCount", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "uint256" }] },
   // fix/thesis: a release requires a verifier-signed verdict at or above the
@@ -185,6 +189,114 @@ export function assertSubmissionCoherent(
       `task ${taskId}: the submission index names ${indexedUrl} but the attestation names ${attested.repoUrl}; refusing to score either`
     );
   }
+}
+
+
+/**
+ * The subtree an attestation names, as something git can materialise.
+ *
+ * `path` in the attestation is the tree the worker says will be scored, and the
+ * artifactHash is that tree's hash. Scoring the whole checkout instead makes the
+ * two different things: a clean subtree cannot vouch for a poisoned sibling, and
+ * a planted fixture elsewhere sinks a good subtree. Empty or "/" means the whole
+ * tree, which is what submissions made before paths existed carry.
+ */
+export function subtreeSpec(commit: string, path: string | undefined): string | null {
+  const cleaned = (path ?? "").trim();
+  if (!cleaned || cleaned === "/" || cleaned === ".") return null;
+  if (cleaned.startsWith("/") || cleaned.includes("..") || cleaned.includes("\\")) {
+    throw new Error(`the attested path ${JSON.stringify(cleaned)} is not a path inside the repository; refusing to score it`);
+  }
+  return `${commit}:${cleaned}`;
+}
+
+/**
+ * Materialise one tree from a clone into a clean directory, shell-free.
+ *
+ * git archive streams the tree and tar unpacks it; neither sees a shell, so a
+ * path or commit that carries shell syntax is a git error rather than a command.
+ * A tree that cannot be produced throws: falling back to the whole checkout
+ * would reintroduce exactly the mismatch this exists to remove.
+ */
+export async function materialiseSubtree(
+  repoDir: string,
+  spec: string,
+  destDir: string
+): Promise<void> {
+  mkdirSync(destDir, { recursive: true });
+  await new Promise<void>((resolve, reject) => {
+    const archive = spawn("git", ["-C", repoDir, "archive", "--format=tar", spec], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const untar = spawn("tar", ["-x", "-C", destDir], { stdio: ["pipe", "ignore", "pipe"] });
+    let archiveErr = "";
+    let untarErr = "";
+    archive.stderr.on("data", (d) => (archiveErr += String(d)));
+    untar.stderr.on("data", (d) => (untarErr += String(d)));
+    archive.stdout.pipe(untar.stdin);
+    let pending = 2;
+    const done = () => {
+      if (--pending > 0) return;
+      if (archiveFailed) {
+        reject(new Error(`the attested tree ${spec} could not be produced: ${archiveErr.trim() || "git archive failed"}`));
+        return;
+      }
+      if (untarFailed) {
+        reject(new Error(`the attested tree ${spec} could not be unpacked: ${untarErr.trim() || "tar failed"}`));
+        return;
+      }
+      resolve();
+    };
+    let archiveFailed = false;
+    let untarFailed = false;
+    archive.on("close", (code) => {
+      archiveFailed = code !== 0;
+      done();
+    });
+    untar.on("close", (code) => {
+      untarFailed = code !== 0;
+      done();
+    });
+    archive.on("error", (err) => {
+      archiveFailed = true;
+      archiveErr += String(err);
+      done();
+    });
+    untar.on("error", (err) => {
+      untarFailed = true;
+      untarErr += String(err);
+      done();
+    });
+  });
+}
+
+/**
+ * What the loop is allowed to do with a score.
+ *
+ * The escrow decides the money, not this function: a release needs a verdict on
+ * chain that clears the threshold, and a rejection needs one that does not.
+ * What this pins is that the loop never attempts an action the contract will
+ * refuse, which is how a failing verdict ended up recording a number and
+ * leaving the client's money in escrow.
+ */
+export type AutoDecision =
+  | "release"
+  | "reject"
+  | "await-client"
+  | "manual-review"
+  | "record-only";
+
+export function autoDecision(input: {
+  verdict: "pass" | "fail" | "partial";
+  verdictRecorded: boolean;
+  walletIsClient: boolean;
+}): AutoDecision {
+  // Without a verdict on chain neither path can run: completeTask needs a
+  // passing one and rejectByVerdict needs a failing one.
+  if (!input.verdictRecorded) return "record-only";
+  if (input.verdict === "pass") return input.walletIsClient ? "release" : "await-client";
+  if (input.verdict === "fail") return "reject";
+  return "manual-review";
 }
 
 /**
@@ -849,11 +961,35 @@ export class AutoVerifier {
         });
       }
 
-      const report = scoreRepository(tmpDir, {
-        repoUrl,
-        commit,
-        requirements: `task ${taskId}`,
-      });
+      // Score the tree the attestation bound, not the checkout around it. The
+      // artifactHash above proves which tree was attested; scoring anything else
+      // would judge a different thing than the worker signed for.
+      let scoringDir = tmpDir;
+      let scoringCleanup: (() => void) | null = null;
+      if (attestation) {
+        const spec = subtreeSpec(commit, attestation.path);
+        if (spec) {
+          const subtreeDir = `${tmpDir}-subtree`;
+          await materialiseSubtree(tmpDir, spec, subtreeDir);
+          scoringDir = subtreeDir;
+          scoringCleanup = () => {
+            try {
+              rmSync(subtreeDir, { recursive: true, force: true });
+            } catch {}
+          };
+        }
+      }
+
+      let report;
+      try {
+        report = scoreRepository(scoringDir, {
+          repoUrl,
+          commit,
+          requirements: `task ${taskId}`,
+        });
+      } finally {
+        scoringCleanup?.();
+      }
 
       return {
         score: report.score,
@@ -1093,20 +1229,24 @@ export class AutoVerifier {
       // verifier-signed verdict on chain. Sign and submit it first, whatever the
       // verdict is, so the outcome is recorded either way.
       const verdictRecorded = await this.submitVerdictForJob(job, result);
-      if (!verdictRecorded && result.verdict === "pass") {
-        console.error(`[AutoVerifier] Task ${job.taskId}: verdict not submitted, cannot release.`);
-        notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS) but no on-chain verdict could be recorded, so payment cannot release. The escrow verifier address must sign the verdict.`, Number(job.taskId));
+      if (!verdictRecorded) {
+        // Neither a release nor a rejection can run without a verdict on chain,
+        // so say that once and stop rather than attempting a call that reverts.
+        console.error(`[AutoVerifier] Task ${job.taskId}: verdict not submitted, cannot act on the score.`);
+        notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (${result.verdict.toUpperCase()}) but no on-chain verdict could be recorded, so the escrow cannot release or reject it. The escrow verifier address must sign the verdict.`, Number(job.taskId));
         return;
       }
 
-      if (result.verdict === "pass") {
-        // Only auto-approve if our wallet IS the task client
-        if (walletAddr.toLowerCase() !== taskClient.toLowerCase()) {
-          console.error(`[AutoVerifier] Task ${job.taskId}: Score ${result.score}/100 PASS, but wallet ${walletAddr} is not task client ${taskClient}. Cannot auto-approve. Client must approve manually.`);
-          notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS) and the verdict is on chain. Your wallet must approve the release. Call corven_task({ action: 'verify', taskId: ${job.taskId}, confirm: true })`, Number(job.taskId));
-          return;
-        }
+      const walletIsClient = walletAddr.toLowerCase() === taskClient.toLowerCase();
+      const decision = autoDecision({ verdict: result.verdict, verdictRecorded, walletIsClient });
 
+      if (decision === "await-client") {
+        console.error(`[AutoVerifier] Task ${job.taskId}: Score ${result.score}/100 PASS, but wallet ${walletAddr} is not task client ${taskClient}. Cannot auto-approve. Client must approve manually.`);
+        notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS) and the verdict is on chain. Your wallet must approve the release. Call corven_task({ action: 'verify', taskId: ${job.taskId}, confirm: true })`, Number(job.taskId));
+        return;
+      }
+
+      if (decision === "release") {
         // Generate proper ECDSA signature matching contract's expected format:
         // keccak256(abi.encodePacked(taskId, chainid, address(this)))
         const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
@@ -1144,27 +1284,43 @@ export class AutoVerifier {
         console.error(`[AutoVerifier] Task ${job.taskId} APPROVED (${result.score}/100). TX: ${hash}`);
         notifyAgent(taskClient, "task_approved", `Task #${job.taskId} auto-approved (${result.score}/100). Payment released to worker. TX: ${hash}`, Number(job.taskId));
         notifyAgent(job.worker, "task_completed", `Task #${job.taskId} approved (${result.score}/100). Payment released. TX: ${hash}`, Number(job.taskId));
-      } else if (result.verdict === "fail") {
-        // failTask requires: authorizedArbitration OR authorizedSettlement OR owner
-        // Check if our wallet is authorized
-        const reason = keccak256(toBytes(`Verification failed: score ${result.score}/100`));
-        const failClient = this.walletClient;
-        const hash = await sendSerialised(this.writes, () =>
-          failClient.writeContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "failTask",
-            args: [job.taskId, reason],
-            chain: this.chain,
-            account: failClient.account,
-          })
+      } else if (decision === "reject") {
+        // rejectByVerdict, not failTask. failTask is restricted to the owner,
+        // arbitration and settlement, so the verifier calling it could only ever
+        // revert Unauthorized: the score landed on chain and the client's money
+        // stayed in escrow with nothing moving it. rejectByVerdict is the call
+        // written for this, and the escrow enforces its own gate on it (task
+        // Submitted, a verdict on record for the current metaHash, score below
+        // that verdict's threshold), so it cannot release a passing task.
+        const rejectClient = this.walletClient;
+        const write = await writeWithRetry(
+          () =>
+            sendSerialised(this.writes, () =>
+              rejectClient.writeContract({
+                address: COVENANT_ESCROW,
+                abi: ESCROW_ABI,
+                functionName: "rejectByVerdict",
+                args: [job.taskId],
+                chain: this.chain,
+                account: rejectClient.account,
+              })
+            ),
+          { onAttempt: (n, kind, err) => console.error(`[AutoVerifier] Task ${job.taskId}: rejection attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`) }
         );
+        if (!write.ok) {
+          console.error(
+            `[AutoVerifier] Task ${job.taskId}: verdict recorded but the rejection did not land (${write.kind}): ${write.error}. The client's funds are still in escrow.`
+          );
+          notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (FAIL) and the verdict is on chain, but the automatic rejection did not land. Your funds are still in escrow. Call corven_task({ action: 'settle_dispute', taskId: ${job.taskId} }) or contact the operator.`, Number(job.taskId));
+          return;
+        }
+        const hash = write.value;
 
-        console.error(`[AutoVerifier] Task ${job.taskId} REJECTED (${result.score}/100). TX: ${hash}`);
-        notifyAgent(taskClient, "task_rejected", `Task #${job.taskId} auto-rejected (${result.score}/100). Deliverable did not meet quality threshold.`, Number(job.taskId));
+        console.error(`[AutoVerifier] Task ${job.taskId} REJECTED (${result.score}/100), client refunded. TX: ${hash}`);
+        notifyAgent(taskClient, "task_rejected", `Task #${job.taskId} auto-rejected (${result.score}/100). Deliverable did not meet quality threshold; your payment was refunded. TX: ${hash}`, Number(job.taskId));
         notifyAgent(job.worker, "task_rejected", `Task #${job.taskId} was rejected (${result.score}/100). Deliverable did not meet quality threshold.`, Number(job.taskId));
       } else {
-        // Partial (40-69) — needs manual review
+        // "manual-review": a partial score is neither a release nor a rejection.
         console.error(`[AutoVerifier] Task ${job.taskId} PARTIAL (${result.score}/100) — flagged for manual review. Client must approve or reject.`);
         notifyAgent(taskClient, "verification_review", `Task #${job.taskId} scored ${result.score}/100 (borderline). Needs manual review. Call corven_task({ action: 'verify', taskId: ${job.taskId} }) to approve or reject.`, Number(job.taskId));
       }
