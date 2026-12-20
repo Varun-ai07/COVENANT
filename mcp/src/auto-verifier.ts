@@ -187,6 +187,49 @@ export function assertSubmissionCoherent(
 }
 
 /**
+ * Which record the deliverable comes from.
+ *
+ * The attestation in the escrow's own log is the portable record and is
+ * preferred: it is the only thing a verifier on another host can read. The
+ * submission index is a local file, so it is the fallback for submissions that
+ * predate the attestation surface, not the first place to look.
+ *
+ * A mismatch refuses. Falling back to the index when the attestation does not
+ * hash to the on-chain value would let a local entry rescue a submission whose
+ * signed record says something else, which is the disagreement case that must
+ * never be resolved in favour of either side.
+ */
+export type DeliverableSource =
+  | { source: "attestation"; repoUrl: string; commit: string }
+  | { source: "index"; repoUrl: string }
+  | { source: "unresolved" };
+
+export function resolveDeliverableSource(input: {
+  taskId: bigint | number;
+  deliverableHash: string;
+  attested: { repoUrl: string; commit: string; hashMatches: boolean } | null;
+  indexedUrl?: string;
+}): DeliverableSource {
+  const { taskId, deliverableHash, attested, indexedUrl } = input;
+
+  if (attested) {
+    if (!attested.hashMatches) {
+      throw new Error(
+        `task ${taskId}: the attestation in the submission log does not hash to the on-chain ${deliverableHash}; ` +
+          `refusing rather than falling back to the submission index`
+      );
+    }
+    // One implementation of the disagreement rule, shared with the callers that
+    // already used it.
+    assertSubmissionCoherent(taskId, attested, indexedUrl);
+    return { source: "attestation", repoUrl: attested.repoUrl, commit: attested.commit };
+  }
+
+  if (indexedUrl) return { source: "index", repoUrl: indexedUrl };
+  return { source: "unresolved" };
+}
+
+/**
  * Whether a fresh score replaces the verdict already on chain. A passing verdict
  * is never lowered; a below-bar one is replaced only by a higher score.
  */
@@ -520,18 +563,46 @@ export class AutoVerifier {
         throw new Error(`Task ${job.taskId} is not in Submitted status (status=${status})`);
       }
 
-      // Step 3: Resolve repo URL from deliverable hash
-      job.repoUrl = await this.resolveRepoUrl(job.deliverableHash);
-
-      // Step 3b: the commit the worker attested. Without it the clone below scores
-      // the branch tip, so a worker could attest a reviewed commit, push another,
-      // and be paid for the second.
+      // Step 3: Resolve the deliverable. The attestation comes first: it is the
+      // portable record, and a verifier on another host has nothing else. The
+      // local index is the fallback for submissions that predate the
+      // attestation surface, never the first place to look.
       const attestation = await this.resolveAttestation(job);
-      job.attestation = attestation;
-      job.commit = attestation.struct.commit.replace(/^0x/, "");
+      const indexed = lookupDeliverable(job.deliverableHash)?.url;
+      const chosen = resolveDeliverableSource({
+        taskId: job.taskId,
+        deliverableHash: job.deliverableHash,
+        attested: attestation
+          ? {
+              repoUrl: attestation.repoUrl,
+              commit: attestation.struct.commit.replace(/^0x/, ""),
+              hashMatches: true,
+            }
+          : null,
+        indexedUrl: indexed,
+      });
+
+      if (chosen.source === "attestation") {
+        job.repoUrl = chosen.repoUrl;
+        job.attestation = attestation ?? undefined;
+        // Without the attested commit the clone below would score the branch
+        // tip, so a worker could attest a reviewed commit, push another, and be
+        // paid for the second.
+        job.commit = chosen.commit;
+      } else if (chosen.source === "index") {
+        job.repoUrl = chosen.repoUrl;
+        console.error(
+          `[AutoVerifier] Task ${job.taskId}: no submission attestation on record, using the local index (legacy submission)`
+        );
+      } else {
+        // Neither the log nor the index has it: this is the only path that can
+        // still fail as "another server", and it may resolve an IPFS CID or a
+        // literal URL before it does.
+        job.repoUrl = await this.resolveRepoUrl(job.deliverableHash);
+      }
 
       // Step 4: Run verification pipeline
-      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation);
+      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation ?? undefined);
 
       // Step 5: Auto-approve or reject based on score
       if (this.walletClient) {
@@ -626,9 +697,10 @@ export class AutoVerifier {
       `Cannot resolve a repository for deliverable ${hash}: this submission was made on another server. ` +
         `The escrow stores only keccak256(deliverable) — a bytes32 — and the URL that hash stands for is recorded ` +
         `in the submitting server's local index, which this verifier cannot read. ` +
-        `An IPFS CID is the portable form: a CID is resolvable from any gateway, so submit that instead when the ` +
-        `verifier runs elsewhere. To verify this task here, have the worker resubmit from the server that runs the ` +
-        `verifier with corven_task({ action: 'submit', deliverableHash: '<github url>' }).`
+        `A submission that carries a SubmissionAttested record does not have this problem: the repository URL and ` +
+        `commit travel in the escrow's own log, so any verifier can read them. This task has no such record, so it ` +
+        `predates that surface. To verify it here, have the worker resubmit with corven_task({ action: 'submit', ` +
+        `deliverableHash: '<github url>' }) from the server that runs the verifier.`
     );
   }
 
@@ -656,19 +728,14 @@ export class AutoVerifier {
    * escrow carrying attestations has no record to check, and guessing from a
    * local file is how a worker gets paid for a repository they never touched.
    */
-  private async resolveAttestation(job: VerificationJob): Promise<Attestation> {
+  private async resolveAttestation(job: VerificationJob): Promise<Attestation | null> {
     const fromChain = await this.readAttestationLog(job);
-    if (!fromChain) {
-      throw new Error(
-        `task ${job.taskId}: no submission attestation is on record, so the deliverable cannot be resolved; the submission must carry one`
-      );
-    }
-    const decoded = { repoUrl: fromChain.repoUrl, commit: fromChain.struct.commit.replace(/^0x/, "") };
-    assertSubmissionCoherent(job.taskId, decoded, job.repoUrl);
+    if (!fromChain) return null;
+
     const computed = hashStruct(fromChain.struct);
     if (computed.toLowerCase() !== job.deliverableHash.toLowerCase()) {
       throw new Error(
-        `task ${job.taskId}: the attestation in the submission log hashes to ${computed}, not to the on-chain ${job.deliverableHash}`
+        `task ${job.taskId}: the attestation in the submission log hashes to ${computed}, not to the on-chain ${job.deliverableHash}; refusing rather than falling back to the submission index`
       );
     }
     await verifyAttestation(fromChain);

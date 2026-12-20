@@ -16,7 +16,7 @@
     "dev": "tsx src/index.ts --stdio",
     "dev:http": "tsx src/index.ts --http",
     "postinstall": "node dist/postinstall.js || echo 'COVENANT MCP Server installed. Run: npx covenant add'",
-    "test": "tsx test/match-score.test.ts && tsx test/verifier-hardening.test.ts && tsx test/sandbox-and-scoring.test.ts && tsx test/client-failure.test.ts && tsx test/arbiter-authority.test.ts && tsx test/worker-registration.test.ts && tsx test/store-fallback.test.ts && tsx test/completion-retry.test.ts && tsx test/completion-resume.test.ts && tsx test/evidence-hatch.test.ts && tsx test/write-queue.test.ts && tsx test/rpc-failover.test.ts"
+    "test": "tsx test/match-score.test.ts && tsx test/verifier-hardening.test.ts && tsx test/sandbox-and-scoring.test.ts && tsx test/client-failure.test.ts && tsx test/arbiter-authority.test.ts && tsx test/worker-registration.test.ts && tsx test/store-fallback.test.ts && tsx test/completion-retry.test.ts && tsx test/completion-resume.test.ts && tsx test/evidence-hatch.test.ts && tsx test/write-queue.test.ts && tsx test/rpc-failover.test.ts && tsx test/attestation-first.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
