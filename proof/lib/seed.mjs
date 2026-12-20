@@ -17,6 +17,32 @@ export function contracts() {
   };
 }
 
+/**
+ * Rebuild every client handle on a fresh connection and read the chain through
+ * it, after work that blocked this process for a long time.
+ *
+ * The verifier runs its sandboxed installs and tests with spawnSync, so the
+ * section's event loop is frozen for the whole run and its pooled HTTP socket
+ * sits idle long enough for the node to close it. The next transaction then
+ * fails with "socket hang up" even though the chain never moved. Checking on a
+ * new connection first turns that into a fact: either the chain answers (and
+ * the stale socket was the problem) or the node is gone, and the error carries
+ * its exit status instead of a bare socket error.
+ */
+export async function reconnectAfterBlock(label) {
+  const fresh = contracts();
+  const block = await fresh.p.getBlockNumber();
+  const walletsFresh = wallets();
+  observeLine(`${label}: chain answered on a fresh connection at block ${block}; client handles rebound`);
+  return { ...fresh, ...walletsFresh, block };
+}
+
+function observeLine(text) {
+  // proof/lib/checks.mjs prints through the section's own log; a plain line
+  // keeps this helper usable from any section.
+  console.log(`  observe  ${text}`);
+}
+
 export async function chainId() {
   return Number((await provider().getNetwork()).chainId);
 }

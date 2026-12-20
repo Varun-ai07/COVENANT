@@ -215,6 +215,17 @@ export async function withChain(fn) {
   node.stdout.on("data", (d) => (nodeLog += d));
   node.stderr.on("data", (d) => (nodeLog += d));
 
+  // A node that dies mid-section used to surface only as "socket hang up" on
+  // whatever call came next, which says nothing about which process died or
+  // why. Record the exit and report it with the failure.
+  let nodeExit = null;
+  node.on("exit", (code, signal) => {
+    nodeExit = { code, signal, at: new Date().toISOString() };
+  });
+  node.on("error", (e) => {
+    nodeExit = { code: null, signal: null, error: e.message, at: new Date().toISOString() };
+  });
+
   const stop = () => {
     try {
       process.kill(-node.pid, "SIGKILL");
@@ -227,6 +238,24 @@ export async function withChain(fn) {
     }
   };
 
+  const describeNode = () => {
+    const parts = [];
+    if (nodeExit) {
+      parts.push(
+        `the hardhat node exited (code ${nodeExit.code}, signal ${nodeExit.signal}` +
+          (nodeExit.error ? `, error ${nodeExit.error}` : "") +
+          `) at ${nodeExit.at}`
+      );
+    } else {
+      parts.push("the hardhat node was still running");
+    }
+    const oom = readOomKills();
+    parts.push(oom === null ? "cgroup oom_kill count: not readable here" : `cgroup oom_kill count: ${oom}`);
+    const tail = nodeLog.trim().split("\n").slice(-25).join("\n");
+    if (tail) parts.push(`node output (last 25 lines):\n${tail}`);
+    return parts.join("\n");
+  };
+
   try {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
@@ -237,12 +266,35 @@ export async function withChain(fn) {
       throw new Error(`hardhat node did not come up on ${RPC_URL}:\n${nodeLog.slice(-2000)}`);
     }
     const addresses = await deploy();
-    return await fn(addresses);
+    try {
+      return await fn(addresses);
+    } catch (e) {
+      // Only add the chain's own state to a failure, never to a pass.
+      throw new Error(`${e && e.message ? e.message : e}\n\n[chain] ${describeNode()}`);
+    }
   } finally {
     stop();
     await sleep(500);
     if (original !== null) writeFileSync(ADDRESS_FILE, original);
   }
+}
+
+/**
+ * The runner's cgroup OOM kill count, or null when it cannot be read. A node
+ * that disappears under memory pressure leaves this number behind; a node that
+ * was signalled by another process does not.
+ */
+export function readOomKills() {
+  for (const path of ["/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"]) {
+    try {
+      const text = readFileSync(path, "utf8");
+      const m = text.match(/oom_kill(?:ed)?\s+(\d+)/);
+      if (m) return Number(m[1]);
+    } catch {
+      /* not readable here */
+    }
+  }
+  return null;
 }
 
 export function etherscanless(address) {

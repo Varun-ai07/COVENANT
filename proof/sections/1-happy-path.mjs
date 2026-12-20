@@ -6,7 +6,16 @@
  */
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
-import { contracts, wallets, taskRecord, submitVerdict, STATUS, eth, chainId } from "../lib/seed.mjs";
+import {
+  contracts,
+  wallets,
+  taskRecord,
+  submitVerdict,
+  STATUS,
+  eth,
+  chainId,
+  reconnectAfterBlock,
+} from "../lib/seed.mjs";
 import { ROOT } from "../lib/chain.mjs";
 import { artifact } from "../lib/chain.mjs";
 
@@ -15,8 +24,8 @@ const AMOUNT = ethers.parseEther("0.5");
 const REPO = "https://github.com/Varun-ai07/COVENANT";
 
 await runSection("1. full happy path", async () => {
-  const { p, identity, escrow } = contracts();
-  const { client, worker } = wallets();
+  let { p, identity, escrow } = contracts();
+  let { client, worker } = wallets();
   const escrowAddress = await escrow.getAddress();
 
   const receipts = [];
@@ -115,6 +124,21 @@ await runSection("1. full happy path", async () => {
         (verification.gates ? `, gates: ${verification.gates.map((g) => `${g.id}=${g.passed ? "pass" : "fail"}`).join(" ")}` : "")
     );
   }
+
+  // The verifier just blocked this process for the length of its sandboxed
+  // install and test run (spawnSync), which is long enough for the node to close
+  // the idle RPC socket. Every call below would then die with "socket hang up"
+  // while the chain is perfectly healthy. Check the chain on a fresh connection
+  // and rebind the client handles to it first; if the node really did die, the
+  // check fails with its exit status and output instead of a socket error.
+  ({ p, identity, escrow, client, worker } = await reconnectAfterBlock("after the verifier"));
+  const blockAfterVerifier = await p.getBlockNumber();
+  check(
+    "the chain is still there after the verifier ran",
+    Number.isInteger(blockAfterVerifier),
+    "a block number read over a fresh connection",
+    `block ${blockAfterVerifier}`
+  );
 
   const message = ethers.solidityPackedKeccak256(
     ["uint256", "uint256", "address"],
