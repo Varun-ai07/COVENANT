@@ -139,12 +139,15 @@ export function registerMessageTools(server: McpServer): void {
         }
 
         if (action === "list") {
-          const taskMessages = messages.filter(m => m.taskId === args.taskId);
+          // With no taskId this listed "Task #undefined" and always zero rows,
+          // because it filtered by an undefined id. No taskId now means every
+          // message.
+          const taskMessages = args.taskId === undefined ? messages : messages.filter(m => m.taskId === args.taskId);
           const offset = args.offset || 0;
           const limit = args.limit || 50;
           const paginated = taskMessages.slice(offset, offset + limit);
           return formatReadResult({
-            taskId: args.taskId,
+            taskId: args.taskId ?? "all",
             total: taskMessages.length,
             offset,
             limit,
@@ -157,7 +160,7 @@ export function registerMessageTools(server: McpServer): void {
               timestamp: m.timestamp,
               read: m.read,
             })),
-          }, `Messages for Task #${args.taskId}`);
+          }, args.taskId === undefined ? "All Messages" : `Messages for Task #${args.taskId}`);
         }
 
         if (action === "unread") {

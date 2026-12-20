@@ -77,7 +77,8 @@ const schema = z.object({
   taskId: z.number().optional(),
   worker: z.string().optional(),
   payment: z.string().optional(),
-  deadline: z.string().optional(),
+  deadline: z.union([z.number().int(), z.string().regex(/^\d+$/, "deadline must be unix seconds")]).optional()
+    .describe("Unix timestamp in seconds (a number or a decimal string). No default: it is recorded on chain."),
   descriptionHash: z.string().optional(),
   deliverableHash: z.string().optional(),
   // Verdict relay (action: submit_verdict). The signature is produced off-chain by
@@ -106,9 +107,9 @@ export function registerTaskTools(server: McpServer): void {
       description:
         "Manage the full task lifecycle on COVENANT — create, fund, submit, verify, and dispute tasks.\n\n" +
         "ACTIONS:\n" +
-        "  create — Post a new task with worker, payment, and deadline. Costs the payment amount, locked in escrow.\n" +
-        "  fund — Add ETH to a created task's escrow. Costs the amount sent.\n" +
-        "  submit — Worker submits the deliverable (GitHub URL). Gas only. One submission per task; a task past its deadline cannot be submitted.\n" +
+        "  create — Post a new task. REQUIRES worker, payment, deadline and descriptionHash: there are no defaults, because a default would escrow money the caller never offered. Costs exactly the payment, locked in escrow.\n" +
+        "  fund — Add ETH to a created task's escrow. Requires payment; the amount sent is the amount you gave.\n" +
+        "  submit — Worker submits the deliverable (GitHub URL). REQUIRES deliverableHash: nothing is recorded that the caller did not supply. Gas only. One submission per task; a task past its deadline cannot be submitted.\n" +
         "  verify — Client releases the escrow to the worker. Needs a passing verdict on chain and the client's own signature; without a verdict the escrow reverts NoPassingVerdict.\n" +
         "  claim — Worker releases the escrow after the deadline has passed. Needs a passing verdict, the caller to be the worker, and status Submitted. Fails otherwise with NotWorker, NotSubmitted, DeadlineNotPassed or NoPassingVerdict.\n" +
         "  refund — Client reclaims the escrow when the worker missed the deadline without submitting. Needs the caller to be the client and a Funded task past its deadline. The worker loses reputation for the expiry.\n" +
@@ -124,6 +125,7 @@ export function registerTaskTools(server: McpServer): void {
         "VERDICT GATE: CovenantEscrow will not release money for a task until a verifier-signed verdict whose score clears the escrow threshold is recorded for it. 'verify' and 'claim' both check this first and explain the gap instead of letting the call revert. Read the current state with action 'verdict'.\n\n" +
         "WORKFLOW: create -> fund -> submit -> (verdict recorded) -> verify (client) or claim (worker, after deadline)\n" +
         "STATUS VALUES: None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.\n" +
+        "NO DEFAULT AMOUNTS: task.create will not invent a payment, a deadline, a description hash or a deliverable hash. Each is required and each is refused with the field name when missing, so nothing is spent or recorded that the caller did not give.\n" +
         "FEE: The V5 escrow takes no cut. A completed task pays the worker the full escrowed amount; there is no protocol fee and no priority fee. The one fee that exists is the 2.5% charged by TrainingMarketplace on enrollment, not on escrow.\n\n" +
         "WORKER SUBMISSION WORKFLOW:\n" +
         "1. Create a GitHub repo for your deliverable\n" +
@@ -147,17 +149,47 @@ export function registerTaskTools(server: McpServer): void {
         const { action } = args;
 
         if (action === "create") {
-          if (args.worker && !isAddress(args.worker)) {
-            return formatError(new Error("Invalid worker address: must be a valid Ethereum address"));
+          // No default payment, deadline or description hash: each of those is
+          // recorded on chain and the payment is escrowed, so inventing one
+          // spends or records a value the caller never gave.
+          const missing = (["worker", "payment", "deadline", "descriptionHash"] as const).filter(
+            (field) => args[field] === undefined || args[field] === ""
+          );
+          if (missing.length > 0) {
+            return formatStructuredError(
+              `create needs ${missing.join(", ")}.`,
+              "task.create does not default the payment, the deadline or the description hash: a default here would escrow money and record terms the caller never set.",
+              `Call corven_task({ action: 'create', worker: '0x...', payment: '0.01', deadline: <unix seconds>, descriptionHash: '<ipfs cid or url>', confirm: true }). Missing now: ${missing.join(", ")}.`,
+              false
+            );
           }
-          const paymentNum = Number(args.payment || "0.01");
-          if (paymentNum <= 0 || paymentNum > 100) {
-            return formatError(new Error("Invalid payment amount: must be > 0 and <= 100 ETH"));
+          if (!isAddress(args.worker!)) {
+            return formatStructuredError(
+              "Invalid worker address.",
+              "worker must be a 42-character 0x address; the escrow records it as the only address that can be paid.",
+              "Pass the worker's full address, for example 0x70997970C51812dc3A010C7d01b50e0d17dc79C8.",
+              false
+            );
           }
-          const deadline = args.deadline
-            ? Number(args.deadline)
-            : Math.floor(Date.now() / 1000) + 86400;
-          const paymentWei = parseEther(args.payment || "0.01");
+          const paymentNum = Number(args.payment);
+          if (!Number.isFinite(paymentNum) || paymentNum <= 0 || paymentNum > 100) {
+            return formatStructuredError(
+              "Invalid payment amount.",
+              "payment must be a decimal ETH string greater than 0 and at most 100.",
+              "Pass payment as a decimal string such as \"0.01\".",
+              false
+            );
+          }
+          const deadline = Number(args.deadline);
+          if (!Number.isInteger(deadline) || deadline <= Math.floor(Date.now() / 1000)) {
+            return formatStructuredError(
+              "Invalid deadline.",
+              "deadline must be a unix timestamp in seconds in the future; the escrow refuses one that has passed or is more than a year out.",
+              "Compute it from the current time, for example Date.now()/1000 + 86400.",
+              false
+            );
+          }
+          const paymentWei = parseEther(args.payment!);
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
@@ -171,7 +203,7 @@ export function registerTaskTools(server: McpServer): void {
             args.worker as Address,
             paymentWei,
             deadline,
-            keccak256(toBytes(args.descriptionHash || "QmDefault"))
+            keccak256(toBytes(args.descriptionHash!))
           );
           const result = await waitAndFormat(hash);
           if (result.status === "success") {
@@ -181,7 +213,15 @@ export function registerTaskTools(server: McpServer): void {
         }
 
         if (action === "fund") {
-          const paymentWei = parseEther(args.payment || "0.01");
+          if (!args.payment) {
+            return formatStructuredError(
+              "fund needs payment.",
+              "The amount sent is the amount escrowed, so it has to be the amount you chose. There is no default.",
+              "Call corven_task({ action: 'fund', taskId: N, payment: '0.01', confirm: true }).",
+              false
+            );
+          }
+          const paymentWei = parseEther(args.payment);
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
@@ -196,6 +236,14 @@ export function registerTaskTools(server: McpServer): void {
         }
 
         if (action === "submit") {
+          if (!args.deliverableHash) {
+            return formatStructuredError(
+              "submit needs deliverableHash.",
+              "The deliverable hash is the on-chain record of what was delivered. The tool used to write keccak256(\"QmDelivered\") when none was given, which recorded a deliverable nobody produced.",
+              "Pass the GitHub URL or IPFS CID of the work, for example corven_task({ action: 'submit', taskId: N, deliverableHash: 'https://github.com/you/repo', confirm: true }).",
+              false
+            );
+          }
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
@@ -207,7 +255,7 @@ export function registerTaskTools(server: McpServer): void {
           }
           const hash = await sdk.submitWork(
             requireTaskId(args.taskId),
-            keccak256(toBytes(args.deliverableHash || "QmDelivered"))
+            keccak256(toBytes(args.deliverableHash))
           );
           const result = await waitAndFormat(hash);
           if (result.status === "success") {
@@ -580,8 +628,10 @@ export function registerTaskTools(server: McpServer): void {
           const filterWorker = args.worker ? args.worker.toLowerCase() : null;
           const filterStatus = args.status ? args.status.toLowerCase() : null;
           const tasks: any[] = [];
-          const start = Math.max(0, count - 1 - offset);
-          const end = Math.max(0, start - limit - 200);
+          // Ids start at 1: taskCount is the last id handed out. Starting the
+          // walk at 0 added a phantom "Task ID: 0, Status: None" row.
+          const start = Math.max(1, count - offset);
+          const end = Math.max(1, start - limit - 200);
           for (let i = start; i >= end && tasks.length < limit; i--) {
             try {
               const task = await sdk.getTask(BigInt(i));

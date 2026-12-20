@@ -523,14 +523,14 @@ Show the DID document for agent 0x5678...
 
 ### corven_verify
 
-Automatic verification of worker deliverables. Background auto-verifier handles most cases.
+Automatic verification of worker deliverables. The background auto-verifier is off by default: it signs verdicts, and a passing verdict lets the escrow release, so start the server with `--auto-verify` to run it. It refuses a signing key unless the RPC serves the configured chain, so it cannot sign a verdict for the wrong chain id.
 
 | Action | What It Does | Cost |
 |--------|-------------|------|
 | `deep` | Run full verification: clone repo + static analysis + score (0-100) | Free |
 | `pending` | Check what tasks need verification (Submitted status) | Free |
 | `status` | Show auto-verifier system status | Free |
-| `capability` | Verify agent has specific capability | Free |
+| `capability` | Read the grant from CovenantIdentity and report granted / revoked / expired | Free |
 | `reputation` | Verify agent reputation meets threshold | Free |
 | `result` | Get verification result by evidence hash | Free |
 

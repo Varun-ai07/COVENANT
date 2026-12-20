@@ -229,11 +229,17 @@ export async function executeOrPrepare(
     return prepareTx(contractAddress, abi, functionName, args, value);
   }
 
-  // Gap 6: Rate limiter
-  if (Date.now() - lastWriteTimestamp < 5000) {
+  // Gap 6: Rate limiter. The message stands alone: it used to be followed by
+  // "check your wallet balance", which named a cause that was never the issue.
+  const sinceLastWrite = Date.now() - lastWriteTimestamp;
+  if (sinceLastWrite < 5000) {
+    const waitMs = 5000 - sinceLastWrite;
     return {
       status: "error",
-      error: "Too many transactions. Wait 5 seconds between writes.",
+      error:
+        `Write rate limit: this server sends at most one transaction every 5 seconds. ` +
+        `Wait ${Math.ceil(waitMs / 1000)}s and call again. Nothing was sent.`,
+      reason: "write-rate-limited",
     };
   }
 
@@ -311,12 +317,19 @@ async function executeTx(
   }
 
   try {
-    // Gap 2: Gas estimation with 20% buffer
+    // Gap 2: Gas estimation with 20% buffer.
+    //
+    // estimateGas takes a transaction request, not a contract-call object: it
+    // reads `to` and `data` and ignores `address`/`abi`/`functionName`. Passing
+    // the call object (as this did) sent an empty request, which the node
+    // rejects with "contract creation without any data provided" — the wall
+    // that stopped every write through this path before it ever encoded an
+    // argument. Encode the calldata once and hand estimateGas the same bytes
+    // the transaction will carry.
+    const data = encodeFunctionData({ abi, functionName, args: args as any });
     const estimatedGas = await publicClient.estimateGas({
-      address: contractAddress,
-      abi,
-      functionName,
-      args: args as any,
+      to: contractAddress,
+      data,
       account,
       value,
     });
@@ -350,8 +363,21 @@ async function executeTx(
     });
 
     console.error(
-      `[TX] Confirmed in block ${receipt.blockNumber} — gas: ${receipt.gasUsed}`
+      `[TX] Confirmed in block ${receipt.blockNumber} — gas: ${receipt.gasUsed} — status: ${receipt.status}`
     );
+
+    // A receipt with status "reverted" is a failed transaction that still cost
+    // gas. waitForTransactionReceipt resolves for both, so the status decides
+    // whether this call did anything.
+    if (receipt.status !== "success") {
+      return {
+        status: "error",
+        error:
+          `The transaction was mined but reverted (tx ${hash}, block ${receipt.blockNumber}). ` +
+          `Nothing was changed on chain.`,
+        reason: `receipt status: ${receipt.status}`,
+      };
+    }
 
     // Invalidate relevant caches after successful write
     invalidateCacheForWrite(contractAddress, functionName, args);
@@ -419,18 +445,32 @@ async function prepareTx(
 function parseViemError(error: any): TxError {
   const msg = error?.message || String(error);
 
-  // Extract revert reason
-  const revertMatch = msg.match(/revert(?:ed| reason)?\s*:?\s*"?([^"\n]+)"?/i);
-  if (revertMatch) {
+  // A revert is the contract refusing the call, not a gas problem and not an
+  // unreachable node. viem's typed errors carry the reason, so read that first.
+  // Extract revert reason. viem phrases a custom error as
+  // "reverted with custom error 'CallFailed()'"; the name is the reason, the
+  // surrounding words are noise.
+  const custom = msg.match(/custom error '([^']+)'/);
+  if (custom) {
     return {
       status: "error",
-      error: `Transaction reverted: ${revertMatch[1]}`,
-      reason: revertMatch[1],
+      error: `The contract rejected this call: ${custom[1]}`,
+      reason: msg.split("\n")[0],
+    };
+  }
+  const revertMatch = msg.match(/revert(?:ed| reason)?\s*:?\s*"?([^"\n]+)"?/i);
+  if (revertMatch) {
+    const reason = revertMatch[1].replace(/^with (custom )?error\s*/i, "").trim();
+    return {
+      status: "error",
+      error: `The contract rejected this call: ${reason}`,
+      reason: msg.split("\n")[0],
     };
   }
 
-  // Gas estimation failure
-  if (msg.includes("gas") || msg.includes("Gas")) {
+  // Gas estimation failure. Only when the failure really is about gas: the
+  // old substring test caught every message that mentioned gas anywhere.
+  if (/gas (estimation|limit|required|price)|exceeds (block )?gas|intrinsic gas/i.test(msg)) {
     return {
       status: "error",
       error: "Gas estimation failed. Check contract conditions (insufficient funds, wrong arguments, or state issue).",
@@ -443,7 +483,7 @@ function parseViemError(error: any): TxError {
     return {
       status: "error",
       error: "Insufficient funds for transaction.",
-      reason: msg,
+      reason: msg.split("\n")[0],
     };
   }
 
@@ -452,14 +492,14 @@ function parseViemError(error: any): TxError {
     return {
       status: "error",
       error: "Contract not deployed at this address on the current network.",
-      reason: msg,
+      reason: msg.split("\n")[0],
     };
   }
 
   return {
     status: "error",
-    error: msg.slice(0, 500),
-    reason: msg,
+    error: msg.split("\n")[0].slice(0, 500),
+    reason: msg.split("\n")[0],
   };
 }
 

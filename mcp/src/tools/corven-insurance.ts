@@ -24,6 +24,7 @@ const schema = z.object({
   action: actionSchema,
   taskId: z.number().optional(),
   premium: z.string().optional(),
+  amount: z.string().optional().describe("Amount to claim, in ETH (for claim)"),
   claimId: z.number().optional(),
   inFavor: z.boolean().optional(),
   agent: z.string().optional(),
@@ -41,7 +42,7 @@ export function registerInsuranceTools(server: McpServer): void {
         "ACTIONS:\n" +
         "  join — Join the insurance pool (requires contribution, min 0.01 ETH)\n" +
         "  premium — Pay premium for a specific task (requires taskId, premium)\n" +
-        "  claim — File an insurance claim for a failed task (requires taskId)\n" +
+        "  claim — File an insurance claim for a failed task (requires taskId and amount; the member must already be in the pool)\n" +
         "  vote — Governance vote on an insurance claim (requires claimId, inFavor)\n" +
         "  get — Get claim details, pool balance, or coverage info\n\n" +
         "WORKFLOW: join pool → pay premium per task → if task fails → claim → vote → payout\n" +
@@ -92,24 +93,56 @@ export function registerInsuranceTools(server: McpServer): void {
         }
 
         if (action === "claim") {
-          if (args.taskId === undefined) {
-            return formatStructuredError("Missing required field.", "claim requires taskId.", "Provide taskId.", false);
+          if (args.taskId === undefined || !args.amount) {
+            return formatStructuredError(
+              "claim needs taskId and amount.",
+              "InsurancePool.fileClaim(uint256 taskId, uint256 amount) records the amount claimed, so the amount has to be the one you chose. The tool used to pass the task id alone, which the encoder refused.",
+              "Pass taskId and amount (ETH, e.g. \"0.005\").",
+              false
+            );
+          }
+          const account = getAccount();
+          if (!account) {
+            return formatStructuredError("No private key configured.", "Filing a claim needs a wallet.", "Set up a wallet to perform write operations.", false);
+          }
+          // fileClaim reverts NotMember for anyone outside the pool.
+          const member = (await readContract(CONTRACTS.AgentInsurance, ABI, "members", [account.address], { skipCache: true })) as any;
+          const isMember = Array.isArray(member) ? Boolean(member[0]) : Boolean(member?.isMember);
+          if (!isMember) {
+            return formatStructuredError(
+              "This wallet is not a member of the insurance pool.",
+              "InsurancePool.fileClaim reverts NotMember unless members[msg.sender].isMember is true.",
+              "Join first with corven_insurance({ action: 'join', contribution: '0.01', confirm: true }).",
+              false
+            );
+          }
+          const amountWei = parseEther(args.amount);
+          if (amountWei === 0n) {
+            return formatStructuredError("Invalid amount.", "A claim must request a non-zero amount.", "Pass amount as a decimal ETH string.", false);
           }
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
               action: "File insurance claim for failed task #" + args.taskId,
               cost: "0 ETH (gas only)",
-              reason: "Claim triggers payout evaluation from pool",
+              amountRequested: `${args.amount} ETH (the pool pays 50% of it on approval)`,
+              reason: "Records a claim that the owner can approve and pay",
               toProceed: "Call corven_insurance again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
           const result = await executeOrPrepare(
             CONTRACTS.AgentInsurance, ABI, "fileClaim",
-            [BigInt(args.taskId)],
+            [BigInt(args.taskId), amountWei],
             0n
           );
-          return formatTxResult(result);
+          if (result.status !== "success") return formatTxResult(result);
+          const count = Number(await readContract(CONTRACTS.AgentInsurance, ABI, "claimCount", [], { skipCache: true }));
+          return formatReadResult({
+            claimId: count,
+            txHash: result.txHash,
+            taskId: args.taskId,
+            amountRequested: `${formatEther(amountWei)} ETH`,
+          }, "Insurance Claim Filed");
         }
 
         if (action === "vote") {
@@ -151,7 +184,7 @@ export function registerInsuranceTools(server: McpServer): void {
           return formatReadResult({
             poolBalanceEth: formatEther(balance as bigint),
             coveragePercent: Number(coverage),
-            claimCount: Number(await readContract(CONTRACTS.AgentInsurance, ABI, "claimCount", [])),
+            claimCount: Number(await readContract(CONTRACTS.AgentInsurance, ABI, "claimCount", [], { skipCache: true })),
           }, "Insurance Pool");
         }
 
