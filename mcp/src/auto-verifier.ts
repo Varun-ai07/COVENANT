@@ -35,7 +35,7 @@ import { loadStore, saveStore } from "./lib/store.js";
 import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
 import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
-import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
+import { assertSafeRepoUrl, committedPathsAt, scoreRepository } from "./lib/verify.js";
 import {
   attestationFromEvent,
   hashStruct,
@@ -849,10 +849,20 @@ export class AutoVerifier {
         });
       }
 
+      // The tree gate has to answer for the commit, not for the directory. Read
+      // the committed paths here, in the clone with its .git, before anything is
+      // built: after a build, a dist the verifier produced is indistinguishable
+      // from one the worker committed, which is how every Node deliverable with
+      // a build step came back at 45 for shipping dist it never shipped.
+      const committedFiles = attestation
+        ? committedPathsAt(tmpDir, commit, attestation.path)
+        : undefined;
+
       const report = scoreRepository(tmpDir, {
         repoUrl,
         commit,
         requirements: `task ${taskId}`,
+        committedFiles,
       });
 
       return {
