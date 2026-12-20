@@ -430,12 +430,15 @@ export async function cloneRepo(url: string, commit?: string): Promise<string> {
     return run.stdout ? run.stdout.toString() : "";
   };
 
+  // Sequential: these three share one .git directory, and running them
+  // concurrently is exactly the lock error CI caught ("could not lock config
+  // file .../.git/config").
   if (commit) {
-    git(["init", "-q", tmpDir]);
-    git(["-C", tmpDir, "fetch", "--depth", "1", url, commit]);
-    git(["-C", tmpDir, "checkout", "-q", "--detach", "FETCH_HEAD"]);
+    await git(["init", "-q", tmpDir]);
+    await git(["-C", tmpDir, "fetch", "--depth", "1", url, commit]);
+    await git(["-C", tmpDir, "checkout", "-q", "--detach", "FETCH_HEAD"]);
   } else {
-    git(["clone", "--depth", "1", "--single-branch", url, tmpDir]);
+    await git(["clone", "--depth", "1", "--single-branch", url, tmpDir]);
   }
   return tmpDir;
 }
