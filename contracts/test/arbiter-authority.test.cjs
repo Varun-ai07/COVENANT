@@ -96,9 +96,20 @@ describe("CovenantArbitration — bonded arbiter and the challenge window", func
     await expect(arbitration.connect(stranger).settleDispute(disputeId))
       .to.be.revertedWithCustomError(arbitration, "ChallengePending");
 
-    // The appeal court reverses it: the client wins, not the worker.
+    // The appeal court reverses it: the client wins, not the worker. The
+    // challenger pays no gas here, so its balance change is exactly what the
+    // appeal paid it: its own bond back plus the arbiter's penalty. With equal
+    // bonds that used to be zero, and this is the case the live run caught.
     const bondBefore = await arbitration.arbiterBond();
+    const challengerBefore = await ethers.provider.getBalance(worker.address);
     await arbitration.connect(owner).resolveAppeal(disputeId, 10000);
+    const challengerGain = (await ethers.provider.getBalance(worker.address)) - challengerBefore;
+    // Equal bonds: the challenger gets its bond plus the arbiter's whole bond back.
+    expect(challengerGain).to.equal(required * 2n);
+    // The contract keeps only what it still owes the arbiter, and nothing else.
+    const remaining = await arbitration.arbiterBond();
+    expect(await arbitration.bondsHeld()).to.equal(remaining);
+    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(remaining);
     expect(await arbitration.finalClientBps(disputeId)).to.equal(10000n);
     expect(await arbitration.arbiterBond()).to.be.lessThan(bondBefore);
 
@@ -110,6 +121,28 @@ describe("CovenantArbitration — bonded arbiter and the challenge window", func
     expect(task.status).to.equal(8n); // Settled
     expect(await ethers.provider.getBalance(client.address)).to.be.greaterThan(clientBefore);
     expect(await ethers.provider.getBalance(await escrow.getAddress())).to.equal(0n);
+  });
+
+  // The shape that only the live run tested: a challenge bond larger than the
+  // arbiter's bond. The challenger must get its whole bond back plus the
+  // arbiter's bond, and the contract must retain nothing in either shape.
+  it("R4 — a challenge larger than the arbiter bond is refunded in full plus the bond", async function () {
+    const { disputeId } = await disputedTask();
+    await arbitration.connect(arbiter).postArbiterBond({ value: BOND });
+    await rule(disputeId, RULING.WorkerWins, 0);
+    const required = await arbitration.arbiterBondByDispute(disputeId);
+    const challenge = required * 2n;
+    await arbitration.connect(worker).challengeRuling(disputeId, { value: challenge });
+
+    const before = await ethers.provider.getBalance(worker.address);
+    const arbiterBefore = await arbitration.arbiterBond();
+    await arbitration.connect(owner).resolveAppeal(disputeId, 10000);
+    const gain = (await ethers.provider.getBalance(worker.address)) - before;
+
+    expect(gain).to.equal(challenge + required); // its bond back, plus the arbiter's
+    expect(await arbitration.arbiterBond()).to.equal(arbiterBefore - required);
+    expect(await arbitration.bondsHeld()).to.equal(arbiterBefore - required);
+    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(arbiterBefore - required);
   });
 
   it("R2 — an unchallenged ruling pays, but only after the delay", async function () {

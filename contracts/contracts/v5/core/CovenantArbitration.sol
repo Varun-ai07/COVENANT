@@ -604,24 +604,20 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
             slashToOther = chBond;
             bondsHeld -= chBond;
         } else {
-            // The ruling was wrong: the arbiter pays the challenger what it can,
-            // and the challenger gets the rest of its own bond back.
+            // The ruling was wrong: the challenger gets its whole bond back AND the
+            // arbiter pays the penalty on top. Paying the penalty out of the bond
+            // first, as this used to, left the challenger with nothing of its own
+            // whenever the two were equal, which is exactly the case at the floor.
             slashToChallenger = chBond < arbBond ? chBond : arbBond;
-            uint256 refund = chBond - slashToChallenger;
             arbiterBond -= slashToChallenger;
-            bondsHeld -= chBond;
-            if (refund > 0) {
-                (bool okRefund, ) = challengerAddr.call{value: refund}("");
-                require(okRefund, "challenge refund failed");
-            }
+            bondsHeld -= chBond + slashToChallenger;
+            uint256 toChallenger = chBond + slashToChallenger;
+            (bool okRefund, ) = challengerAddr.call{value: toChallenger}("");
+            require(okRefund, "challenge refund failed");
         }
 
         emit AppealResolved(disputeId, clientBps, upheld, slashToChallenger, slashToOther);
 
-        if (slashToChallenger > 0) {
-            (bool okC, ) = challengerAddr.call{value: slashToChallenger}("");
-            require(okC, "arbiter bond payout failed");
-        }
         if (slashToOther > 0) {
             address payee = ruledBps == 0 ? client : worker;
             if (payee == challengerAddr) payee = payee == client ? worker : client;

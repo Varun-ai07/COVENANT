@@ -16,7 +16,10 @@ const path = require("node:path");
 const RPC = process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
 const SAFE = "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF";
 const ARBITRATION = "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e";
-const RULING_DELAY = 3 * 24 * 60 * 60; // 3 days, also the challenge window
+// The design default is 3 days; this deployment runs 1 day so a live payout leg
+// can be closed without waiting three days of chain time. The parameter is
+// owner-settable precisely so it can be tuned per deployment.
+const RULING_DELAY = 24 * 60 * 60;
 const MIN_ARBITER_BOND = ethers.parseEther("0.0005");
 const ARBITER_BOND_BPS = 500; // 5% of the disputed amount
 
