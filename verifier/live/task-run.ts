@@ -22,7 +22,9 @@ const abi = [
 ] as const;
 
 async function main() {
-  const attestation = "covenant://repo?url=https%3A%2F%2Fgithub.com%2Fpallets%2Fitsdangerous&commit=672971d66a2ef9f85151e53283113f33d642dabd";
+  const repoUrl = process.env.REPO_URL ?? "https://github.com/pallets/itsdangerous";
+  const commit = process.env.REPO_COMMIT ?? "672971d66a2ef9f85151e53283113f33d642dabd";
+  const attestation = `covenant://repo?url=${encodeURIComponent(repoUrl)}&commit=${commit}`;
   const metaHash = keccak256(toBytes(attestation));
   const before = await pub.readContract({ address: escrow, abi, functionName: "taskCount" });
   const deadline = Math.floor(Date.now() / 1000) + 7200;
@@ -39,7 +41,7 @@ async function main() {
   // The verifier resolves a submitted deliverable by its hash: the escrow stores
   // only keccak256(attestation), so the index that turns a hash back into a repo
   // is keyed by the hash.
-  all[metaHash] = { url: "https://github.com/pallets/itsdangerous", taskId: Number(taskId), worker: account.address, submittedAt: Math.floor(Date.now() / 1000) };
+  all[metaHash] = { url: repoUrl, taskId: Number(taskId), worker: account.address, submittedAt: Math.floor(Date.now() / 1000) };
   writeFileSync(store, JSON.stringify(all, null, 2));
   const h2 = await wallet.writeContract({ address: escrow, abi, functionName: "submitWork", args: [taskId, metaHash] });
   console.log("submitWork:", h2);
