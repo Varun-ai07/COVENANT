@@ -74,6 +74,13 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         uint256 nonce;
         bytes32 deliverableHash;
         uint8 threshold;
+        /// @notice The address that signed this verdict.
+        /// @dev Appended, so every field above keeps its slot: signer packs into the
+        ///      word after deliverableHash, beside threshold (1 + 20 bytes), and a
+        ///      verdict written before this field existed reads back a zero signer. A
+        ///      verdict that does not name its signer cannot be audited later, and a
+        ///      zero signer is not a passing verdict, so old entries fail closed.
+        address signer;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -235,6 +242,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error AttestationNotFresh();
     error NoVerdict();
     error VerdictPassed();
+    error VerifierIsParty();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -578,6 +586,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     ///      submit it. The digest binds chain, this contract, taskId, worker,
     ///      deliverable hash, score, nonce and timestamp, so a verdict cannot be
     ///      replayed on this task (nonce must increase) or reused on another one.
+    ///      The signer must also be neither party to the task: a verifier that is
+    ///      the worker or the client is judging its own work, and the verdict is
+    ///      refused with VerifierIsParty.
     /// @return passed whether the score clears the current threshold
     function submitVerdict(
         uint256 taskId,
@@ -602,7 +613,13 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         );
         address signer = ECDSAUpgradeable.recover(_hashTypedDataV4(structHash), verifierSignature);
         if (signer != verifier) revert InvalidVerdictSignature();
-
+        // A verifier that is also a party to the task is not a verifier. Without
+        // this, one key can submit the work and then sign the verdict that passes
+        // it, which is the exact failure the verdict gate exists to prevent. Both
+        // parties are known here (the client from createTask, the worker from
+        // createTask and submitWork), so the refusal is enforced on chain rather
+        // than left to the client to police itself.
+        if (signer == task.worker || signer == task.client) revert VerifierIsParty();
         // CEI: state update before any external interaction
         uint8 snapshotThreshold = verificationThreshold;
         verdictNonce[taskId] = nonce;
@@ -611,7 +628,8 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             issuedAt: issuedAt,
             nonce: nonce,
             deliverableHash: task.metaHash,
-            threshold: snapshotThreshold
+            threshold: snapshotThreshold,
+            signer: signer
         });
 
         passed = score >= snapshotThreshold;
@@ -659,6 +677,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         VerdictRecord storage verdict = _verdicts[taskId];
         return verdictNonce[taskId] != 0
             && verdict.deliverableHash == task.metaHash
+            && verdict.signer != address(0)
+            && verdict.signer != task.worker
+            && verdict.signer != task.client
             && verdict.score >= verdict.threshold;
     }
 
@@ -857,6 +878,12 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         VerdictRecord storage verdict = _verdicts[taskId];
         if (verdictNonce[taskId] == 0) revert NoPassingVerdict();
         if (verdict.deliverableHash != task.metaHash) revert NoPassingVerdict();
+        // A verdict that does not name its signer was written before VerdictRecord
+        // carried one. It cannot be audited, so it cannot release money.
+        if (verdict.signer == address(0)) revert NoPassingVerdict();
+        // Belt and braces for verdicts recorded before submitVerdict refused a
+        // self-judging signer: they stay on record, and they must not pay out.
+        if (verdict.signer == task.worker || verdict.signer == task.client) revert NoPassingVerdict();
         // Judged against the bar that was in force when this verdict was accepted.
         if (verdict.score < verdict.threshold) revert NoPassingVerdict();
     }

@@ -12,6 +12,7 @@
 const { ethers, upgrades, artifacts } = require("hardhat");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
+const { assertUpgradeSafe } = require("./lib/validate-upgrade.cjs");
 
 const RPC = process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
 const SAFE = "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF";
@@ -28,6 +29,16 @@ const explorer = (h) => `https://sepolia.basescan.org/tx/${h}`;
 
 async function main() {
   const provider = new ethers.JsonRpcProvider(RPC);
+
+  // 0. Storage safety first, and before any key is touched: the arbitration proxy
+  //    was deployed outside the plugin, so the check imports it from chain rather
+  //    than failing with a registration error that looks like a refusal.
+  await assertUpgradeSafe(ARBITRATION, "CovenantArbitration");
+  if (process.env.ONLY_PREFLIGHT === "1") {
+    console.log("PREFLIGHT only: nothing deployed, nothing sent.");
+    return;
+  }
+
   const deployer = new ethers.Wallet(key("deployer"), provider);
   const signers = ["s1", "s2"].map((n) => new ethers.Wallet(key(n), provider));
 
