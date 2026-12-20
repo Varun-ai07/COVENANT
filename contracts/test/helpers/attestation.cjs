@@ -27,7 +27,11 @@ const SUBMISSION_TYPES = {
   ],
 };
 
-const KEY_SCHEME = { openpgp: 1, ssh: 2, secp256k1: 3 };
+// The same numbers as SIGNATURE_SCHEMES in mcp/src/lib/commit-signature.ts. The
+// Solidity job has no build of that package to import, so they are declared here
+// too, and mcp/test/scheme-constants.test.ts reads this line and fails if the two
+// definitions differ. Add a scheme in both places.
+const KEY_SCHEME = { openpgp: 1, ssh: 2 };
 
 /**
  * Which scheme signed a commit, read from the commit object.
