@@ -54,5 +54,16 @@
       "escrowOwnershipTx": "0x02b0eddfe0f5f3c1ab052fd10abce5b47eae7e02bbd873c4701756aeab022db6"
     }
   ],
-  "owner": "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF"
+  "owner": "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF",
+  "pendingChanges": [
+    {
+      "at": "2026-12-20",
+      "change": "escrow upgrade to the attestation submission surface: written, not executed",
+      "why": "the new code refuses submitWork(uint256,bytes32) with AttestationRequired, so upgrading before the authorship branch is merged and a package carrying the new submitWork is published would break the verifier's live loop and the proof scripts mid-flight",
+      "order": "merge feat/attestation-authorship, publish the package that ships the new submitWork, then run the upgrade",
+      "script": "contracts/scripts/upgrade-escrow-attestation.cjs",
+      "storageCheck": "no state added: the layout is identical to the deployed implementation, 27 slots, __gap 45, TaskStorage and VerdictRecord unchanged",
+      "status": "pending"
+    }
+  ]
 }
