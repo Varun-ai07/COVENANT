@@ -919,13 +919,25 @@ const RUST_HONEST = [
   "",
 ].join("\n");
 
+/**
+ * Cargo where the lane would find it, not where the matrix's own PATH happens to
+ * look. A rustup install lives in ~/.cargo/bin, which is not on the default PATH;
+ * asking the default PATH skipped both Rust cases with "cargo is not installed in
+ * this environment" on a machine where a crate builds and tests fine.
+ */
 const hasCargo = () => {
-  try {
-    execFileSync("cargo", ["--version"], { stdio: "pipe" });
-    return true;
-  } catch {
-    return false;
+  const candidates = [
+    "cargo",
+    join(process.env.HOME ?? "", ".cargo", "bin", "cargo"),
+    "/usr/local/cargo/bin/cargo",
+  ];
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ["--version"], { stdio: "pipe" });
+      return true;
+    } catch {}
   }
+  return false;
 };
 
 add("lanes", "rust-with-dependency", "pass: a crate with a real dependency builds and tests", (dir) => {
