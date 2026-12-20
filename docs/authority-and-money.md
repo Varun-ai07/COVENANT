@@ -94,8 +94,10 @@ money.
 3. **A dispute delay before payout.** A ruling that pays out only after a delay
    longer than the challenge window gives the other party a route to escalate.
 
-(1) is done for this deployment: the owner is a 2-of-3 Safe. (2) is not: the
-arbiter is still a single key, so a rogue arbiter can still direct any disputed
-escrow to a party it controls. Until (2) and (3) are done, this is a testnet
-deployment that is no longer run by one key, but its disputes are still decided
-by one.
+(1) is done for this deployment: the owner is a 2-of-3 Safe. (2) is built but
+not live yet: the bonded arbiter with a challenge window and a ruling delay is
+implemented in CovenantArbitration and proven on a local chain, but the live
+arbitration proxy still runs the old code, because the upgrade has to be executed
+by the Safe and the Safe's signer keys are not yet allowed in the vault. Until
+that upgrade lands, the live arbiter is still a single key that can direct any
+disputed escrow to a party it controls.
