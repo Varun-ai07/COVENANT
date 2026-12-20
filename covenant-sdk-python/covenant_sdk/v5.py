@@ -206,6 +206,60 @@ class CovenantSDKV5:
         ).build_transaction(self._base_tx())
         return self._send_transaction(tx)
 
+    def post_arbiter_bond(self, amount: int) -> str:
+        """Post wei to the arbiter bond. Arbiter only.
+
+        The bond is what makes a ruling cost something: submitRuling refuses
+        unless the arbiter's free bond covers the dispute, and a ruling reversed
+        on appeal pays the challenger out of it.
+        """
+        self._require_wallet()
+        tx = self._arbitration.functions.postArbiterBond().build_transaction(
+            self._base_tx(value=amount)
+        )
+        return self._send_transaction(tx)
+
+    def withdraw_arbiter_bond(self, amount: int) -> str:
+        """Withdraw wei of arbiter bond that no outstanding dispute needs.
+
+        Arbiter only. The contract releases only the balance above the bonds
+        committed to disputes that are ruled but not yet settled, and reverts
+        ExcessiveBondWithdraw past it. ``amount`` is an argument here, not
+        value: the bond is already held by the contract.
+        """
+        self._require_wallet()
+        tx = self._arbitration.functions.withdrawArbiterBond(
+            amount
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
+    def challenge_ruling(self, dispute_id: int, amount: int) -> str:
+        """Challenge a ruling inside its window. Client or worker only.
+
+        The bond must be at least the arbiter bond this dispute tied up. While
+        the challenge is open settleDispute reverts, and only the owner can
+        decide the appeal.
+        """
+        self._require_wallet()
+        tx = self._arbitration.functions.challengeRuling(
+            dispute_id
+        ).build_transaction(self._base_tx(value=amount))
+        return self._send_transaction(tx)
+
+    def resolve_appeal(self, dispute_id: int, client_bps: int) -> str:
+        """Decide a challenged ruling. Owner only.
+
+        ``client_bps`` is the client's final share, 0-10000. A changed split pays
+        the challenger out of the arbiter bond; an upheld ruling pays the other
+        party out of the challenge bond. Settlement then waits out the ruling
+        delay again from the resolution.
+        """
+        self._require_wallet()
+        tx = self._arbitration.functions.resolveAppeal(
+            dispute_id, client_bps
+        ).build_transaction(self._base_tx())
+        return self._send_transaction(tx)
+
     def void_dispute(self, dispute_id: int) -> str:
         """Release both stakes of a dispute that will not be settled by a ruling.
 

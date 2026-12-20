@@ -237,6 +237,84 @@ export class CovenantSDKV5 {
     });
   }
 
+  /**
+   * Post ETH to the arbiter bond. Arbiter only.
+   *
+   * The bond is what makes a ruling cost something: submitRuling refuses unless
+   * the arbiter's free bond covers the dispute, and a ruling reversed on appeal
+   * pays the challenger out of it.
+   */
+  async postArbiterBond(amount: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "postArbiterBond",
+      args: [],
+      value: amount,
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
+  /**
+   * Withdraw bond that no outstanding dispute needs. Arbiter only.
+   *
+   * The contract releases only the balance above the bonds committed to
+   * disputes that are ruled but not yet settled, and reverts
+   * ExcessiveBondWithdraw past it. The amount is an argument here, not value:
+   * the bond is already held by the contract.
+   */
+  async withdrawArbiterBond(amount: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "withdrawArbiterBond",
+      args: [amount],
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
+  /**
+   * Challenge a ruling inside its window. Client or worker only.
+   *
+   * The bond must be at least the arbiter bond this dispute tied up. While the
+   * challenge is open, settleDispute reverts; the owner decides the appeal.
+   */
+  async challengeRuling(disputeId: bigint, amount: bigint): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "challengeRuling",
+      args: [disputeId],
+      value: amount,
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
+  /**
+   * Decide a challenged ruling. Owner only.
+   *
+   * clientBps is the client's final share, 0-10000. A changed split pays the
+   * challenger out of the arbiter bond; an upheld ruling pays the other party
+   * out of the challenge bond. Settlement then waits out the ruling delay again.
+   */
+  async resolveAppeal(disputeId: bigint, clientBps: number): Promise<Hash> {
+    this.requireWallet();
+    return this.walletClient!.writeContract({
+      address: this.addresses.CovenantArbitration,
+      abi: CovenantArbitrationABI.abi,
+      functionName: "resolveAppeal",
+      args: [disputeId, clientBps],
+      chain: this.chain,
+      account: this.account!,
+    });
+  }
+
   async getDispute(disputeId: bigint): Promise<DecodedStruct> {
     return (await this.publicClient.readContract({
       address: this.addresses.CovenantArbitration,

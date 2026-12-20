@@ -4,11 +4,16 @@
  *   create      — create a dispute on a task
  *   stake       — stake on a dispute
  *   rule        — submit an arbiter ruling
- *   settle      — settle a dispute
+ *   settle      — settle a dispute once its ruling window has passed
+ *   post-bond   — post the bond the arbiter needs before it may rule
+ *   withdraw-bond — take back the bond no outstanding dispute needs
+ *   challenge   — challenge a ruling inside its window
+ *   resolve-appeal — the owner decides a challenged ruling
  *   get         — get dispute details
  *   count       — get dispute count
  */
 import { Command } from "commander";
+import { formatEther, parseEther } from "viem";
 import { loadAbi, CONTRACTS } from "../config.js";
 import {
   readContract,
@@ -146,6 +151,169 @@ async function settleDispute(disputeId: string): Promise<void> {
 }
 
 // ──────────────────────────────────────────────────────────────
+// post-bond
+// ──────────────────────────────────────────────────────────────
+
+async function postArbiterBond(amountEth: string): Promise<void> {
+  const amount = parseFloat(amountEth);
+  if (isNaN(amount) || amount <= 0) throw new Error("Bond amount must be a positive ETH value");
+
+  await preWriteGuard(
+    `Post ${amountEth} ETH to the arbiter bond. A ruling is refused until the free bond covers the dispute.`,
+    amountEth
+  );
+
+  printHeader("Posting Arbiter Bond");
+  printField("Amount", `${amountEth} ETH`);
+
+  const result = await writeContract(
+    CONTRACTS.CovenantArbitration,
+    ABI,
+    "postArbiterBond",
+    [],
+    parseEther(amountEth)
+  );
+
+  printSuccess(`Arbiter bond posted — block ${result.blockNumber}`);
+}
+
+// ──────────────────────────────────────────────────────────────
+// withdraw-bond
+// ──────────────────────────────────────────────────────────────
+
+/** Disputes currently holding part of the bond, so a refusal can name them. */
+async function openBondDisputes(disputeCount: bigint, limit = 200): Promise<string[]> {
+  const total = Number(disputeCount);
+  const first = Math.max(1, total - limit + 1);
+  const open: string[] = [];
+  for (let id = first; id <= total; id++) {
+    const wei = (await readContract(
+      CONTRACTS.CovenantArbitration,
+      ABI,
+      "arbiterBondByDispute",
+      [BigInt(id)]
+    )) as bigint;
+    if (wei > 0n) open.push(`#${id} (${formatEther(wei)} ETH)`);
+  }
+  return open;
+}
+
+async function withdrawArbiterBond(amountEth: string): Promise<void> {
+  const amount = parseFloat(amountEth);
+  if (isNaN(amount) || amount <= 0) throw new Error("Withdrawal must be a positive ETH value");
+
+  const [bond, committed, count] = (await Promise.all([
+    readContract(CONTRACTS.CovenantArbitration, ABI, "arbiterBond", []),
+    readContract(CONTRACTS.CovenantArbitration, ABI, "committedBonds", []),
+    readContract(CONTRACTS.CovenantArbitration, ABI, "disputeCount", []),
+  ])) as [bigint, bigint, bigint];
+
+  const free = bond > committed ? bond - committed : 0n;
+  const amountWei = parseEther(amountEth);
+  if (amountWei > free) {
+    const open = await openBondDisputes(count);
+    throw new Error(
+      `Only ${formatEther(free)} ETH of the ${formatEther(bond)} ETH bond is free to withdraw: ` +
+        `${formatEther(committed)} ETH is committed to ruled-but-unsettled disputes` +
+        (open.length ? ` ${open.join(", ")}` : "") +
+        ". Settle those first, or withdraw less."
+    );
+  }
+
+  await preWriteGuard(
+    `Withdraw ${amountEth} ETH of the arbiter bond. ${formatEther(committed)} ETH stays committed to outstanding disputes.`,
+    "0"
+  );
+
+  printHeader("Withdrawing Arbiter Bond");
+  printField("Amount", `${amountEth} ETH`);
+  printField("Committed", `${formatEther(committed)} ETH`);
+
+  const result = await writeContract(
+    CONTRACTS.CovenantArbitration,
+    ABI,
+    "withdrawArbiterBond",
+    [amountWei]
+  );
+
+  printSuccess(`Arbiter bond withdrawn — block ${result.blockNumber}`);
+}
+
+// ──────────────────────────────────────────────────────────────
+// challenge
+// ──────────────────────────────────────────────────────────────
+
+async function challengeRuling(disputeId: string, amountEth: string): Promise<void> {
+  const id = parseInt(disputeId, 10);
+  if (isNaN(id) || id < 0) throw new Error("Dispute ID must be a non-negative integer");
+  const amount = parseFloat(amountEth);
+  if (isNaN(amount) || amount <= 0) throw new Error("Challenge bond must be a positive ETH value");
+
+  const needed = (await readContract(
+    CONTRACTS.CovenantArbitration,
+    ABI,
+    "arbiterBondByDispute",
+    [BigInt(id)]
+  )) as bigint;
+  if (parseEther(amountEth) < needed) {
+    throw new Error(
+      `Challenge bond must be at least ${formatEther(needed)} ETH, the bond this ruling tied up.`
+    );
+  }
+
+  await preWriteGuard(
+    `Challenge the ruling on dispute #${id} with a ${amountEth} ETH bond. Settlement is frozen until the owner resolves the appeal.`,
+    amountEth
+  );
+
+  printHeader("Challenging Ruling");
+  printField("Dispute ID", String(id));
+  printField("Bond", `${amountEth} ETH`);
+
+  const result = await writeContract(
+    CONTRACTS.CovenantArbitration,
+    ABI,
+    "challengeRuling",
+    [BigInt(id)],
+    parseEther(amountEth)
+  );
+
+  printSuccess(`Ruling challenged — block ${result.blockNumber}`);
+}
+
+// ──────────────────────────────────────────────────────────────
+// resolve-appeal
+// ──────────────────────────────────────────────────────────────
+
+async function resolveAppeal(disputeId: string, clientBps: string): Promise<void> {
+  const id = parseInt(disputeId, 10);
+  if (isNaN(id) || id < 0) throw new Error("Dispute ID must be a non-negative integer");
+  const bps = parseInt(clientBps, 10);
+  if (isNaN(bps) || bps < 0 || bps > 10000) {
+    throw new Error("Client basis points must be 0-10000");
+  }
+
+  await preWriteGuard(
+    `Resolve the appeal on dispute #${id} at ${bps / 100}% to the client. Owner only; a changed split pays the challenger out of the arbiter bond.`,
+    "0"
+  );
+
+  printHeader("Resolving Appeal");
+  printField("Dispute ID", String(id));
+  printField("Client", `${bps / 100}%`);
+  printField("Worker", `${(10000 - bps) / 100}%`);
+
+  const result = await writeContract(
+    CONTRACTS.CovenantArbitration,
+    ABI,
+    "resolveAppeal",
+    [BigInt(id), bps]
+  );
+
+  printSuccess(`Appeal resolved — block ${result.blockNumber}`);
+}
+
+// ──────────────────────────────────────────────────────────────
 // get
 // ──────────────────────────────────────────────────────────────
 
@@ -249,6 +417,54 @@ export function registerArbitrationCommand(parent: Command): void {
     .action(async (disputeId) => {
       try {
         await settleDispute(disputeId);
+      } catch (e) {
+        handleError(e);
+      }
+    });
+
+  arb
+    .command("post-bond")
+    .description("Post ETH to the arbiter bond (arbiter only)")
+    .requiredOption("--amount <eth>", "ETH to bond")
+    .action(async (opts) => {
+      try {
+        await postArbiterBond(opts.amount);
+      } catch (e) {
+        handleError(e);
+      }
+    });
+
+  arb
+    .command("withdraw-bond")
+    .description("Withdraw bond no outstanding dispute needs (arbiter only)")
+    .requiredOption("--amount <eth>", "ETH to withdraw from the free balance")
+    .action(async (opts) => {
+      try {
+        await withdrawArbiterBond(opts.amount);
+      } catch (e) {
+        handleError(e);
+      }
+    });
+
+  arb
+    .command("challenge <disputeId>")
+    .description("Challenge a ruling inside its window (client or worker only)")
+    .requiredOption("--amount <eth>", "Challenge bond in ETH, at least the arbiter bond for this dispute")
+    .action(async (disputeId, opts) => {
+      try {
+        await challengeRuling(disputeId, opts.amount);
+      } catch (e) {
+        handleError(e);
+      }
+    });
+
+  arb
+    .command("resolve-appeal <disputeId>")
+    .description("Decide a challenged ruling (owner only)")
+    .requiredOption("--client-bps <bps>", "Client's final share in basis points (0-10000)")
+    .action(async (disputeId, opts) => {
+      try {
+        await resolveAppeal(disputeId, opts.clientBps);
       } catch (e) {
         handleError(e);
       }
