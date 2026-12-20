@@ -97,6 +97,17 @@ async function deploySmartWallet(controller: Address, dailyLimitWei: bigint, per
   }
 }
 
+/**
+ * Send one call to an AgentSmartWallet and confirm the receipt.
+ *
+ * The wallet address is supplied by the caller, so it can point at an address
+ * with no code. A call to an EOA succeeds as a no-op: the node mines it, the
+ * receipt says success, nothing is logged and nothing changes. Every wallet
+ * action here used to report its effect from the fact that the receipt came
+ * back, which is how "Wallet PAUSED. All outbound transfers frozen." was
+ * printed for a freeze that never happened. So: the target must hold code
+ * before anything is sent, and the receipt status must be success.
+ */
 async function executeWalletWrite(walletAddress: Address, functionName: string, args: readonly unknown[]): Promise<TxResult> {
   const wallet = getWalletClient();
   const publicClient = getPublicClient();
@@ -105,18 +116,44 @@ async function executeWalletWrite(walletAddress: Address, functionName: string, 
     return { status: "error", error: "No wallet client available. Set up a wallet in autonomous mode." };
   }
   try {
+    const code = await publicClient.getBytecode({ address: walletAddress });
+    if (!code || code === "0x") {
+      const chainId = await publicClient.getChainId();
+      return {
+        status: "error",
+        error:
+          `No smart wallet contract at ${walletAddress} on chain ${chainId}. ` +
+          `A call to a plain address is a no-op that still costs gas, so nothing was sent. ` +
+          `Check the address, or deploy a wallet with corven_wallet({ action: 'create' }).`,
+      };
+    }
+
     const { request } = await publicClient.simulateContract({
       address: walletAddress, abi: AgentSmartWalletAbi as any, functionName, args: args as any, account,
     });
     const hash = await wallet.writeContract(request);
     console.error(`[TX] ${functionName}: ${hash}`);
     const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 60_000 });
+    if (receipt.status !== "success") {
+      return {
+        status: "error",
+        error: `The wallet call was mined but reverted (tx ${hash}). Nothing changed.`,
+        reason: `receipt status: ${receipt.status}`,
+      };
+    }
     return { status: "success", txHash: hash, blockNumber: receipt.blockNumber, gasUsed: receipt.gasUsed };
   } catch (error: any) {
-    const msg = error?.message || String(error);
-    const revertMatch = msg.match(/revert(?:ed| reason)?\s*:?\s*"?([^"\n]+)"?/i);
-    return { status: "error", error: revertMatch ? `Transaction reverted: ${revertMatch[1]}` : msg.slice(0, 500), reason: msg };
+    const short = error?.shortMessage || error?.message || String(error);
+    return { status: "error", error: `The wallet rejected the call: ${String(short).split("\n")[0].slice(0, 300)}`, reason: String(short) };
   }
+}
+
+/** Read a wallet's state after a write, so the report is the chain's answer. */
+async function readWalletState(walletAddress: Address, functionName: string, args: readonly unknown[] = []): Promise<any> {
+  const publicClient = getPublicClient();
+  // Read through, not from the RPC cache: this is the check that decides
+  // whether the write took effect.
+  return publicClient.readContract({ address: walletAddress, abi: AgentSmartWalletAbi as any, functionName, args: args as any, cacheTime: 0 });
 }
 
 function txErrorMessage(result: TxResult): string {
@@ -250,16 +287,27 @@ export function registerWalletTools(server: McpServer): void {
               toProceed: "Call corven_wallet again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
+          const addr = args.walletAddress as Address;
           const results: string[] = [];
           if (args.dailyLimit) {
-            const result = await executeWalletWrite(args.walletAddress as Address, "setDailyLimit", [parseEther(args.dailyLimit)]);
-            if (result.status === "success") results.push(`Daily limit set to ${args.dailyLimit} ETH`);
-            else return { content: [{ type: "text" as const, text: `Failed: ${result.status === "error" ? result.error : "unknown"}` }], isError: true };
+            const wanted = parseEther(args.dailyLimit);
+            const result = await executeWalletWrite(addr, "setDailyLimit", [wanted]);
+            if (result.status !== "success") return { content: [{ type: "text" as const, text: `Failed: ${txErrorMessage(result)}` }], isError: true };
+            const actual = await readWalletState(addr, "dailyLimit");
+            if (BigInt(actual) !== wanted) {
+              return { content: [{ type: "text" as const, text: `The transaction succeeded but the wallet still reports a daily limit of ${formatEther(BigInt(actual))} ETH, not ${args.dailyLimit}. Nothing to claim; check the wallet contract.` }], isError: true };
+            }
+            results.push(`Daily limit set to ${args.dailyLimit} ETH (read back from the wallet)`);
           }
           if (args.perTxLimit) {
-            const result = await executeWalletWrite(args.walletAddress as Address, "setPerTxLimit", [parseEther(args.perTxLimit)]);
-            if (result.status === "success") results.push(`Per-tx limit set to ${args.perTxLimit} ETH`);
-            else return { content: [{ type: "text" as const, text: `Failed: ${result.status === "error" ? result.error : "unknown"}` }], isError: true };
+            const wanted = parseEther(args.perTxLimit);
+            const result = await executeWalletWrite(addr, "setPerTxLimit", [wanted]);
+            if (result.status !== "success") return { content: [{ type: "text" as const, text: `Failed: ${txErrorMessage(result)}` }], isError: true };
+            const actual = await readWalletState(addr, "perTxLimit");
+            if (BigInt(actual) !== wanted) {
+              return { content: [{ type: "text" as const, text: `The transaction succeeded but the wallet still reports a per-tx limit of ${formatEther(BigInt(actual))} ETH, not ${args.perTxLimit}. Nothing to claim; check the wallet contract.` }], isError: true };
+            }
+            results.push(`Per-tx limit set to ${args.perTxLimit} ETH (read back from the wallet)`);
           }
           return formatSuccess("Spending limits updated.", { walletAddress: args.walletAddress, ...(args.dailyLimit && { dailyLimit: `${args.dailyLimit} ETH` }), ...(args.perTxLimit && { perTxLimit: `${args.perTxLimit} ETH` }), changes: results });
         }
@@ -277,15 +325,20 @@ export function registerWalletTools(server: McpServer): void {
               toProceed: "Call corven_wallet again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const result = await executeWalletWrite(args.walletAddress as Address, "setRecipient", [args.recipient as Address, args.allowed]);
-          if (result.status === "success") {
-            return formatSuccess(
-              `Recipient ${args.allowed ? "whitelisted" : "removed"}.`,
-              { walletAddress: args.walletAddress, recipient: args.recipient, allowed: args.allowed ? "WHITELISTED" : "REMOVED" },
-              result.txHash
-            );
+          const addr = args.walletAddress as Address;
+          const result = await executeWalletWrite(addr, "setRecipient", [args.recipient as Address, args.allowed]);
+          if (result.status !== "success") {
+            return { content: [{ type: "text" as const, text: `Failed: ${txErrorMessage(result)}` }], isError: true };
           }
-          return { content: [{ type: "text" as const, text: `Failed: ${result.status === "error" ? result.error : "unknown"}` }], isError: true };
+          const onChain = await readWalletState(addr, "allowedRecipients", [args.recipient as Address]);
+          if (Boolean(onChain) !== args.allowed) {
+            return { content: [{ type: "text" as const, text: `The transaction succeeded but the wallet reports allowedRecipients(${args.recipient}) = ${Boolean(onChain)}, not ${args.allowed}. Nothing changed; check the wallet contract.` }], isError: true };
+          }
+          return formatSuccess(
+            `Recipient ${args.allowed ? "whitelisted" : "removed"} (read back from the wallet).`,
+            { walletAddress: args.walletAddress, recipient: args.recipient, allowed: args.allowed ? "WHITELISTED" : "REMOVED", onChain },
+            result.txHash
+          );
         }
 
         if (action === "pause") {
@@ -301,15 +354,21 @@ export function registerWalletTools(server: McpServer): void {
               toProceed: "Call corven_wallet again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const result = await executeWalletWrite(args.walletAddress as Address, "setPaused", [args.paused]);
-          if (result.status === "success") {
-            return formatSuccess(
-              args.paused ? "Wallet PAUSED. All outbound transfers frozen." : "Wallet UNPAUSED. Agent can resume transactions.",
-              { walletAddress: args.walletAddress, status: args.paused ? "PAUSED" : "ACTIVE" },
-              result.txHash
-            );
+          const addr = args.walletAddress as Address;
+          const result = await executeWalletWrite(addr, "setPaused", [args.paused]);
+          if (result.status !== "success") {
+            return { content: [{ type: "text" as const, text: `Failed: ${txErrorMessage(result)}` }], isError: true };
           }
-          return { content: [{ type: "text" as const, text: `Failed: ${result.status === "error" ? result.error : "unknown"}` }], isError: true };
+          // The receipt only proves the call ran. paused() is the freeze.
+          const onChain = Boolean(await readWalletState(addr, "paused"));
+          if (onChain !== args.paused) {
+            return { content: [{ type: "text" as const, text: `The transaction succeeded but the wallet reports paused = ${onChain}, not ${args.paused}. The freeze did not take effect.` }], isError: true };
+          }
+          return formatSuccess(
+            args.paused ? "Wallet PAUSED (paused() now returns true). All outbound transfers frozen." : "Wallet UNPAUSED (paused() now returns false). Agent can resume transactions.",
+            { walletAddress: args.walletAddress, status: onChain ? "PAUSED" : "ACTIVE", pausedOnChain: onChain },
+            result.txHash
+          );
         }
 
         return formatReadResult({ error: "Unknown action" }, "Error");

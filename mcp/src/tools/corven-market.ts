@@ -32,7 +32,7 @@ export function registerMarketTools(server: McpServer): void {
       description:
         "Open marketplace for competitive task bidding on COVENANT.\n\n" +
         "ACTIONS:\n" +
-        "  post — Post an open task for workers to bid on (locks max payment in escrow)\n" +
+        "  post — Post a task to the marketplace. REQUIRES worker, maxPayment and descriptionHash: there is no default amount, because a default would escrow money the caller never offered. Locks maxPayment in escrow for that worker; the V5 escrow has no open bidding, so bid/select only point at corven_task.\n" +
         "  bid — Worker submits a bid with price and proposal\n" +
         "  select — Client selects winning bidder\n" +
         "  cancel — Cancel an open task\n" +
@@ -55,14 +55,35 @@ export function registerMarketTools(server: McpServer): void {
         const { action } = args;
 
         if (action === "post") {
+          const missing = (["worker", "maxPayment", "descriptionHash"] as const).filter(
+            (field) => args[field] === undefined || args[field] === ""
+          );
+          if (missing.length > 0) {
+            return formatStructuredError(
+              `post needs ${missing.join(", ")}.`,
+              "market.post escrows maxPayment, so it has to be the amount you chose. The tool used to post 0.05 ETH when none was given.",
+              `Call corven_market({ action: 'post', maxPayment: '0.05', descriptionHash: '<ipfs cid>', confirm: true }). Missing now: ${missing.join(", ")}.`,
+              false
+            );
+          }
           if (args.worker && !isAddress(args.worker)) {
-            return formatReadResult({ error: "Invalid worker address: must be a valid Ethereum address" }, "Error");
+            return formatStructuredError(
+              "Invalid worker address.",
+              "worker must be a 42-character 0x address, or omitted to post the task open.",
+              "Pass the worker's full address.",
+              false
+            );
           }
-          const maxPayNum = Number(args.maxPayment || "0.05");
-          if (maxPayNum <= 0 || maxPayNum > 100) {
-            return formatReadResult({ error: "Invalid maxPayment: must be > 0 and <= 100 ETH" }, "Error");
+          const maxPayNum = Number(args.maxPayment);
+          if (!Number.isFinite(maxPayNum) || maxPayNum <= 0 || maxPayNum > 100) {
+            return formatStructuredError(
+              "Invalid maxPayment.",
+              "maxPayment must be a decimal ETH string greater than 0 and at most 100.",
+              'Pass maxPayment as a decimal string such as "0.05".',
+              false
+            );
           }
-          const payment = parseEther(args.maxPayment || "0.05");
+          const payment = parseEther(args.maxPayment!);
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
@@ -73,13 +94,11 @@ export function registerMarketTools(server: McpServer): void {
             }, "CONFIRMATION REQUIRED");
           }
           const deadline = Math.floor(Date.now() / 1000) + 86400;
-          const metaHash = keccak256(toBytes(args.descriptionHash || "QmDefault"));
-          const hash = await sdk.createTask(
-            "0x0000000000000000000000000000000000000000" as Address,
-            payment,
-            deadline,
-            metaHash
-          );
+          const metaHash = keccak256(toBytes(args.descriptionHash!));
+          // The V5 escrow records the worker at creation and rejects a value on
+          // a zero-worker task (Overpayment), so posting with no worker could
+          // never have funded anything. Require the worker the escrow needs.
+          const hash = await sdk.createTask(args.worker as Address, payment, deadline, metaHash);
           return formatTxResult(await waitAndFormat(hash));
         }
 

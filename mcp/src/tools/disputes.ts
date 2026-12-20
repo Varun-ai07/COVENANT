@@ -8,7 +8,7 @@
  * get_dispute_counter — Get total disputes
  */
 import { z } from "zod";
-import { parseEther, formatEther } from "viem";
+import { parseEther, formatEther, keccak256, toBytes } from "viem";
 import { loadAbi, CONTRACTS, getAccount } from "../config.js";
 import { executeOrPrepare, readContract } from "../handlers/wallet.js";
 import { formatTxResult, formatReadResult, formatError } from "../handlers/transactions.js";
@@ -54,6 +54,10 @@ const fileDisputeSchema = z.object({
   taskId: z.number().int().positive(),
   bond: z.string().regex(/^\d+\.?\d*$/, "Invalid ETH amount")
     .refine(val => parseFloat(val) >= 0.001, { message: "Bond must be at least 0.001 ETH" }),
+  // CovenantArbitration.createDispute(uint256 taskId, bytes32 evidenceHash):
+  // the arbiter needs something to rule on, so the evidence hash is required
+  // rather than invented here.
+  evidenceHash: z.string().min(1, "evidenceHash is required"),
 });
 
 const castVoteSchema = z.object({
@@ -92,15 +96,16 @@ export function registerDisputeTools(server: McpServer): void {
       inputSchema: {
         taskId: taskIdSchema,
         bond: ethAmount,
+        evidenceHash: z.string().describe("Hash of the evidence the arbiter will rule on (bytes32 hex, or any string to be hashed)"),
         confirm: z.boolean().optional().default(false).describe('NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes.'),
       },
     },
-    async ({ taskId, bond, confirm }) => {
+    async ({ taskId, bond, evidenceHash, confirm }) => {
       try {
         if (!isDisputeDeployed()) {
           return formatError(new Error(LEGACY_UNAVAILABLE));
         }
-        const validation = fileDisputeSchema.safeParse({ taskId, bond });
+        const validation = fileDisputeSchema.safeParse({ taskId, bond, evidenceHash });
         if (!validation.success) {
           return formatError(new Error(`Invalid input: ${validation.error.issues.map(e => e.message).join(", ")}`));
         }
@@ -115,19 +120,37 @@ export function registerDisputeTools(server: McpServer): void {
           return formatReadResult({
             confirmationRequired: true,
             action: "File dispute for task #" + taskId,
-            cost: formatEther(bondWei) + " ETH bond",
-            reason: "Bond is locked during dispute. Refunded if you win.",
+            cost: "0 ETH sent by this call (gas only)",
+            bondNotSent: `${formatEther(bondWei)} ETH was not attached: CovenantArbitration.createDispute is not payable, and staking is a separate call`,
+            reason: "Opens the dispute so an arbiter can rule on the evidence hash. Stake your side afterwards.",
             toProceed: "Call corven_file_dispute again with confirm: true",
           }, "CONFIRMATION REQUIRED");
         }
+        // createDispute takes (taskId, evidenceHash); this used to pass the
+        // task id alone, which the encoder refused.
+        const evidence = (evidenceHash.startsWith("0x") && evidenceHash.length === 66
+          ? evidenceHash
+          : keccak256(toBytes(evidenceHash))) as `0x${string}`;
+        // createDispute is non-payable: attaching the bond made every filing
+        // revert with "non-payable function was called with value". The bond is
+        // staked in its own call.
         const result = await executeOrPrepare(
           CONTRACTS.DisputeArbitration,
           ABI,
           "createDispute",
-          [BigInt(taskId)],
-          bondWei
+          [BigInt(taskId), evidence],
+          0n
         );
-        return formatTxResult(result);
+        if (result.status !== "success") return formatTxResult(result);
+        const count = Number(await readContract(CONTRACTS.DisputeArbitration, ABI, "disputeCount", [], { skipCache: true }));
+        return formatReadResult({
+          disputeId: count,
+          txHash: result.txHash,
+          taskId,
+          evidenceHash: evidence,
+          next: `Stake your side with corven_arbitration({ action: 'stake', disputeId: ${count}, amount: '${formatEther(bondWei)}' }).`,
+          bondNotSent: "No ETH was attached to this transaction: staking is a separate call.",
+        }, "Dispute Filed");
       } catch (e) {
         const parsed = parseContractError(e);
         return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);
@@ -183,24 +206,15 @@ export function registerDisputeTools(server: McpServer): void {
           return formatError(new Error("No private key configured"));
         }
 
-        if (!confirm) {
-          return formatReadResult({
-            confirmationRequired: true,
-            action: "Cast vote on dispute #" + disputeId,
-            cost: "Gas only",
-            reason: inFavorOfWorker ? "Voting in favor of worker" : "Voting in favor of client",
-            toProceed: "Call corven_cast_vote again with confirm: true",
-          }, "CONFIRMATION REQUIRED");
-        }
-        const result = await executeOrPrepare(
-          CONTRACTS.DisputeArbitration,
-          ABI,
-          "submitRuling",
-          [BigInt(disputeId), inFavorOfWorker ? 1 : 2],
-          undefined,
-          "DisputeArbitration"
+        // This called submitRuling, which does not exist on CovenantArbitration:
+        // V5 has no jurors and no vote. Refuse with the replacement instead of
+        // encoding a function that is not in the ABI.
+        return formatStructuredError(
+          "Casting a juror vote is not part of the V5 protocol.",
+          "CovenantArbitration has no submitRuling or castVote function: one arbiter rules each dispute, and the ruling is recorded by the arbiter.",
+          `Record the outcome with corven_arbitration({ action: 'rule', disputeId: ${disputeId}, ruling: 1 }) and then { action: 'settle', disputeId: ${disputeId} }.`,
+          false
         );
-        return formatTxResult(result);
       } catch (e) {
         const parsed = parseContractError(e);
         return formatStructuredError(parsed.error, parsed.cause, `${parsed.fix} ${LEGACY_POINTER}`, parsed.retryable);

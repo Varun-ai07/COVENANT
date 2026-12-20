@@ -8,6 +8,18 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 const ABI = loadAbi("GrantProgram");
 
+/** GrantProgram.grants returns a positional tuple; normalise both shapes. */
+function asGrant(raw: any) {
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    return { applicant: raw[0], amount: raw[1], approved: Boolean(raw[2]), disbursed: Boolean(raw[3]), votesFor: raw[4], votesAgainst: raw[5] };
+  }
+  return {
+    applicant: raw.applicant, amount: raw.amount, approved: Boolean(raw.approved),
+    disbursed: Boolean(raw.disbursed), votesFor: raw.votesFor, votesAgainst: raw.votesAgainst,
+  };
+}
+
 const actionSchema = z.enum(["apply", "vote", "list", "get"]);
 
 const schema = z.object({
@@ -29,7 +41,7 @@ export function registerGrantTools(server: McpServer): void {
       description:
         "DAO-funded grants for agent development on COVENANT — apply, vote, and fund.\n\n" +
         "ACTIONS:\n" +
-        "  apply — Submit a grant application (requires title, description, category, amount)\n" +
+        "  apply — Submit a grant application (requires amount; the contract records the applicant and amount only)\n" +
         "  vote — Vote on a grant application (requires grantId, support)\n" +
         "  list — List grant applications\n" +
         "  get — Get grant details by ID (requires grantId)\n\n" +
@@ -50,32 +62,63 @@ export function registerGrantTools(server: McpServer): void {
         const { action } = args;
 
         if (action === "apply") {
-          if (!args.title || args.title.trim() === "") {
-            return formatReadResult({ error: "Title is required and must be non-empty" }, "Error");
+          if (!args.amount) {
+            return formatStructuredError(
+              "apply needs amount.",
+              "GrantProgram.applyGrant(uint256 amount) records the amount requested and nothing else, so the amount has to be the one you chose. There is no default.",
+              "Call corven_grants({ action: 'apply', amount: '1', confirm: true }).",
+              false
+            );
           }
-          if (!args.description || args.description.trim() === "") {
-            return formatReadResult({ error: "Description is required and must be non-empty" }, "Error");
+          const grantAmount = Number(args.amount);
+          if (!Number.isFinite(grantAmount) || grantAmount <= 0) {
+            return formatStructuredError(
+              "Amount must be greater than 0 ETH.",
+              "The treasury pays the approved amount, so a zero request is refused by the contract (InvalidAmount).",
+              "Pass amount as a decimal ETH string such as \"1\".",
+              false
+            );
           }
-          const grantAmount = Number(args.amount || "1");
-          if (grantAmount <= 0) {
-            return formatReadResult({ error: "Amount must be > 0 ETH" }, "Error");
+          const amountWei = parseEther(args.amount);
+          // applyGrant reverts InvalidAmount when amount > treasury. Read the
+          // treasury first so the caller is told what to do instead of getting
+          // a bare revert after a transaction.
+          const treasury = (await readContract(CONTRACTS.GrantProgram, ABI, "treasury", [], { skipCache: true })) as bigint;
+          if (amountWei > treasury) {
+            return formatStructuredError(
+              `The grant treasury holds ${formatEther(treasury)} ETH, less than the ${args.amount} ETH requested.`,
+              "GrantProgram.applyGrant reverts InvalidAmount when the request exceeds the treasury balance.",
+              "Ask for an amount the treasury can cover, or have the owner fund it with GrantProgram.deposit().",
+              false
+            );
           }
-          const amountWei = parseEther(args.amount || "1");
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
               action: "Submit grant application",
               cost: "Gas only",
-              reason: "Requests " + (args.amount || "1") + " ETH from DAO treasury",
+              amountRequested: `${args.amount} ETH from a treasury of ${formatEther(treasury)} ETH`,
+              reason: "Records the application on chain; approval needs three votes",
               toProceed: "Call corven_grants again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
+          // GrantProgram.applyGrant(uint256 amount) takes one argument. The tool
+          // passed four (title, description, category, amount), which viem
+          // refused to encode, so no application had ever reached the contract.
           const result = await executeOrPrepare(
             CONTRACTS.GrantProgram, ABI, "applyGrant",
-            [args.title!, args.description!, args.category!, amountWei],
+            [amountWei],
             0n
           );
-          return formatTxResult(result);
+          if (result.status !== "success") return formatTxResult(result);
+          const count = Number(await readContract(CONTRACTS.GrantProgram, ABI, "grantCount", [], { skipCache: true }));
+          return formatReadResult({
+            grantId: count,
+            txHash: result.txHash,
+            amountRequested: `${formatEther(amountWei)} ETH`,
+            applicant: getAccount()?.address,
+            note: "GrantProgram stores the applicant and the amount only: title, description and category are not recorded on chain. Approval needs 3 votes in favour.",
+          }, "Grant Application Submitted");
         }
 
         if (action === "vote") {
@@ -97,22 +140,45 @@ export function registerGrantTools(server: McpServer): void {
         }
 
         if (action === "list") {
-          const count = await readContract(CONTRACTS.GrantProgram, ABI, "grantCount", []);
-          return formatReadResult({ totalGrants: Number(count) }, "Grant Applications");
+          const count = Number(await readContract(CONTRACTS.GrantProgram, ABI, "grantCount", [], { skipCache: true }));
+          const grants: any[] = [];
+          for (let i = 1; i <= count; i++) {
+            const g = asGrant(await readContract(CONTRACTS.GrantProgram, ABI, "grants", [BigInt(i)]));
+            if (!g || /^0x0+$/.test(String(g.applicant))) continue;
+            grants.push({
+              grantId: i,
+              applicant: g.applicant,
+              amount: `${formatEther(g.amount)} ETH`,
+              approved: g.approved,
+              disbursed: g.disbursed,
+              votesFor: Number(g.votesFor),
+              votesAgainst: Number(g.votesAgainst),
+            });
+          }
+          return formatReadResult({ totalGrants: count, grants }, "Grant Applications");
         }
 
         if (action === "get") {
-          const data = await readContract(CONTRACTS.GrantProgram, ABI, "grants", [BigInt(args.grantId!)]);
+          if (args.grantId === undefined) {
+            return formatStructuredError("get needs grantId.", "One application is read at a time.", "Pass grantId, or use action 'list'.", false);
+          }
+          const data = asGrant(await readContract(CONTRACTS.GrantProgram, ABI, "grants", [BigInt(args.grantId)], { skipCache: true }));
+          if (!data || /^0x0+$/.test(String(data.applicant))) {
+            return formatStructuredError(
+              `No grant application with id ${args.grantId}.`,
+              "GrantProgram.grants returns an empty record for an unknown id.",
+              "Use corven_grants({ action: 'list' }) to see the ids that exist.",
+              false
+            );
+          }
           return formatReadResult({
-            id: Number((data as any).id),
-            title: (data as any).title,
-            description: (data as any).description,
-            applicant: (data as any).applicant,
-            category: (data as any).category,
-            amountRequested: formatEther((data as any).amountRequested),
-            status: ["Pending", "Approved", "Rejected", "Funded"][(data as any).status] || "Unknown",
-            votesFor: Number((data as any).votesFor),
-            votesAgainst: Number((data as any).votesAgainst),
+            grantId: args.grantId,
+            applicant: data.applicant,
+            amount: `${formatEther(data.amount)} ETH`,
+            approved: data.approved,
+            disbursed: data.disbursed,
+            votesFor: Number(data.votesFor),
+            votesAgainst: Number(data.votesAgainst),
           }, `Grant #${args.grantId}`);
         }
 

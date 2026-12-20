@@ -70,17 +70,29 @@ export function registerCollectiveTools(server: McpServer): void {
             return formatReadResult({
               confirmationRequired: true,
               action: "Create new collective with " + args.maxMembers + " max members",
-              cost: formatEther(minWei) + " ETH initial contribution",
-              reason: "Initial contribution seeds the collective pool",
+              cost: "Gas only (0 ETH sent)",
+              minContribution: formatEther(minWei) + " ETH per member",
+              reason: "Records a collective whose members each contribute at least minContribution. Creating it sends no ETH: AgentCollective.createCollective is not payable.",
               toProceed: "Call corven_collective again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
+          // createCollective is non-payable. This call used to attach minWei as
+          // msg.value, so every create reverted with "non-payable function was
+          // called with value". The minimum is a rule for members, not a
+          // payment the creator makes.
           const result = await executeOrPrepare(
             CONTRACTS.AgentCollective, ABI, "createCollective",
             [minWei, BigInt(args.maxMembers)],
-            minWei
+            0n
           );
-          return formatTxResult(result);
+          if (result.status !== "success") return formatTxResult(result);
+          const count = Number(await readContract(CONTRACTS.AgentCollective, ABI, "collectiveCounter", []));
+          return formatReadResult({
+            collectiveId: count,
+            txHash: result.txHash,
+            minContribution: `${formatEther(minWei)} ETH`,
+            maxMembers: args.maxMembers,
+          }, "Collective Created");
         }
 
         if (action === "join") {

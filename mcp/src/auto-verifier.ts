@@ -14,12 +14,13 @@
  * - Input validation on all contract reads
  * - Graceful shutdown with cleanup
  */
-import { createPublicClient, createWalletClient, http, type Address, type Hash, keccak256, toBytes } from "viem";
-import { baseSepolia } from "viem/chains";
+import { createPublicClient, createWalletClient, http, type Address, type Chain, type Hash, keccak256, toBytes } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { execFileSync } from "child_process";
 import { existsSync, rmSync } from "fs";
-import { CONTRACTS } from "./config.js";
+import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
+import { lookupDeliverable } from "./lib/deliverables.js";
+import { saveStore } from "./lib/store.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
 import {
@@ -66,11 +67,33 @@ interface VerificationJob {
   worker: Address;
   deliverableHash: string;
   repoUrl: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "retrying" | "completed" | "failed";
   result?: VerificationResult;
   startedAt?: number;
   completedAt?: number;
+  /** How many times verification has been attempted for this task. */
+  attempts: number;
+  /** Why the last attempt did not produce a verdict, in the verifier's words. */
+  reason?: string;
+  /** When the next attempt is due, for a job waiting on a fixable precondition. */
+  retryAt?: number;
 }
+
+/**
+ * Failures a worker or the client can fix, so another attempt can succeed.
+ *
+ * Everything else is terminal. A repository that does not build or whose tests
+ * fail is not in this list on purpose: the verifier scores it, it does not throw,
+ * and repeating the clone cannot change the answer.
+ */
+const RETRYABLE_FAILURES: Array<{ pattern: RegExp; why: string }> = [
+  { pattern: /is not registered/i, why: "the worker is not a registered agent yet; register it and the same submission can be verified" },
+  { pattern: /not in Submitted status/i, why: "the submission was not visible yet when the event was read; a later read usually sees it" },
+  { pattern: /Cannot resolve a repository/i, why: "no URL is recorded for this deliverable hash yet; a submission from the verifier's server can appear after this event" },
+];
+
+/** Delay before each retry, in order. Two retries, then the job is closed. */
+const RETRY_DELAYS_MS = [15_000, 45_000];
 
 interface VerificationResult {
   score: number;
@@ -120,6 +143,10 @@ class ConcurrencyLimiter {
 export class AutoVerifier {
   private publicClient: any;
   private walletClient?: any;
+  private rpcUrl: string;
+  private privateKey?: string;
+  /** The chain the RPC serves, resolved at start; every write is signed for it. */
+  private chain: Chain;
   private limiter: ConcurrencyLimiter;
   private jobs: Map<number, VerificationJob> = new Map();
   private pollInterval: ReturnType<typeof setInterval> | null = null;
@@ -135,33 +162,83 @@ export class AutoVerifier {
     maxConcurrent?: number;
     scoreThreshold?: number;
   } = {}) {
-    const rpcUrl = config.rpcUrl || process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
+    this.rpcUrl = config.rpcUrl || process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org";
+    this.privateKey = config.privateKey;
+    // The chain is the configured one, and every write is signed for it. The
+    // wallet client is built in start(), once the RPC has said which chain it
+    // actually serves: a hardcoded baseSepolia signed every verdict for the
+    // wrong chain id on any other network.
+    this.chain = CHAIN;
 
     this.publicClient = createPublicClient({
-      chain: baseSepolia,
-      transport: http(rpcUrl),
+      chain: this.chain,
+      transport: http(this.rpcUrl),
     });
-
-    if (config.privateKey) {
-      const account = privateKeyToAccount(config.privateKey as `0x${string}`);
-      this.walletClient = createWalletClient({
-        account,
-        chain: baseSepolia,
-        transport: http(rpcUrl),
-      });
-    }
 
     this.threshold = config.scoreThreshold ?? VERDICT_THRESHOLD;
     this.limiter = new ConcurrencyLimiter(config.maxConcurrent || 5);
+  }
+
+  /** Publish the job table so an operator can see why a task was not scored. */
+  private publishJobs(): void {
+    try {
+      const rows = Array.from(this.jobs.values())
+        .sort((a, b) => Number(b.taskId) - Number(a.taskId))
+        .slice(0, 50)
+        .map((j) => ({
+          taskId: Number(j.taskId),
+          worker: j.worker,
+          status: j.status,
+          attempts: j.attempts,
+          score: j.result?.score,
+          verdict: j.result?.verdict,
+          reason: j.reason,
+          retryAt: j.retryAt ? new Date(j.retryAt).toISOString() : undefined,
+          repoUrl: j.repoUrl || undefined,
+          updatedAt: j.completedAt ?? j.startedAt ?? Date.now(),
+        }));
+      saveStore("verifier_jobs", { updatedAt: Date.now(), running: this.running, jobs: rows });
+    } catch (e) {
+      console.error("[AutoVerifier] Could not publish the job table:", e);
+    }
   }
 
   // ─── Lifecycle ──────────────────────────────────────────────
 
   async start(pollIntervalMs: number = 15000): Promise<void> {
     if (this.running) return;
-    this.running = true;
 
+    // Resolve the chain from the RPC, and only sign when it is the configured
+    // one. A mismatch is reported and the verifier runs read-only: a verdict
+    // signed for another chain id is a verdict nobody can verify, and the
+    // transaction would be rejected by the node anyway.
+    let rpcChainId: number;
+    try {
+      rpcChainId = await this.publicClient.getChainId();
+    } catch (e) {
+      console.error("[AutoVerifier] Cannot read the RPC's chain id; refusing to sign:", e);
+      return;
+    }
+    if (rpcChainId !== CHAIN.id) {
+      console.error(
+        `[AutoVerifier] Refusing to sign: configured chain is ${CHAIN.id}, the RPC serves ${rpcChainId}. Running read-only.`
+      );
+      this.privateKey = undefined;
+    } else {
+      this.chain = await getConnectedChain();
+    }
+    if (this.privateKey) {
+      const account = privateKeyToAccount(this.privateKey as `0x${string}`);
+      this.walletClient = createWalletClient({
+        account,
+        chain: this.chain,
+        transport: http(this.rpcUrl),
+      });
+    }
+
+    this.running = true;
     console.error("[AutoVerifier] Starting...");
+    console.error(`[AutoVerifier] Chain: ${this.chain.id}`);
     console.error(`[AutoVerifier] Poll interval: ${pollIntervalMs}ms`);
     console.error(`[AutoVerifier] Wallet: ${this.walletClient ? "configured" : "read-only"}`);
 
@@ -187,6 +264,7 @@ export class AutoVerifier {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
     }
+    this.publishJobs();
     console.error("[AutoVerifier] Stopped.");
   }
 
@@ -229,8 +307,9 @@ export class AutoVerifier {
       taskId,
       worker,
       deliverableHash,
-      repoUrl: "", // Will be resolved from IPFS
+      repoUrl: "",
       status: "pending",
+      attempts: 0,
     };
 
     this.jobs.set(Number(taskId), job);
@@ -248,7 +327,10 @@ export class AutoVerifier {
 
   private async runVerification(job: VerificationJob): Promise<void> {
     job.status = "running";
-    job.startedAt = Date.now();
+    job.attempts += 1;
+    job.startedAt = job.startedAt ?? Date.now();
+    job.retryAt = undefined;
+    this.publishJobs();
 
     console.error(`[AutoVerifier] Verifying task ${job.taskId}...`);
 
@@ -294,27 +376,69 @@ export class AutoVerifier {
 
       job.status = "completed";
       job.result = result;
+      job.reason = undefined;
       job.completedAt = Date.now();
+      this.publishJobs();
 
       const duration = (job.completedAt - job.startedAt!) / 1000;
       console.error(`[AutoVerifier] Task ${job.taskId} verified: ${result.score}/100 (${result.verdict}) in ${duration.toFixed(1)}s`);
 
     } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      job.reason = reason;
+      const retryable = RETRYABLE_FAILURES.find((r) => r.pattern.test(reason));
+      const delay = RETRY_DELAYS_MS[job.attempts - 1];
+
+      // A precondition the worker can fix gets another attempt; a deliverable
+      // that cannot be scored does not. Retrying forever would burn the server's
+      // only verifier slot on a job that will never succeed, so the retries are
+      // bounded and the reason stays on the job either way.
+      if (retryable && delay !== undefined) {
+        job.status = "retrying";
+        job.retryAt = Date.now() + delay;
+        job.completedAt = undefined;
+        console.error(
+          `[AutoVerifier] Task ${job.taskId}: attempt ${job.attempts} failed (${reason}). ` +
+            `Retrying in ${Math.round(delay / 1000)}s because ${retryable.why}.`
+        );
+        this.publishJobs();
+        setTimeout(() => {
+          if (!this.running) return;
+          this.runVerification(job).catch((err) =>
+            console.error(`[AutoVerifier] Task ${job.taskId} retry failed to start:`, err)
+          );
+        }, delay);
+        return;
+      }
+
       job.status = "failed";
       job.completedAt = Date.now();
-      console.error(`[AutoVerifier] Task ${job.taskId} failed:`, e instanceof Error ? e.message : e);
+      console.error(
+        `[AutoVerifier] Task ${job.taskId} failed${retryable ? " (retries exhausted)" : ""}:`,
+        reason
+      );
+      this.publishJobs();
     }
   }
 
   // ─── Repo URL Resolution ───────────────────────────────────
 
   private async resolveRepoUrl(hash: string): Promise<string> {
-    // If hash looks like a GitHub URL, use it directly
+    // 1. A literal URL (older submissions put the URL in the bytes32 as-is).
     if (hash.startsWith("https://github.com/")) {
       return hash;
     }
 
-    // Try IPFS gateway
+    // 2. The URL this server recorded for exactly this hash when the worker
+    //    submitted through corven_task. This is the path a tool submission
+    //    takes: the escrow stores keccak256(url), and the index maps it back.
+    const recorded = lookupDeliverable(hash);
+    if (recorded?.url) {
+      console.error(`[AutoVerifier] Deliverable ${hash.slice(0, 10)}… resolved from the submission index: ${recorded.url}`);
+      return recorded.url;
+    }
+
+    // 3. An IPFS CID whose document names the repository.
     try {
       const response = await fetch(`https://gateway.pinata.cloud/ipfs/${hash}`, {
         signal: AbortSignal.timeout(10000),
@@ -326,12 +450,19 @@ export class AutoVerifier {
       }
     } catch {}
 
-    // Fallback: treat the hash as a URL
+    // 4. Fallback: treat the hash as a URL.
     if (hash.startsWith("http")) {
       return hash;
     }
 
-    throw new Error(`Cannot resolve repo URL from hash: ${hash.slice(0, 20)}...`);
+    throw new Error(
+      `Cannot resolve a repository for deliverable ${hash}: this submission was made on another server. ` +
+        `The escrow stores only keccak256(deliverable) — a bytes32 — and the URL that hash stands for is recorded ` +
+        `in the submitting server's local index, which this verifier cannot read. ` +
+        `An IPFS CID is the portable form: a CID is resolvable from any gateway, so submit that instead when the ` +
+        `verifier runs elsewhere. To verify this task here, have the worker resubmit from the server that runs the ` +
+        `verifier with corven_task({ action: 'submit', deliverableHash: '<github url>' }).`
+    );
   }
 
   // ─── Verification Runner ───────────────────────────────────
@@ -441,7 +572,7 @@ export class AutoVerifier {
         abi: ESCROW_ABI,
         functionName: "submitVerdict",
         args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
-        chain: baseSepolia,
+        chain: this.chain,
         account: this.walletClient.account,
       });
 
@@ -506,7 +637,7 @@ export class AutoVerifier {
           abi: ESCROW_ABI,
           functionName: "completeTask",
           args: [job.taskId, signature],
-          chain: baseSepolia,
+          chain: this.chain,
           account: this.walletClient.account,
         });
 
@@ -522,7 +653,7 @@ export class AutoVerifier {
           abi: ESCROW_ABI,
           functionName: "failTask",
           args: [job.taskId, reason],
-          chain: baseSepolia,
+          chain: this.chain,
           account: this.walletClient.account,
         });
 
