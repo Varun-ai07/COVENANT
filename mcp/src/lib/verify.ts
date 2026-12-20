@@ -722,6 +722,10 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
         break;
       }
       if (!run.ok) {
+        if (step.optional) {
+          metrics.optional_install_failed = `${step.cmd} ${step.args.join(" ")} exit ${run.exitCode}`;
+          continue;
+        }
         environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
         break;
       }
@@ -1175,6 +1179,8 @@ interface Command {
   roBinds?: string[];
   /** Environment the runner needs (the evidence descriptor and token). */
   env?: Record<string, string>;
+  /** A step whose failure is recorded but does not stop the run. */
+  optional?: boolean;
   /**
    * True only for a fetch step that needs the network. Everything else runs with
    * the network namespace unshared, so a package's own build backend cannot reach
@@ -1332,7 +1338,10 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
           lockfile
             ? { cmd: "npm", args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir, network: true }
             : { cmd: "npm", args: ["install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd: dir, network: true },
-          { cmd: "npm", args: ["rebuild", "--offline", "--no-audit", "--no-fund"], cwd: dir },
+          // Optional: a project whose lifecycle scripts need the network cannot
+          // run them here, and that must not read as the worker's fault. The
+          // dependencies are already installed; build and test decide the score.
+          { cmd: "npm", args: ["rebuild", "--offline", "--no-audit", "--no-fund"], cwd: dir, optional: true },
         ]
       : [];
 
