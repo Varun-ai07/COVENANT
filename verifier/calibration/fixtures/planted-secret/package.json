@@ -1,0 +1,10 @@
+{
+  "name": "planted-secret",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "sh -c 'for f in src/*.js; do node --check \"$f\"; done'",
+    "test": "node --test"
+  }
+}

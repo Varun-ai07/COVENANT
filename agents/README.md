@@ -43,13 +43,25 @@ npx tsx scripts/demo.ts
 ```
 
 ### Run Verifier Bot
-```bash
-# Public mode (read-only)
-npx tsx scripts/verifier-bot.ts public
+The bot drives the scoring engine in `mcp/src/lib/verify.ts`, so build it first:
+`npm run build` at the repo root.
 
-# Premium mode (requires VERIFIER_PRIVATE_KEY)
-VERIFIER_PRIVATE_KEY=0x... PREMIUM_CLIENTS=0x... npx tsx scripts/verifier-bot.ts premium
+```bash
+# Score a tree or a git URL, print the gates and write the evidence record
+npx tsx scripts/verifier-bot.ts verify . --out verification-report.json
+
+# What is waiting for a verdict (reads the escrow, no indexer)
+npx tsx scripts/verifier-bot.ts pending
+
+# Public mode: list pending, or score one deliverable
+npx tsx scripts/verifier-bot.ts public --repo <path-or-git-url>
+
+# Premium mode (requires VERIFIER_PRIVATE_KEY): also sign and submit the verdict
+VERIFIER_PRIVATE_KEY=0x... PREMIUM_CLIENTS=0x... npx tsx scripts/verifier-bot.ts premium --repo <path-or-git-url> --submit <taskId>
 ```
+
+Without `VERIFIER_PRIVATE_KEY` nothing is sent: the run reports `not_submitted`
+with the reason, so a score is never mistaken for a released payment.
 
 ## V5 Contracts (Base Sepolia)
 

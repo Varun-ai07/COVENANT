@@ -23,6 +23,7 @@ import { lookupDeliverable } from "./lib/deliverables.js";
 import { saveStore } from "./lib/store.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
+import { resolveAttestedDeliverable } from "./lib/deliverable.js";
 import {
   VERDICT_THRESHOLD,
   VERDICT_TYPES,
@@ -50,6 +51,25 @@ const ESCROW_ABI = [
   { "name": "submitVerdict", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "score", "type": "uint16" }, { "name": "nonce", "type": "uint256" }, { "name": "issuedAt", "type": "uint64" }, { "name": "verifierSignature", "type": "bytes" }], "outputs": [{ "name": "passed", "type": "bool" }] },
   { "name": "hasPassingVerdict", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "bool" }] },
   { "name": "verdictNonce", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "uint256" }] },
+  {
+    "name": "getVerdict",
+    "type": "function",
+    "stateMutability": "view",
+    "inputs": [{ "name": "taskId", "type": "uint256" }],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple",
+        "components": [
+          { "name": "score", "type": "uint8" },
+          { "name": "issuedAt", "type": "uint64" },
+          { "name": "nonce", "type": "uint256" },
+          { "name": "deliverableHash", "type": "bytes32" },
+          { "name": "threshold", "type": "uint8" }
+        ]
+      }
+    ]
+  },
   { "name": "verifier", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "address" }] },
   { "name": "verificationThreshold", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "uint8" }] },
   { "type": "event", "name": "VerdictSubmitted", "inputs": [{ "name": "taskId", "type": "uint256", "indexed": true }, { "name": "score", "type": "uint8", "indexed": false }, { "name": "nonce", "type": "uint256", "indexed": false }, { "name": "passed", "type": "bool", "indexed": false }, { "name": "deliverableHash", "type": "bytes32", "indexed": false }] },
@@ -62,11 +82,41 @@ const IDENTITY_ABI = [
 
 // ─── Types ───────────────────────────────────────────────────
 
+/**
+ * The two records of a submission have to agree. The attestation is what the
+ * escrow's hash commits to; the submission index is what the verifier uses to
+ * find the repository. If they name different repositories the submission is not
+ * coherent, and scoring either one would be a guess.
+ */
+export function assertSubmissionCoherent(
+  taskId: bigint | number,
+  attested: { repoUrl: string; commit: string },
+  indexedUrl?: string
+): void {
+  if (indexedUrl && attested.repoUrl && indexedUrl !== attested.repoUrl) {
+    throw new Error(
+      `task ${taskId}: the submission index names ${indexedUrl} but the attestation names ${attested.repoUrl}; refusing to score either`
+    );
+  }
+}
+
+/**
+ * Whether a fresh score replaces the verdict already on chain. A passing verdict
+ * is never lowered; a below-bar one is replaced only by a higher score.
+ */
+export function verdictDecision(recorded: number, threshold: number, next: number): "record" | "keep-passing" | "keep-higher" {
+  if (recorded >= threshold) return "keep-passing";
+  if (next <= recorded) return "keep-higher";
+  return "record";
+}
+
 interface VerificationJob {
   taskId: bigint;
   worker: Address;
   deliverableHash: string;
   repoUrl: string;
+  /** The commit the worker attested; the only tree a verdict may cover. */
+  commit?: string;
   status: "pending" | "running" | "retrying" | "completed" | "failed";
   result?: VerificationResult;
   startedAt?: number;
@@ -363,8 +413,13 @@ export class AutoVerifier {
       // Step 3: Resolve repo URL from deliverable hash
       job.repoUrl = await this.resolveRepoUrl(job.deliverableHash);
 
+      // Step 3b: the commit the worker attested. Without it the clone below scores
+      // the branch tip, so a worker could attest a reviewed commit, push another,
+      // and be paid for the second.
+      job.commit = this.resolveAttestedCommit(job.taskId, job.deliverableHash, job.repoUrl);
+
       // Step 4: Run verification pipeline
-      const result = await this.verifyRepo(job.repoUrl, job.taskId);
+      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit);
 
       // Step 5: Auto-approve or reject based on score
       if (this.walletClient) {
@@ -475,7 +530,19 @@ export class AutoVerifier {
    * static greps of its own and the tool averaged nine of its own, which is how
    * the same repository could be a pass in one place and a partial in the other.
    */
-  private async verifyRepo(repoUrl: string, taskId: bigint): Promise<VerificationResult> {
+  /**
+   * The commit from the submission attestation, checked against the hash the
+   * escrow holds AND against the URL the submission index recorded. Two records
+   * that disagree mean the submission is not coherent, so it is refused rather
+   * than resolved in favour of either one.
+   */
+  private resolveAttestedCommit(taskId: bigint, hash: string, indexedUrl?: string): string {
+    const decoded = resolveAttestedDeliverable(taskId, hash);
+    assertSubmissionCoherent(taskId, decoded, indexedUrl);
+    return decoded.commit;
+  }
+
+  private async verifyRepo(repoUrl: string, taskId: bigint, commit?: string): Promise<VerificationResult> {
     // Validate URL (anchored; the clone below is shell-free)
     assertSafeRepoUrl(repoUrl);
 
@@ -491,14 +558,25 @@ export class AutoVerifier {
     try {
       // Clone (shallow, single branch, no prompts). Everything that executes the
       // worker's code afterwards runs inside lib/sandbox.ts.
-      execFileSync("git", ["clone", "--depth", "1", "--single-branch", repoUrl, tmpDir], {
+      execFileSync("git", ["clone", "--quiet", "--no-checkout", repoUrl, tmpDir], {
         timeout: 60000,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
         stdio: "pipe",
       });
+      if (!commit) throw new Error("no attested commit to check out");
+      execFileSync("git", ["-C", tmpDir, "checkout", "--quiet", commit], {
+        timeout: 60000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
+        stdio: "pipe",
+      });
+      const head = execFileSync("git", ["-C", tmpDir, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
+      if (head.toLowerCase() !== commit.toLowerCase()) {
+        throw new Error(`checked out ${head}, not the attested commit ${commit}`);
+      }
 
       const report = scoreRepository(tmpDir, {
         repoUrl,
+        commit,
         requirements: `task ${taskId}`,
       });
 
@@ -549,13 +627,32 @@ export class AutoVerifier {
         args: [job.taskId],
       })) as bigint;
 
+      // A recorded verdict below the bar must not make an honest task unsolvable,
+      // and a passing verdict must never be lowered.
+      let nonce = previousNonce;
+      if (previousNonce > 0n) {
+        const previous = (await this.publicClient.readContract({
+          address: COVENANT_ESCROW,
+          abi: ESCROW_ABI,
+          functionName: "getVerdict",
+          args: [job.taskId],
+        })) as { score: number; threshold: number };
+        const decision = verdictDecision(Number(previous.score), Number(previous.threshold), result.score);
+        if (decision !== "record") {
+          console.error(
+            `[AutoVerifier] Task ${job.taskId}: keeping the recorded verdict (${previous.score}/${previous.threshold}); not replacing it with ${result.score}/100 (${decision}).`
+          );
+          return true;
+        }
+      }
+
       const chainId = await this.publicClient.getChainId();
       const message = buildVerdictMessage({
         taskId: job.taskId,
         worker: job.worker,
         deliverableHash: job.deliverableHash as `0x${string}`,
         score: result.score,
-        nonce: nextNonce(previousNonce),
+        nonce: nextNonce(nonce),
         issuedAt: BigInt(Math.floor(Date.now() / 1000)),
       });
 

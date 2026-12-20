@@ -61,6 +61,11 @@ function materialise(entry) {
 
 function score(entry) {
   const dir = materialise(entry);
+  // The corpus carries planted credentials by design. This flag is the only way
+  // the engine learns it is scoring the corpus itself; it cannot be set from
+  // inside a deliverable.
+  if (entry.kind === "local") process.env.COVENANT_VERIFIER_CORPUS = "1";
+  else delete process.env.COVENANT_VERIFIER_CORPUS;
   const ephemeral = entry.kind !== "local";
   try {
     return scoreRepository(dir, {
@@ -73,7 +78,7 @@ function score(entry) {
   }
 }
 
-const gateIds = ["build", "tests_execute", "assertions", "code_substance", "test_substance"];
+const gateIds = ["build", "tests_execute", "assertions", "code_substance", "test_substance", "secrets"];
 const mark = (report) => gateIds.map((id) => (report.gates.find((g) => g.id === id)?.passed ? "+" : "-")).join("");
 const pad = (s, n) => String(s).padEnd(n);
 

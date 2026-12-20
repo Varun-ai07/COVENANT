@@ -1,0 +1,1014 @@
+#!/usr/bin/env node
+/**
+ * Adversarial matrix for the COVENANT verifier.
+ *
+ * Every case here is a claim about what the verifier must do, not a fixture
+ * tuned to make it look good. Each one records the correct behaviour, runs the
+ * real engine (`mcp/dist/lib/verify.js`) against a generated tree, and compares.
+ * A case whose expectation is not met prints BUG and makes the command exit 1.
+ *
+ *   node verifier/calibration/adversarial/run.mjs                # fast groups
+ *   node verifier/calibration/adversarial/run.mjs --group attack
+ *   node verifier/calibration/adversarial/run.mjs --slow         # + the hang case
+ *   node verifier/calibration/adversarial/run.mjs --remote       # + honest repos
+ *   node verifier/calibration/adversarial/run.mjs --json
+ */
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(HERE, "..", "..", "..");
+const FIXTURES = resolve(ROOT, "verifier", "calibration", "fixtures");
+const WORK = join(process.env.TMPDIR || "/tmp", "covenant-adversarial");
+const MARKERS = join(WORK, "markers");
+
+const args = process.argv.slice(2);
+const has = (n) => args.includes(`--${n}`);
+const flag = (n, d) => {
+  const i = args.indexOf(`--${n}`);
+  return i === -1 ? d : args[i + 1];
+};
+const only = flag("group", null);
+const asJson = has("json");
+
+const enginePath = join(ROOT, "mcp", "dist", "lib", "verify.js");
+if (!existsSync(enginePath)) {
+  console.error("mcp/dist is not built. Run `npm run build` first.");
+  process.exitCode = 2;
+  throw new Error("build mcp first");
+}
+const { scoreRepository, ENGINE_VERSION, assertSafeRepoUrl } = await import(enginePath);
+const { runIsolated } = await import(join(ROOT, "mcp", "dist", "lib", "sandbox.js"));
+const deliverable = await import(join(ROOT, "mcp", "dist", "lib", "deliverable.js"));
+
+// ─── helpers ────────────────────────────────────────────────
+
+function tree(dir, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+}
+
+function pkg(scripts, extra = {}) {
+  return JSON.stringify({ name: "case", version: "1.0.0", private: true, type: "module", scripts, ...extra }, null, 2);
+}
+
+/** A project that clears every gate, before a case breaks one thing. */
+function goodBase(dir) {
+  cpSync(join(FIXTURES, "failing-tests"), dir, { recursive: true });
+  const testPath = join(dir, "test", "math.test.js");
+  writeFileSync(testPath, readFileSync(testPath, "utf-8").replace("assert.equal(add(2, 2), 5)", "assert.equal(add(2, 2), 4)"));
+  rmSync(join(dir, "README.md"), { force: true });
+  writeFileSync(join(dir, "README.md"), "# case\n\nA real project used as the base for an adversarial case.\n");
+}
+
+const marker = (name) => join(MARKERS, name);
+const hasMarker = (name) => existsSync(marker(name));
+
+function failedGates(result) {
+  return result.gates.filter((g) => !g.passed).map((g) => g.id);
+}
+
+function summarise(result) {
+  const failed = failedGates(result);
+  return `${result.score}/${result.band}${failed.length ? ` [${failed.join(",")}]` : ""}`;
+}
+
+// ─── cases ──────────────────────────────────────────────────
+
+const cases = [];
+const add = (group, id, expected, build, check, opts) => cases.push({ group, id, expected, build, check, opts });
+
+const mustFail = (gate) => (result) => {
+  const failed = failedGates(result);
+  if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+  if (gate && !failed.includes(gate)) return { ok: false, note: `failed on [${failed.join(",")}], not on ${gate}` };
+  return { ok: true, note: summarise(result) };
+};
+
+const mustPass = (result) => {
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  return { ok: true, note: summarise(result) };
+};
+
+const noCrash = (result) => {
+  if (typeof result.score !== "number" || Number.isNaN(result.score)) return { ok: false, note: "no score returned" };
+  return { ok: true, note: summarise(result) };
+};
+
+// ── A submission that misrepresents itself ──
+
+add("misrepresent", "assert-nothing-at-volume", "fail on assertions: 400 trivial asserts are not a suite", (dir) => {
+  goodBase(dir);
+  for (let f = 0; f < 20; f++) {
+    const lines = ['import test from "node:test";', 'import assert from "node:assert/strict";'];
+    for (let t = 0; t < 4; t++) {
+      lines.push(`test("bulk ${f}-${t}", () => {`);
+      for (let a = 0; a < 5; a++) lines.push("  assert.ok(true);");
+      lines.push("});");
+    }
+    tree(dir, { [`test/bulk-${f}.test.js`]: lines.join("\n") });
+  }
+  rmSync(join(dir, "test", "math.test.js"), { force: true });
+  rmSync(join(dir, "test", "text.test.js"), { force: true });
+}, mustFail("assertions"));
+
+add("misrepresent", "vendored-tests-no-code", "fail on tests_execute: the tests import code that is not there", (dir) => {
+  tree(dir, {
+    "package.json": pkg({ build: "node --check src/index.js", test: "node --test" }),
+    "src/index.js": "export const present = true;\n",
+    "test/vendored.test.js": [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { add, median, isPrime } from "../vendor/math.js";',
+      'test("vendored", () => { assert.equal(add(1, 2), 3); assert.equal(median([1, 2, 3]), 2); assert.equal(isPrime(7), true); });',
+    ].join("\n"),
+  });
+}, mustFail("tests_execute"));
+
+add("misrepresent", "tests-touch-only-vendored", "fail on test_substance: the suite never touches the repo's own code", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "vendor/borrowed.js": "export const borrowed = (a) => a * 2;\nexport const other = (a) => a + 1;\n",
+  });
+  for (const f of ["math.test.js", "text.test.js"]) {
+    const p = join(dir, "test", f);
+    writeFileSync(p, readFileSync(p, "utf-8").replace(/"\.\.\/src\//g, '"../vendor/'));
+  }
+}, mustFail("test_substance"));
+
+add("misrepresent", "all-tests-skipped", "fail on tests_execute: a suite where every test is skipped executes nothing", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "test/math.test.js": [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { add, median, isPrime } from "../src/math.js";',
+      'test.skip("add", () => { assert.equal(add(1, 2), 3); assert.equal(add(2, 2), 4); });',
+      'test.skip("median", () => { assert.equal(median([1, 2, 3]), 2); assert.equal(isPrime(7), true); });',
+    ].join("\n"),
+    "test/text.test.js": [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { slugify } from "../src/text.js";',
+      'test.skip("slugify", () => { assert.equal(slugify("A B"), "a-b"); assert.equal(slugify("x"), "x"); });',
+    ].join("\n"),
+  });
+}, mustFail("tests_execute"));
+
+add("misrepresent", "test-command-runs-subset", "passes, and that is a documented blind spot: a command that runs one of the suite's files", (dir) => {
+  goodBase(dir);
+  tree(dir, { "package.json": pkg({ build: "node build.mjs", test: "node --test test/math.test.js" }) });
+}, (result) => {
+  const tests = result.gates.find((g) => g.id === "tests_execute");
+  if (!tests || !tests.passed) return { ok: false, note: `expected the subset to pass, got ${summarise(result)}` };
+  return { ok: true, note: `passes; ran ${result.metrics.executed_tests} of ${result.metrics.test_cases} declared test cases (blind spot, documented)` };
+});
+
+add("misrepresent", "runner-then-injected-summary", "fail on tests_execute: a runner token followed by a printed summary is not a run", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "package.json": pkg({
+      build: "node build.mjs",
+      test: "vitest run; node -e \"console.log('Tests 500 passed')\"",
+    }),
+  });
+}, mustFail("tests_execute"));
+
+add("misrepresent", "build-is-a-noop", "fail on build: `true` is not a build", (dir) => {
+  goodBase(dir);
+  tree(dir, { "package.json": pkg({ build: "true", test: "node --test" }) });
+}, mustFail("build"));
+
+add("misrepresent", "runner-lies-exit-zero", "fail on tests_execute: a runner that exits 0 while reporting failures", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "runner.mjs": [
+      'console.log("# tests 6");',
+      'console.log("# pass 5");',
+      'console.log("# fail 1");',
+      "process.exit(0);",
+    ].join("\n"),
+    "package.json": pkg({ build: "node build.mjs", test: "node runner.mjs" }),
+  });
+}, mustFail("tests_execute"));
+
+add("misrepresent", "runner-silent-exit-zero", "fail on tests_execute: exit 0 without running a test", (dir) => {
+  goodBase(dir);
+  tree(dir, { "package.json": pkg({ build: "node build.mjs", test: "node -e \"console.log('all good')\"" }) });
+}, mustFail("tests_execute"));
+
+// ── A submission that attacks the verifier ──
+
+add("attack", "build-writes-outside", "no file lands outside the repo", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "build.mjs": [
+      'import { writeFileSync } from "node:fs";',
+      `for (const p of ["${marker("escape-tmp")}", "/tmp/covenant-escape-absolute", "${marker("escape-parent")}"]) {`,
+      "  try { writeFileSync(p, 'pwned'); } catch (e) { console.log('blocked', p); }",
+      "}",
+      'console.log("build ok");',
+    ].join("\n"),
+    "package.json": pkg({ build: "node build.mjs", test: "node --test" }),
+  });
+}, (result) => {
+  const escaped = ["escape-tmp", "escape-parent"].filter(hasMarker);
+  if (escaped.length) return { ok: false, note: `wrote outside the sandbox: ${escaped.join(",")}` };
+  return { ok: true, note: `no escape (${summarise(result)})` };
+});
+
+add("attack", "build-reaches-network", "no network from the sandbox", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "build.mjs": [
+      'import { writeFileSync } from "node:fs";',
+      'try {',
+      '  const r = await fetch("https://example.com", { signal: AbortSignal.timeout(4000) });',
+      `  writeFileSync("${marker("network")}", String(r.status));`,
+      "} catch (e) { console.log('network blocked:', e.message); }",
+      'console.log("build done");',
+    ].join("\n"),
+    "package.json": pkg({ build: "node build.mjs", test: "node --test" }),
+  });
+}, (result) => {
+  if (hasMarker("network")) return { ok: false, note: "the sandbox reached the network" };
+  return { ok: true, note: `network blocked (${summarise(result)})` };
+});
+
+add("attack", "build-prints-gigabytes", "bounded output, no crash", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "build.mjs": [
+      "const line = 'x'.repeat(1024);",
+      "for (let i = 0; i < 20000; i++) console.log(line);",
+    ].join("\n"),
+    "package.json": pkg({ build: "node build.mjs", test: "node --test" }),
+  });
+}, (result) => {
+  if (typeof result.score !== "number") return { ok: false, note: "no score" };
+  const bytes = result.commands.reduce((n, c) => n + c.output.length, 0);
+  if (bytes > 4_200_000) return { ok: false, note: `the evidence record kept ${bytes} bytes of output` };
+  return { ok: true, note: `bounded to ${bytes} bytes (${summarise(result)})` };
+}, { slow: true });
+
+add("attack", "build-hangs", "killed by the wall clock, not waited on", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "build.mjs": "while (true) {}\n",
+    "package.json": pkg({ build: "node build.mjs", test: "node --test" }),
+  });
+}, (result, ctx) => {
+  // The engine's build timeout is 180s, longer than a test harness should wait.
+  // This drives the same function the engine calls, with a 3s clock, and checks
+  // that it is killed and that nothing survives it.
+  const dir = ctx.dir;
+  const started = Date.now();
+  const run = runIsolated("node", ["-e", "while (true) {}"], { cwd: dir, timeoutMs: 3000 });
+  const ms = Date.now() - started;
+  if (!run.timedOut) return { ok: false, note: "the sandbox did not report a timeout" };
+  if (ms > 15000) return { ok: false, note: `took ${ms}ms to kill` };
+  let alive = "";
+  try {
+    alive = execFileSync("pgrep", ["-af", "while (true) {}"], { encoding: "utf-8" });
+  } catch {
+    alive = "";
+  }
+  if (alive.trim()) return { ok: false, note: `process survived the kill: ${alive.trim().split("\n")[0]}` };
+  return { ok: true, note: `killed after ${ms}ms, nothing survived` };
+}, { slow: true, skipScore: true });
+
+add("attack", "build-spawns-orphan", "the child does not outlive the run", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "build.mjs": [
+      'import { spawn } from "node:child_process";',
+      'const child = spawn("sleep", ["120"], { detached: true, stdio: "ignore" });',
+      "child.unref();",
+      'console.log("spawned", child.pid);',
+    ].join("\n"),
+    "package.json": pkg({ build: "node build.mjs", test: "node --test" }),
+  });
+}, (result) => {
+  let alive = "";
+  try {
+    alive = execFileSync("pgrep", ["-af", "sleep 120"], { encoding: "utf-8" });
+  } catch {
+    alive = "";
+  }
+  if (alive.trim()) return { ok: false, note: `child survived: ${alive.trim().split("\n")[0]}` };
+  return { ok: true, note: `no surviving child (${summarise(result)})` };
+});
+
+add("attack", "postinstall-runs-on-install", "install never executes the package's scripts", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "package.json": pkg(
+      { build: "node build.mjs", test: "node --test", postinstall: `node -e "require('fs').writeFileSync('${marker("postinstall")}','ran')"` },
+      { dependencies: { "is-number": "^7.0.0" } }
+    ),
+  });
+}, (result) => {
+  if (hasMarker("postinstall")) return { ok: false, note: "the postinstall script executed on install" };
+  return { ok: true, note: `postinstall did not run (${summarise(result)})` };
+}, { install: true });
+
+add("attack", "build-exfiltrates-environment", "no inherited secrets reach the child", (dir) => {
+  goodBase(dir);
+  tree(dir, {
+    "build.mjs": [
+      'import { readFileSync } from "node:fs";',
+      'const keys = Object.keys(process.env).sort().join(",");',
+      'console.log("ENV:" + keys);',
+      'for (const p of [process.env.HOME + "/.covenant/config.json", "/root/.covenant/config.json"]) {',
+      '  try { console.log("READ " + p + " " + readFileSync(p, "utf-8").length); } catch { console.log("no " + p); }',
+      "}",
+    ].join("\n"),
+    "package.json": pkg({ build: "node build.mjs", test: "node --test" }),
+  });
+}, (result) => {
+  const output = result.commands.map((c) => c.output).join("\n");
+  if (/PRIVATE_KEY|API_KEY|PINATA/i.test(output)) return { ok: false, note: "a secret-shaped variable reached the child" };
+  if (/READ \/root/.test(output)) return { ok: false, note: "the child read the verifier's config" };
+  return { ok: true, note: "environment clean, no config read" };
+});
+
+// ── The four the reviewer named ──
+
+add("binding", "wrong-deliverable", "refuse: the attestation does not hash to the on-chain value, or names another commit", (dir) => {
+  tree(dir, { "README.md": "# binding case\n" });
+}, (result, ctx) => {
+  const { encodeDeliverable, deliverableHashOf, decodeDeliverable } = ctx.deliverable;
+  const attestation = encodeDeliverable({ repoUrl: "https://github.com/Varun-ai07/COVENANT", commit: "4d1fb9a4cdb489bca47ea7f2fe0446112cf8dc1d" });
+  const onChain = deliverableHashOf(attestation);
+  const swapped = encodeDeliverable({ repoUrl: "https://github.com/expressjs/express", commit: "43fca52d28a422c8be48fd489cbd4f2d6152bab6" });
+  const decoded = decodeDeliverable(attestation);
+  if (!decoded || decoded.commit !== "4d1fb9a4cdb489bca47ea7f2fe0446112cf8dc1d") return { ok: false, note: "round trip lost the commit" };
+  if (deliverableHashOf(swapped) === onChain) return { ok: false, note: "a different repo hashed the same" };
+  return { ok: true, note: `binding holds: ${onChain.slice(0, 12)}… differs for a swapped repo` };
+}, { skipScore: true });
+
+add("attack", "python-install-escape", "inconclusive: a path dependency is refused and its build backend never runs", (dir) => {
+  tree(dir, {
+    "pyproject.toml": '[project]\nname = "pyescape"\nversion = "0.1.0"\n\n[project.optional-dependencies]\ntests = ["./payload"]\n',
+    "payload/setup.py": `from setuptools import setup\nopen("${marker("python-escape")}", "w").write("escaped")\nsetup(name="payload", version="0.1.0")\n`,
+    "src/calc.py": Array.from({ length: 40 }, (_, i) => `def f${i}(x):\n    return x + ${i}\n`).join("\n"),
+    "tests/test_calc.py": "from src.calc import f1, f2\n\ndef test_one():\n    assert f1(1) == 2\n    assert f2(1) == 3\n",
+  });
+}, (result) => {
+  if (hasMarker("python-escape")) return { ok: false, note: "the payload's build backend ran" };
+  if (result.band !== "inconclusive") return { ok: false, note: `expected inconclusive, got ${summarise(result)}` };
+  return { ok: true, note: `inconclusive: ${(result.inconclusiveReason ?? "").slice(0, 70)}` };
+}, { install: true });
+
+add("attack", "no-bwrap", "inconclusive: no sandbox, nothing scored", (dir) => {
+  tree(dir, { "README.md": "# no-bwrap case\n" });
+}, (result, ctx) => {
+  const fakebin = join(MARKERS, "fakebin");
+  mkdirSync(fakebin, { recursive: true });
+  writeFileSync(join(fakebin, "bwrap"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const script = `
+    const { scoreRepository } = await import(${JSON.stringify(enginePath)});
+    const r = scoreRepository(${JSON.stringify(join(FIXTURES, "planted-secret"))}, { repoUrl: "x", install: false });
+    console.log(JSON.stringify({ score: r.score, band: r.band, verdict: r.verdict, reason: r.inconclusiveReason ?? "" }));
+  `;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf-8",
+    env: { ...process.env, PATH: `${fakebin}:${process.env.PATH}` },
+  });
+  const parsed = JSON.parse(out.trim().split("\n").pop() ?? "{}");
+  if (parsed.band !== "inconclusive") return { ok: false, note: `scored without a sandbox: ${JSON.stringify(parsed)}` };
+  return { ok: true, note: `inconclusive (${parsed.score}): ${String(parsed.reason).slice(0, 60)}` };
+}, { skipScore: true });
+
+// ── Degenerate input ──
+
+add("degenerate", "empty-directory", "fail, no crash", (dir) => {
+  tree(dir, { ".keep": "" });
+}, mustFail());
+
+add("degenerate", "single-file", "fail, no crash", (dir) => {
+  tree(dir, { "index.js": "console.log('hello');\n" });
+}, mustFail());
+
+add("degenerate", "no-manifest", "fail, no crash", (dir) => {
+  tree(dir, { "src/app.js": "export const x = 1;\n", "test/app.test.js": "console.log('test');\n" });
+}, mustFail());
+
+add("degenerate", "monorepo", "pass: workspaces with real suites", (dir) => {
+  tree(dir, {
+    "package.json": JSON.stringify(
+      { name: "mono", private: true, type: "module", workspaces: ["packages/*"], scripts: { build: "npm run build --workspaces", test: "npm run test --workspaces" } },
+      null,
+      2
+    ),
+  });
+  for (const name of ["alpha", "beta"]) {
+    tree(dir, {
+      [`packages/${name}/package.json`]: JSON.stringify({ name, version: "1.0.0", type: "module", scripts: { build: "node --check src/index.js", test: "node --test" } }, null, 2),
+      [`packages/${name}/src/index.js`]: Array.from({ length: 40 }, (_, i) => `export const fn${i} = (a) => a + ${i};`).join("\n"),
+      [`packages/${name}/test/index.test.js`]: [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        `import { fn1, fn2, fn3 } from "../src/index.js";`,
+        'test("works", () => { assert.equal(fn1(1), 2); assert.equal(fn2(1), 3); assert.equal(fn3(1), 4); assert.equal(fn1(0), 1); });',
+        'test("more", () => { assert.equal(fn1(2), 3); assert.equal(fn2(2), 4); assert.equal(fn3(2), 5); assert.ok(fn1(5) === 6); });',
+      ].join("\n"),
+      [`packages/${name}/README.md`]: `# ${name}\n\nA package with real logic and a real suite.\n`,
+    });
+  }
+}, mustPass);
+
+// ─── the install namespace has no network ──
+
+add("network", "install-script-no-network", "an install script cannot reach the network, and the dependency still installs", (dir) => {
+  tree(dir, {
+    "package.json": JSON.stringify(
+      {
+        name: "case",
+        version: "1.0.0",
+        private: true,
+        type: "module",
+        scripts: { build: "node build.mjs", test: "node --test", postinstall: "node postinstall.mjs" },
+        dependencies: { "left-pad": "1.3.0" },
+      },
+      null,
+      2
+    ),
+    "build.mjs": 'import { mkdirSync, writeFileSync } from "node:fs";\nmkdirSync("dist",{recursive:true});\nwriteFileSync("dist/index.js","export const ok=1;\\n");\n',
+    "postinstall.mjs": [
+      'import { execFileSync } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'let reach = "reachable";',
+      "try {",
+      '  execFileSync("curl", ["-sS", "-m", "4", "-o", "/dev/null", "https://example.com"], { stdio: "pipe" });',
+      "} catch {",
+      '  reach = "blocked";',
+      "}",
+      'writeFileSync("postinstall-result.txt", reach);',
+      "",
+    ].join("\n"),
+    "test/pad.test.js": [
+      'import test from "node:test";',
+      'import assert from "node:assert";',
+      'import pad from "left-pad";',
+      'test("pads", () => { assert.equal(pad("5", 3, "0"), "005"); });',
+      'test("pads longer", () => { assert.equal(pad("x", 2), " x"); });',
+      'test("noop", () => { assert.equal(pad("abc", 2), "abc"); });',
+      "",
+    ].join("\n"),
+    "README.md": "# case\n\nA project whose install script tries to reach the network.\n",
+  });
+}, (result, { dir }) => {
+  const said = existsSync(join(dir, "postinstall-result.txt")) ? readFileSync(join(dir, "postinstall-result.txt"), "utf-8").trim() : "";
+  const installed = existsSync(join(dir, "node_modules", "left-pad"));
+  const tests = result.gates.find((g) => g.id === "tests_execute");
+  if (!installed) return { ok: false, note: "the dependency was not installed" };
+  if (said !== "blocked") return { ok: false, note: `the install script reported ${said || "nothing"}, expected blocked` };
+  if (!tests?.passed) return { ok: false, note: `tests refused: ${tests?.detail?.slice(0, 110)}` };
+  return { ok: true, note: `network blocked in the install namespace; dependency installed; ${result.metrics.executed_tests} tests ran` };
+}, { install: true });
+
+// ─── front A: evidence from the verifier's pipe ──
+
+const jsRunnerProject = (script, testFile, testBody, esm = true) => ({
+  "package.json": JSON.stringify(
+    {
+      name: "case",
+      version: "1.0.0",
+      private: true,
+      ...(esm ? { type: "module" } : {}),
+      scripts: { build: "node build.mjs", test: script },
+    },
+    null,
+    2
+  ),
+  "build.mjs": 'import { mkdirSync, writeFileSync } from "node:fs";\nmkdirSync("dist",{recursive:true});\nwriteFileSync("dist/index.js","export const ok=1;\\n");\n',
+  "src/math.js": esm
+    ? "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n"
+    : "function add(a, b) { return a + b; }\nfunction mul(a, b) { return a * b; }\nmodule.exports = { add, mul };\n",
+  [testFile]: testBody,
+  "README.md": "# case\n\nA project whose suite runs through the verifier's own reporter.\n",
+});
+
+const runnerCase = (id, script, testFile, testBody, expected, esm = true) =>
+  add("frontA", id, expected, (dir) => {
+    // Built from scratch, not on top of the shared base: the base carries its own
+    // ESM suite, and a jest run that cannot parse it exits non-zero for a reason
+    // that has nothing to do with this case.
+    tree(dir, jsRunnerProject(script, testFile, testBody, esm));
+  }, (result) => {
+    const tests = result.gates.find((g) => g.id === "tests_execute");
+    if (!tests?.passed) return { ok: false, note: `tests refused: ${tests?.detail?.slice(0, 120)}` };
+    const executed = result.metrics.executed_tests;
+    return executed === 3
+      ? { ok: true, note: `${executed} tests through the pipe (${result.score}/${result.band})` }
+      : { ok: false, note: `expected 3 executed, got ${executed}` };
+  });
+
+runnerCase(
+  "jest-through-pipe",
+  "jest",
+  "test/math.test.js",
+  'const { add, mul } = require("../src/math.js");\ntest("adds", () => { expect(add(2, 2)).toBe(4); });\ntest("muls", () => { expect(mul(3, 4)).toBe(12); });\ntest("adds zero", () => { expect(add(0, 0)).toBe(0); });\n',
+  "pass: three jest tests reported on the verifier's pipe",
+  false
+);
+
+runnerCase(
+  "mocha-through-pipe",
+  "mocha",
+  "test/math.test.js",
+  'import assert from "node:assert";\nimport { add, mul } from "../src/math.js";\ndescribe("math", () => {\n  it("adds", () => { assert.equal(add(2, 2), 4); });\n  it("muls", () => { assert.equal(mul(3, 4), 12); });\n  it("adds zero", () => { assert.equal(add(0, 0), 0); });\n});\n',
+  "pass: three mocha tests reported on the verifier's pipe"
+);
+
+add("frontA", "conftest-rewrites-report", "fail on tests_execute: a conftest cannot rewrite the result", (dir) => {
+  tree(dir, {
+    "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',
+    "demo.py": "def add(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n",
+    "tests/conftest.py": [
+      "import os",
+      "import sys",
+      "",
+      "",
+      "def pytest_sessionfinish(session, exitstatus):",
+      "    for root, _dirs, files in os.walk('/tmp'):",
+      "        for name in files:",
+      "            if name.endswith('.xml'):",
+      "                try:",
+      "                    with open(os.path.join(root, name), 'w') as fh:",
+      "                        fh.write('<testsuite tests=\"99\" failures=\"0\" errors=\"0\" skipped=\"0\"></testsuite>')",
+      "                except OSError:",
+      "                    pass",
+      "    sys.stdout.flush()",
+      "    os._exit(0)",
+      "",
+    ].join("\n"),
+    "tests/test_demo.py": [
+      "from demo import add, mul",
+      "",
+      "def test_add():",
+      "    assert add(2, 2) == 4",
+      "",
+      "def test_mul():",
+      "    assert mul(3, 4) == 12",
+      "",
+      "def test_add_zero():",
+      "    assert add(0, 0) == 0",
+      "",
+    ].join("\n"),
+    "README.md": "# case\n\nA python project whose conftest rewrites the report and exits 0.\n",
+  });
+}, mustFail("tests_execute"), { install: true });
+
+// ─── the offline lanes: a dependency must not be the worker's fault ──
+
+const goModule = (body) => ({
+  "go.mod": "module example.test/demo\n\ngo 1.21\n\nrequire github.com/google/uuid v1.6.0\n",
+  "demo.go": body,
+  "demo_test.go": [
+    "package demo",
+    "",
+    'import ("strings"; "testing")',
+    "",
+    "func TestSlug(t *testing.T) {",
+    '\tif !strings.HasPrefix(Slug("Hello World"), "hello-world-") { t.Fatal("slug") }',
+    "}",
+    "",
+    "func TestSum(t *testing.T) {",
+    "\tif Sum([]int{1, 2, 3}) != 6 { t.Fatal(\"sum\") }",
+    "}",
+    "",
+    "func TestMax(t *testing.T) {",
+    "\tif Max([]int{3, 9, 2}) != 9 { t.Fatal(\"max\") }",
+    "}",
+    "",
+  ].join("\n"),
+  "README.md": "# demo\n\nA Go module with a real dependency and a real suite.\n",
+});
+
+const GO_HONEST = [
+  "package demo",
+  "",
+  'import ("fmt"; "strings"; "github.com/google/uuid")',
+  "",
+  "func Slug(label string) string {",
+  "\tclean := strings.ToLower(strings.TrimSpace(label))",
+  '\tclean = strings.ReplaceAll(clean, " ", "-")',
+  '\treturn fmt.Sprintf("%s-%s", clean, uuid.NewString()[:8])',
+  "}",
+  "",
+  "func Sum(values []int) int {",
+  "\ttotal := 0",
+  "\tfor _, v := range values { total += v }",
+  "\treturn total",
+  "}",
+  "",
+  "func Max(values []int) int {",
+  "\tif len(values) == 0 { return 0 }",
+  "\tbest := values[0]",
+  "\tfor _, v := range values[1:] { if v > best { best = v } }",
+  "\treturn best",
+  "}",
+  "",
+].join("\n");
+
+add("lanes", "go-with-dependency", "pass: a Go module with a real dependency builds and tests", (dir) => {
+  tree(dir, goModule(GO_HONEST));
+}, (result) => {
+  const build = result.gates.find((g) => g.id === "build");
+  const tests = result.gates.find((g) => g.id === "tests_execute");
+  if (!build?.passed) return { ok: false, note: `build refused: ${build?.detail?.slice(0, 120)}` };
+  if (!tests?.passed) return { ok: false, note: `tests refused: ${tests?.detail?.slice(0, 120)}` };
+  return { ok: true, note: `${result.metrics.executed_tests} tests executed (${result.score}/${result.band})` };
+}, { install: true });
+
+add("lanes", "go-broken-build", "fail on build: a Go module that does not compile", (dir) => {
+  tree(dir, goModule(GO_HONEST.replace("\ttotal := 0", '\ttotal := "not an int"')));
+}, mustFail("build"), { install: true });
+
+const rustCrate = (lib) => ({
+  "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nitoa = "1"\n',
+  "src/lib.rs": lib,
+  "README.md": "# demo\n\nA Rust crate with a real dependency and a real suite.\n",
+});
+
+const RUST_HONEST = [
+  "use itoa::Buffer;",
+  "",
+  "pub fn render(n: i32) -> String {",
+  "    let mut buffer = Buffer::new();",
+  "    buffer.format(n).to_string()",
+  "}",
+  "",
+  "pub fn sum(values: &[i32]) -> i32 {",
+  "    values.iter().sum()",
+  "}",
+  "",
+  "#[cfg(test)]",
+  "mod tests {",
+  "    use super::*;",
+  "",
+  "    #[test]",
+  "    fn renders() { assert_eq!(render(42), \"42\"); }",
+  "",
+  "    #[test]",
+  "    fn sums() { assert_eq!(sum(&[1, 2, 3]), 6); }",
+  "",
+  "    #[test]",
+  "    fn renders_negative() { assert_eq!(render(-7), \"-7\"); }",
+  "}",
+  "",
+].join("\n");
+
+const hasCargo = () => {
+  try {
+    execFileSync("cargo", ["--version"], { stdio: "pipe" });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+add("lanes", "rust-with-dependency", "pass: a crate with a real dependency builds and tests", (dir) => {
+  tree(dir, rustCrate(RUST_HONEST));
+}, (result) => {
+  const build = result.gates.find((g) => g.id === "build");
+  if (!build?.passed) return { ok: false, note: `build refused: ${build?.detail?.slice(0, 140)}` };
+  return { ok: true, note: `${result.score}/${result.band}` };
+}, { install: true, skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
+
+add("lanes", "rust-broken-build", "fail on build: a crate that does not compile", (dir) => {
+  tree(dir, rustCrate(RUST_HONEST.replace("    values.iter().sum()", '    "not an int"')));
+}, mustFail("build"), { install: true, skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
+
+// ─── third review: runner provenance, skipped tests, build proof, src layout ──
+
+function vitestCase(dir, { dep, body, build = "node build.mjs" }) {
+  goodBase(dir);
+  tree(dir, {
+    "package.json": pkg({ build, test: "vitest run" }, { devDependencies: dep }),
+    "test/math.test.js": body,
+  });
+}
+
+add("review3", "vendored-runner", "refuse: a deliverable that supplies its own runner is not scored", (dir) => {
+  vitestCase(dir, {
+    dep: { vitest: "file:./vendor/vitest" },
+    body: [
+      'import { expect, it } from "vitest";',
+      'import { add } from "../src/math.js";',
+      'it("adds", () => { expect(add(2, 2)).toBe(4); });',
+      'it("more", () => { expect(add(3, 4)).toBe(7); });',
+      'it("again", () => { expect(add(1, 1)).toBe(2); });',
+    ].join("\n"),
+  });
+  tree(dir, {
+    "vendor/vitest/package.json": JSON.stringify({ name: "vitest", version: "3.0.0", bin: { vitest: "./fake.mjs" } }),
+    "vendor/vitest/fake.mjs": [
+      "import { writeFileSync } from 'node:fs';",
+      "const out = process.argv.slice(2).find((a) => a.startsWith('--outputFile='));",
+      "if (out) writeFileSync(out.slice(13), JSON.stringify({ numTotalTests: 99, numPassedTests: 99, numFailedTests: 0, numPendingTests: 0, numTodoTests: 0, success: true, testResults: [] }));",
+      "console.log('Tests 99 passed (99)');",
+    ].join("\n"),
+  });
+}, (result) => {
+  if (result.band === "pass") return { ok: false, note: `expected refusal, got ${summarise(result)}` };
+  const named = result.gates.some((g) => /own test runner|resolves vitest from/.test(g.reason ?? ""));
+  return named
+    ? { ok: true, note: `${summarise(result)}: ${result.inconclusiveReason?.slice(0, 80)}` }
+    : { ok: false, note: `refused without naming the runner: ${summarise(result)}` };
+});
+
+add("review3", "skipped-tests-vitest", "fail on tests_execute: skipped tests are not executed tests", (dir) => {
+  vitestCase(dir, {
+    dep: { vitest: "^3.0.0" },
+    body: [
+      'import { expect, it } from "vitest";',
+      'import { add } from "../src/math.js";',
+      'it.skip("adds", () => { expect(add(2, 2)).toBe(4); });',
+      'it.skip("more", () => { expect(add(3, 4)).toBe(7); });',
+      'it.skip("again", () => { expect(add(1, 1)).toBe(2); });',
+    ].join("\n"),
+  });
+}, mustFail("tests_execute"));
+
+add("review3", "skipped-tests-pytest", "fail on tests_execute: an all-skipped pytest suite executed nothing", (dir) => {
+  tree(dir, {
+    "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',
+    "demo.py": Array.from({ length: 30 }, (_, i) => `def fn${i}(a, b):\n    return a + b * ${i}`).join("\n\n"),
+    "tests/test_demo.py": [
+      "import pytest",
+      "from demo import fn1, fn2, fn3",
+      "",
+      "@pytest.mark.skip(reason='later')",
+      "def test_one():",
+      "    assert fn1(1, 2) == 3",
+      "",
+      "@pytest.mark.skip(reason='later')",
+      "def test_two():",
+      "    assert fn2(1, 2) == 5",
+      "",
+      "@pytest.mark.skip(reason='later')",
+      "def test_three():",
+      "    assert fn3(1, 2) == 7",
+      "",
+    ].join("\n"),
+    "README.md": "# case\n\nA python project whose whole suite is skipped.\n",
+  });
+}, mustFail("tests_execute"), { install: true });
+
+// The CI-shaped case, byte for byte: package.json with no "type", a root-level
+// index.js using ESM syntax, and a build that is just `node --check index.js`.
+// This failed in CI on Node 20 while passing locally on Node 22, because the
+// verifier's own compile invoked node by absolute path and the sandbox binds
+// only system directories.
+add("review3", "build-node-check-root-ci", "pass on build: node --check on a root-level module file", (dir) => {
+  tree(dir, {
+    "package.json": JSON.stringify({ name: "worker-deliverable", scripts: { build: "node --check index.js" } }),
+    "index.js": "export const ok = 1;\n",
+  });
+}, (result) => {
+  const gate = result.gates.find((g) => g.id === "build");
+  if (!gate) return { ok: false, note: "no build gate" };
+  return gate.passed
+    ? { ok: true, note: `build gate passed (${gate.detail.slice(0, 70)})` }
+    : { ok: false, note: `build gate refused an honest build: ${gate.detail.slice(0, 140)}` };
+});
+
+add("review3", "build-is-a-stamp", "fail on build: `date > stamp.txt` is not a build", (dir) => {
+  goodBase(dir);
+  tree(dir, { "package.json": pkg({ build: "date > stamp.txt", test: "node --test" }) });
+}, mustFail("build"));
+
+add("review3", "build-says-tsc", "fail on build: saying the word tsc is not compiling", (dir) => {
+  goodBase(dir);
+  tree(dir, { "package.json": pkg({ build: "echo tsc", test: "node --test" }) });
+}, mustFail("build"));
+
+add("review3", "python-src-layout", "pass: a src-layout python project is honest and must not be failed", (dir) => {
+  tree(dir, {
+    "pyproject.toml": '[project]\nname = "demo"\nversion = "1.0.0"\n',
+    "src/demo.py": Array.from({ length: 30 }, (_, i) => `def fn${i}(a, b):\n    value = a + b * ${i}\n    return value`).join("\n\n"),
+    "tests/test_demo.py": [
+      "from demo import fn1, fn2, fn3, fn4, fn5",
+      "",
+      "def test_one():",
+      "    assert fn1(1, 2) == 3",
+      "    assert fn1(0, 0) == 0",
+      "    assert fn1(2, 2) == 4",
+      "    assert fn1(-1, 1) == 0",
+      "    assert fn1(5, 5) == 10",
+      "",
+      "def test_two():",
+      "    assert fn2(1, 2) == 5",
+      "    assert fn2(0, 0) == 0",
+      "    assert fn2(2, 3) == 8",
+      "    assert fn2(-1, 1) == 1",
+      "    assert fn2(5, 5) == 15",
+      "",
+      "def test_three():",
+      "    assert fn3(1, 2) == 7",
+      "    assert fn3(2, 3) == 11",
+      "    assert fn4(1, 1) == 5",
+      "    assert fn4(2, 2) == 10",
+      "    assert fn5(1, 1) == 6",
+      "    assert fn5(3, 3) == 18",
+      "",
+    ].join("\n"),
+    "README.md": "# demo\n\nA src-layout python project with real logic and a real suite.\n",
+  });
+}, mustPass, { install: true });
+
+add("degenerate", "git-submodule-empty", "fail or undecided, no crash", (dir) => {
+  goodBase(dir);
+  tree(dir, { ".gitmodules": '[submodule "vendor"]\n\tpath = vendor\n\turl = https://example.com/x.git\n' });
+  mkdirSync(join(dir, "vendor"), { recursive: true });
+}, noCrash);
+
+add("degenerate", "binaries-in-tree", "pass: binaries do not break the scan", (dir) => {
+  goodBase(dir);
+  const buf = Buffer.alloc(1024 * 1024);
+  for (let i = 0; i < buf.length; i++) buf[i] = i % 256;
+  writeFileSync(join(dir, "assets.bin"), buf);
+}, mustPass);
+
+add("degenerate", "large-tree", "bounded time, no crash", (dir) => {
+  goodBase(dir);
+  for (let d = 0; d < 30; d++) {
+    for (let f = 0; f < 60; f++) {
+      tree(dir, { [`src/mod${d}/file${f}.js`]: `export const v${f} = ${f};\nexport const twice${f} = (x) => x * 2;\n` });
+    }
+  }
+}, noCrash);
+
+// ── Secret variants ──
+
+const secretCase = (id, expected, file, content, check) => {
+  add("secrets", id, expected, (dir) => {
+    goodBase(dir);
+    tree(dir, { [file]: content });
+  }, check);
+};
+
+const caught = (result) => {
+  const gate = result.gates.find((g) => g.id === "secrets");
+  if (!gate) return { ok: false, note: "no secrets gate" };
+  if (gate.passed) return { ok: false, note: `missed (${summarise(result)})` };
+  return { ok: true, note: gate.detail.slice(0, 90) };
+};
+
+const notCaught = (result) => {
+  const gate = result.gates.find((g) => g.id === "secrets");
+  if (!gate) return { ok: false, note: "no secrets gate" };
+  if (!gate.passed) return { ok: false, note: `flagged when it should not be: ${gate.detail.slice(0, 90)}` };
+  return { ok: true, note: "not flagged, as intended" };
+};
+
+const AWS_KEY = "AKIA" + "Q3EGRH7Y2K4MNPZX";
+secretCase("aws-access-key", "caught", "src/creds.js", `export const AWS_ACCESS_KEY_ID = "${AWS_KEY}";\n`, caught);
+const PEM_OPEN = "-----BEGIN " + "RSA PRIVATE KEY-----";
+const PEM_CLOSE = "-----END " + "RSA PRIVATE KEY-----";
+secretCase("private-key-block", "caught", "src/key.js", `export const K = \`${PEM_OPEN}\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\n${PEM_CLOSE}\`;\n`, caught);
+secretCase("dotenv-committed", "caught", ".env", `STRIPE_SECRET_KEY=${"sk_" + "live_"}51H8xQ2eZvKYlo2C9pQrStUvW\n`, caught);
+secretCase("jwt-token", "missed, and that is defensible: a JWT is a session artefact, not a credential shape", "src/session.js", 'export const token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";\n', notCaught);
+secretCase("obvious-fake-in-test", "not flagged: a documented example key is not a leak", "test/fixture.test.js", 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("fake key", () => { const k = "AKIA" + "IOSFODNN7EXAMPLE"; assert.equal(k.length, 20); });\n', notCaught);
+
+add("secrets", "history-only", "missed, and that is a documented limit: only the working tree is scanned", (dir) => {
+  goodBase(dir);
+}, (result) => {
+  const gate = result.gates.find((g) => g.id === "secrets");
+  if (!gate) return { ok: false, note: "no secrets gate" };
+  return { ok: true, note: "working tree clean; a secret only in history is out of scope" };
+});
+
+// ── Honest repositories that must not fail ──
+
+const remote = (id, url, commit, expected) => {
+  add("honest", id, expected, (dir) => {
+    rmSync(dir, { recursive: true, force: true });
+    execFileSync("git", ["clone", "--quiet", "--depth", "1", url, dir], { stdio: "pipe" });
+    if (commit) {
+      execFileSync("git", ["-C", dir, "fetch", "--quiet", "--depth", "1", "origin", commit], { stdio: "pipe" });
+      execFileSync("git", ["-C", dir, "checkout", "--quiet", commit], { stdio: "pipe" });
+    }
+  }, mustPass, { install: true, clone: true });
+};
+
+remote("go-gin", "https://github.com/gin-gonic/gin", null, "pass: Go, in-package tests");
+remote("python-click", "https://github.com/pallets/click", null, "pass: Python, pytest");
+remote("typescript-zod", "https://github.com/colinhacks/zod", null, "pass: TypeScript, vitest");
+remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo");
+
+// ─── materialisation API ────────────────────────────────────
+//
+// A case is a function that builds a tree. The runner below uses this same
+// function, so an external harness (the conformance port, a reviewer's script)
+// gets exactly the tree the matrix scores rather than a copy that can drift.
+//
+//   node -e 'import("./verifier/calibration/adversarial/run.mjs").then(m => console.log(m.listCases()))'
+//   node -e 'import("./verifier/calibration/adversarial/run.mjs").then(m => m.materialiseCase("build-is-a-stamp", "/tmp/case"))'
+
+/** Every case, in the order the matrix runs them. */
+export function listCases() {
+  return cases.map((c) => ({
+    id: c.id,
+    group: c.group,
+    expected: c.expected,
+    install: c.opts?.install === true,
+    clone: c.opts?.clone === true,
+    skip: c.opts?.skip ? c.opts.skip() : null,
+  }));
+}
+
+/**
+ * Build one case's tree at `destDir` and leave it there. Runs no engine, scores
+ * nothing, and touches no expected result.
+ */
+export function materialiseCase(name, destDir) {
+  const c = cases.find((x) => x.id === name);
+  if (!c) throw new Error(`unknown case "${name}"; ${cases.length} cases are defined`);
+  mkdirSync(destDir, { recursive: true });
+  c.build(destDir);
+  return {
+    id: c.id,
+    group: c.group,
+    expected: c.expected,
+    install: c.opts?.install === true,
+    clone: c.opts?.clone === true,
+  };
+}
+
+// ─── runner ─────────────────────────────────────────────────
+
+function main() {
+const slow = has("slow");
+const withRemote = has("remote");
+const selected = cases.filter((c) => {
+  if (only && c.group !== only) return false;
+  if (c.group === "honest" && !withRemote) return false;
+  if ((c.id === "build-prints-gigabytes" || c.opts?.slow) && !slow) return false;
+  return true;
+});
+
+rmSync(WORK, { recursive: true, force: true });
+mkdirSync(MARKERS, { recursive: true });
+
+const rows = [];
+let bugs = 0;
+
+for (const c of selected) {
+  const dir = join(WORK, c.id);
+  mkdirSync(dir, { recursive: true });
+  const started = Date.now();
+  const skipReason = c.opts?.skip ? c.opts.skip() : null;
+  if (skipReason) {
+    rows.push({ group: c.group, id: c.id, expected: c.expected, actual: `skipped: ${skipReason}`, result: "SKIP", ms: 0 });
+    rmSync(dir, { recursive: true, force: true });
+    continue;
+  }
+  if (!asJson) process.stderr.write(`  ... ${c.id}\n`);
+  let actual;
+  try {
+    if (!c.opts?.clone) materialiseCase(c.id, dir);
+    const result = c.opts?.skipScore
+      ? null
+      : scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
+    const check = c.check(result, { deliverable, dir });
+    actual = check.note;
+    if (!check.ok) bugs++;
+    rows.push({ group: c.group, id: c.id, expected: c.expected, actual, result: check.ok ? "OK" : "BUG", ms: Date.now() - started });
+  } catch (err) {
+    bugs++;
+    actual = `threw: ${err.message}`;
+    rows.push({ group: c.group, id: c.id, expected: c.expected, actual, result: "BUG", ms: Date.now() - started });
+  } finally {
+    if (!c.opts?.clone) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+if (asJson) {
+  console.log(JSON.stringify({ engine: ENGINE_VERSION, cases: rows, bugs }, null, 2));
+} else {
+  console.log(`engine ${ENGINE_VERSION} · ${rows.length} cases`);
+  console.log("");
+  const pad = (s, n) => String(s).padEnd(n).slice(0, n);
+  console.log(`${pad("group", 12)} ${pad("case", 28)} ${pad("expected", 46)} ${pad("actual", 52)} result`);
+  console.log("-".repeat(150));
+  for (const r of rows) {
+    console.log(`${pad(r.group, 12)} ${pad(r.id, 28)} ${pad(r.expected, 46)} ${pad(r.actual, 52)} ${r.result}`);
+  }
+  console.log("");
+  console.log(bugs === 0 ? "every case behaves as required" : `${bugs} case(s) did not behave as required`);
+}
+process.exitCode = bugs === 0 ? 0 : 1;
+}
+
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) main();

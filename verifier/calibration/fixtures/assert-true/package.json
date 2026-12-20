@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "build": "sh -c 'for f in src/*.js; do node --check \"$f\"; done'"
   },
   "type": "module"
 }

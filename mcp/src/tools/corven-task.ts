@@ -9,6 +9,7 @@ import { formatStructuredError, parseContractError } from "../lib/formatResponse
 import { requireTaskId } from "../lib/clientErrors.js";
 import { notifyAgent } from "./corven-message.js";
 import { recordDeliverable } from "../lib/deliverables.js";
+import { encodeDeliverable, deliverableHashOf, recordDeliverable as recordAttestation } from "../lib/deliverable.js";
 import type { TxResult } from "../types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -82,6 +83,8 @@ const schema = z.object({
     .describe("Unix timestamp in seconds (a number or a decimal string). No default: it is recorded on chain."),
   descriptionHash: z.string().optional(),
   deliverableHash: z.string().optional(),
+  /** The commit the worker delivered. The verdict covers this tree, not the tip. */
+  commit: z.string().optional(),
   // Verdict relay (action: submit_verdict). The signature is produced off-chain by
   // the escrow's verifier over the EIP-712 Verdict struct; the escrow only checks
   // that signature, so anyone may relay it.
@@ -254,12 +257,22 @@ export function registerTaskTools(server: McpServer): void {
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
+          // The on-chain value is the hash of an attestation, not of a bare URL:
+          // the attestation carries the repo and the commit, so the verifier can
+          // resolve exactly what was submitted and check its own hash of the tree
+          // against what the escrow holds. The submission index is recorded under
+          // that same bytes32, so both records point at one submission.
           const taskIdBig = requireTaskId(args.taskId);
-          const deliverableHash = keccak256(toBytes(args.deliverableHash));
+          const attestation = encodeDeliverable({
+            repoUrl: args.deliverableHash || "",
+            commit: args.commit || "",
+          });
+          const deliverableHash = deliverableHashOf(attestation);
           const hash = await sdk.submitWork(taskIdBig, deliverableHash);
           const result = await waitAndFormat(hash);
           if (result.status === "success") {
             const acct = (await import("../config.js")).getAccount();
+            recordAttestation(Number(taskIdBig), attestation);
             // The escrow keeps the hash; the verifier needs the URL to clone it.
             // Record the pair under the exact bytes32 that went on chain, so
             // resolveRepoUrl can find the repository this submission names.

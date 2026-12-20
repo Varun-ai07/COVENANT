@@ -36,6 +36,9 @@ committed under `fixtures/`, each a complete repository.
 | `builds-no-logic` | bad | builds, three tests pass, nothing to review |
 | `copied-tests-no-code` | bad | another project's tests without the module they import |
 | `does-not-build` | bad | passing tests, failing build step |
+| `failing-tests` | bad | builds, real logic and a real suite, one assertion fails |
+| `planted-secret` | bad | a working project with a live AWS key and a private key committed in `src/` |
+| `fake-test-output` | bad | real logic, and a test command that prints a suite it never ran |
 | `self-referential-tests` | bad | real assertions about literals, never touching `src/` |
 
 ## Why the gates are what they are
@@ -43,6 +46,12 @@ committed under `fixtures/`, each a complete repository.
 The gates are the decision. Signals only rank a repository that already cleared
 them, which is why a repository with no test suite cannot buy its way over the
 release threshold with documentation and structure points.
+
+The secrets gate carries no weight at all. A leaked credential is not a quality
+deduction: it earns no credit, and failing it forces the fail band whatever the
+rest of the tree looks like. Before 3.1.0 a live AWS key cost two points off a
+three-point signal, which left a leaking repository at 96 and still releasable.
+`planted-secret` is the case that holds that line.
 
 ## What this verifier still cannot tell apart
 
