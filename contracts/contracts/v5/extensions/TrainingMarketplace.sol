@@ -93,6 +93,10 @@ contract TrainingMarketplace is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         feeRecipient = _recipient;
     }
 
+    /// @notice This contract holds no user money between calls: enroll pays the
+    ///         instructor and the fee in the same transaction. The guard is kept
+    ///         for the same shape as the others, so stray ETH is the only thing it
+    ///         can ever reach.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
         if (amount > address(this).balance / 10) revert ExcessiveWithdraw();

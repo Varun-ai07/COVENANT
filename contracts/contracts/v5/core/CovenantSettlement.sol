@@ -49,6 +49,18 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
     uint256 public batchCount;
 
     address public identity;
+
+    /// @notice ETH a payer has credited to this contract, spendable by its receipts.
+    /// @dev Receipts used to be payable out of the contract's whole balance, so any
+    ///      payer signature could pay a payee with another user's stream deposit.
+    ///      A receipt now draws only on its own payer's credit. Appended after
+    ///      `identity` and carved out of the storage gap, so no slot moves.
+    mapping(address => uint256) public depositBalance;
+    /// @notice Sum of every payer deposit held for receipts.
+    uint256 public totalDeposits;
+    /// @notice Sum of every active stream's unwithdrawn balance.
+    uint256 public totalStreamLiability;
+
     uint256 public constant MAX_BATCH_SIZE = 50;
 
     bytes32 private constant RECEIPT_TYPEHASH =
@@ -84,6 +96,7 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
     error BatchLengthMismatch();
     error InvalidAddress();
     error ExcessiveWithdraw();
+    error NoDeposit();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -127,10 +140,14 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
             ratePerSecond: ratePerSecond,
             startTime: uint32(block.timestamp),
             endTime: endTime,
-            deposited: uint128(msg.value),
+            // `deposited` is what this contract keeps for the stream, not what the
+            // payer sent: the excess is refunded below, so recording msg.value
+            // overstated the liability by the refund.
+            deposited: totalCost,
             streamed: 0,
             active: true
         });
+        totalStreamLiability += totalCost;
 
         emit StreamCreated(streamId, msg.sender, payee, ratePerSecond, duration);
 
@@ -151,6 +168,7 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
 
         // CEI: State update before external call
         stream.streamed += claimable;
+        totalStreamLiability -= claimable;
 
         // External call AFTER state update
         (bool success, ) = stream.payee.call{value: claimable}("");
@@ -169,6 +187,7 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
         // CEI: State update before external calls
         stream.streamed += claimable;
         stream.active = false;
+        totalStreamLiability -= claimable;
 
         if (claimable > 0) {
             (bool success, ) = stream.payee.call{value: claimable}("");
@@ -176,12 +195,39 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
         }
 
         uint128 refunded = stream.deposited - stream.streamed;
+        totalStreamLiability -= refunded;
         if (refunded > 0) {
             (bool refundSuccess, ) = stream.payer.call{value: refunded}("");
             require(refundSuccess, "refund failed");
         }
 
         emit StreamCancelled(streamId, refunded);
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Receipt deposits
+    // ═══════════════════════════════════════════════════════════════
+
+    /// @notice Credit ETH to the caller's receipt balance.
+    /// @dev This is the only way ETH becomes spendable by a receipt, so a receipt
+    ///      can never be paid out of a stream deposit or another payer's credit.
+    function deposit() external payable nonReentrant {
+        if (msg.value == 0) revert InvalidAmount();
+        depositBalance[msg.sender] += msg.value;
+        totalDeposits += msg.value;
+    }
+
+    /// @notice Take back receipt credit that has not been spent.
+    function withdrawDeposit(uint256 amount) external nonReentrant {
+        if (amount == 0) revert InvalidAmount();
+        uint256 credited = depositBalance[msg.sender];
+        if (amount > credited) revert InsufficientDeposit();
+
+        depositBalance[msg.sender] = credited - amount;
+        totalDeposits -= amount;
+
+        (bool success, ) = msg.sender.call{value: amount}("");
+        require(success, "transfer failed");
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -209,6 +255,17 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
         bytes32 receiptKey = keccak256(abi.encodePacked(payer, payee, amount, nonce));
         if (_receipts[receiptKey].settled) revert AlreadySettled();
 
+        // Value sent with the call credits the payer, so a relayer can fund and
+        // settle in one transaction. It never lets one payer spend another's ETH.
+        if (msg.value > 0) {
+            depositBalance[payer] += msg.value;
+            totalDeposits += msg.value;
+        }
+        uint256 credited = depositBalance[payer];
+        if (credited < amount) revert InsufficientDeposit();
+        depositBalance[payer] = credited - amount;
+        totalDeposits -= amount;
+
         // CEI: State update before external call
         receiptId = ++receiptCount;
         _receipts[receiptKey] = ReceiptStorage({
@@ -218,9 +275,6 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
             nonce: nonce,
             settled: true
         });
-
-        // Verify contract has sufficient balance
-        if (address(this).balance < amount) revert InsufficientBalance();
 
         // External call AFTER state update
         (bool success, ) = payee.call{value: amount}("");
@@ -258,6 +312,11 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
             bytes32 receiptKey = keccak256(abi.encodePacked(payers[i], payees[i], amounts[i], nonces[i]));
             if (_receipts[receiptKey].settled) revert AlreadySettled();
 
+            uint256 credited = depositBalance[payers[i]];
+            if (credited < amounts[i]) revert InsufficientDeposit();
+            depositBalance[payers[i]] = credited - amounts[i];
+            totalDeposits -= amounts[i];
+
             // CEI: State update before external call
             _receipts[receiptKey] = ReceiptStorage({
                 payer: payers[i],
@@ -281,9 +340,19 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
     // Emergency (V5 addition)
     // ═══════════════════════════════════════════════════════════════
 
+    /// @notice Owner can only ever take the surplus that is not owed to a stream or
+    ///         a receipt deposit.
+    /// @dev Previously the only brake was 10% of the balance per call, which
+    ///      repeated calls turned into a drain of every stream deposit. Same rule
+    ///      the escrow, identity and arbitration contracts use.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
-        if (amount > address(this).balance / 10) revert ExcessiveWithdraw();
+        uint256 balance = address(this).balance;
+        uint256 owed = totalDeposits + totalStreamLiability;
+        uint256 held = owed > balance ? balance : owed;
+        uint256 surplus = balance - held;
+        if (amount > surplus) revert ExcessiveWithdraw();
+        if (amount > balance / 10) revert ExcessiveWithdraw();
         (bool success, ) = to.call{value: amount}("");
         require(success, "emergency withdraw failed");
         emit EmergencyWithdraw(to, amount);
@@ -316,5 +385,7 @@ contract CovenantSettlement is OwnableUpgradeable, ReentrancyGuardUpgradeable, U
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    uint256[50] private __gap;
+    // Three slots were taken above (depositBalance, totalDeposits,
+    // totalStreamLiability), so the gap shrinks from 50 to 47.
+    uint256[47] private __gap;
 }

@@ -90,9 +90,16 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
         votingPeriod = _period;
     }
 
+    /// @notice Owner can only take the surplus that is not owed to the treasury.
+    /// @dev Same rule as the core contracts: the ceiling is balance - treasury, so
+    ///      a 10%-per-call sequence cannot eat donations that grants still owe.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
-        if (amount > address(this).balance / 10) revert ExcessiveWithdraw();
+        uint256 balance = address(this).balance;
+        uint256 held = treasury > balance ? balance : treasury;
+        uint256 surplus = balance - held;
+        if (amount > surplus) revert ExcessiveWithdraw();
+        if (amount > balance / 10) revert ExcessiveWithdraw();
         (bool s, ) = to.call{value: amount}("");
         require(s, "withdraw failed");
     }

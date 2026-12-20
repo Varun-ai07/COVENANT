@@ -28,6 +28,9 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
 
     address public escrow;
     address public agentRegistry;
+    /// @notice Every batch budget this contract still holds.
+    /// @dev Appended and carved out of the storage gap; see emergencyWithdraw.
+    uint256 public totalHeld;
     uint256 public constant MAX_BATCH_SIZE = 50;
 
     event BatchCreated(uint256 indexed batchId, address indexed client, uint256 totalBudget);
@@ -86,6 +89,7 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
 
         if (msg.value < totalBudget) revert InsufficientFunding(msg.value, totalBudget);
 
+        totalHeld += totalBudget;
         _batches[batchCounter] = TaskBatch({
             client: msg.sender,
             totalBudget: totalBudget,
@@ -127,9 +131,14 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
         emit ResultsAggregated(batchId, batch.aggregatedResultHash);
     }
 
+    /// @notice Owner can only take the surplus that no batch still holds.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert ZeroPayment();
-        if (amount > address(this).balance / 10) revert InsufficientFunding(amount, address(this).balance / 10);
+        uint256 balance = address(this).balance;
+        uint256 held = totalHeld > balance ? balance : totalHeld;
+        uint256 surplus = balance - held;
+        if (amount > surplus) revert InsufficientFunding(amount, surplus);
+        if (amount > balance / 10) revert InsufficientFunding(amount, balance / 10);
         (bool success, ) = to.call{value: amount}("");
         require(success, "withdraw failed");
         emit EmergencyWithdraw(to, amount);
@@ -142,5 +151,6 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }
 
-    uint256[50] private __gap;
+    // One slot was taken above (totalHeld), so the gap shrinks from 50 to 49.
+    uint256[49] private __gap;
 }

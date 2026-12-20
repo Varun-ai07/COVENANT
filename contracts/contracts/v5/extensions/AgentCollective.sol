@@ -26,6 +26,9 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
 
     address public taskEscrow;
     address public agentRegistry;
+    /// @notice Every member contribution this contract still holds for a collective.
+    /// @dev Appended and carved out of the storage gap; see emergencyWithdraw.
+    uint256 public totalHeld;
 
     event CollectiveCreated(uint256 indexed collectiveId, address indexed creator, uint256 minContribution, uint256 maxMembers);
     event MemberJoined(uint256 indexed collectiveId, address indexed member, uint256 contribution);
@@ -77,6 +80,7 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         c.members.push(msg.sender);
         c.contributions[msg.sender] += msg.value;
         c.totalFund += msg.value;
+        totalHeld += msg.value;
 
         emit MemberJoined(collectiveId, msg.sender, msg.value);
     }
@@ -110,6 +114,7 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         // CEI: State update before external call
         c.launched = true;
         c.selectedWorker = worker;
+        totalHeld -= payment;
 
         // Create task via escrow
         bytes memory taskData = abi.encodeWithSignature(
@@ -122,9 +127,14 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         emit TaskLaunched(collectiveId, worker, 0, payment);
     }
 
+    /// @notice Owner can only take the surplus that no collective still holds.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidContribution();
-        if (amount > address(this).balance / 10) revert NotEnoughFunds();
+        uint256 balance = address(this).balance;
+        uint256 held = totalHeld > balance ? balance : totalHeld;
+        uint256 surplus = balance - held;
+        if (amount > surplus) revert NotEnoughFunds();
+        if (amount > balance / 10) revert NotEnoughFunds();
         (bool success, ) = to.call{value: amount}("");
         require(success, "withdraw failed");
         emit EmergencyWithdraw(to, amount);
@@ -138,5 +148,6 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }
 
-    uint256[50] private __gap;
+    // One slot was taken above (totalHeld), so the gap shrinks from 50 to 49.
+    uint256[49] private __gap;
 }
