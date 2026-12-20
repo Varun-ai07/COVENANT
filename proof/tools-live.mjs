@@ -91,7 +91,9 @@ async function newTask({ from, to, eth = "0.05", meta = "tools-live" }) {
 }
 
 async function submit(signer, id) {
-  await (await escrow.connect(signer).submitWork(id, ethers.id(`deliverable-${id}`))).wait();
+  const { attestationArgs } = await import("./lib/attestation.mjs");
+  const args = await attestationArgs(escrow, signer, id, { repoUrl: `https://github.com/example/deliverable-${id}` });
+  await (await escrow.connect(signer).submitWork(id, ...args)).wait();
 }
 
 /** Sign the EIP-712 Verdict the escrow expects, reading the stored worker and metaHash. */

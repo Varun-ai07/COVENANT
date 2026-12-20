@@ -74,7 +74,11 @@ await runSection("1. full happy path", async () => {
       `escrow ${eth(await p.getBalance(escrowAddress))}, totalEscrowed ${eth(await escrow.totalEscrowed())}`
   );
 
-  await send("escrow.submitWork", escrow.connect(worker).submitWork(taskId, ethers.id(REPO)));
+  const { attestationArgs } = await import("../lib/attestation.mjs");
+  await send(
+    "escrow.submitWork",
+    escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId, { repoUrl: REPO })))
+  );
   const afterSubmit = await taskRecord(taskId);
   check(
     "worker submission moves the task to Submitted",

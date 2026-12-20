@@ -52,7 +52,11 @@ export async function createTask({ client, worker, amountEth = "0.1", meta = "pr
 
 export async function submit({ worker, taskId, deliverable = "https://github.com/Varun-ai07/COVENANT" }) {
   const { escrow } = contracts();
-  const tx = await escrow.connect(worker).submitWork(taskId, ethers.id(deliverable));
+  // A submission carries a signed attestation now: the escrow refuses a bare hash,
+  // because a hash of a public URL proves nothing about who wrote the work.
+  const { attestationArgs } = await import("./attestation.mjs");
+  const args = await attestationArgs(escrow, worker, taskId, { repoUrl: deliverable });
+  const tx = await escrow.connect(worker).submitWork(taskId, ...args);
   await tx.wait();
   return tx.hash;
 }

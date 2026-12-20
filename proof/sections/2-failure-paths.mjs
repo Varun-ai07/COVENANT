@@ -8,6 +8,7 @@
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import {
+import { attestationArgs } from "../lib/attestation.mjs";
   contracts, wallets, register, createTask, submit, complete, taskRecord, submitVerdict, STATUS, eth, chainId,
 } from "../lib/seed.mjs";
 
@@ -68,7 +69,7 @@ await runSection("2. failure paths", async () => {
   );
 
   const taskA = await newTask("0.3");
-  await (await escrow.connect(worker).submitWork(taskA.id, ethers.id(JUNK))).wait();
+  await (await escrow.connect(worker).submitWork(taskA.id, ...(await attestationArgs(escrow, worker, taskA.id)))).wait();
   const verdictA = await submitVerdict(deployer, {
     taskId: taskA.id,
     worker: worker.address,
@@ -109,7 +110,8 @@ await runSection("2. failure paths", async () => {
   };
   await p.send("evm_increaseTime", [4400]);
   await p.send("evm_mine", []);
-  const lateSubmit = await reverts(escrow.connect(worker).submitWork(taskB.id, ethers.id("late")));
+  const lateArgs = await attestationArgs(escrow, worker, taskB.id, { issuedAt: taskB.deadline + 1 });
+  const lateSubmit = await reverts(escrow.connect(worker).submitWork(taskB.id, ...lateArgs));
   check(
     "a worker cannot submit after the deadline",
     lateSubmit.reverted,
@@ -144,7 +146,7 @@ await runSection("2. failure paths", async () => {
 
   // ── C. dispute through arbitration ─────────────────────────────
   const taskC = await newTask("0.4");
-  await (await escrow.connect(worker).submitWork(taskC.id, ethers.id(GOOD))).wait();
+  await (await escrow.connect(worker).submitWork(taskC.id, ...(await attestationArgs(escrow, worker, taskC.id)))).wait();
   await (await escrow.connect(client).disputeTask(taskC.id)).wait();
   await (await arbitration.connect(client).createDispute(taskC.id, ethers.id("evidence"))).wait();
   const disputeId = await arbitration.disputeCount();
@@ -249,7 +251,7 @@ await runSection("2. failure paths", async () => {
   // A verdict accepted at 70 must still release after the owner raises the bar
   // to 80: the verdict record snapshots the threshold it was judged against.
   const taskE = await newTask("0.1");
-  await (await escrow.connect(worker).submitWork(taskE.id, ethers.id("threshold-task"))).wait();
+  await (await escrow.connect(worker).submitWork(taskE.id, ...(await attestationArgs(escrow, worker, taskE.id)))).wait();
   await submitVerdict(deployer, {
     taskId: taskE.id,
     worker: worker.address,
@@ -273,7 +275,7 @@ await runSection("2. failure paths", async () => {
 
   // ── F. a verified worker can claim the escrow after the deadline ─
   const taskF = await newTask("0.15");
-  await (await escrow.connect(worker).submitWork(taskF.id, ethers.id("claimed-task"))).wait();
+  await (await escrow.connect(worker).submitWork(taskF.id, ...(await attestationArgs(escrow, worker, taskF.id)))).wait();
   await submitVerdict(deployer, {
     taskId: taskF.id,
     worker: worker.address,

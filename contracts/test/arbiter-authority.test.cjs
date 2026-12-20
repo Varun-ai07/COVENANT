@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers, upgrades, network } = require("hardhat");
+const { attestationArgs } = require("./helpers/attestation.cjs");
 
 /**
  * The arbiter authority property: a ruling is a proposal the arbiter pays for,
@@ -49,7 +50,7 @@ describe("CovenantArbitration — bonded arbiter and the challenge window", func
     const deadline = (await now()) + HOUR + 120;
     await escrow.connect(client).createTask(worker.address, AMOUNT, deadline, ethers.ZeroHash, { value: AMOUNT });
     const taskId = await escrow.taskCount();
-    await escrow.connect(worker).submitWork(taskId, ethers.ZeroHash);
+    await escrow.connect(worker).submitWork(taskId, ...(await attestationArgs(escrow, worker, taskId)));
     await arbitration.connect(client).createDispute(taskId, ethers.ZeroHash);
     const disputeId = await arbitration.disputeCount();
     return { taskId, disputeId };
