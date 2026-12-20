@@ -75,6 +75,10 @@ class VerdictRecord:
     nonce: int
     deliverable_hash: str
     threshold: int
+    # Appended after threshold by the self-judging fix. Positional, so read it
+    # last: a verdict written before the field existed decodes it as the zero
+    # address, which is what makes an unsigned legacy verdict not passing.
+    signer: str = "0x0000000000000000000000000000000000000000"
 
     @property
     def present(self) -> bool:

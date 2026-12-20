@@ -490,6 +490,7 @@ class CovenantSDK:
             nonce=int(r[2]),
             deliverable_hash=_hex(r[3]),
             threshold=int(r[4]),
+            signer=_hex(r[5]) if len(r) > 5 else "0x0000000000000000000000000000000000000000",
         )
 
     def has_passing_verdict(self, task_id: int) -> bool:
