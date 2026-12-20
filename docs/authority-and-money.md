@@ -8,6 +8,14 @@ than assumed away.
 State as of the Base Sepolia deployment recorded in
 `contracts/v5/deployed-addresses.baseSepolia.json`.
 
+Which deployment this covers: the December deployment, whose escrow proxy is
+`0x1764F36fe6b1181e168A8691E5fc2048Fa634B61`. The June deployment still exists
+and is separate: its escrow is `0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77`, it
+has its own owner and its own tasks, and nothing in this document, including the
+Safe migration, applies to it. Two live deployments with different owners is
+exactly the thing to get wrong later, so: if an address below is not one of the
+thirteen in the December record, this document does not describe it.
+
 ## Roles
 
 | Role | Holder on Base Sepolia | How it is set |

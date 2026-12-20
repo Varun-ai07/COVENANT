@@ -111,6 +111,24 @@ change the layout of every stored dispute.
 7. The escrow's client/worker guard still refuses a party that calls
    `settleDisputedTask` directly.
 
+## What the tool layer still needs
+
+The contract change keeps `submitRuling(disputeId, ruling, splitBps, signature)`
+and `settleDispute(disputeId)` at the same signatures, so the MCP tools, the CLI
+and both SDKs keep working against the new code. Two gaps remain and neither is
+in this branch's contract work:
+
+- No tool exposes `postArbiterBond`, `challengeRuling` or `resolveAppeal`, so a
+  client using the MCP surface cannot post the bond its arbiter needs and cannot
+  challenge a rogue ruling. The property exists on chain and is unreachable from
+  the tools.
+- The user-facing text for `settleDispute` still says only that it reverts
+  `NotRuled` until a ruling exists. It now also reverts `RulingDelayNotPassed`
+  and `ChallengePending`, which a user will hit routinely for the first three
+  days after a ruling.
+
+Both belong to whoever owns `mcp/` and `cli/`.
+
 ## Test plan
 
 Local (hardhat, as the regression suite, never as evidence):
