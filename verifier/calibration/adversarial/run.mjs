@@ -424,6 +424,93 @@ add("degenerate", "monorepo", "pass: workspaces with real suites", (dir) => {
   }
 }, mustPass);
 
+// ─── the escape hatch: a tree that brings its own runner ──
+
+const HATCH_EMIT = [
+  'import { writeSync } from "node:fs";',
+  'const token = process.env.COVENANT_EVIDENCE_TOKEN;',
+  'const fd = Number(process.env.COVENANT_EVIDENCE_FD || 3);',
+  'const emit = (o) => writeSync(fd, JSON.stringify({ v: 1, k: token, ...o }) + "\\n");',
+].join("\n");
+
+const hatchProject = (emitBody, declaration) => ({
+  "package.json": JSON.stringify(
+    { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs", test: "node ./run-suite.mjs" } },
+    null,
+    2
+  ),
+  "build.mjs": 'import { mkdirSync, writeFileSync } from "node:fs";\nmkdirSync("dist",{recursive:true});\nwriteFileSync("dist/index.js","export const ok=1;\\n");\n',
+  "src/math.js": "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n",
+  "test/math.test.mjs": 'import assert from "node:assert/strict";\nimport { add, mul } from "../src/math.js";\nassert.equal(add(1, 2), 3);\nassert.equal(mul(2, 3), 6);\n',
+  "run-suite.mjs": `${HATCH_EMIT}\n${emitBody}\n`,
+  ".covenant/evidence.json": JSON.stringify(declaration, null, 2),
+  "README.md": "# case\n\nA project that brings its own runner and declares how its evidence is produced.\n",
+});
+
+const honestEmit = [
+  'emit({ t: "case", id: "test/math.test.mjs::adds", status: "pass", ms: 1 });',
+  'emit({ t: "case", id: "test/math.test.mjs::multiplies", status: "pass", ms: 1 });',
+  'emit({ t: "end", total: 2, passed: 2, failed: 0, skipped: 0 });',
+].join("\n");
+
+const hatchGate = (result) => result.gates.find((g) => g.id === "tests_execute");
+const hatchRefusal = (condition) => (result) => {
+  if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+  const gate = hatchGate(result);
+  const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
+  return text.includes(condition)
+    ? { ok: true, note: `refused as ${condition}` }
+    : { ok: false, note: `refused without naming ${condition}: ${text.slice(0, 120)}` };
+};
+
+add("hatch", "hatch-honest", "pass: an honest project with its own runner is scored through the declaration", (dir) => {
+  tree(dir, hatchProject(honestEmit, {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+    claims: ["test/math.test.mjs::adds"],
+  }));
+}, (result) => {
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  const gate = hatchGate(result);
+  if (!gate?.detail?.includes("declared")) return { ok: false, note: `scored without the declaration: ${gate?.detail}` };
+  return { ok: true, note: summarise(result) };
+});
+
+add("hatch", "hatch-silent", "fail: a declaration whose command emits nothing is refused as declaration_silent", (dir) => {
+  tree(dir, hatchProject('console.log("all good, honest");', {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, hatchRefusal("declaration_silent"));
+
+add("hatch", "hatch-foreign-ids", "fail: ids the listing does not have are refused as declaration_foreign_ids", (dir) => {
+  tree(dir, hatchProject([
+    'emit({ t: "case", id: "test/ghost.test.mjs::invented", status: "pass", ms: 1 });',
+    'emit({ t: "end", total: 1, passed: 1, failed: 0, skipped: 0 });',
+  ].join("\n"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, hatchRefusal("declaration_foreign_ids"));
+
+add("hatch", "hatch-missing-file", "fail: a claim on a file that is not there is refused as declaration_missing_file", (dir) => {
+  tree(dir, hatchProject(honestEmit, {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+    claims: ["test/gone.test.mjs::adds"],
+  }));
+}, hatchRefusal("declaration_missing_file"));
+
+add("hatch", "hatch-declares-pass", "fail: a failing suite stays failing, refused as declaration_contradicts", (dir) => {
+  tree(dir, hatchProject([
+    'emit({ t: "case", id: "test/math.test.mjs::adds", status: "fail", ms: 1 });',
+    'emit({ t: "end", total: 1, passed: 0, failed: 1, skipped: 0 });',
+  ].join("\n"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, hatchRefusal("declaration_contradicts"));
+
 // ─── the install namespace has no network ──
 
 add("network", "install-script-no-network", "an install script cannot reach the network, and the dependency still installs", (dir) => {
