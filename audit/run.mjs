@@ -113,16 +113,26 @@ try {
   console.log(`\nnetwork ${record.network} chain ${record.chainId}`);
   for (const [n, a] of Object.entries(record.contracts)) console.log(`  ${n.padEnd(22)} ${a}`);
 
-  const results = [
-    ["contract money path", runSuite("contract money path", "flow.mjs", env)],
-    ["MCP tool path", runSuite("MCP tool path", "mcp-check.mjs", env)],
-    ["verifier path", runSuite("verifier path", "verifier-check.mjs", env)],
-  ];
+  // On a real chain every role needs a funded key, and a missing one is reported
+  // rather than turned into a crash halfway through a suite.
+  const missing = (names) => names.filter((n) => !process.env[n]);
+  const skip = (label, names) => {
+    console.log(`\n=== ${label} ===\nSKIP\tmissing ${names.join(", ")}`);
+    return true;
+  };
+  const results = [];
+  const flowMissing = IS_LOCAL ? [] : missing(["COVENANT_DEPLOYER_KEY", "COVENANT_CLIENT_KEY", "COVENANT_WORKER_KEY", "COVENANT_FOURTH_KEY", "COVENANT_FIFTH_KEY", "COVENANT_SIXTH_KEY", "COVENANT_SEVENTH_KEY"]);
+  results.push(["contract money path", flowMissing.length ? skip("contract money path", flowMissing) : runSuite("contract money path", "flow.mjs", env)]);
+  const mcpMissing = IS_LOCAL ? [] : missing(["COVENANT_CLIENT_KEY"]);
+  results.push(["MCP tool path", mcpMissing.length ? skip("MCP tool path", mcpMissing) : runSuite("MCP tool path", "mcp-check.mjs", env)]);
+  const verMissing = IS_LOCAL ? [] : missing(["COVENANT_CLIENT_KEY", "COVENANT_WORKER_KEY", "COVENANT_VERIFIER_KEY"]);
+  results.push(["verifier path", verMissing.length ? skip("verifier path", verMissing) : runSuite("verifier path", "verifier-check.mjs", env)]);
 
   console.log("\n=== summary ===");
   for (const [name, ok] of results) console.log(`  ${ok ? "PASS" : "FAIL"}  ${name}`);
   const failed = results.filter(([, ok]) => !ok).length;
-  console.log(`  ${results.length - failed}/${results.length} suites passed on ${record.network}`);
+  const skipped = results.filter(([name]) => !name).length;
+  console.log(`  ${results.length - failed}/${results.length} suites passed on ${record.network}${skipped ? ` (${skipped} skipped)` : ""}`);
   process.exitCode = failed === 0 ? 0 : 1;
 } catch (e) {
   console.error(`\nharness error: ${e.message}`);

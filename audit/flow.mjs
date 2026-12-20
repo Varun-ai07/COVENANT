@@ -233,7 +233,6 @@ const body = async (addresses) => {
     "function verifyTask(uint256,bool)",
     "function taskCount() view returns (uint256)",
   ], worker);
-  const tokenAsWorker = token.connect(worker);
   const sub = await mteWorker.submitWork(1);
   await sub.wait(); h("G2 multiTokenEscrow.submitWork", sub);
   let strangerErr = "";

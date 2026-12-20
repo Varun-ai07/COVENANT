@@ -33,6 +33,8 @@ export default tseslint.config(
       "proof/**",
       // The calibration runner is plain ESM run by node as well.
       "verifier/**",
+      // The standing money harness is plain ESM run by node, same as proof/.
+      "audit/**",
     ],
   },
   js.configs.recommended,

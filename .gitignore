@@ -24,6 +24,8 @@ typechain-types/
 deployments/
 # Local deploy records (the tracked one is the Base Sepolia deployment)
 contracts/v5/deployed-addresses.*.json
+# The current Base Sepolia deployment is the one the harness runs against.
+!contracts/v5/deployed-addresses.baseSepolia.json
 
 # Demo state files (do not commit)
 .registered.json
