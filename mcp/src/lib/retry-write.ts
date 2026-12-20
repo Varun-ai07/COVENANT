@@ -64,6 +64,18 @@ export function classifyWriteError(err: unknown): WriteFailureKind {
   return "transport";
 }
 
+/**
+ * The same rule for a read. A transport failure is silence, so it is retried; a
+ * revert is an answer, so it is not. The completion leg used to read the task
+ * before writing and throw on the first transport failure, which left a task
+ * Submitted with its verdict already on chain.
+ */
+export async function readWithRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
+  const result = await writeWithRetry(fn, options);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
 export interface RetryOptions {
   attempts?: number;
   baseDelayMs?: number;

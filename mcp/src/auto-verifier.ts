@@ -15,13 +15,14 @@
  * - Graceful shutdown with cleanup
  */
 import { createPublicClient, createWalletClient, http, type Address, type Chain, type Hash, keccak256, toBytes } from "viem";
+import { failoverTransport, rpcUrls, describeRpcServing } from "./lib/rpc-failover.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { execFileSync } from "child_process";
 import { existsSync, rmSync } from "fs";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
 import { loadStore, saveStore } from "./lib/store.js";
-import { writeWithRetry } from "./lib/retry-write.js";
+import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
 import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
@@ -240,9 +241,15 @@ export class AutoVerifier {
     // wrong chain id on any other network.
     this.chain = CHAIN;
 
+    // Every endpoint, in order, with a log line naming the one that answered.
+    const urls = rpcUrls();
     this.publicClient = createPublicClient({
       chain: this.chain,
-      transport: http(this.rpcUrl),
+      transport: (config: unknown) =>
+        failoverTransport(
+          urls.map((u) => http(u, { timeout: 15_000 })(config as never)),
+          urls
+        ) as never,
     });
 
     this.threshold = config.scoreThreshold ?? VERDICT_THRESHOLD;
@@ -331,7 +338,7 @@ export class AutoVerifier {
       }
     }, pollIntervalMs);
 
-    console.error("[AutoVerifier] Started. Waiting for TaskSubmitted events...");
+    console.error(`[AutoVerifier] Started. Waiting for TaskSubmitted events... (rpc: ${describeRpcServing()})`);
 
     // A previous run may have signed a verdict and then failed to complete the
     // task. That money is still in escrow; finish it before taking new work.
@@ -859,7 +866,7 @@ export class AutoVerifier {
         // Generate proper ECDSA signature matching contract's expected format:
         // keccak256(abi.encodePacked(taskId, chainid, address(this)))
         const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
-        const chainId = await this.publicClient.getChainId();
+        const chainId = await readWithRetry<number>(() => this.publicClient.getChainId());
         const rawMessage = `0x${pad32(job.taskId)}${pad32(chainId)}${COVENANT_ESCROW.toLowerCase().slice(2)}`;
         const messageHash = keccak256(rawMessage as `0x${string}`);
         const signature = await this.walletClient.signMessage({
