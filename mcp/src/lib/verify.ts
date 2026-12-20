@@ -816,15 +816,22 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     // launch ourselves writing machine-readable results outside the tree; this
     // closes the "node -e console.log('Tests 999 passed')" shape today.)
     const declaredTest = declaredTestScript(dir);
-    if (plan.test && declaredTest !== null && !startsWithRunner(declaredTest) && !readEvidenceDeclaration(dir)) {
+    // A declaration is only the sanctioned path when no runner of ours applies;
+    // with one, the unrecognised script is still refused and the runner is used.
+    const declarationApplies = !reporterFor(plan) && readEvidenceDeclaration(dir) !== null;
+    if (plan.test && declaredTest !== null && !startsWithRunner(declaredTest) && !declarationApplies) {
       plan.test = null;
       metrics.test_command_refused = declaredTest;
     }
 
-    // A tree that brings its own runner declares it at the root. The declaration
-    // chooses the channel and nothing else: the verifier runs the command itself,
-    // on its own pipe, with its own token, and judges from that tally.
-    const declaration = readEvidenceDeclaration(dir);
+    // A tree that brings its own runner declares it at the root, but only when no
+    // runner of ours applies. A recognised suite keeps the verifier's own reporter:
+    // the framework's binary emitting events on our pipe is the strongest evidence
+    // there is, and a declaration must not be a way to opt out of it by writing one
+    // file. The declaration is for ava, tap, bun, a shell suite - projects with no
+    // reporter we know.
+    const recognisedRunner = plan.test ? reporterFor(plan) : null;
+    const declaration = recognisedRunner ? null : readEvidenceDeclaration(dir);
 
     if (declaration) {
 
@@ -870,7 +877,7 @@ export function scoreRepository(dir: string, options: ScoreOptions = {}): Verifi
     } else if (plan.test) {
       // Execution is proven by a file our own invocation of the runner wrote,
       // outside the tree. stdout is a claim; the reporter file is evidence.
-      const runner = reporterFor(plan);
+      const runner = recognisedRunner;
       const usesToolchain = runner === "vitest-json" || runner === "jest-json" || runner === "mocha-json";
       const tampered = usesToolchain && ensureToolchain() !== null && !toolchainIntact();
       if (tampered) {

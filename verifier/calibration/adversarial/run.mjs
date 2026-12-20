@@ -584,6 +584,39 @@ add("hatch", "hatch-old-path", "fail: the old .covenant path is still refused, a
     : { ok: false, note: `refused without naming .covenant: ${text.slice(0, 120)}` };
 });
 
+// A recognised runner wins over a declaration. The declaration is for projects
+// with no reporter of ours; a tree that has one and also declares must still be
+// measured through the verifier's own pipe, or one file is an opt-out from the
+// strongest evidence there is.
+add("hatch", "hatch-runner-wins", "pass: a recognised runner beats a declaration, and the declaration is ignored", (dir) => {
+  const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
+  // The same tree, but its test script is a runner we know.
+  project["package.json"] = JSON.stringify(
+    { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs", test: "node --test" } },
+    null,
+    2
+  );
+  project["test/math.test.mjs"] = [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    'import { add, sub, mul, div, sum, mean, median, clamp, range, unique, groupBy, chunk } from "../src/math.js";',
+    'test("adds and subtracts", () => { assert.equal(add(1, 2), 3); assert.equal(sub(5, 2), 3); });',
+    'test("multiplies and divides", () => { assert.equal(mul(2, 3), 6); assert.equal(div(6, 3), 2); });',
+    'test("sums and means", () => { assert.equal(sum([1, 2, 3]), 6); assert.equal(mean([2, 4]), 3); });',
+    'test("medians and clamps", () => { assert.equal(median([3, 1, 2]), 2); assert.equal(clamp(5, 0, 3), 3); });',
+    'test("ranges, uniqueness, groups", () => { assert.deepEqual(range(3), [0, 1, 2]); assert.deepEqual(unique([1, 1, 2]), [1, 2]); assert.deepEqual(groupBy([1, 2, 3], (n) => (n % 2 ? "odd" : "even")), { odd: [1, 3], even: [2] }); });',
+    'test("chunks", () => { assert.deepEqual(chunk([1, 2, 3], 2), [[1, 2], [3]]); assert.deepEqual(chunk([1], 1), [[1]]); });',
+  ].join("\n") + "\n";
+  tree(dir, project);
+}, (result) => {
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  const gate = hatchGate(result);
+  const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
+  if (text.includes("declared")) return { ok: false, note: `the declaration was used: ${text.slice(0, 140)}` };
+  if (!/node|pipe/i.test(text)) return { ok: false, note: `not scored through the runner: ${text.slice(0, 140)}` };
+  return { ok: true, note: `runner won: ${text.slice(0, 90)}` };
+});
+
 // A declaration must be exactly that one plain file at the root. These three are
 // the ways a tree can try to be clever about it, and each is ignored: the tree
 // then falls back to the ordinary path and its unrecognised runner is refused.
