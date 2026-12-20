@@ -45,7 +45,13 @@ async function localChain() {
   let log = "";
   node.stdout.on("data", (d) => (log += d));
   node.stderr.on("data", (d) => (log += d));
-  const stop = () => { try { process.kill(-node.pid, "SIGKILL"); } catch {} };
+  const stop = () => {
+    try {
+      process.kill(-node.pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
   try {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline && !(await rpcAlive())) await sleep(500);

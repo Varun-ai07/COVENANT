@@ -9,7 +9,8 @@ import { wallet, verifierWallet, provider } from "./lib/signers.mjs";
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 let pass = 0, fail = 0;
 const check = (ok, name, expected, actual) => {
-  ok ? pass++ : fail++;
+  if (ok) pass++;
+  else fail++;
   console.log(`${ok ? "PASS" : "FAIL"}\t${name}\t${expected}\t${actual}`);
 };
 const link = (hash) => process.env.COVENANT_CHAIN_ID === "84532" ? `https://sepolia.basescan.org/tx/${hash}` : hash;
@@ -70,7 +71,7 @@ const approval = await client.signMessage(ethers.getBytes(digest));
 let refusedWithoutVerdict = false;
 try {
   await escrow.connect(client).completeTask.staticCall(taskId, approval);
-} catch (e) {
+} catch {
   refusedWithoutVerdict = true;
 }
 check(refusedWithoutVerdict, "the escrow refuses to release on a valid client signature alone", "completeTask reverts without a verdict", refusedWithoutVerdict ? "reverted" : "it paid");
@@ -105,7 +106,6 @@ const ctx = await escrow.connect(client).completeTask(taskId, approval);
 const rcC = await ctx.wait();
 const clientAfter = await p.getBalance(client.address);
 const workerAfter = await p.getBalance(worker.address);
-const taskPaid = await escrow.getTask(taskId);
 console.log(`HASH\tcompleteTask\t${rcC.hash}\t${link(rcC.hash)}\tgas ${rcC.gasUsed}`);
 const task = await escrow.getTask(taskId);
 check(Number(task.status) === 5, "the client releases the escrow on a signed verdict", "status Completed (5)", `status ${task.status}`);

@@ -14,7 +14,8 @@ import { wallet } from "./lib/signers.mjs";
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 let pass = 0, fail = 0;
 const check = (ok, name, expected, actual) => {
-  ok ? pass++ : fail++;
+  if (ok) pass++;
+  else fail++;
   console.log(`${ok ? "PASS" : "FAIL"}\t${name}\t${expected}\t${actual}`);
 };
 const link = (hash) => process.env.COVENANT_CHAIN_ID === "84532" ? `https://sepolia.basescan.org/tx/${hash}` : hash;
