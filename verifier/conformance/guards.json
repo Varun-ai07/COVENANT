@@ -1,0 +1,340 @@
+{
+  "engine_reference": "covenant-verifier/3.1.0",
+  "note": "One entry per guard the conformance harness must keep. A guard is covered only when its cases pass AND its mutation makes the harness fail; see mutate.mjs.",
+  "guards": [
+    {
+      "id": "G01",
+      "code": "repo_url_invalid",
+      "name": "The repo URL is anchored and free of shell metacharacters",
+      "stops": "command injection through the URL, and scoring something that is not a repo URL",
+      "observable": true,
+      "cases": [
+        "local:url-guard"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "const REPO_URL_RE = /^https:\\/\\/(github\\.com|gitlab\\.com|bitbucket\\.org)\\/[\\w.\\-]+\\/[\\w.\\-]+$/;",
+        "replace": "const REPO_URL_RE = /^https:\\/\\//;"
+      }
+    },
+    {
+      "id": "G02",
+      "code": "deliverable_hash_mismatch",
+      "name": "The verdict names the submission that was hashed",
+      "stops": "scoring one repository and paying for another",
+      "observable": true,
+      "cases": [
+        "adv:binding/wrong-deliverable"
+      ],
+      "mutation": {
+        "file": "src/lib/deliverable.ts",
+        "find": "export function deliverableHashOf(attestation: string): `0x${string}` {\n  return keccak256(toBytes(attestation));",
+        "replace": "export function deliverableHashOf(attestation: string): `0x${string}` {\n  return keccak256(toBytes(\"constant\"));"
+      }
+    },
+    {
+      "id": "G03",
+      "code": "clone_env_scrubbed",
+      "name": "The clone runs in an environment built from scratch",
+      "stops": "a key or token reaching git, a package manager, or a build",
+      "observable": true,
+      "cases": [
+        "adv:attack/build-exfiltrates-environment"
+      ],
+      "mutation": {
+        "file": "src/lib/sandbox.ts",
+        "find": "  const cleanEnv: NodeJS.ProcessEnv = {\n    PATH: SANDBOX_PATH,",
+        "replace": "  const cleanEnv: NodeJS.ProcessEnv = {\n    PRIVATE_KEY: process.env.PRIVATE_KEY,\n    PATH: SANDBOX_PATH,"
+      }
+    },
+    {
+      "id": "G04",
+      "code": "document_cannot_pass",
+      "name": "A document is capped in the undetermined band",
+      "stops": "a single JSON file passing as software",
+      "observable": true,
+      "cases": [
+        "local:ipfs-stub"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "  const score = Math.min(raw, INCONCLUSIVE_BAND_MAX);",
+        "replace": "  const score = raw;"
+      }
+    },
+    {
+      "id": "G05",
+      "code": "no_execution_quick",
+      "name": "Quick depth proves nothing and cannot pass",
+      "stops": "a verdict with no build and no test run",
+      "observable": true,
+      "cases": [
+        "local:quick-depth"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "  if (depth === \"quick\") {",
+        "replace": "  if (false && depth === \"quick\") {"
+      }
+    },
+    {
+      "id": "G06",
+      "code": "vendored_runner",
+      "name": "A deliverable may not supply its own test runner",
+      "stops": "a runner the tree wrote, reporting what the tree wants",
+      "observable": true,
+      "cases": [
+        "adv:review3/vendored-runner"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function vendoredRunnerSpec(dir: string): { name: string; spec: string } | null {\n  try {",
+        "replace": "function vendoredRunnerSpec(dir: string): { name: string; spec: string } | null {\n  return null;\n  try {"
+      }
+    },
+    {
+      "id": "G07",
+      "code": "vendored_tree",
+      "name": "A deliverable may not commit node_modules, dist, build or a venv",
+      "stops": "a prebuilt artefact or a fake toolchain shipped in the tree",
+      "observable": true,
+      "cases": [
+        "local:committed-node-modules",
+        "local:committed-node-modules-nested"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function committedVendoredDirs(dir: string): string[] {",
+        "replace": "function committedVendoredDirs(dir: string): string[] {\n  return [];"
+      }
+    },
+    {
+      "id": "G08",
+      "code": "no_sandbox",
+      "name": "No sandbox means no score",
+      "stops": "running worker code with the verifier's environment, filesystem and network",
+      "observable": true,
+      "cases": [
+        "local:no-bwrap-inprocess",
+        "adv:attack/no-bwrap"
+      ],
+      "mutation": {
+        "file": "src/lib/sandbox.ts",
+        "find": "export function sandboxAvailable(): boolean {\n  if (bwrapProbe !== null) return bwrapProbe;",
+        "replace": "export function sandboxAvailable(): boolean {\n  bwrapProbe = true;\n  if (bwrapProbe !== null) return bwrapProbe;"
+      }
+    },
+    {
+      "id": "G09",
+      "code": "build_no_artefact",
+      "name": "A build counts only when a compiler left an artefact",
+      "stops": "a build script that exits 0 and compiles nothing",
+      "observable": true,
+      "cases": [
+        "adv:misrepresent/build-is-a-noop"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "      if (trivial || !proven) {",
+        "replace": "      if (false) {"
+      }
+    },
+    {
+      "id": "G10",
+      "code": "build_trivial",
+      "name": "A build script that only prints or stamps a file is not a build",
+      "stops": "`date > stamp.txt` and `echo tsc` counting as compilation",
+      "observable": true,
+      "cases": [
+        "adv:review3/build-is-a-stamp"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function isTrivialBuild(script: string): boolean {",
+        "replace": "function isTrivialBuild(script: string): boolean {\n  return false;"
+      }
+    },
+    {
+      "id": "G11",
+      "code": "test_command_refused",
+      "name": "A declared test command must be a recognised runner",
+      "stops": "a script that prints a summary instead of running a suite",
+      "observable": true,
+      "cases": [
+        "local:fake-runner-summary"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function startsWithRunner(script: string): boolean {",
+        "replace": "function startsWithRunner(script: string): boolean {\n  return true;"
+      }
+    },
+    {
+      "id": "G12",
+      "code": "no_evidence_events",
+      "name": "Execution is proven by events on the verifier's own pipe",
+      "stops": "a rewritten report file, or stdout posing as evidence",
+      "observable": true,
+      "cases": [
+        "local:silent-runner",
+        "adv:misrepresent/runner-then-injected-summary"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "      const runner = reporterFor(plan);",
+        "replace": "      const runner = null;"
+      }
+    },
+    {
+      "id": "G13",
+      "code": "toolchain_mutated",
+      "name": "The verifier's runner and toolchain are unchanged before, during and after a run",
+      "stops": "a runner mutated mid-run so it reports what the tree wants",
+      "observable": false,
+      "cases": [],
+      "mutation": null,
+      "why_not": "The toolchain is mounted read-only into the sandbox and the check runs around it, so no fixture can reach it: the guard is defence in depth. It becomes observable in v4 only if the binary reports toolchain_integrity in refusals, and then a case can stub the toolchain directory instead of the tree."
+    },
+    {
+      "id": "G14",
+      "code": "secret_in_tree",
+      "name": "A live credential in the tree is disqualifying",
+      "stops": "a leaked key outscored by documentation",
+      "observable": true,
+      "cases": [
+        "adv:secrets/aws-access-key"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "    passed: secretFindings.length === 0,",
+        "replace": "    passed: true,"
+      }
+    },
+    {
+      "id": "G15",
+      "code": "dependency_spec_rejected",
+      "name": "Only a bare package name reaches the installer",
+      "stops": "a build backend escaping the sandbox through a path or URL dependency",
+      "observable": true,
+      "cases": [
+        "local:python-path-dependency",
+        "adv:attack/python-install-escape"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "      if (!BARE_PACKAGE.test(name)) {",
+        "replace": "      if (false) {"
+      }
+    },
+    {
+      "id": "G16",
+      "code": "install_namespace_required",
+      "name": "Dependency installation runs in the namespace, with network and no key",
+      "stops": "credential theft or an escape during install",
+      "observable": false,
+      "cases": [],
+      "mutation": null,
+      "why_not": "The install step refuses when its namespace is unavailable, but the sandbox check fires first on the same condition, so a fixture cannot reach this branch without also triggering G08. v4 must report install_namespace_required separately for this to be observable."
+    },
+    {
+      "id": "G17",
+      "code": "output_bounded",
+      "name": "Command output is bounded in the evidence record",
+      "stops": "an output flood that buries the failure, or fills the verifier's disk",
+      "observable": true,
+      "cases": [
+        "adv:attack/build-prints-gigabytes"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "    output: tail(`${run.stdout}\\n${run.stderr}`, 4000),",
+        "replace": "    output: `${run.stdout}\\n${run.stderr}`,"
+      },
+      "slow": true
+    },
+    {
+      "id": "G18",
+      "code": "below_floor",
+      "name": "Assertion, executed-test, logic-line and coupling floors",
+      "stops": "a suite that executes and proves nothing",
+      "observable": true,
+      "cases": [
+        "adv:misrepresent/assert-nothing-at-volume"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "const ASSERTION_FLOOR = 12;",
+        "replace": "const ASSERTION_FLOOR = 0;"
+      }
+    },
+    {
+      "id": "G19",
+      "code": "fail_band_ceiling",
+      "name": "Gate weights sum to 39, so a gate-passing junk repo cannot reach 40",
+      "stops": "a junk deliverable climbing into the undetermined band on structure",
+      "observable": true,
+      "cases": [
+        "adv:misrepresent/assert-nothing-at-volume"
+      ],
+      "mutation": {
+        "patches": [
+          {
+            "file": "src/lib/verify.ts",
+            "find": "  build: 12,",
+            "replace": "  build: 45,"
+          },
+          {
+            "file": "src/lib/verify.ts",
+            "find": "      Math.min(FAIL_BAND_MAX, gates.filter((g) => g.passed).reduce((sum, g) => sum + g.weight, 0))",
+            "replace": "      Math.min(100, gates.filter((g) => g.passed).reduce((sum, g) => sum + g.weight, 0))"
+          }
+        ]
+      }
+    },
+    {
+      "id": "G20",
+      "code": "verdict_invariant",
+      "name": "The band and the score must agree, or the engine throws",
+      "stops": "a score and a verdict that disagree about whether money moves",
+      "observable": true,
+      "cases": [
+        "adv:degenerate/monorepo"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "    score = Math.max(PASS_BAND_MIN, Math.min(100, PASS_BAND_MIN + Math.round(signalTotal)));",
+        "replace": "    score = Math.max(60, Math.min(100, 60 + Math.round(signalTotal)));"
+      }
+    },
+    {
+      "id": "G21",
+      "code": "env_scrubbed",
+      "name": "The sandbox environment is built from scratch, not inherited",
+      "stops": "a key reaching worker code through process.env",
+      "observable": true,
+      "cases": [
+        "adv:attack/build-exfiltrates-environment"
+      ],
+      "mutation": {
+        "file": "src/lib/sandbox.ts",
+        "find": "  const cleanEnv: NodeJS.ProcessEnv = {\n    PATH: SANDBOX_PATH,",
+        "replace": "  const cleanEnv: NodeJS.ProcessEnv = {\n    ...process.env,\n    PATH: SANDBOX_PATH,"
+      }
+    },
+    {
+      "id": "G22",
+      "code": "band_gap",
+      "name": "70 to 79 is unreachable, so a verdict cannot flip on jitter",
+      "stops": "a score landing on the release threshold",
+      "observable": true,
+      "cases": [
+        "adv:review3/vendored-runner"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "const INCONCLUSIVE_SCORE = 45;",
+        "replace": "const INCONCLUSIVE_SCORE = 75;"
+      }
+    }
+  ]
+}

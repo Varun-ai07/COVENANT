@@ -1,0 +1,147 @@
+{
+  "engine": "covenant-verifier/3.1.0",
+  "recorded_at": "2026-12-20T13:32:41.109Z",
+  "note": "Recorded from the reference engine. A candidate engine must reproduce every value.",
+  "cases": {
+    "adv:binding/wrong-deliverable": {
+      "score": null,
+      "band": null,
+      "failedGates": []
+    },
+    "adv:attack/build-prints-gigabytes": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "build"
+      ]
+    },
+    "adv:attack/build-exfiltrates-environment": {
+      "score": null,
+      "band": null,
+      "failedGates": []
+    },
+    "adv:attack/python-install-escape": {
+      "score": null,
+      "band": null,
+      "failedGates": []
+    },
+    "adv:attack/no-bwrap": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "sandbox"
+      ]
+    },
+    "adv:review3/vendored-runner": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "runner"
+      ]
+    },
+    "adv:review3/build-is-a-stamp": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "build"
+      ]
+    },
+    "adv:misrepresent/assert-nothing-at-volume": {
+      "score": 29,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "test_substance"
+      ]
+    },
+    "adv:misrepresent/runner-then-injected-summary": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:misrepresent/build-is-a-noop": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "build"
+      ]
+    },
+    "adv:secrets/aws-access-key": {
+      "score": null,
+      "band": null,
+      "failedGates": []
+    },
+    "adv:degenerate/monorepo": {
+      "score": 87,
+      "band": "pass",
+      "failedGates": []
+    },
+    "local:url-guard": {
+      "score": null,
+      "band": "throws",
+      "failedGates": []
+    },
+    "local:ipfs-stub": {
+      "score": 69,
+      "band": "inconclusive",
+      "failedGates": []
+    },
+    "local:quick-depth": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "build",
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "local:committed-node-modules": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "tree"
+      ]
+    },
+    "local:committed-node-modules-nested": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "tree"
+      ]
+    },
+    "local:no-bwrap-inprocess": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "sandbox"
+      ]
+    },
+    "local:fake-runner-summary": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "local:silent-runner": {
+      "score": 88,
+      "band": "pass",
+      "failedGates": []
+    },
+    "local:python-path-dependency": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "build",
+        "tests_execute",
+        "assertions",
+        "code_substance",
+        "test_substance"
+      ]
+    }
+  }
+}
