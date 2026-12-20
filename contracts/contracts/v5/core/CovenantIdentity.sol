@@ -105,6 +105,22 @@ contract CovenantIdentity is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     function register(uint96 stake, bytes32 metadataRoot) external payable nonReentrant whenNotPaused {
         if (_agents[msg.sender].active) revert AlreadyRegistered();
         if (msg.value < minimumStake) revert InsufficientStake();
+        // The argument is kept for the published ABI; when a caller passes one it
+        // must match the value, so a client can never believe it staked something
+        // other than what it sent.
+        if (stake != 0 && stake != uint96(msg.value)) revert InsufficientStake();
+
+        // A deactivated agent that registers again used to lose its first stake:
+        // the record was overwritten while totalStaked kept counting the old ETH,
+        // so the money was backed by nothing and no account could ever withdraw it.
+        uint96 previousStake = _agents[msg.sender].stake;
+        if (previousStake > 0) {
+            totalStaked -= previousStake;
+            (bool refunded, ) = msg.sender.call{value: previousStake}("");
+            require(refunded, "stake refund failed");
+            emit StakeWithdrawn(msg.sender, previousStake);
+        }
+
         _agents[msg.sender] = AgentRecordStorage({
             owner: msg.sender, stake: uint96(msg.value), reputation: uint16(MAX_REPUTATION / 2),
             registeredAt: uint32(block.timestamp), lastActivity: uint32(block.timestamp), active: true, metadataRoot: metadataRoot

@@ -17,6 +17,7 @@ contract COVENANTRouter is OwnableUpgradeable, ReentrancyGuardUpgradeable {
     uint256 public constant MAX_BATCH_SIZE = 10;
 
     error CallFailed();
+    error RegistrationFailed();
     error WrongTotalValue();
     error BatchTooLarge();
 
@@ -49,28 +50,47 @@ contract COVENANTRouter is OwnableUpgradeable, ReentrancyGuardUpgradeable {
         }
     }
 
+    /// @notice Register the caller (if needed) and fund a task in one transaction.
+    /// @dev The encodings were the V1 ones (register(string,string[]) and
+    ///      createTask(address,uint256,uint256,string)), so against the V5
+    ///      contracts the register call hit no function and the create call
+    ///      reverted every time. These match CovenantIdentity.register(uint96,bytes32)
+    ///      and CovenantEscrow.createTask(address,uint128,uint32,bytes32).
     function registerAndCreateTask(
         address agentRegistry,
         address taskEscrow,
-        string calldata name,
-        string[] calldata capabilities,
+        uint96 stake,
+        bytes32 metadataRoot,
         address worker,
-        uint256 payment,
-        uint256 deadline,
-        string calldata descriptionHash
+        uint128 payment,
+        uint32 deadline,
+        bytes32 metaHash
     ) external payable nonReentrant returns (uint256 taskId) {
-        // Register agent if not already registered
-        bytes memory regData = abi.encodeWithSignature("register(string,string[])", name, capabilities);
-        (bool regSuccess, ) = agentRegistry.call{value: 0.001 ether}(regData);
-        // Ignore failure if already registered
+        if (msg.value < uint256(payment) + (stake > 0 ? uint256(stake) : 0)) revert WrongTotalValue();
 
-        // Create task
+        if (stake > 0) {
+            bytes memory regData = abi.encodeWithSignature("register(uint96,bytes32)", stake, metadataRoot);
+            (bool regSuccess, ) = agentRegistry.call{value: stake}(regData);
+            // Ignore failure if already registered
+            if (!regSuccess) {
+                // The stake was not taken, so it must not be forwarded to the task.
+                revert RegistrationFailed();
+            }
+        }
+
         bytes memory taskData = abi.encodeWithSignature(
-            "createTask(address,uint256,uint256,string)",
-            worker, payment, deadline, descriptionHash
+            "createTask(address,uint128,uint32,bytes32)",
+            worker, payment, deadline, metaHash
         );
-        (bool taskSuccess, bytes memory taskResult) = taskEscrow.call{value: msg.value}(taskData);
+        (bool taskSuccess, bytes memory taskResult) = taskEscrow.call{value: payment}(taskData);
         require(taskSuccess, "task creation failed");
         taskId = abi.decode(taskResult, (uint256));
+
+        // Return anything the caller sent beyond the stake and the payment.
+        uint256 spent = uint256(payment) + (stake > 0 ? uint256(stake) : 0);
+        if (msg.value > spent) {
+            (bool ok, ) = msg.sender.call{value: msg.value - spent}("");
+            require(ok, "refund failed");
+        }
     }
 }

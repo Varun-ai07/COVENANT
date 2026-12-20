@@ -80,7 +80,9 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
         claims[claimCount] = Claim({claimant: msg.sender, taskId: taskId, amountRequested: amount, approved: false, paid: false, votesFor: 0, votesAgainst: 0});
     }
 
-    function voteOnClaim(uint256 claimId, bool inFavor) external {
+    /// @dev Voting was open to any address, so the vote count said nothing about
+    ///      the members it is supposed to represent.
+    function voteOnClaim(uint256 claimId, bool inFavor) external onlyMember {
         Claim storage c = claims[claimId];
         if (c.claimant == address(0)) revert InvalidAmount();
         if (claimVoters[claimId][msg.sender]) revert AlreadyVoted();
@@ -134,9 +136,17 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
 
     function getPoolBalance() external view returns (uint256) { return poolBalance; }
 
+    /// @notice Owner can only take the surplus that is not owed to the pool.
+    /// @dev The old rule was 10% of the balance per call, so repeated calls could
+    ///      take members' premiums while `poolBalance` still promised them out,
+    ///      after which payClaim and the last member's withdraw reverted.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
-        if (amount > address(this).balance / 10) revert ExcessiveWithdraw();
+        uint256 balance = address(this).balance;
+        uint256 held = poolBalance > balance ? balance : poolBalance;
+        uint256 surplus = balance - held;
+        if (amount > surplus) revert ExcessiveWithdraw();
+        if (amount > balance / 10) revert ExcessiveWithdraw();
         (bool s, ) = to.call{value: amount}("");
         require(s, "withdraw failed");
     }
