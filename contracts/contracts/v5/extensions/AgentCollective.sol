@@ -4,10 +4,11 @@ pragma solidity ^0.8.24;
 import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/security/ReentrancyGuardUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 
 /// @title AgentCollective V5 — Pool resources for expensive tasks
 /// @notice Multiple agents contribute ETH to fund tasks none could afford alone
-contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable {
+contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable, UUPSUpgradeable {
 
     struct Collective {
         address creator;
@@ -19,6 +20,13 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         address selectedWorker;
         uint256 taskId;
         bool launched;
+        /// @dev Appended: each member's share of the launched payment. The rest of
+        ///      their contribution stays refundable, including while the task is open.
+        mapping(address => uint256) committed;
+        /// @dev Appended: the payment committed at launch, used to split a reclaim.
+        uint256 payment;
+        /// @dev Appended: whether an expired task's refund has been distributed.
+        bool reclaimed;
     }
 
     mapping(uint256 => Collective) private _collectives;
@@ -34,6 +42,7 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
     event MemberJoined(uint256 indexed collectiveId, address indexed member, uint256 contribution);
     event TaskLaunched(uint256 indexed collectiveId, address indexed worker, uint256 taskId, uint256 payment);
     event EmergencyWithdraw(address indexed to, uint256 amount);
+    event MemberRefunded(uint256 indexed collectiveId, address indexed member, uint256 amount);
 
     error InvalidContribution();
     error NotEnoughFunds();
@@ -43,6 +52,11 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
     error WorkerHasNoReputation();
     error InvalidTaskId(uint256 taskId);
     error MaxMembersReached();
+    error NotCreator();
+    error NotLaunched();
+    error NothingToRefund();
+    error AlreadyReclaimed();
+    error ReclaimFailed();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -55,6 +69,7 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         __Ownable_init();
         __ReentrancyGuard_init();
         __Pausable_init();
+        __UUPSUpgradeable_init();
         taskEscrow = _taskEscrow;
         agentRegistry = _agentRegistry;
     }
@@ -94,13 +109,11 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
     ) external nonReentrant {
         Collective storage c = _collectives[collectiveId];
         if (c.launched) revert TaskAlreadyLaunched();
-
-        // Verify caller is member
-        bool isMember = false;
-        for (uint256 i = 0; i < c.members.length; i++) {
-            if (c.members[i] == msg.sender) { isMember = true; break; }
-        }
-        if (!isMember) revert NotCollectiveMember(msg.sender);
+        // Only the creator launches. A member-only check let any single member
+        // commit the whole pot to a worker of their choosing, with no vote and no
+        // way for the others to recover: the collective becomes the task's client,
+        // which can never cancel or refund it, so the money left with the launcher.
+        if (msg.sender != c.creator) revert NotCreator();
 
         // Verify worker is active
         bytes memory data = abi.encodeWithSignature("getAgent(address)", worker);
@@ -114,20 +127,88 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         // CEI: State update before external call
         c.launched = true;
         c.selectedWorker = worker;
+        c.payment = payment;
         totalHeld -= payment;
+
+        // Split the payment across the members in proportion to what they put in.
+        // Everything above a member's share stays theirs to withdraw.
+        uint256 assigned;
+        for (uint256 i = 0; i < c.members.length; i++) {
+            uint256 share = (c.contributions[c.members[i]] * payment) / c.totalFund;
+            c.committed[c.members[i]] = share;
+            assigned += share;
+        }
+        // Rounding dust belongs to the first member rather than to nobody.
+        if (assigned < payment && c.members.length > 0) {
+            c.committed[c.members[0]] += payment - assigned;
+        }
 
         // Create task via escrow
         bytes memory taskData = abi.encodeWithSignature(
             "createTask(address,uint128,uint32,bytes32)",
             worker, uint128(payment), uint32(deadline), descriptionHash
         );
-        (bool taskSuccess, ) = taskEscrow.call{value: payment}(taskData);
+        (bool taskSuccess, bytes memory taskResult) = taskEscrow.call{value: payment}(taskData);
         require(taskSuccess, "failed to create task");
+        // The id is what reclaimExpiredTask needs later; it used to be emitted as 0.
+        if (taskResult.length >= 32) c.taskId = abi.decode(taskResult, (uint256));
 
-        emit TaskLaunched(collectiveId, worker, 0, payment);
+        emit TaskLaunched(collectiveId, worker, c.taskId, payment);
     }
 
     /// @notice Owner can only take the surplus that no collective still holds.
+    /// @notice Take back every contribution that the collective has not committed.
+    /// @dev Works before a launch (all of it) and after one (whatever the member's
+    ///      share of the payment did not consume), including while the task is still
+    ///      open. Without this a member who did not launch could never recover the
+    ///      part of their money the launcher did not spend.
+    function refundMember(uint256 collectiveId) external nonReentrant {
+        Collective storage c = _collectives[collectiveId];
+        uint256 contributed = c.contributions[msg.sender];
+        uint256 committed = c.committed[msg.sender];
+        if (contributed <= committed) revert NothingToRefund();
+
+        uint256 refundable = contributed - committed;
+        c.contributions[msg.sender] = committed;
+        totalHeld -= refundable;
+
+        (bool ok, ) = msg.sender.call{value: refundable}("");
+        require(ok, "refund failed");
+        emit MemberRefunded(collectiveId, msg.sender, refundable);
+    }
+
+    /// @notice Reclaim a launched task whose deadline passed with no submission and
+    ///         hand every member their committed share back.
+    /// @dev The collective is the escrow task's client, so only this contract can
+    ///      call refundExpiredTask; without this path a task that silently expires
+    ///      keeps the members' money in the escrow forever.
+    function reclaimExpiredTask(uint256 collectiveId) external nonReentrant {
+        Collective storage c = _collectives[collectiveId];
+        if (!c.launched) revert NotLaunched();
+        if (c.reclaimed) revert AlreadyReclaimed();
+
+        uint256 before = address(this).balance;
+        bytes memory data = abi.encodeWithSignature("refundExpiredTask(uint256)", c.taskId);
+        (bool ok, ) = taskEscrow.call(data);
+        if (!ok) revert ReclaimFailed();
+        uint256 returned = address(this).balance - before;
+
+        c.reclaimed = true;
+        if (returned == 0 || c.payment == 0) return;
+
+        uint256 distributed;
+        for (uint256 i = 0; i < c.members.length; i++) {
+            address m = c.members[i];
+            uint256 share = (returned * c.committed[m]) / c.payment;
+            c.committed[m] = 0;
+            c.contributions[m] += share;
+            distributed += share;
+        }
+        if (distributed < returned && c.members.length > 0) {
+            c.contributions[c.members[0]] += returned - distributed;
+        }
+    }
+
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidContribution();
         uint256 balance = address(this).balance;
@@ -144,6 +225,8 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         Collective storage c = _collectives[collectiveId];
         return (c.members.length, c.totalFund, c.launched);
     }
+
+    function _authorizeUpgrade(address) internal override onlyOwner {}
 
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }

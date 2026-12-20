@@ -4,12 +4,13 @@ pragma solidity ^0.8.24;
 import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/security/ReentrancyGuardUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "../core/CovenantEscrow.sol";
 
 /// @title ParallelTaskBatch V5 — Parallel multi-worker task execution
 /// @notice Client splits work across workers, aggregates results
 /// @dev Upgradeable, CEI-compliant, batch size limits
-contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable {
+contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable, UUPSUpgradeable {
 
     enum BatchStatus { Created, InProgress, Aggregating, Completed, Failed }
 
@@ -64,6 +65,7 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
         __Ownable_init();
         __ReentrancyGuard_init();
         __Pausable_init();
+        __UUPSUpgradeable_init();
         escrow = _escrow;
         agentRegistry = _agentRegistry;
     }
@@ -147,6 +149,8 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
     function getBatch(uint256 batchId) external view returns (TaskBatch memory) {
         return _batches[batchId];
     }
+
+    function _authorizeUpgrade(address) internal override onlyOwner {}
 
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }

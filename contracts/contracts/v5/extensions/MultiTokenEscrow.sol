@@ -6,10 +6,11 @@ import "@openzeppelin/contracts-upgradeable/security/ReentrancyGuardUpgradeable.
 import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 
 /// @title MultiTokenEscrow V5 — ERC-20 token payment escrow
 /// @notice Supports USDC, DAI, USDT and any ERC-20 token
-contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable {
+contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, PausableUpgradeable, UUPSUpgradeable {
     using SafeERC20 for IERC20;
 
     struct TokenTask {
@@ -56,6 +57,7 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         __Ownable_init();
         __ReentrancyGuard_init();
         __Pausable_init();
+        __UUPSUpgradeable_init();
         feeRecipient = _feeRecipient;
     }
 
@@ -122,6 +124,12 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         emit EmergencyWithdraw(owner(), amount);
     }
 
+    /// @dev This contract declared _authorizeUpgrade and a gap but never inherited
+    ///      UUPSUpgradeable, so it could not be deployed behind a proxy at all.
+    function _authorizeUpgrade(address) internal override onlyOwner {}
+
     function pause() external onlyOwner { _pause(); }
     function unpause() external onlyOwner { _unpause(); }
+
+    uint256[49] private __gap;
 }
