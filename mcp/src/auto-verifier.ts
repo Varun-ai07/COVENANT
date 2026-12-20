@@ -20,7 +20,8 @@ import { execFileSync } from "child_process";
 import { existsSync, rmSync } from "fs";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
-import { saveStore } from "./lib/store.js";
+import { loadStore, saveStore } from "./lib/store.js";
+import { writeWithRetry } from "./lib/retry-write.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
 import { resolveAttestedDeliverable } from "./lib/deliverable.js";
@@ -37,6 +38,19 @@ import {
 // ─── Configuration ───────────────────────────────────────────
 
 const COVENANT_ESCROW = CONTRACTS.TaskEscrow as Address;
+/** Completions that could not be written, keyed by task id. */
+const PENDING_STORE = "pending_completions";
+const TASK_STATUS_SUBMITTED = 3;
+
+interface PendingCompletion {
+  taskId: number;
+  worker: string;
+  score: number;
+  verdictTx?: string;
+  reason: string;
+  kind: string;
+  at: number;
+}
 const COVENANT_IDENTITY = CONTRACTS.AgentRegistry as Address;
 
 const ESCROW_ABI = [
@@ -126,6 +140,8 @@ interface VerificationJob {
   attempts: number;
   /** Why the last attempt did not produce a verdict, in the verifier's words. */
   reason?: string;
+  /** The verdict transaction, once it is on chain. */
+  verdictTx?: string;
   /** When the next attempt is due, for a job waiting on a fixable precondition. */
   retryAt?: number;
 }
@@ -307,6 +323,12 @@ export class AutoVerifier {
     }, pollIntervalMs);
 
     console.error("[AutoVerifier] Started. Waiting for TaskSubmitted events...");
+
+    // A previous run may have signed a verdict and then failed to complete the
+    // task. That money is still in escrow; finish it before taking new work.
+    void this.resumePendingCompletions().catch((e) =>
+      console.error("[AutoVerifier] Could not resume pending completions:", e instanceof Error ? e.message : e)
+    );
   }
 
   stop(): void {
@@ -666,12 +688,114 @@ export class AutoVerifier {
         account: this.walletClient.account,
       });
 
+      job.verdictTx = hash;
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict submission failed:`, e instanceof Error ? e.message : e);
       return false;
     }
+  }
+
+  /**
+   * A completion that could not be written. The verdict is already on chain and
+   * the money is still in escrow, so this is not "handled": it is written down
+   * with the task id and the verdict transaction, logged where an operator will
+   * see it, and retried on the next start.
+   */
+  private recordPendingCompletion(
+    job: VerificationJob,
+    result: VerificationResult,
+    kind: string,
+    error: unknown
+  ): void {
+    const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
+    store[String(job.taskId)] = {
+      taskId: Number(job.taskId),
+      worker: job.worker,
+      score: result.score,
+      verdictTx: job.verdictTx,
+      reason: error instanceof Error ? error.message : String(error),
+      kind,
+      at: Math.floor(Date.now() / 1000),
+    };
+    saveStore(PENDING_STORE, store);
+    console.error(
+      `[AutoVerifier] Task ${job.taskId} IS NOT COMPLETED: the verdict is on chain (${job.verdictTx ?? "tx unknown"}) and the money is still in escrow. ` +
+        `${kind} failure: ${error instanceof Error ? error.message : String(error)}. ` +
+        `Recorded in ${PENDING_STORE}; it will be retried on the next start, and a human can finish it with completeTask(${job.taskId}) signed by the client.`
+    );
+  }
+
+  /**
+   * Finish what a previous run could not. A completion is idempotent from this
+   * side: the escrow refuses it once the task is no longer Submitted, so a
+   * resumed attempt cannot pay twice.
+   */
+  private async resumePendingCompletions(): Promise<void> {
+    const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
+    const pending = Object.values(store);
+    if (!pending.length) return;
+    console.error(`[AutoVerifier] Resuming ${pending.length} unfinished completion(s).`);
+    for (const entry of pending) {
+      const job: VerificationJob = {
+        taskId: BigInt(entry.taskId),
+        worker: entry.worker as Address,
+        deliverableHash: "",
+        repoUrl: "",
+        status: "retrying",
+        attempts: 0,
+        verdictTx: entry.verdictTx,
+      };
+      try {
+        const task = (await this.publicClient.readContract({
+          address: COVENANT_ESCROW,
+          abi: ESCROW_ABI,
+          functionName: "getTask",
+          args: [job.taskId],
+        })) as readonly [Address, Address, bigint, number, number, number, `0x${string}`];
+        const status = Number(task[4]);
+        if (status !== TASK_STATUS_SUBMITTED) {
+          console.error(`[AutoVerifier] Pending completion for task ${entry.taskId} is no longer needed (status ${status}); dropping it.`);
+          delete store[String(entry.taskId)];
+          saveStore(PENDING_STORE, store);
+          continue;
+        }
+        await this.completeSigned(job);
+        delete store[String(entry.taskId)];
+        saveStore(PENDING_STORE, store);
+        console.error(`[AutoVerifier] Pending completion for task ${entry.taskId} finished on resume.`);
+      } catch (e) {
+        console.error(
+          `[AutoVerifier] Pending completion for task ${entry.taskId} still not finished: ${e instanceof Error ? e.message : e}. It stays recorded.`
+        );
+      }
+    }
+  }
+
+  /** The client-signed completion, with the same retry rule as the live path. */
+  private async completeSigned(job: VerificationJob): Promise<void> {
+    if (!this.walletClient?.account) throw new Error("no wallet configured");
+    const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
+    const chainId = await this.publicClient.getChainId();
+    const rawMessage = `0x${pad32(job.taskId)}${pad32(chainId)}${COVENANT_ESCROW.toLowerCase().slice(2)}`;
+    const signature = await this.walletClient.signMessage({
+      account: this.walletClient.account,
+      message: { raw: keccak256(rawMessage as `0x${string}`) },
+    });
+    const walletClient = this.walletClient;
+    const write = await writeWithRetry(() =>
+      walletClient.writeContract({
+        address: COVENANT_ESCROW,
+        abi: ESCROW_ABI,
+        functionName: "completeTask",
+        args: [job.taskId, signature],
+        chain: this.chain,
+        account: walletClient.account,
+      })
+    );
+    if (!write.ok) throw write.error instanceof Error ? write.error : new Error(String(write.error));
+    console.error(`[AutoVerifier] Task ${job.taskId} completed on resume. TX: ${write.value}`);
   }
 
   // ─── Auto-Decision ─────────────────────────────────────────
@@ -722,14 +846,26 @@ export class AutoVerifier {
           message: { raw: messageHash },
         });
 
-        const hash = await this.walletClient.writeContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "completeTask",
-          args: [job.taskId, signature],
-          chain: this.chain,
-          account: this.walletClient.account,
-        });
+        const walletClient = this.walletClient;
+        const write = await writeWithRetry(
+          () =>
+            walletClient.writeContract({
+              address: COVENANT_ESCROW,
+              abi: ESCROW_ABI,
+              functionName: "completeTask",
+              args: [job.taskId, signature],
+              chain: this.chain,
+              account: walletClient.account,
+            }),
+          { onAttempt: (n, kind, err) => console.error(`[AutoVerifier] Task ${job.taskId}: completion attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`) }
+        );
+        if (!write.ok) {
+          // The verdict is on chain and the money is still in escrow. Say so, keep
+          // the task resumable, and do not report it as handled.
+          this.recordPendingCompletion(job, result, write.kind, write.error);
+          return;
+        }
+        const hash = write.value;
 
         console.error(`[AutoVerifier] Task ${job.taskId} APPROVED (${result.score}/100). TX: ${hash}`);
         notifyAgent(taskClient, "task_approved", `Task #${job.taskId} auto-approved (${result.score}/100). Payment released to worker. TX: ${hash}`, Number(job.taskId));
