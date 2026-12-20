@@ -65,6 +65,7 @@ describe("V5 REAL USER FLOWS", function () {
     const AF = await ethers.getContractFactory("CovenantArbitration");
     const arbitration = await upgrades.deployProxy(AF, [escrow.target, arbiter.address], { kind: "uups" });
     await escrow.setAuthorizedArbitration(arbitration.target);
+    await arbitration.connect(arbiter).postArbiterBond({ value: ethers.parseEther("1") });
 
     const deadline = await futureTimestamp(7 * 86400);
     await escrow.connect(client).createTask(worker.address, 1000, deadline, ethers.ZeroHash, { value: 1000 });

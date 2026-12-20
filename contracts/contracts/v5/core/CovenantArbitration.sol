@@ -55,11 +55,38 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     ///      forever. Zero is read as DEFAULT_VOID_WINDOW, so a proxy upgraded from a
     ///      version without this field does not start with a zero window.
     uint256 public disputeVoidWindow;
+    // ── Arbiter authority: a bond at risk and a window to challenge a ruling ──
+    // Appended after disputeVoidWindow; __gap shrinks by the same 14 slots.
+    mapping(uint256 => uint256) public arbiterBondByDispute;
+    mapping(uint256 => uint256) public ruledAt;
+    mapping(uint256 => address) public challenger;
+    mapping(uint256 => uint256) public challengeBond;
+    mapping(uint256 => bool) public challengeOpen;
+    mapping(uint256 => uint16) public finalClientBps;
+    mapping(uint256 => bool) public appealResolved;
+    mapping(uint256 => uint256) public appealResolvedAt;
+    /// @notice Total bond money this contract holds (arbiter free balance + open challenge bonds).
+    uint256 public bondsHeld;
+    /// @notice The arbiter's balance held here.
+    uint256 public arbiterBond;
+    /// @notice How much of `arbiterBond` is committed to ruled, unsettled disputes.
+    uint256 public committedBonds;
+    /// @notice Delay between a ruling and the payout, and the challenge window.
+    uint256 public rulingDelay;
+    uint256 public minArbiterBond;
+    uint256 public arbiterBondBps;
+
     uint96 public constant MIN_STAKE = 0.001 ether;
     uint256 public constant DEFAULT_VOID_WINDOW = 14 days;
     uint256 public constant MIN_VOID_WINDOW = 1 hours;
     uint256 public constant MAX_VOID_WINDOW = 90 days;
     uint256 public constant STAKE_SLASH_BPS = 5000;
+    uint256 public constant DEFAULT_RULING_DELAY = 3 days;
+    uint256 public constant MIN_RULING_DELAY = 1 days;
+    uint256 public constant MAX_RULING_DELAY = 30 days;
+    uint256 public constant DEFAULT_MIN_ARBITER_BOND = 0.002 ether;
+    uint256 public constant DEFAULT_ARBITER_BOND_BPS = 500; // 5% of the disputed amount
+    uint256 public constant MAX_ARBITER_BOND_BPS = 2000;
 
     // ═══════════════════════════════════════════════════════════════
     // Events
@@ -78,6 +105,12 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     event DisputeVoidedAfterWindow(uint256 indexed disputeId, uint256 toClient, uint256 toWorker, uint256 window);
     event EmergencyWithdraw(address indexed to, uint256 amount);
     event DisputeVoidWindowUpdated(uint256 window);
+    event ArbiterBondPosted(address indexed arbiter, uint256 amount);
+    event ArbiterBondWithdrawn(address indexed arbiter, uint256 amount);
+    event RulingChallenged(uint256 indexed disputeId, address indexed challenger, uint256 bond);
+    /// @notice `upheld` true means the appeal kept the ruling, so the challenger paid.
+    event AppealResolved(uint256 indexed disputeId, uint16 clientBps, bool upheld, uint256 slashToChallenger, uint256 slashToOther);
+    event RulingDelayUpdated(uint256 delay);
 
     // ═══════════════════════════════════════════════════════════════
     // Errors
@@ -94,6 +127,15 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     error InvalidArbiterSignature();
     error Unauthorized();
     error InvalidAddress();
+    error ArbiterNotBonded();
+    error BondTooSmall();
+    error NoChallenge();
+    error ChallengeAlreadyOpen();
+    error ChallengePending();
+    error ChallengeWindowClosed();
+    error RulingDelayNotPassed();
+    error AlreadyResolved();
+    error ExcessiveBondWithdraw();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -111,6 +153,9 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         escrow = _escrow;
         arbiter = _arbiter;
         disputeVoidWindow = DEFAULT_VOID_WINDOW;
+        rulingDelay = DEFAULT_RULING_DELAY;
+        minArbiterBond = DEFAULT_MIN_ARBITER_BOND;
+        arbiterBondBps = DEFAULT_ARBITER_BOND_BPS;
     }
 
     function createDispute(uint256 taskId, bytes32 evidenceHash) external nonReentrant whenNotPaused {
@@ -193,9 +238,18 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         address signer = ethSignedHash.recover(arbiterSignature);
         if (signer != arbiter) revert InvalidArbiterSignature();
 
+        // A ruling is only worth as much as the bond behind it. Without this the
+        // arbiter risks nothing by awarding any split to anyone.
+        uint256 required = _requiredBond(dispute.taskId);
+        uint256 free = arbiterBond - committedBonds;
+        if (free < required) revert ArbiterNotBonded();
+
         // CEI: State update
         dispute.ruling = DisputeRuling(ruling);
         dispute.splitBps = splitBps;
+        ruledAt[disputeId] = block.timestamp;
+        arbiterBondByDispute[disputeId] = required;
+        committedBonds += required;
 
         emit DisputeRuled(disputeId, ruling, splitBps);
     }
@@ -205,12 +259,19 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         if (dispute.taskId == 0) revert DisputeNotFound();
         if (dispute.ruling == DisputeRuling.None) revert NotRuled();
         if (dispute.settled) revert AlreadySettled();
+        // A ruling is a proposal for the length of the challenge window, not a
+        // payout. An open challenge stops it outright; an appeal restarts the clock.
+        if (challengeOpen[disputeId]) revert ChallengePending();
+        uint256 readyAt = appealResolved[disputeId]
+            ? appealResolvedAt[disputeId] + _rulingDelay()
+            : ruledAt[disputeId] + _rulingDelay();
+        if (block.timestamp < readyAt) revert RulingDelayNotPassed();
 
         // Read task from escrow
         (address client, address worker, , , uint8 status, , ) = _getTask(dispute.taskId);
         if (status != uint8(TaskStatus.Disputed)) revert NotDisputable();
 
-        uint16 clientBps = _clientBps(dispute);
+        uint16 clientBps = _clientBps(disputeId, dispute);
         uint96 clientStake = dispute.clientStake;
         uint96 workerStake = dispute.workerStake;
 
@@ -224,6 +285,9 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         // its own balance any more: it hands the split to escrow.settleDisputedTask(),
         // which debits totalEscrowed, pays both sides and closes the task.
         (uint128 clientPayout, uint128 workerPayout) = _settleTask(dispute.taskId, clientBps);
+
+        // The bond this ruling tied up is free again once the dispute is settled.
+        _releaseArbiterBond(disputeId);
 
         // Stakes this contract is holding go back to the people who staked them.
         (uint256 toClient, uint256 toWorker) = _stakePayouts(clientBps, clientStake, workerStake);
@@ -311,7 +375,8 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidAddress();
         uint256 balance = address(this).balance;
-        uint256 staked = totalStaked > balance ? balance : totalStaked;
+        uint256 owed = totalStaked + bondsHeld;
+        uint256 staked = owed > balance ? balance : owed;
         uint256 surplus = balance - staked;
         if (amount > surplus) revert ExcessiveWithdraw();
         if (amount > balance / 10) revert ExcessiveWithdraw();
@@ -355,10 +420,47 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         return configured == 0 ? DEFAULT_VOID_WINDOW : configured;
     }
 
-    function _clientBps(DisputeStorage storage dispute) internal view returns (uint16) {
+    function _clientBps(uint256 disputeId, DisputeStorage storage dispute) internal view returns (uint16) {
+        if (appealResolved[disputeId]) return finalClientBps[disputeId];
+        return _ruledClientBps(dispute);
+    }
+
+    /// @dev The client's share implied by the ruling alone, before any appeal.
+    function _ruledClientBps(DisputeStorage storage dispute) internal view returns (uint16) {
         if (dispute.ruling == DisputeRuling.ClientWins) return 10000;
         if (dispute.ruling == DisputeRuling.WorkerWins) return 0;
         return uint16(10000 - uint256(dispute.splitBps));
+    }
+
+    /// @dev Zero means "never configured", which is what an upgraded proxy holds.
+    function _rulingDelay() internal view returns (uint256) {
+        uint256 d = rulingDelay;
+        return d == 0 ? DEFAULT_RULING_DELAY : d;
+    }
+
+    function _minArbiterBond() internal view returns (uint256) {
+        uint256 b = minArbiterBond;
+        return b == 0 ? DEFAULT_MIN_ARBITER_BOND : b;
+    }
+
+    function _arbiterBondBps() internal view returns (uint256) {
+        uint256 b = arbiterBondBps;
+        return b == 0 ? DEFAULT_ARBITER_BOND_BPS : b;
+    }
+
+    /// @dev What the arbiter must have at risk to rule this dispute.
+    function _requiredBond(uint256 taskId) internal view returns (uint256) {
+        (, , uint128 amount, , , , ) = _getTask(taskId);
+        uint256 proportional = (uint256(amount) * _arbiterBondBps()) / 10000;
+        uint256 floorBond = _minArbiterBond();
+        return proportional > floorBond ? proportional : floorBond;
+    }
+
+    function _releaseArbiterBond(uint256 disputeId) internal {
+        uint256 committed = arbiterBondByDispute[disputeId];
+        if (committed == 0) return;
+        arbiterBondByDispute[disputeId] = 0;
+        committedBonds -= committed;
     }
 
     /// @notice The worker's share of a Split award, in basis points.
@@ -422,6 +524,121 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         emit DisputeVoidWindowUpdated(window);
     }
 
+
+    // ═══════════════════════════════════════════════════════════════
+    // Arbiter bond and the challenge window
+    // ═══════════════════════════════════════════════════════════════
+
+    /// @notice Put money behind the arbiter's rulings. Without a bond a ruling is
+    ///         refused, so an arbiter that risks nothing cannot decide anything.
+    function postArbiterBond() external payable nonReentrant {
+        if (msg.sender != arbiter) revert NotArbiter();
+        if (msg.value == 0) revert BondTooSmall();
+        arbiterBond += msg.value;
+        bondsHeld += msg.value;
+        emit ArbiterBondPosted(msg.sender, msg.value);
+    }
+
+    /// @notice Take back bond money that is not tied to a ruled, unsettled dispute.
+    function withdrawArbiterBond(uint256 amount) external nonReentrant {
+        if (msg.sender != arbiter) revert NotArbiter();
+        uint256 free = arbiterBond - committedBonds;
+        if (amount > free) revert ExcessiveBondWithdraw();
+        arbiterBond -= amount;
+        bondsHeld -= amount;
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "bond withdraw failed");
+        emit ArbiterBondWithdrawn(msg.sender, amount);
+    }
+
+    /// @notice Either party can freeze a ruling inside the window by matching the
+    ///         bond it rests on. A challenged ruling goes to the owner as the
+    ///         appeal court instead of paying out.
+    function challengeRuling(uint256 disputeId) external payable nonReentrant whenNotPaused {
+        DisputeStorage storage dispute = _disputes[disputeId];
+        if (dispute.taskId == 0) revert DisputeNotFound();
+        if (dispute.settled) revert AlreadySettled();
+        if (dispute.ruling == DisputeRuling.None) revert NotRuled();
+        if (challengeOpen[disputeId]) revert ChallengeAlreadyOpen();
+        if (appealResolved[disputeId]) revert AlreadyResolved();
+        if (block.timestamp >= ruledAt[disputeId] + _rulingDelay()) revert ChallengeWindowClosed();
+
+        (address client, address worker, , , , , ) = _getTask(dispute.taskId);
+        if (msg.sender != client && msg.sender != worker) revert NotParty();
+        uint256 needed = arbiterBondByDispute[disputeId];
+        if (msg.value < needed) revert BondTooSmall();
+
+        challengeOpen[disputeId] = true;
+        challenger[disputeId] = msg.sender;
+        challengeBond[disputeId] = msg.value;
+        bondsHeld += msg.value;
+        emit RulingChallenged(disputeId, msg.sender, msg.value);
+    }
+
+    /// @notice The appeal court. A reversed ruling costs the arbiter its bond; an
+    ///         upheld one costs the challenger its bond. Either way the loser pays.
+    function resolveAppeal(uint256 disputeId, uint16 clientBps) external onlyOwner nonReentrant {
+        if (clientBps > 10000) revert InvalidSplit();
+        if (!challengeOpen[disputeId]) revert NoChallenge();
+        if (appealResolved[disputeId]) revert AlreadyResolved();
+
+        DisputeStorage storage dispute = _disputes[disputeId];
+        (address client, address worker, , , , , ) = _getTask(dispute.taskId);
+        uint16 ruledBps = _ruledClientBps(dispute);
+        bool upheld = clientBps == ruledBps;
+
+        uint256 arbBond = arbiterBondByDispute[disputeId];
+        uint256 chBond = challengeBond[disputeId];
+        challengeBond[disputeId] = 0;
+        challengeOpen[disputeId] = false;
+        finalClientBps[disputeId] = clientBps;
+        appealResolved[disputeId] = true;
+        appealResolvedAt[disputeId] = block.timestamp;
+        _releaseArbiterBond(disputeId);
+
+        address challengerAddr = challenger[disputeId];
+        uint256 slashToChallenger = 0;
+        uint256 slashToOther = 0;
+        if (upheld) {
+            // The challenge failed: its bond pays the party the ruling favoured.
+            slashToOther = chBond;
+            bondsHeld -= chBond;
+        } else {
+            // The ruling was wrong: the challenger gets its whole bond back AND the
+            // arbiter pays the penalty on top. Paying the penalty out of the bond
+            // first, as this used to, left the challenger with nothing of its own
+            // whenever the two were equal, which is exactly the case at the floor.
+            slashToChallenger = chBond < arbBond ? chBond : arbBond;
+            arbiterBond -= slashToChallenger;
+            bondsHeld -= chBond + slashToChallenger;
+            uint256 toChallenger = chBond + slashToChallenger;
+            (bool okRefund, ) = challengerAddr.call{value: toChallenger}("");
+            require(okRefund, "challenge refund failed");
+        }
+
+        emit AppealResolved(disputeId, clientBps, upheld, slashToChallenger, slashToOther);
+
+        if (slashToOther > 0) {
+            address payee = ruledBps == 0 ? client : worker;
+            if (payee == challengerAddr) payee = payee == client ? worker : client;
+            (bool okO, ) = payee.call{value: slashToOther}("");
+            require(okO, "challenge bond payout failed");
+        }
+    }
+
+    /// @notice The delay between a ruling and its payout, and the window to challenge.
+    function setRulingDelay(uint256 delay) external onlyOwner {
+        if (delay < MIN_RULING_DELAY || delay > MAX_RULING_DELAY) revert InvalidWindow();
+        rulingDelay = delay;
+        emit RulingDelayUpdated(delay);
+    }
+
+    function setArbiterBondParams(uint256 floorBond, uint256 bondBps) external onlyOwner {
+        if (bondBps > MAX_ARBITER_BOND_BPS) revert InvalidSplit();
+        minArbiterBond = floorBond;
+        arbiterBondBps = bondBps;
+    }
+
     // Custom errors
     error NotDisputable();
     error ExcessiveWithdraw();
@@ -434,7 +651,8 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    // Two slots were taken above (totalStaked, disputeVoidWindow), so the gap
-    // shrinks from 50 to 48 and the contract's footprint is unchanged.
-    uint256[48] private __gap;
+    // totalStaked, disputeVoidWindow and the 14 arbiter-authority slots were
+    // carved out of the gap, which shrinks from 50 to 34 so the contract's
+    // footprint is unchanged. Nothing above them moved.
+    uint256[34] private __gap;
 }

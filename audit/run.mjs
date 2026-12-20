@@ -21,6 +21,9 @@ const CONTRACTS = join(ROOT, "contracts");
 const args = process.argv.slice(2);
 const netIdx = args.indexOf("--network");
 const NETWORK = netIdx >= 0 ? args[netIdx + 1] : "local";
+// Optional suite filter, so a slow chain can run one suite per invocation.
+const onlyIdx = args.indexOf("--only");
+const ONLY = onlyIdx >= 0 ? args[onlyIdx + 1] : "";
 const IS_LOCAL = NETWORK === "local";
 
 const RPC = IS_LOCAL ? "http://127.0.0.1:8545" : (process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org");
@@ -56,12 +59,14 @@ async function localChain() {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline && !(await rpcAlive())) await sleep(500);
     if (!(await rpcAlive())) throw new Error(`hardhat node did not start:\n${log.slice(-1500)}`);
-    const deployer = ethers.HDNodeWallet.fromPhrase(
-      "test test test test test test test test test test test junk", undefined, "m/44'/60'/0'/0/0"
-    ).address;
+    const MNEMONIC = "test test test test test test test test test test test junk";
+    const deployer = ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, "m/44'/60'/0'/0/0").address;
+    // A separate account, so the local run proves a deployment whose arbiter is
+    // not the deployer, the same shape a real chain has to use.
+    const arbiter = ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, "m/44'/60'/0'/0/8").address;
     const out = spawnSync("npx", ["hardhat", "run", "scripts/deploy-full.cjs", "--network", "localhost"], {
       cwd: CONTRACTS,
-      env: { ...process.env, VERIFIER_ADDRESS: deployer },
+      env: { ...process.env, VERIFIER_ADDRESS: deployer, ARBITER_ADDRESS: arbiter },
       encoding: "utf8",
     });
     if (out.status !== 0) throw new Error(`deploy failed:\n${(out.stdout || "") + (out.stderr || "")}`.slice(-2500));
@@ -127,12 +132,13 @@ try {
     return true;
   };
   const results = [];
+  const wanted = (name) => !ONLY || name.includes(ONLY);
   const flowMissing = IS_LOCAL ? [] : missing(["COVENANT_DEPLOYER_KEY", "COVENANT_CLIENT_KEY", "COVENANT_WORKER_KEY", "COVENANT_FOURTH_KEY", "COVENANT_FIFTH_KEY", "COVENANT_SIXTH_KEY", "COVENANT_SEVENTH_KEY"]);
-  results.push(["contract money path", flowMissing.length ? skip("contract money path", flowMissing) : runSuite("contract money path", "flow.mjs", env)]);
+  if (wanted("contract money path")) results.push(["contract money path", flowMissing.length ? skip("contract money path", flowMissing) : runSuite("contract money path", "flow.mjs", env)]);
   const mcpMissing = IS_LOCAL ? [] : missing(["COVENANT_CLIENT_KEY"]);
-  results.push(["MCP tool path", mcpMissing.length ? skip("MCP tool path", mcpMissing) : runSuite("MCP tool path", "mcp-check.mjs", env)]);
+  if (wanted("MCP tool path")) results.push(["MCP tool path", mcpMissing.length ? skip("MCP tool path", mcpMissing) : runSuite("MCP tool path", "mcp-check.mjs", env)]);
   const verMissing = IS_LOCAL ? [] : missing(["COVENANT_CLIENT_KEY", "COVENANT_WORKER_KEY", "COVENANT_VERIFIER_KEY"]);
-  results.push(["verifier path", verMissing.length ? skip("verifier path", verMissing) : runSuite("verifier path", "verifier-check.mjs", env)]);
+  if (wanted("verifier path")) results.push(["verifier path", verMissing.length ? skip("verifier path", verMissing) : runSuite("verifier path", "verifier-check.mjs", env)]);
 
   console.log("\n=== summary ===");
   for (const [name, ok] of results) console.log(`  ${ok ? "PASS" : "FAIL"}  ${name}`);

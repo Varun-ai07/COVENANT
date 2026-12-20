@@ -4,6 +4,8 @@ const { ethers, upgrades } = require("hardhat");
 /**
  * Fix 3 — dispute settlement must not destroy funds.
  *
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
  * Before fix/thesis CovenantArbitration.settleDispute() paid the client and the
  * worker out of its own balance, never debited escrow and never closed the task:
  * the client was paid twice, its escrow could never be released (completeTask,
@@ -38,6 +40,7 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
       { kind: "uups" }
     );
     await escrow.setAuthorizedArbitration(await arbitration.getAddress());
+    await arbitration.connect(arbiter).postArbiterBond({ value: ethers.parseEther("1") });
     await identity.setReputationAuthority(await escrow.getAddress());
   });
 
@@ -71,6 +74,8 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
     const clientBefore = await ethers.provider.getBalance(client.address);
     const workerBefore = await ethers.provider.getBalance(worker.address);
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
     const clientAfter = await ethers.provider.getBalance(client.address);
@@ -87,7 +92,9 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
     expect(await escrow.totalEscrowed()).to.equal(0n);
     expect(await ethers.provider.getBalance(await escrow.getAddress())).to.equal(0n);
     // Nothing is stranded in the arbitration contract.
-    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0n);
+    // The stakes are back with their owners; the only money left here is the
+    // arbiter bond, which this contract holds on purpose.
+    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
   });
 
   it("pays the worker and returns the client stake minus the slash when the worker wins", async function () {
@@ -97,6 +104,8 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
     const clientBefore = await ethers.provider.getBalance(client.address);
     const workerBefore = await ethers.provider.getBalance(worker.address);
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
     expect((await ethers.provider.getBalance(worker.address)) - workerBefore).to.equal(
@@ -104,7 +113,9 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
     );
     expect((await ethers.provider.getBalance(client.address)) - clientBefore).to.equal(STAKE / 2n);
     expect(await escrow.totalEscrowed()).to.equal(0n);
-    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0n);
+    // The stakes are back with their owners; the only money left here is the
+    // arbiter bond, which this contract holds on purpose.
+    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
   });
 
   it("splits by basis points and returns both stakes untouched on a split ruling", async function () {
@@ -114,6 +125,8 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
     const clientBefore = await ethers.provider.getBalance(client.address);
     const workerBefore = await ethers.provider.getBalance(worker.address);
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
     const clientPaid = (await ethers.provider.getBalance(client.address)) - clientBefore;
@@ -129,8 +142,12 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
   it("cannot settle the same dispute twice", async function () {
     const disputeId = await disputedTask();
     await rule(disputeId, 1, 0);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await expect(arbitration.connect(stranger).settleDispute(disputeId))
       .to.be.revertedWithCustomError(arbitration, "AlreadySettled");
   });
@@ -138,6 +155,8 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
   it("cannot settle a task twice through the escrow entry point", async function () {
     const disputeId = await disputedTask();
     await rule(disputeId, 1, 0);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
     await expect(
@@ -148,6 +167,8 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
   it("leaves a settled task with no actionable path", async function () {
     const disputeId = await disputedTask();
     await rule(disputeId, 1, 0);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
     await expect(escrow.connect(client).completeTask(1, ethers.ZeroHash))
@@ -189,11 +210,15 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
 
     const clientBefore = await ethers.provider.getBalance(client.address);
     const workerBefore = await ethers.provider.getBalance(worker.address);
+    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine", []);
     await arbitration.connect(stranger).settleDispute(disputeId);
 
     expect((await ethers.provider.getBalance(client.address)) - clientBefore).to.equal(ethers.parseEther("0.5"));
     expect((await ethers.provider.getBalance(worker.address)) - workerBefore).to.equal(ethers.parseEther("0.5"));
-    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0n);
+    // The stakes are back with their owners; the only money left here is the
+    // arbiter bond, which this contract holds on purpose.
+    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
   });
 
   it("releases stakes when the dispute goes moot (voidDispute)", async function () {
@@ -208,7 +233,9 @@ describe("Thesis fix 3 — dispute settlement preserves funds", function () {
 
     expect((await ethers.provider.getBalance(client.address)) - clientBefore).to.equal(STAKE);
     expect((await ethers.provider.getBalance(worker.address)) - workerBefore).to.equal(STAKE);
-    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(0n);
+    // The stakes are back with their owners; the only money left here is the
+    // arbiter bond, which this contract holds on purpose.
+    expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
   });
 
   it("refuses voidDispute while the task is still disputed", async function () {

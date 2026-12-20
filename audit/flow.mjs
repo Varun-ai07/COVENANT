@@ -31,8 +31,14 @@ const body = async (addresses) => {
   process.env.PROOF_SETTLEMENT = addresses.CovenantSettlement;
 
   const { contracts, submitVerdict, taskRecord, clientApproval } = await import("../proof/lib/seed.mjs");
-  const { wallets, wallet } = await import("./lib/signers.mjs");
+  const { wallets, wallet, arbiterWallet } = await import("./lib/signers.mjs");
+  const arbiter = arbiterWallet();
   const { p, identity, escrow, arbitration, settlement } = contracts();
+  // A ruling is refused unless the arbiter has a bond at risk. On a real chain the
+  // amount has to cover the deployment's floor and 5% of the disputed amount.
+  const arbiterBond = ethers.parseEther(process.env.ARBITER_BOND || "0.05");
+  await (await arbitration.connect(arbiter).postArbiterBond({ value: arbiterBond })).wait();
+  note(`arbiter bonded with ${eth(arbiterBond)}`);
   const { deployer, client, worker, fourth } = wallets();
   const fifth = wallet(4);
   const sixth = wallet(5);
@@ -95,11 +101,26 @@ const body = async (addresses) => {
   const stB = await arbitration.connect(client).stakeForDispute(disputeB, { value: ethers.parseEther("0.001") });
   await stB.wait(); h("B4 arbitration.stakeForDispute (0.001 ETH)", stB);
 
-  const rulingMsg = ethers.solidityPackedKeccak256(["uint256", "uint8", "uint16", "uint256", "address"], [disputeB, 1, 0, chainId, arbAddr]);
-  const rulingSig = await deployer.signMessage(ethers.getBytes(rulingMsg));
-  const rlB = await arbitration.connect(deployer).submitRuling(disputeB, 1, 0, rulingSig);
-  await rlB.wait(); h("B5 arbitration.submitRuling (ClientWins)", rlB);
+  const onChainArbiter = await arbitration.arbiter();
+  check(onChainArbiter === arbiter.address, "the arbiter is its own key, not the deployer", arbiter.address, `${onChainArbiter}${onChainArbiter === deployer.address ? " (the deployer)" : ""}`);
 
+  const rulingMsg = ethers.solidityPackedKeccak256(["uint256", "uint8", "uint16", "uint256", "address"], [disputeB, 1, 0, chainId, arbAddr]);
+  // The owner cannot rule, even holding the proxy: only the arbiter key can.
+  let ownerRuleErr = "";
+  try {
+    const badSig = await deployer.signMessage(ethers.getBytes(rulingMsg));
+    const bad = await arbitration.connect(deployer).submitRuling(disputeB, 1, 0, badSig);
+    await bad.wait();
+  } catch (e) { ownerRuleErr = (e.shortMessage || e.message || "").slice(0, 120); }
+  check(ownerRuleErr.length > 0, "the proxy owner cannot submit a ruling", "submitRuling reverts for a non-arbiter", ownerRuleErr || "it succeeded");
+
+  const rulingSig = await arbiter.signMessage(ethers.getBytes(rulingMsg));
+  const rlB = await arbitration.connect(arbiter).submitRuling(disputeB, 1, 0, rulingSig);
+  await rlB.wait(); h("B5 arbitration.submitRuling (ClientWins, arbiter key)", rlB);
+
+  // A ruling is a proposal until the ruling delay has passed, so the money moves
+  // only after it, not at the moment the arbiter signs.
+  await inc(3 * 24 * 3600 + 60);
   const clientBeforeB = await p.getBalance(client.address);
   const settleB = await arbitration.connect(deployer).settleDispute(disputeB);
   await settleB.wait(); h("B6 arbitration.settleDispute (escrow pays, stakes return)", settleB);
@@ -107,7 +128,9 @@ const body = async (addresses) => {
   const afterB = await taskRecord(taskB);
   const arbBalB = await p.getBalance(arbAddr);
   check(afterB.status === 8, "disputed task closed as Settled", "status 8", `status ${afterB.status}`);
-  check(arbBalB === 0n, "dispute stakes returned", "0 ETH in arbitration", eth(arbBalB));
+  // The only money left in arbitration is the arbiter's bond, which it holds on purpose.
+  const bondHeld = await arbitration.arbiterBond();
+  check(arbBalB === bondHeld, "dispute stakes returned", `only the ${eth(bondHeld)} arbiter bond remains`, eth(arbBalB));
   check(clientAfterB > clientBeforeB + ethers.parseEther("0.39"), "client paid the 0.4 ETH award", "+0.4 ETH (gas excluded)", `+${eth(clientAfterB - clientBeforeB)} incl gas`);
 
   // ═══ C. refund path ════════════════════════════════════════════════════
