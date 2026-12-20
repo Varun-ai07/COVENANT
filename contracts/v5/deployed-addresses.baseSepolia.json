@@ -25,8 +25,18 @@
     "reputationAuthority": "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61",
     "authorizedArbitration": "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e",
     "authorizedSettlement": "0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD",
-    "verificationThreshold": 70
+    "verificationThreshold": 70,
+    "arbiter": "0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3"
   },
   "gasUsed": "3314580",
-  "ethSpent": "0.000160374306589823"
+  "ethSpent": "0.000160374306589823",
+  "changes": [
+    {
+      "at": "2026-12-20",
+      "change": "arbiter rotated from the deployer to a separate key",
+      "from": "0x4749061B29e437D28B56fC7292DeF3276E7C1aF1",
+      "to": "0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3",
+      "tx": "0xdd0f157d01414ffa3e751218517899b24522939e267af0c468c7560bf9f6df79"
+    }
+  ]
 }

@@ -16,7 +16,7 @@ const CORE = [
   ["CovenantIdentity", (d) => [ethers.parseEther("0.001"), d]],
   ["CovenantEscrow", (d, a) => [a.CovenantIdentity]],
   ["CovenantSettlement", (d, a) => [a.CovenantIdentity]],
-  ["CovenantArbitration", (d, a) => [a.CovenantEscrow, d]],
+  ["CovenantArbitration", (d, a) => [a.CovenantEscrow, a.__arbiter]],
   ["CovenantAttestation", () => []],
   ["CovenantGovernance", (d) => [d, d, 1000]],
   ["TrainingMarketplace", (d) => [d]],
@@ -41,6 +41,13 @@ async function main() {
         "Refusing to fall back to the deployer: that key would be able to release any task."
     );
   }
+  const arbiter = process.env.ARBITER_ADDRESS;
+  if (!arbiter || !ethers.isAddress(arbiter)) {
+    throw new Error(
+      "ARBITER_ADDRESS must be set to the address that rules disputes. Refusing to fall back " +
+        "to the deployer: one key that owns every proxy and also rules its disputes is not a design."
+    );
+  }
 
   const [deployer] = await ethers.getSigners();
   const startBalance = await ethers.provider.getBalance(deployer.address);
@@ -48,6 +55,7 @@ async function main() {
   console.log(`balance ${ethers.formatEther(startBalance)} ETH  verifier ${verifier}`);
 
   const addresses = {};
+  addresses.__arbiter = arbiter;
   let gasUsed = 0n;
 
   const deploy = async (qualified, args) => {
@@ -84,12 +92,23 @@ async function main() {
     console.log(`  ${label.padEnd(32)} ${tx.hash}  gas ${rc.gasUsed}`);
   }
 
+  // The initializer already set the arbiter; this keeps the wiring explicit and
+  // repairs a proxy that was deployed with a different one.
+  const arbitration = await ethers.getContractAt("CovenantArbitration", addresses.CovenantArbitration);
+  if ((await arbitration.arbiter()).toLowerCase() !== arbiter.toLowerCase()) {
+    const tx = await arbitration.setArbiter(arbiter);
+    const rc = await tx.wait();
+    gasUsed += rc.gasUsed;
+    console.log(`  ${"arbitration.setArbiter".padEnd(32)} ${tx.hash}  gas ${rc.gasUsed}`);
+  }
+
   // Fail closed: a deploy whose wiring is wrong looks healthy and pays nobody.
   const checks = [
     ["escrow.verifier", await escrow.verifier(), verifier],
     ["escrow.authorizedArbitration", await escrow.authorizedArbitration(), addresses.CovenantArbitration],
     ["escrow.authorizedSettlement", await escrow.authorizedSettlement(), addresses.CovenantSettlement],
     ["identity.reputationAuthority", await identity.reputationAuthority(), addresses.CovenantEscrow],
+    ["arbitration.arbiter", await arbitration.arbiter(), arbiter],
   ];
   for (const [label, actual, want] of checks) {
     if (String(actual).toLowerCase() !== String(want).toLowerCase()) {
@@ -100,6 +119,7 @@ async function main() {
 
   const endBalance = await ethers.provider.getBalance(deployer.address);
   const spent = startBalance - endBalance;
+  const deployedContracts = Object.fromEntries(Object.entries(addresses).filter(([k]) => !k.startsWith("__")));
   const record = {
     network: network.name,
     chainId: Number((await ethers.provider.getNetwork()).chainId),
@@ -107,9 +127,10 @@ async function main() {
     verifier,
     deployedAt: new Date().toISOString(),
     deploymentType: "UUPS Proxy",
-    contracts: addresses,
+    contracts: deployedContracts,
     authorities: {
       verifier,
+      arbiter,
       reputationAuthority: addresses.CovenantEscrow,
       authorizedArbitration: addresses.CovenantArbitration,
       authorizedSettlement: addresses.CovenantSettlement,
@@ -127,7 +148,7 @@ async function main() {
 
   if (process.env.BASESCAN_API_KEY && network.name !== "localhost" && network.name !== "hardhat") {
     console.log("\nverifying source");
-    for (const [name, address] of Object.entries(addresses)) {
+    for (const [name, address] of Object.entries(deployedContracts)) {
       try {
         const impl = await upgrades.erc1967.getImplementationAddress(address);
         await hre.run("verify:verify", { address: impl });
