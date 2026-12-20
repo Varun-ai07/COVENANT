@@ -7,7 +7,7 @@
  */
 import { Command } from "commander";
 import { parseEther, type Address, isAddress } from "viem";
-import { loadAbi, CONTRACTS } from "../config.js";
+import { loadAbi, LEGACY_CONTRACTS } from "../config.js";
 import {
   writeContract,
   preWriteGuard,
@@ -83,7 +83,7 @@ async function create(
   }
 
   const result = await writeContract(
-    CONTRACTS.TaskEscrow,
+    LEGACY_CONTRACTS.TaskEscrow,
     ABI,
     "createTaskWithMilestones",
     [
@@ -127,7 +127,7 @@ async function submit(
   printField("Deliverable CID", deliverableHash);
 
   const result = await writeContract(
-    CONTRACTS.TaskEscrow,
+    LEGACY_CONTRACTS.TaskEscrow,
     ABI,
     "submitMilestone",
     [BigInt(id), BigInt(idx), deliverableHash]
@@ -166,7 +166,7 @@ async function verify(
   printField("Result", approved ? "Approved" : "Rejected");
 
   const result = await writeContract(
-    CONTRACTS.TaskEscrow,
+    LEGACY_CONTRACTS.TaskEscrow,
     ABI,
     "verifyMilestone",
     [BigInt(id), BigInt(idx), approved]

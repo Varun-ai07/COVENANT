@@ -2,8 +2,8 @@ import { Plugin } from "@elizaos/core";
 import { JsonRpcProvider, Contract, parseEther, Wallet, keccak256, toUtf8Bytes } from "ethers";
 
 const V5_ADDRESSES = {
-  CovenantIdentity: "0xFa1bFd34290bf12A2F09Ea24Cda05E71cc79c1fF",
-  CovenantEscrow: "0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77",
+  CovenantIdentity: "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf",
+  CovenantEscrow: "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61",
 };
 
 const RPC_URL = "https://sepolia.base.org";
