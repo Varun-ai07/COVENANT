@@ -136,6 +136,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     error RulingDelayNotPassed();
     error AlreadyResolved();
     error ExcessiveBondWithdraw();
+    error ArbiterIsParty();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -237,6 +238,14 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         bytes32 ethSignedHash = message.toEthSignedMessageHash();
         address signer = ethSignedHash.recover(arbiterSignature);
         if (signer != arbiter) revert InvalidArbiterSignature();
+
+        // An arbiter that is a party to the task is judging its own dispute. The
+        // escrow refuses a settlement whose caller is the client or the worker, but
+        // it sees this contract as the caller and never the arbiter behind it, so
+        // that guard cannot close this. Same hole as a verifier passing its own
+        // submission, and the same answer: refuse it here, by name.
+        (address taskClient, address taskWorker, , , , , ) = _getTask(dispute.taskId);
+        if (signer == taskClient || signer == taskWorker) revert ArbiterIsParty();
 
         // A ruling is only worth as much as the bond behind it. Without this the
         // arbiter risks nothing by awarding any split to anyone.

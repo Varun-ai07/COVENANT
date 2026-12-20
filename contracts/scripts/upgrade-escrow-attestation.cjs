@@ -23,6 +23,7 @@
  */
 const { ethers, upgrades, artifacts, network } = require("hardhat");
 const { readFileSync, existsSync } = require("node:fs");
+const { assertUpgradeSafe } = require("./lib/validate-upgrade.cjs");
 
 const RPC = process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
 const SAFE = "0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF";
@@ -69,10 +70,10 @@ async function main() {
   console.log(`GUARD\tsubmitWork overloads\t${submitFns.length}\t${sigs}`);
   console.log(`GUARD\tpackage version\t${require("../package.json").version}`);
 
-  // 2. Storage safety against the deployed implementation, read from the manifest.
-  const Factory = await ethers.getContractFactory("CovenantEscrow");
-  await upgrades.validateUpgrade(ESCROW, Factory, { kind: "uups" });
-  console.log(`PREFLIGHT\tvalidateUpgrade\tPASS\tno storage layout change against ${ESCROW}`);
+  // 2. Storage safety against the deployed implementation. The live proxy is not in
+  //    the manifest, so this imports it first rather than reporting a registration
+  //    error that reads like a layout refusal while skipping the check entirely.
+  await assertUpgradeSafe(ESCROW, "CovenantEscrow");
 
   if (onlyPreflight) {
     console.log("PREFLIGHT only: nothing deployed, nothing sent.");
