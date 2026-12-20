@@ -129,6 +129,37 @@ in this branch's contract work:
 
 Both belong to whoever owns `mcp/` and `cli/`.
 
+## Live proof plan, with the balances read at block 74233377
+
+Read from the chain, not from a message:
+
+| account | address | balance (ETH) |
+| --- | --- | --- |
+| deployer | `0x4749061B29e437D28B56fC7292DeF3276E7C1aF1` | 0.000227696992126505 |
+| arbiter | `0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3` | 0.001299630843857283 |
+| Safe | `0xfC321C45B9705F87e4079C9F40c6D0122A2E20CF` | 0 |
+| Safe signer 1 | `0x354898296a136b606ca40a18Ef2c795dAE019b6F` | 0.001298363486701753 |
+| Safe signer 2 | `0x521132E5E62faA7aDA36fF7bd870138829D03B13` | 0 |
+| verifier | `0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0` | 0.000386408455673988 |
+
+The earlier plan (arbiter posts a 0.0005 bond, then moves 0.0015 to the challenger) cannot
+execute: the arbiter no longer holds 0.002 uncommitted. A challenger also cannot be the arbiter
+itself, because `challengeRuling` accepts only the task's client or worker.
+
+Corrected plan, which the balances do support:
+
+- Arbiter posts the 0.0005 bond: `0.001299630843857283` becomes `0.000799630843857283` free.
+- Client: Safe signer 1, `0.001298363486701753`. It creates a small task (escrow 0.0001 ETH) and
+  later posts the 0.0005 challenge bond, leaving about 0.0007 for gas.
+- Worker: the deployer, `0.000227696992126505`, which only pays gas for `submitWork`.
+- Ruling: the arbiter rules the whole escrow to the worker. The client challenges inside the
+  window, the Safe resolves the appeal the other way, and the arbiter's bond pays the client.
+- Nothing is transferred between accounts to make this work; every role pays from its own
+  balance.
+
+Re-read every balance immediately before executing. If any of them has moved enough to break
+this shape, stop rather than improvising.
+
 ## Test plan
 
 Local (hardhat, as the regression suite, never as evidence):
