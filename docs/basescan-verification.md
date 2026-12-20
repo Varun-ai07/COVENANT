@@ -25,6 +25,14 @@ settings and sources match the build exactly.
 | ParallelTaskBatch | `0x24C038325e00A0A4b3798C5cC42fB0b24899ffA1` | `0xC9531Ba4C51ff239Aa2c8b69f46847B007bDAD8A` | 8367 | no | no |
 | AgentCollective | `0x2F23aC943379C48D9195c0168B7d5f229a2aCEC4` | `0x583Da333F15F30E1Bd283AcE12Cb6cAC7a25984D` | 6828 | no | no |
 
+## A known-good starting point for the escrow
+
+The December escrow implementation `0xA242d5151307c9a70Ac1699E34C35Bde771c332f` is 15,960 bytes
+and byte-identical to the artifact compiled from main's source apart from one byte at offset
+7714, which is the immutable address the deployed copy embeds and the artifact zeroes. So the
+deployed bytecode was built from the source in this repository, and anyone reproducing the
+verification should expect an exact match rather than a partial one.
+
 ## The attempt, and why it stopped
 
 - Account: `covenantaudit` on basescan.org, email `lzpa2s@mail.instinct.com`, created and

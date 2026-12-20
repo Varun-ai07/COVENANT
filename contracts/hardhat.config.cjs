@@ -40,7 +40,9 @@ const config = {
         network: "baseSepolia",
         chainId: 84532,
         urls: {
-          apiURL: "https://api-sepolia.basescan.org/api",
+          // Etherscan API V2: one endpoint for every chain, the chain id picks the
+          // network. The old per-explorer V1 endpoint is retired.
+          apiURL: "https://api.etherscan.io/v2/api",
           browserURL: "https://sepolia.basescan.org",
         },
       },
