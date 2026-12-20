@@ -121,6 +121,8 @@ describe("V5 REAL USER FLOWS", function () {
     const ins = await upgrades.deployProxy(IF, [], { kind: "uups" });
     await ins.connect(member).joinPool({ value: ethers.parseEther("0.01") });
     await ins.connect(member).fileClaim(1, ethers.parseEther("0.005"));
+    // Only pool members may vote on a claim.
+    await ins.connect(owner).joinPool({ value: ethers.parseEther("0.01") });
     await ins.connect(owner).voteOnClaim(1, true);
     await ins.connect(owner).approveClaim(1);
     await ins.connect(owner).payClaim(1);

@@ -45,6 +45,8 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     error TaskNotSubmitted();
     error InvalidTask();
     error ExcessiveWithdraw();
+    error DeadlinePast();
+    error NotSubmitted();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -87,8 +89,23 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
         return taskCount;
     }
 
+    /// @notice The worker marks a funded task as submitted.
+    /// @dev Without this the contract had no way to reach status 3, so verifyTask
+    ///      could never run and a funded task could never be paid or refunded.
+    function submitWork(uint256 taskId) external nonReentrant whenNotPaused {
+        TokenTask storage task = _tasks[taskId];
+        if (task.worker != msg.sender) revert NotWorker();
+        if (task.status != 2) revert NotSubmitted();
+        if (block.timestamp > task.deadline) revert DeadlinePast();
+        task.status = 3; // Submitted
+    }
+
+    /// @notice The client decides the outcome of a submitted task.
+    /// @dev This was callable by anyone, so a stranger could force a payout to the
+    ///      worker or a refund to the client on someone else's task.
     function verifyTask(uint256 taskId, bool success) external nonReentrant {
         TokenTask storage task = _tasks[taskId];
+        if (task.client != msg.sender) revert NotClient();
         if (task.status != 3) revert TaskNotSubmitted();
 
         if (success) {

@@ -22,6 +22,11 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     uint256 public treasury;
     uint256 public votingPeriod;
     uint256 public constant MIN_APPROVAL_VOTES = 3;
+    /// @notice Smallest deposit that makes an address eligible to vote.
+    /// @dev Without it three fresh addresses could approve a grant for the whole
+    ///      treasury for the price of gas, and the applicant could be one of them.
+    uint256 public constant MIN_VOTER_DEPOSIT = 0.01 ether;
+    mapping(address => uint256) public deposited;
 
     event GrantApplied(uint256 indexed grantId, address indexed applicant, uint256 amount);
     event GrantVoted(uint256 indexed grantId, address indexed voter, bool inFavor);
@@ -37,6 +42,8 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     error InvalidAmount();
     error InvalidAddress();
     error ExcessiveWithdraw();
+    error NotEligibleVoter();
+    error ApplicantCannotVote();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -47,7 +54,10 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
 
     function initialize() public initializer { __Ownable_init(); __ReentrancyGuard_init(); __UUPSUpgradeable_init(); votingPeriod = 7 days; }
 
-    function deposit() external payable { treasury += msg.value; }
+    function deposit() external payable {
+        treasury += msg.value;
+        deposited[msg.sender] += msg.value;
+    }
 
     function applyGrant(uint256 amount) external returns (uint256) {
         if (amount == 0 || amount > treasury) revert InvalidAmount();
@@ -60,6 +70,8 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     function voteGrant(uint256 grantId, bool inFavor) external {
         Grant storage g = grants[grantId];
         if (g.applicant == address(0) || g.approved) revert GrantNotActive();
+        if (g.applicant == msg.sender) revert ApplicantCannotVote();
+        if (deposited[msg.sender] < MIN_VOTER_DEPOSIT) revert NotEligibleVoter();
         if (grantVoters[grantId][msg.sender]) revert AlreadyVoted();
         grantVoters[grantId][msg.sender] = true;
         if (inFavor) g.votesFor++; else g.votesAgainst++;

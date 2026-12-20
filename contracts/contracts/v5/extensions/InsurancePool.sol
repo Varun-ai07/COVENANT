@@ -80,7 +80,9 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
         claims[claimCount] = Claim({claimant: msg.sender, taskId: taskId, amountRequested: amount, approved: false, paid: false, votesFor: 0, votesAgainst: 0});
     }
 
-    function voteOnClaim(uint256 claimId, bool inFavor) external {
+    /// @dev Voting was open to any address, so the vote count said nothing about
+    ///      the members it is supposed to represent.
+    function voteOnClaim(uint256 claimId, bool inFavor) external onlyMember {
         Claim storage c = claims[claimId];
         if (c.claimant == address(0)) revert InvalidAmount();
         if (claimVoters[claimId][msg.sender]) revert AlreadyVoted();

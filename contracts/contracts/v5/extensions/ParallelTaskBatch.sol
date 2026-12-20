@@ -53,6 +53,7 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
     error AlreadyAggregated();
     error InsufficientFunding(uint256 provided, uint256 required);
     error NotAllSubmitted();
+    error PayoutUnavailable();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -77,6 +78,11 @@ contract ParallelTaskBatch is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pa
         bytes32[] calldata descriptionHashes,
         bytes32 aggregationSpec
     ) external payable nonReentrant whenNotPaused returns (uint256) {
+        // This contract creates no escrow tasks, never moves a batch to InProgress
+        // and has no function that pays a worker or refunds a client, so any budget
+        // sent here is stuck until the owner's emergencyWithdraw. Refuse the money
+        // until the payout path exists.
+        revert PayoutUnavailable();
         uint256 len = workers.length;
         if (len == 0) revert ZeroPayment();
         if (len > MAX_BATCH_SIZE) revert BatchLimitExceeded(MAX_BATCH_SIZE);
