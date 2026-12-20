@@ -1907,8 +1907,106 @@ function declaredTestScript(dir: string): string | null {
  * Commands whose output is a runner's own summary. Anything else is a script
  * that can print whatever it likes.
  */
-const RUNNER_AT_START =
-  /^(?:node\s+--test|vitest\b|jest\b|mocha\b|pytest\b|py\.test\b|go\s+test\b|cargo\s+test\b|npm\s+run\s+test\b|npx\s+(?:vitest|jest|mocha)\b)/;
+/**
+ * Runtimes and their flags are not the runner.
+ *
+ * `node --import tsx --test test/*.ts` and `tsx --test` both run Node's own test
+ * runner and emit TAP; only the loader differs. Requiring the runner as the very
+ * first token refused those projects for a reason that had nothing to do with
+ * their suite. The flags are stripped here so the runner behind them is what is
+ * judged - and nothing else is: the accepted forms are still only the ones whose
+ * output the engine parses.
+ */
+const RUNTIME_TOKENS = new Set(["node", "npx", "tsx", "ts-node", "cross-env", "env"]);
+/** Flags that take a separate value, so the value is not read as the runner. */
+const FLAGS_WITH_VALUE =
+  /^(?:--import|--loader|--experimental-loader|--require|--conditions|--max-old-space-size|--inspect|--inspect-brk|--env-file|-r|-i|-C|--config|--cwd)$/;
+
+function runnerTokens(command: string): string[] {
+  const tokens = command.trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i]!;
+    if (RUNTIME_TOKENS.has(t)) {
+      i++;
+      continue;
+    }
+    if (t === "--test" || t === "--test-only" || t.startsWith("--test-reporter")) return tokens.slice(i);
+    if (t.startsWith("-")) {
+      i += FLAGS_WITH_VALUE.test(t) ? 2 : 1;
+      continue;
+    }
+    return tokens.slice(i);
+  }
+  return [];
+}
+
+/**
+ * Split `node --import tsx --test test/*.ts` into the flags the runner needs and
+ * the files it was pointed at. The verifier runs the command itself, so it has to
+ * keep the loader (a TypeScript suite does not run without it) and the globs, and
+ * add only its own reporter.
+ */
+export function parseNodeTestCommand(command: string): { flags: string[]; globs: string[] } {
+  const tokens = command.trim().split(/\s+/).filter(Boolean);
+  const flags: string[] = [];
+  const globs: string[] = [];
+  let sawTest = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (!sawTest) {
+      if (t === "--test") { sawTest = true; continue; }
+      if (RUNTIME_TOKENS.has(t)) {
+        // `tsx` runs node with the tsx loader; `node` is the runtime itself.
+        if (t === "tsx" || t === "ts-node") flags.push("--import", t);
+        continue;
+      }
+      if (t.startsWith("--test-reporter")) { if (!t.includes("=")) i++; continue; }
+      if (t.startsWith("-")) {
+        flags.push(t);
+        if (FLAGS_WITH_VALUE.test(t)) flags.push(tokens[++i] ?? "");
+        continue;
+      }
+      continue;
+    }
+    if (t.startsWith("--test-reporter")) { if (!t.includes("=")) i++; continue; }
+    globs.push(t);
+  }
+  return { flags, globs };
+}
+
+/**
+ * Node receives its file arguments from a shell in the project's own script, so
+ * `test/*.ts` arrives already expanded there. The verifier spawns without a shell,
+ * so it has to expand the pattern itself or the runner is handed a literal string,
+ * finds no files, and exits 0 having run nothing.
+ */
+function expandTestGlobs(cwd: string, patterns: string[]): string[] {
+  const files = walkAll(cwd);
+  const out: string[] = [];
+  for (const pattern of patterns) {
+    if (!pattern.includes("*")) {
+      if (files.includes(pattern.replace(/^\.\//, ""))) out.push(pattern);
+      continue;
+    }
+    const rx = new RegExp(
+      "^" +
+        pattern
+          .replace(/^\.\//, "")
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+          .replace(/\*\*\//g, "(?:.*/)?")
+          .replace(/\*\*/g, ".*")
+          .replace(/\*/g, "[^/]*")
+          .replace(/\?/g, "[^/]") +
+        "$"
+    );
+    for (const f of files) if (rx.test(f)) out.push(f);
+  }
+  return out;
+}
+
+const RUNNER_TOKENS =
+  /^(?:--test\b|vitest\b|jest\b|mocha\b|pytest\b|py\.test\b|go\s+test\b|cargo\s+test\b|npm\s+run\s+test\b|npx\s+(?:vitest|jest|mocha)\b)/;
 
 /**
  * The runner has to be the command, not a word anywhere in the script: the
@@ -1917,7 +2015,8 @@ const RUNNER_AT_START =
  */
 function startsWithRunner(script: string): boolean {
   const first = script.split(/&&|;|\|\|/)[0].trim();
-  if (!RUNNER_AT_START.test(first)) return false;
+  const rest = runnerTokens(first).join(" ");
+  if (!RUNNER_TOKENS.test(rest)) return false;
   // A command that chains its own summary after the runner is not a runner run.
   return !/node\s+-e|console\.log/.test(script);
 }
@@ -2192,10 +2291,13 @@ function reporterFor(plan: Plan): ReporterKind | null {
   const script = plan.testScript?.trim() ?? "";
   const first = script.split(/&&|;|\|\|/)[0].trim();
   if (plan.family === "pytest") return "pytest-junit";
-  if (plan.family === "node-tap" && /^node\s+--test\b/.test(first)) return "node-tap";
-  if (plan.family === "vitest" && /^(?:npx\s+(?:--no-install\s+)?)?vitest\b/.test(first)) return "vitest-json";
-  if (plan.family === "jest" && /^(?:npx\s+(?:--no-install\s+)?)?jest\b/.test(first)) return "jest-json";
-  if (plan.family === "mocha" && /^(?:npx\s+(?:--no-install\s+)?)?mocha\b/.test(first)) return "mocha-json";
+  // The runner may sit behind a runtime and its loader flags: `node --import tsx
+  // --test` is Node's test runner with a TypeScript loader, and its output is TAP.
+  const rest = runnerTokens(first).join(" ");
+  if (plan.family === "node-tap" && /^--test\b/.test(rest)) return "node-tap";
+  if (plan.family === "vitest" && /^(?:npx\s+(?:--no-install\s+)?)?vitest\b/.test(rest)) return "vitest-json";
+  if (plan.family === "jest" && /^(?:npx\s+(?:--no-install\s+)?)?jest\b/.test(rest)) return "jest-json";
+  if (plan.family === "mocha" && /^(?:npx\s+(?:--no-install\s+)?)?mocha\b/.test(rest)) return "mocha-json";
   return null;
 }
 
@@ -2278,9 +2380,24 @@ async function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): P
   };
   const roBinds = [EVIDENCE_DIR, ...(plan.test!.binds ?? [])];
   if (kind === "node-tap") {
+    // Keep whatever the tree needed to run its own suite - a TypeScript loader,
+    // its file globs - and add only the reporter. Dropping the loader would run
+    // Node against files it cannot parse and blame the project for it.
+    const parsed = parseNodeTestCommand(plan.testScript ?? "");
+    const files = parsed.globs.length ? expandTestGlobs(plan.test!.cwd, parsed.globs) : [];
     return {
       cmd: "node",
-      args: ["--test", `--test-reporter=${join(EVIDENCE_DIR, "node-test-reporter.mjs")}`],
+      args: [
+        ...parsed.flags,
+        "--test",
+        // Both reporter flags must precede the test files: node treats everything
+        // after the first positional argument as another file, so a reporter named
+        // last was ignored and its summary printed instead. A reporter given by
+        // path also needs an explicit destination, or node keeps its own summary.
+        `--test-reporter=${join(EVIDENCE_DIR, "node-test-reporter.mjs")}`,
+        "--test-reporter-destination=stdout",
+        ...files,
+      ],
       cwd: plan.test!.cwd,
       roBinds,
       env,
