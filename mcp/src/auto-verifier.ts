@@ -24,6 +24,7 @@ import { saveStore } from "./lib/store.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, scoreRepository } from "./lib/verify.js";
 import { resolveAttestedDeliverable } from "./lib/deliverable.js";
+import { assertWorkerRegistered } from "./lib/worker-registration.js";
 import {
   VERDICT_THRESHOLD,
   VERDICT_TYPES,
@@ -385,17 +386,9 @@ export class AutoVerifier {
     console.error(`[AutoVerifier] Verifying task ${job.taskId}...`);
 
     try {
-      // Step 1: Validate worker is registered
-      const isRegistered = await this.publicClient.readContract({
-        address: COVENANT_IDENTITY,
-        abi: IDENTITY_ABI,
-        functionName: "isRegistered",
-        args: [job.worker],
-      }) as boolean;
-
-      if (!isRegistered) {
-        throw new Error(`Worker ${job.worker} is not registered`);
-      }
+      // Step 1: the worker must be a registered, staked agent. Shared with the
+      // bot so the two signing paths cannot disagree about who may be paid.
+      await assertWorkerRegistered(this.publicClient as never, COVENANT_IDENTITY as `0x${string}`, job.worker as `0x${string}`);
 
       // Step 2: Validate task exists and is in Submitted status
       const task = await this.publicClient.readContract({

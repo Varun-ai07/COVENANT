@@ -29,9 +29,9 @@
  * The engine must be built first: `npm run build` (mcp/dist/lib/verify.js).
  */
 
-import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import {
   createPublicClient,
   createWalletClient,
@@ -43,6 +43,7 @@ import {
 } from "viem";
 import { baseSepolia } from "viem/chains";
 import { resolveEscrowAddress } from "../lib/escrow-config.js";
+import { assertWorkerRegistered } from "../../mcp/src/lib/worker-registration.js";
 import { privateKeyToAccount } from "viem/accounts";
 
 // ─── Environment ─────────────────────────────────────────────
@@ -86,6 +87,8 @@ const CONFIG = {
   // The escrow this bot signs for, and only that one: no default, because a
   // stale default is a green proof of the wrong deployment.
   escrow: resolveEscrowAddress() as Address,
+  /** CovenantIdentity, for the worker-registration check both paths share. */
+  identity: (process.env.COVENANT_IDENTITY || "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf") as Address,
   rpc: process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org",
   /** How many of the newest tasks `pending` reads back through. */
   pendingLookback: Number(process.env.PENDING_LOOKBACK || 50),
@@ -391,6 +394,24 @@ class VerifierBot {
       functionName: "getTask",
       args: [taskId],
     })) as { worker: Address; metaHash: Hex; status: number | bigint };
+
+    // The escrow pays any worker address; the stake is what makes a worker
+    // accountable. The same check the auto-verifier applies, from the same
+    // implementation, so neither path can sign for a worker the other refuses.
+    try {
+      await assertWorkerRegistered(
+        this.publicClient as never,
+        CONFIG.identity as `0x${string}`,
+        task.worker as `0x${string}`
+      );
+    } catch (err) {
+      // A refusal, not a crash: the run is over and nothing was signed.
+      return {
+        status: "not_submitted",
+        reason: err instanceof Error ? err.message : String(err),
+        score: result.score,
+      };
+    }
 
     if (Number(task.status) !== STATUS_SUBMITTED) {
       return {
@@ -739,7 +760,24 @@ async function main() {
   process.exitCode = 2;
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exitCode = 1;
-});
+/**
+ * Importable, so a test can drive the real submitVerdict against a real
+ * deployment without a full repository score in front of it. The CLI still runs
+ * exactly as before when the file is executed.
+ */
+export { VerifierBot, PremiumVerifierBot };
+
+const invokedDirectly = (() => {
+  try {
+    return realpathSync(process.argv[1] ?? "") === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exitCode = 1;
+  });
+}
