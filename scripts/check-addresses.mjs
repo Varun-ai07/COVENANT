@@ -3,10 +3,10 @@
  * Fail when the address tables the clients ship disagree with the deployment
  * record, or with each other.
  *
- * Five files carry Base Sepolia addresses: the canonical shared-types package,
+ * Six files carry Base Sepolia addresses: the canonical shared-types package,
  * the MCP's inlined copy (the one that ships in the tarball), the CLI's
- * CONTRACTS map, the ElizaOS plugin's V5_ADDRESSES and the Python SDK's
- * DEFAULT_ADDRESSES.
+ * CONTRACTS map, the ElizaOS plugin's V5_ADDRESSES, the monitoring service's
+ * CONTRACTS map and the Python SDK's DEFAULT_ADDRESSES.
  *
  * Two drifts are on record. The V5 redeploy on 2026-06-26 updated three tables
  * and missed shared-types, so the published SDK kept pointing at the previous
@@ -106,6 +106,18 @@ const TABLES = [
     complete: false,
   },
   {
+    // The monitor names the V2 contracts it replaced, so it carries aliases for
+    // them and must point at the same V5 contracts everything else does. It was
+    // the seventh copy of the address table and the one nobody checked: its five
+    // addresses matched no deployment record in the repo, which is how it came to
+    // watch contracts three deployments old without a single red build.
+    file: "monitoring/src/config.ts",
+    from: "export const CONTRACTS",
+    to: "\n} as const;",
+    separator: ":",
+    complete: false,
+  },
+  {
     file: "covenant-sdk-python/covenant_sdk/config.py",
     from: "84532: ContractAddresses(",
     to: "# Hardhat Local",
@@ -181,5 +193,5 @@ if (problems.length) {
 console.log(
   `Address check passed: ${CURRENT.length} contracts from ${CURRENT_RECORD_FILE} and ` +
     `${TRUTH.size - CURRENT.length} older addresses agree across ${TABLES.length} tables ` +
-    `(shared-types, MCP, CLI, ElizaOS plugin, Python SDK), aliases included.`
+    `(shared-types, MCP, CLI, ElizaOS plugin, monitoring, Python SDK), aliases included.`
 );

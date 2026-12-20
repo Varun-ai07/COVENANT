@@ -106,7 +106,7 @@ async function checkLargeClaims(handler: AlertHandler = fireAlert) {
   const claimCount = await client.readContract({
     address: CONTRACTS.InsurancePool,
     abi: insurancePoolAbi,
-    functionName: "claimCounter",
+    functionName: "claimCount",
   });
 
   // Check last 10 claims (or all if fewer)
@@ -119,9 +119,9 @@ async function checkLargeClaims(handler: AlertHandler = fireAlert) {
       abi: insurancePoolAbi,
       functionName: "claims",
       args: [BigInt(i)],
-    }) as [string, bigint, bigint, boolean, bigint];
+    }) as unknown as readonly [string, bigint, bigint, boolean, boolean, bigint, bigint];
 
-    const [claimant, taskId, amount, paid] = claim;
+    const [claimant, taskId, amount, , paid] = claim;
 
     if (amount >= threshold) {
       handler({
@@ -142,21 +142,21 @@ async function checkRecentDisputes(handler: AlertHandler = fireAlert) {
   const disputeCount = await client.readContract({
     address: CONTRACTS.DisputeResolution,
     abi: disputeResolutionAbi,
-    functionName: "disputeCounter",
+    functionName: "disputeCount",
   });
 
   if (disputeCount === 0n) return;
 
-  // Check the latest dispute
-  const latest = disputeCount - 1n;
+  // V5 numbers disputes from 1, so the latest one is the count itself.
+  const latest = disputeCount;
   const dispute = await client.readContract({
     address: CONTRACTS.DisputeResolution,
     abi: disputeResolutionAbi,
-    functionName: "disputes",
+    functionName: "getDispute",
     args: [latest],
-  }) as [bigint, string, bigint, bigint, boolean, boolean, bigint];
+  }) as unknown as { taskId: bigint; disputant: string; settled: boolean; ruling: number };
 
-  const [taskId, filedBy, bondAmount, votingEndsAt, resolved] = dispute;
+  const { taskId, disputant: filedBy, settled: resolved } = dispute;
 
   if (!resolved) {
     handler({
@@ -167,8 +167,6 @@ async function checkRecentDisputes(handler: AlertHandler = fireAlert) {
         disputeId: String(latest),
         taskId: String(taskId),
         filedBy,
-        bond: formatEther(bondAmount) + " ETH",
-        votingEndsAt: new Date(Number(votingEndsAt) * 1000).toISOString(),
       },
       timestamp: ts(),
     });
@@ -215,7 +213,7 @@ function watchAlerts() {
   client.watchContractEvent({
     address: CONTRACTS.DisputeResolution,
     abi: disputeResolutionAbi,
-    eventName: "DisputeFiled",
+    eventName: "DisputeCreated",
     onLogs(logs) {
       for (const log of logs) {
         const args = eventArgs(log);
@@ -226,7 +224,7 @@ function watchAlerts() {
           data: {
             disputeId: String(args.disputeId),
             taskId: String(args.taskId),
-            filedBy: args.filedBy,
+            filedBy: args.disputant,
           },
           timestamp: ts(),
         });
@@ -253,22 +251,24 @@ function watchAlerts() {
     },
   });
 
-  // Watch stake slashes
+  // Watch stake withdrawals. V5 has no StakeSlashed: a stake leaves through
+  // StakeWithdrawn, and the identity contract records the reduction through
+  // ReputationUpdated rather than a slash event, so a large withdrawal is the
+  // closest thing left to watch.
   client.watchContractEvent({
     address: CONTRACTS.AgentRegistry,
     abi: agentRegistryAbi,
-    eventName: "StakeSlashed",
+    eventName: "StakeWithdrawn",
     onLogs(logs) {
       for (const log of logs) {
         const args = eventArgs(log);
         fireAlert({
-          level: "CRITICAL",
+          level: "WARN",
           source: "AgentRegistry",
-          message: `Stake slashed: ${formatEther(args.amount as bigint)} ETH — ${args.reason}`,
+          message: `Stake withdrawn: ${formatEther(args.amount as bigint)} ETH`,
           data: {
             agent: args.agent,
             amount: formatEther(args.amount as bigint) + " ETH",
-            reason: args.reason,
           },
           timestamp: ts(),
         });

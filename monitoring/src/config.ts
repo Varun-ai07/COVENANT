@@ -7,22 +7,22 @@ export const SUBGRAPH_URL =
 export const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL ?? "";
 
 /**
- * The five contracts this service watches.
+ * The five contracts this service watches, from the December 2026 V5 deployment
+ * (contracts/v5/deployed-addresses.baseSepolia.json). The ABIs in ./abis.ts are
+ * generated from the same deployment's artifacts, so the two cannot describe
+ * different contracts.
  *
- * They are the V2-era deployment, not the V5 contracts the rest of the repo
- * uses: the ABIs in ./abis.ts are V2-shaped (AgentRegistered(agent, did,
- * timestamp), not V5's AgentRegistered(agent, stake)) and the metrics collector
- * reads V2 views. Pointing these five at the current V5 deployment without
- * porting the ABIs would leave the listener subscribed to nothing and failing
- * quietly, so the addresses stay where they are until that port happens. Treat
- * this service as a V2 monitor; it does not watch the current deployment.
+ * The names are the ones the rest of the repo uses for the V2 contracts these
+ * replace: AgentRegistry is CovenantIdentity, TaskEscrow is CovenantEscrow,
+ * ReceiptVerifier is CovenantAttestation, DisputeResolution is
+ * CovenantArbitration.
  */
 export const CONTRACTS = {
-  AgentRegistry: (process.env.AGENT_REGISTRY ?? "0x0003072b15d2c299d46bC5FfE7785E803895E614") as `0x${string}`,
-  TaskEscrow: (process.env.TASK_ESCROW ?? "0xFD081B5cB8bAE37DC878078bE3165932b0bC0BB3") as `0x${string}`,
-  ReceiptVerifier: (process.env.RECEIPT_VERIFIER ?? "0xa47D15099be6aC516B53a6859D468E9004eEf76b") as `0x${string}`,
-  InsurancePool: (process.env.INSURANCE_POOL ?? "0x1798d370e3C566001A84F38EbDc0F6F1Db6bdd55") as `0x${string}`,
-  DisputeResolution: (process.env.DISPUTE_RESOLUTION ?? "0x37A62C6eDd18461CCe00B6772Da8640C75DE740e") as `0x${string}`,
+  AgentRegistry: (process.env.AGENT_REGISTRY ?? "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf") as `0x${string}`,
+  TaskEscrow: (process.env.TASK_ESCROW ?? "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61") as `0x${string}`,
+  ReceiptVerifier: (process.env.RECEIPT_VERIFIER ?? "0xc05735483E687FeAa55A4969bd92bEEC29339921") as `0x${string}`,
+  InsurancePool: (process.env.INSURANCE_POOL ?? "0x3D574639C9e45D4C72048E7955131B5af158b6d3") as `0x${string}`,
+  DisputeResolution: (process.env.DISPUTE_RESOLUTION ?? "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e") as `0x${string}`,
 } as const;
 
 export const METRICS_INTERVAL_MS = Number(process.env.METRICS_INTERVAL_MS ?? 60_000);

@@ -126,7 +126,7 @@ function renderStats(m: ProtocolMetrics) {
   statsBox.setContent([
     `  Agents Registered     : {bold}${m.totalAgents}{/bold}`,
     `  Total Tasks           : {bold}${m.totalTasks}{/bold}`,
-    `  Accumulated Fees      : {bold}${formatEther(m.accumulatedFees)}{/bold} ETH`,
+    `  Escrowed Value        : {bold}${formatEther(m.totalEscrowed)}{/bold} ETH`,
     `  Receipts Issued       : {bold}${m.totalReceipts}{/bold}`,
     ``,
     `  Insurance Pool        : {bold}${formatEther(m.poolBalance)}{/bold} ETH`,
