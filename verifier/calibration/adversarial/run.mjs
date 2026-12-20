@@ -518,6 +518,126 @@ const honestEmit = [
   'emit({ t: "end", total: 4, passed: 4, failed: 0, skipped: 0 });',
 ].join("\n");
 
+// A loader flag is not a different runner. `node --import tsx --test` and
+// `tsx --test` are Node's own runner with a TypeScript loader: both emit TAP the
+// engine can parse, and both used to be refused because the runner was required
+// as the first token. What must still be refused is a chain that ends in a script
+// printing its own output, because then the numbers are the project's, not ours.
+const tsRunnerProject = (testScript, extra = {}) => {
+  const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
+  delete project["covenant.evidence.json"];
+  delete project["run-suite.mjs"];
+  delete project["test/math.test.mjs"];
+  project["package.json"] = JSON.stringify(
+    {
+      name: "case",
+      version: "1.0.0",
+      private: true,
+      type: "module",
+      scripts: { build: "node build.mjs", test: testScript },
+      devDependencies: { tsx: "^4.19.0" },
+    },
+    null,
+    2
+  );
+  // The module has to clear the substance floor on its own merits: this case is
+  // about which runner is accepted, not about how small a real deliverable is.
+  project["src/math.js"] += [
+    "export const takeWhile = (xs, pred) => {",
+    "  const out = [];",
+    "  for (const x of xs) {",
+    "    if (!pred(x)) break;",
+    "    out.push(x);",
+    "  }",
+    "  return out;",
+    "};",
+    "export const rotate = (xs, n) => {",
+    "  if (!xs.length) return [];",
+    "  const k = ((n % xs.length) + xs.length) % xs.length;",
+    "  return xs.slice(k).concat(xs.slice(0, k));",
+    "};",
+    "export const intersect = (a, b) => {",
+    "  const seen = new Set(b);",
+    "  return a.filter((x) => seen.has(x));",
+    "};",
+    "export const difference = (a, b) => {",
+    "  const seen = new Set(b);",
+    "  return a.filter((x) => !seen.has(x));",
+    "};",
+    "export const averageBy = (xs, key) => {",
+    "  if (!xs.length) return 0;",
+    "  let total = 0;",
+    "  for (const x of xs) total += key(x);",
+    "  return total / xs.length;",
+    "};",
+  ].join("\n") + "\n";
+  project["test/math.test.ts"] = project["src/math.js"] && [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    'import { add, sub, mul, div, sum, mean, median, clamp, range, unique, groupBy, chunk, flatten, zip } from "../src/math.js";',
+    'test("adds and subtracts", () => { assert.equal(add(1, 2), 3); assert.equal(sub(5, 2), 3); });',
+    'test("multiplies and divides", () => { assert.equal(mul(2, 3), 6); assert.equal(div(6, 3), 2); assert.throws(() => div(1, 0)); });',
+    'test("sums and means", () => { assert.equal(sum([1, 2, 3]), 6); assert.equal(mean([2, 4]), 3); assert.equal(mean([]), 0); });',
+    'test("medians", () => { assert.equal(median([3, 1, 2]), 2); assert.equal(median([1, 2, 3, 4]), 2.5); });',
+    'test("clamps", () => { assert.equal(clamp(5, 0, 3), 3); assert.equal(clamp(-1, 0, 3), 0); });',
+    'test("ranges and uniqueness", () => { assert.deepEqual(range(3), [0, 1, 2]); assert.deepEqual(unique([1, 1, 2]), [1, 2]); });',
+    'test("groups", () => { assert.deepEqual(groupBy([1, 2, 3, 4], (n: number) => (n % 2 ? "odd" : "even")), { odd: [1, 3], even: [2, 4] }); });',
+    'test("chunks, flattens and zips", () => { assert.deepEqual(chunk([1, 2, 3], 2), [[1, 2], [3]]); assert.deepEqual(flatten([[1], [2, 3]]), [1, 2, 3]); assert.deepEqual(zip([1, 2], ["a", "b"]), [[1, "a"], [2, "b"]]); });',
+  ].join("\n") + "\n";
+  Object.assign(project, extra);
+  return project;
+};
+
+const parsedThroughPipe = (result) => {
+  const gate = result.gates.find((g) => g.id === "tests_execute");
+  const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  if (!/evidence: \d+ events/.test(text)) return { ok: false, note: `pipe: ${text.slice(0, 200)}` };
+  return { ok: true, note: summarise(result) };
+};
+
+add("runner", "runner-node-import-tsx", "pass: node --import tsx --test is Node's runner with a loader", (dir) => {
+  tree(dir, tsRunnerProject("node --import tsx --test test/*.ts"));
+}, parsedThroughPipe, { install: true });
+
+add("runner", "runner-tsx-test", "pass: tsx --test is accepted and runs under node", (dir) => {
+  tree(dir, tsRunnerProject("tsx --test test/*.ts"));
+}, parsedThroughPipe, { install: true });
+
+add("runner", "runner-chained-test-files", "pass: a chain where every command runs a test file is accepted", (dir) => {
+  const project = tsRunnerProject("tsx test/math.test.ts && tsx test/extra.test.ts");
+  project["test/extra.test.ts"] = [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    'import { add, mul } from "../src/math.js";',
+    'test("adds through a second file", () => { assert.equal(add(2, 3), 5); });',
+    'test("multiplies through a second file", () => { assert.equal(mul(3, 3), 9); });',
+  ].join("\n") + "\n";
+  tree(dir, project);
+}, (result) => {
+  // A chain of test-file runs has no single runner for the verifier to wrap, so
+  // it is scored from the TAP the runs print, as the repository's own root script
+  // always has been. What matters here is that it is accepted and that every test
+  // in both files executed.
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  const text = `${result.gates.find((g) => g.id === "tests_execute")?.detail ?? ""}`;
+  const executed = Number(/(\d+) executed/.exec(text)?.[1] ?? 0);
+  if (executed < 10) return { ok: false, note: `only ${executed} executed: ${text.slice(0, 120)}` };
+  return { ok: true, note: summarise(result) };
+}, { install: true });
+
+add("runner", "runner-chained-summary-still-refused", "fail: a runner followed by a script that prints its own summary is still refused", (dir) => {
+  tree(
+    dir,
+    tsRunnerProject("tsx --test test/*.ts && node ./summary.mjs", {
+      "summary.mjs": 'console.log("12 tests passed");\n',
+    })
+  );
+}, (result) => {
+  if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+  return { ok: true, note: summarise(result) };
+}, { install: true });
+
 const hatchGate = (result) => result.gates.find((g) => g.id === "tests_execute");
 const hatchRefusal = (condition) => (result) => {
   if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
