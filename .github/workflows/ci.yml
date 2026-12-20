@@ -215,3 +215,36 @@ jobs:
         run: python -c "import covenant_sdk; print('covenant_sdk', covenant_sdk.__version__)"
       - name: Run the SDK tests
         run: python -m unittest discover -s covenant-sdk-python/tests -v
+
+  reaping:
+    # The sandbox leaks one zombie and one pid namespace per step unless the
+    # server runs under something that waits. This builds the wrapper and proves
+    # it holds the counts flat, so it cannot rot silently.
+    name: Reaping init — build and flat proof
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: Build every workspace package
+        run: npm run build
+      - name: Build covenant-init
+        id: init
+        run: |
+          if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
+            npm run build:init --workspace @varun-ai07/covenant-mcp
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No C compiler on this runner: covenant-init was not built and the flat proof did not run. Deployments still need an init (docker --init, tini, s6)."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: The leak, for the record
+        if: steps.init.outputs.built == 'true'
+        run: node verifier/proofs/reaping-flat.mjs --steps 100
+      - name: The same run under covenant-init, which must be flat
+        if: steps.init.outputs.built == 'true'
+        run: mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat

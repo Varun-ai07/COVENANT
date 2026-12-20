@@ -5,12 +5,14 @@
  * with a TypeScript loader; both emit TAP and the engine can parse them. They used
  * to be refused because the runner was required as the first token. The forms that
  * print their own output must still be refused.
+ *
+ * Every check is a node:test subtest, so `node --test` runs them. This file used to
+ * sit in test/ as a hand-rolled test array, which meant nothing executed it once
+ * the suite moved to node --test.
  */
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { parseNodeTestCommand } from "../src/lib/verify.js";
-
-const tests: Array<[string, () => Promise<void> | void]> = [];
-const test = (name: string, fn: () => Promise<void> | void) => tests.push([name, fn]);
 
 test("the loader flag is kept and the globs survive", () => {
   const parsed = parseNodeTestCommand("node --import tsx --test test/*.ts");
@@ -47,16 +49,3 @@ test("flags with values are kept as pairs, not split", () => {
   assert.deepEqual(parsed.flags, ["--experimental-strip-types"]);
   assert.deepEqual(parsed.globs, ["src/a.test.ts"]);
 });
-
-let failed = 0;
-for (const [name, fn] of tests) {
-  try {
-    await fn();
-    console.log(`  ok   ${name}`);
-  } catch (err) {
-    failed++;
-    console.error(`  FAIL ${name}\n       ${(err as Error).message}`);
-  }
-}
-console.log(`\nrunner-detection: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);

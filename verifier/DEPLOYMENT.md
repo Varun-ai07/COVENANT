@@ -1,0 +1,78 @@
+# Deploying the verifier
+
+The engine scores a repository by running its build and its tests inside a
+sandbox: `bwrap` with the network unshared, the pid namespace unshared, and the
+tree bound read-only where it can be. That isolation is worth its cost, and one
+part of the cost has to be paid by whoever deploys the server.
+
+## The leak: one zombie and one namespace per sandboxed step
+
+`--unshare-pid` makes bwrap fork a child that becomes PID 1 in the new pid
+namespace. When the sandbox ends, that child is reparented to the container's
+PID 1. A container's PID 1 is usually the application itself, which never calls
+`wait()`, so the child stays a zombie and its user namespace lives on.
+
+Measured on the async engine, on a box running the MCP server directly:
+
+| sandboxed steps | processes | zombies | pid namespaces |
+| --- | --- | --- | --- |
+| before, 100-step run | 111 | 41 | 104 |
+| after, 100-step run | 212 | 142 | 205 |
+
+That is 1.01 processes, 1.01 zombies and 1.01 namespaces per sandboxed step. A
+verifier that scores a few hundred repositories in a day will exhaust a
+container's process table and its namespace limit.
+
+The zombies already on a box when you start belong to its PID 1 and nothing will
+ever reap them. That is the whole argument for running the server under an init:
+whatever is above it has to be something that waits.
+
+## What to do about it, in order of preference
+
+1. **Use the platform's init.** It is one flag or one line and it needs nothing
+   from us:
+   - Docker: `docker run --init ...`
+   - Kubernetes: `shareProcessNamespace` with an init that reaps, or a
+     `tini`/`s6` entrypoint
+   - systemd: `KillMode=mixed` and the service as a normal unit, which reaps
+     through systemd itself
+   - Compose: `init: true`
+
+2. **Run the server under `covenant-init`** when the host has no init available.
+   It is a small C wrapper in `mcp/tools/covenant-init.c`: it sets
+   `PR_SET_CHILD_SUBREAPER`, forks the server, and waits for every child rather
+   than only the one it started, so anything the server leaves behind reparents
+   to it and is reaped there. Exit status and signals pass through, and bwrap
+   still unshares the pid namespace; isolation is unchanged.
+
+   ```
+   npm run build:init --workspace @varun-ai07/covenant-mcp
+   mcp/tools/covenant-init node mcp/dist/index.js --stdio
+   ```
+
+   The build is best effort by design. Without a C compiler it prints that no
+   compiler was found, says to use an init from elsewhere, and exits 0. A
+   verifier that cannot install on a machine without gcc would be worse than one
+   that leaks a namespace slowly, so no build or install step depends on it.
+
+## Proof
+
+`verifier/proofs/reaping-flat.mjs` counts processes, zombies and pid namespaces
+around a run of real sandboxed steps:
+
+```
+node verifier/proofs/reaping-flat.mjs --steps 100                     # the leak
+mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs \
+  --steps 100 --assert-flat                                           # flat
+```
+
+On this box, 300 steps under `covenant-init` moved none of the three counts: 213
+processes, 142 zombies and 205 namespaces before, and the same three numbers
+after. The 142 are the ones already there from earlier unwrapped runs, owned by
+the container's PID 1.
+
+CI runs the same proof on every push when a C compiler is present, and says so
+loudly when it is not, so the wrapper cannot rot silently.
+
+See also `docs/sandbox-namespace-requirement.md` for the measurement that first
+found the leak.
