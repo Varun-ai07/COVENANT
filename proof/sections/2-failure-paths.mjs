@@ -8,9 +8,9 @@
 import { ethers } from "ethers";
 import { runSection, check, pass, fail, observe } from "../lib/checks.mjs";
 import {
-import { attestationArgs } from "../lib/attestation.mjs";
   contracts, wallets, register, createTask, submit, complete, taskRecord, submitVerdict, STATUS, eth, chainId,
 } from "../lib/seed.mjs";
+import { attestationArgs } from "../lib/attestation.mjs";
 
 const JUNK = "https://github.com/octocat/Hello-World";
 const GOOD = "https://github.com/Varun-ai07/COVENANT";

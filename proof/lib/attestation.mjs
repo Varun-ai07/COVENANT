@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import { provider } from "./chain.mjs";
 import { createHash } from "node:crypto";
 
 /**
@@ -43,7 +44,7 @@ export function sha256Hex(bytes) {
 }
 
 export async function submissionDomain(escrow) {
-  const { chainId } = await ethers.provider.getNetwork();
+  const { chainId } = await provider().getNetwork();
   return { name: "CovenantEscrow", version: "5", chainId, verifyingContract: await escrow.getAddress() };
 }
 
@@ -56,12 +57,12 @@ export async function attestationArgs(escrow, signer, taskId, overrides = {}) {
   const ids = fakeGitIds(overrides.seed ?? String(taskId));
   const commit = overrides.commit ?? "0x" + ids.commit;
   const tree = overrides.tree ?? ids.tree;
-  const now = (await ethers.provider.getBlock("latest")).timestamp;
+  const now = (await provider().getBlock("latest")).timestamp;
 
   const struct = {
     version: 1,
     taskId: BigInt(taskId),
-    chainId: overrides.chainId ?? (await ethers.provider.getNetwork()).chainId,
+    chainId: overrides.chainId ?? (await provider().getNetwork()).chainId,
     escrow: overrides.escrow ?? (await escrow.getAddress()),
     worker: overrides.worker ?? signer.address,
     commit,
