@@ -145,6 +145,24 @@ describe("CovenantArbitration — bonded arbiter and the challenge window", func
     expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(arbiterBefore - required);
   });
 
+  // The third shape: an arbiter bond larger than the challenge the party offers.
+  // The contract refuses that at challenge time, not at resolve time, so the test
+  // has to prove the refusal where it happens and name the shortfall.
+  it("R5 — a challenge bond smaller than the arbiter's is refused at challenge time", async function () {
+    const { disputeId } = await disputedTask();
+    await arbitration.connect(arbiter).postArbiterBond({ value: BOND });
+    await rule(disputeId, RULING.WorkerWins, 0);
+    const required = await arbitration.arbiterBondByDispute(disputeId);
+    expect(required).to.be.greaterThan(0n);
+
+    await expect(arbitration.connect(worker).challengeRuling(disputeId, { value: required - 1n }))
+      .to.be.revertedWithCustomError(arbitration, "BondTooSmall");
+    expect(await arbitration.challengeOpen(disputeId)).to.equal(false);
+    // And the exact bond is enough, so the boundary is the bond and not more.
+    await arbitration.connect(worker).challengeRuling(disputeId, { value: required });
+    expect(await arbitration.challengeOpen(disputeId)).to.equal(true);
+  });
+
   it("R2 — an unchallenged ruling pays, but only after the delay", async function () {
     const { taskId, disputeId } = await disputedTask();
     await arbitration.connect(arbiter).postArbiterBond({ value: BOND });
