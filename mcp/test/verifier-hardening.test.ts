@@ -240,5 +240,24 @@ test("a read-only extra bind cannot be written from inside the sandbox", () => {
   });
 }
 
+
+// ── no default escrow ───────────────────────────────────────
+// A default that points at an older deployment is a green proof of the wrong
+// contract. The bot refuses to run without an explicit address.
+{
+  const { resolveEscrowAddress } = await import("../../agents/lib/escrow-config.js");
+
+  test("an unset escrow is refused", () => {
+    assert.throws(() => resolveEscrowAddress({} as NodeJS.ProcessEnv), /COVENANT_ESCROW is not set/);
+  });
+  test("a malformed escrow is refused", () => {
+    assert.throws(() => resolveEscrowAddress({ COVENANT_ESCROW: "0x1234" } as NodeJS.ProcessEnv), /not an address/);
+  });
+  test("a set escrow is used as given", () => {
+    const addr = "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61";
+    assert.equal(resolveEscrowAddress({ COVENANT_ESCROW: addr } as NodeJS.ProcessEnv), addr);
+  });
+}
+
 console.log(`\n${tests.length - failed}/${tests.length} checks passed`);
 if (failed > 0) process.exit(1);

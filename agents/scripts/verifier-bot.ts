@@ -42,6 +42,7 @@ import {
   type Hex,
 } from "viem";
 import { baseSepolia } from "viem/chains";
+import { resolveEscrowAddress } from "../lib/escrow-config.js";
 import { privateKeyToAccount } from "viem/accounts";
 
 // ─── Environment ─────────────────────────────────────────────
@@ -82,9 +83,9 @@ loadEnvFile(join(REPO_ROOT, "agents", ".env"));
 
 // Configuration
 const CONFIG = {
-  // V5 escrow, from contracts/deployed-addresses.json; env wins when set.
-  escrow: (process.env.COVENANT_ESCROW ||
-    "0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77") as Address,
+  // The escrow this bot signs for, and only that one: no default, because a
+  // stale default is a green proof of the wrong deployment.
+  escrow: resolveEscrowAddress() as Address,
   rpc: process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org",
   /** How many of the newest tasks `pending` reads back through. */
   pendingLookback: Number(process.env.PENDING_LOOKBACK || 50),

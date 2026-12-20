@@ -1,0 +1,152 @@
+{
+  "schema": "covenant.verification.v1",
+  "generatedAt": "2026-12-20T11:50:23.933Z",
+  "engine": "covenant-verifier/3.1.0",
+  "deliverable": {
+    "repoUrl": "https://github.com/pallets/itsdangerous",
+    "commit": "672971d66a2ef9f85151e53283113f33d642dabd",
+    "treeSha256": "720ae7d08b85850b9aee38e5e41dd53ebf88ffd58039b40b462f2571e0fd8a92",
+    "algorithm": "sha256(sorted path + sha256(bytes))"
+  },
+  "score": 97,
+  "band": "pass",
+  "verdict": "pass",
+  "evidenceHash": "453c098917710f53c62e3bdbc4c049b8bf837c3c691e77cf7909e3c1cee6c72b",
+  "gates": [
+    {
+      "id": "build",
+      "passed": true,
+      "weight": 12,
+      "detail": "/tmp/covenant-venv-32763c07ee1e/bin/python -m compileall -q -x (^|/)(\\.covenant|node_modules|\\.git)/ . -> exit 0"
+    },
+    {
+      "id": "tests_execute",
+      "passed": true,
+      "weight": 12,
+      "detail": "/tmp/covenant-venv-32763c07ee1e/bin/python -c import os,sys\nsys.path[:0]=[p for p in ('src','.') if os.path.isdir(p)]\nimport pytest\nraise SystemExit(pytest.main(['-q','--no-header','-p','no:cacheprovider','-p','covenant_pytest_plugin'])) -> exit 0, 297 executed, 0 failed (evidence: 297 events)"
+    },
+    {
+      "id": "assertions",
+      "passed": true,
+      "weight": 6,
+      "detail": "57 real assertions (0 trivial filtered), 297 executed tests"
+    },
+    {
+      "id": "code_substance",
+      "passed": true,
+      "weight": 5,
+      "detail": "910 logic lines across 9 source files"
+    },
+    {
+      "id": "test_substance",
+      "passed": true,
+      "weight": 4,
+      "detail": "6 test files, 1 empty, 37 test cases, 5 touch the repo's own code (83%)"
+    },
+    {
+      "id": "secrets",
+      "passed": true,
+      "weight": 0,
+      "detail": "no live credential patterns in the tree"
+    }
+  ],
+  "signals": [
+    {
+      "id": "test_volume",
+      "points": 5.7,
+      "max": 6,
+      "detail": "297 executed tests"
+    },
+    {
+      "id": "assertion_volume",
+      "points": 2.1,
+      "max": 4,
+      "detail": "57 real assertions"
+    },
+    {
+      "id": "structure",
+      "points": 3,
+      "max": 3,
+      "detail": "2 source dirs, 1 test dirs, 9 source files, 36 files"
+    },
+    {
+      "id": "documentation",
+      "points": 2,
+      "max": 2,
+      "detail": "README.md, 1529 chars"
+    },
+    {
+      "id": "security",
+      "points": 3,
+      "max": 3,
+      "detail": "0 files with credential-shaped assignments, 0 files with eval/innerHTML/query interpolation"
+    },
+    {
+      "id": "hygiene",
+      "points": 1,
+      "max": 2,
+      "detail": "lockfile false, lint config false, gitignore true"
+    }
+  ],
+  "metrics": {
+    "files": 36,
+    "source_files": 9,
+    "test_files": 6,
+    "source_loc": 910,
+    "test_loc": 359,
+    "assertions": 57,
+    "trivial_assertions": 0,
+    "test_cases": 37,
+    "empty_test_files": 1,
+    "coupled_test_files": 5,
+    "executed_tests": 297,
+    "failed_tests": 0,
+    "ecosystem": "python",
+    "sandbox": "bwrap",
+    "secrets": 0,
+    "execution_evidence": "pipe",
+    "evidence_events": 297,
+    "evidence_rejected": 0,
+    "signal_points": 16.8
+  },
+  "secrets": [],
+  "commands": [
+    {
+      "step": "install",
+      "command": "/tmp/covenant-venv-32763c07ee1e/bin/pip download -q -d /tmp/covenant-verify-cache/wheels pytest ruff tox tox-uv freezegun",
+      "exitCode": 0,
+      "timedOut": false,
+      "output": ""
+    },
+    {
+      "step": "install",
+      "command": "/tmp/covenant-venv-32763c07ee1e/bin/pip install -q --no-index --find-links /tmp/covenant-verify-cache/wheels pytest ruff tox tox-uv freezegun",
+      "exitCode": 0,
+      "timedOut": false,
+      "output": ""
+    },
+    {
+      "step": "build",
+      "command": "/tmp/covenant-venv-32763c07ee1e/bin/python -m compileall -q -x (^|/)(\\.covenant|node_modules|\\.git)/ .",
+      "exitCode": 0,
+      "timedOut": false,
+      "output": ""
+    },
+    {
+      "step": "test",
+      "command": "/tmp/covenant-venv-32763c07ee1e/bin/python -c import os,sys\nsys.path[:0]=[p for p in ('src','.') if os.path.isdir(p)]\nimport pytest\nraise SystemExit(pytest.main(['-q','--no-header','-p','no:cacheprovider','-p','covenant_pytest_plugin']))",
+      "exitCode": 0,
+      "timedOut": false,
+      "output": "........................................................................ [ 24%]\n........................................................................ [ 48%]\n........................................................................ [ 72%]\n........................................................................ [ 96%]\n.........                                                                [100%]\n297 passed in 0.64s"
+    }
+  ],
+  "recommendations": [
+    "Empty test file: tests/test_itsdangerous/__init__.py"
+  ],
+  "attestation": {
+    "status": "submitted",
+    "reason": "the verdict was accepted by the escrow's simulation and sent",
+    "txHash": "0x1a1f9a4137ce11cf97de548dec541d0537e75717211b19391b6281d44d62bb82",
+    "nonce": "1"
+  }
+}
