@@ -59,6 +59,37 @@ jobs:
         run: npm run check:addresses
       - name: Build every workspace package
         run: npm run build
+      # dist/abis is gitignored but it ships: package.json has files: ["dist"],
+      # and config.ts imports the ABI JSONs, so tsc emits them into dist/abis and
+      # the tarball carries them. check-abis runs only in the contracts job, which
+      # never builds this, so a stale copy here would reach consumers with no red
+      # build anywhere. Compare the emitted copies against the source copies.
+      - name: MCP build carries the ABI copies the source carries
+        run: |
+          set -eu
+          if [ ! -d mcp/dist/abis ]; then
+            echo "mcp/dist/abis is missing: the build did not emit the ABI copies it ships"
+            exit 1
+          fi
+          bad=0
+          count=0
+          for f in mcp/dist/abis/*.json; do
+            [ -e "$f" ] || continue
+            count=$((count + 1))
+            base=$(basename "$f")
+            if [ ! -f "mcp/src/abis/$base" ]; then
+              echo "in the build with no source copy: $base"
+              bad=1
+              continue
+            fi
+            cmp -s "mcp/src/abis/$base" "$f" || { echo "differs from the source copy: $base"; bad=1; }
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "mcp/dist/abis holds no ABI copies: the build did not emit what it ships"
+            exit 1
+          fi
+          echo "checked $count ABI copy(ies) in the build against the source"
+          exit $bad
       - name: Lint
         run: npm run lint
       - name: Unit and CLI tests (shared-types, sdk, cli)
