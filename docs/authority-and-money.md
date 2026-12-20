@@ -1,0 +1,85 @@
+# Who can move escrowed money
+
+This note records what each privileged key in a COVENANT deployment can do to
+someone else's money. It exists because the answer for the current Base Sepolia
+deployment is "one key can do a lot", and that has to be written down rather
+than assumed away.
+
+State as of the Base Sepolia deployment recorded in
+`contracts/v5/deployed-addresses.baseSepolia.json`.
+
+## Roles
+
+| Role | Holder on Base Sepolia | How it is set |
+| --- | --- | --- |
+| Proxy owner (all 13 proxies) | deployer EOA `0x4749061B29e437D28B56fC7292DeF3276E7C1aF1` | set at deployment, transferable by `transferOwnership` |
+| Arbiter | `0xf5eB6502F034c9424A7C1B72578F73C9d3aD82B3` (separate key, rotated from the deployer) | `CovenantArbitration.setArbiter`, `onlyOwner` |
+| Verifier | `0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0` | `CovenantEscrow.setVerifier`, `onlyOwner` |
+| Client / worker | whoever opens and takes a task | — |
+
+## What the arbiter can do
+
+`submitRuling(disputeId, ruling, splitBps, signature)` requires both
+`msg.sender == arbiter` and a signature recovering to `arbiter`. `splitBps` is a
+`uint16` accepted over the whole range `0..10000`, so the arbiter chooses the
+split of the disputed task's escrow with no bound in either direction.
+
+`settleDispute` is permissionless: once a ruling exists, anyone can call it, and
+it hands the split to `CovenantEscrow.settleDisputedTask`, which pays the client
+and the worker and closes the task.
+
+Consequences:
+
+- A rogue arbiter can send 100% of a disputed escrow to the worker, or 0% to
+  the worker, on any task that reaches `Disputed`. It cannot reach the money on
+  an undisputed task: a normal release needs the client's approval and the
+  verifier's verdict.
+- The arbiter cannot pay itself directly. `settleDisputedTask` refuses
+  `msg.sender == task.client || msg.sender == task.worker`, and the arbiter is
+  never `msg.sender` there. But the rule does not stop it awarding everything to
+  a party it controls, so an arbiter that is also, say, the worker on a task it
+  disputed takes the whole escrow. A single arbiter EOA is therefore enough to
+  drain any disputed escrow to an accomplice.
+- Refusing to rule is also a power: the task stays `Disputed` and its escrow
+  stays locked. After `disputeVoidWindow` (default 14 days) anyone can void the
+  dispute, which returns both stakes, but the escrow itself still has to be
+  settled by the escrow owner.
+- The arbiter, or the owner, can void a dispute once the task has left
+  `Disputed` by another route.
+
+## What the proxy owner can do
+
+The owner outranks the arbiter on money:
+
+- `CovenantEscrow.settleDisputedTask` is callable by `authorizedArbitration`
+  **or the owner**, with any `clientBps`. The owner can settle any disputed task
+  unilaterally, without a ruling.
+- Every proxy is UUPS with `_authorizeUpgrade` gated on `onlyOwner`. The owner
+  can replace the code behind any address, including escrow and arbitration.
+- `pause()` / `unpause()` are `onlyOwner`, and escrow transfers are
+  `whenNotPaused`.
+- `emergencyWithdraw` is `onlyOwner`, bounded to the balance that is not
+  accounted for as escrow (the surplus rule), so it cannot take user escrow
+  directly — but an upgrade can.
+
+So with a single EOA as owner, that one key is the real custodian: it can settle
+disputes, rewrite the contracts, and stop withdrawals. Rotating the arbiter to a
+separate key separates dispute rulings from the deployer, and that is worth
+having, but it does not by itself make the deployment safe for other people's
+money.
+
+## What real money requires
+
+1. **Owner = multisig.** Transfer ownership of every proxy to a Safe (or
+   equivalent) with a threshold of at least 2, and remove the deployer EOA as
+   sole owner. This is the change that matters most, because the owner can
+   upgrade and settle.
+2. **Arbiter = multisig or a bonded arbitration contract.** Either a Safe that
+   rules, or a contract that requires a bond, a challenge window and an appeal
+   before a ruling can be settled, so one key cannot decide a split alone.
+3. **A dispute delay before payout.** A ruling that pays out only after a delay
+   longer than the challenge window gives the other party a route to escalate.
+
+Until (1) and (2) are done, the deployment should be described as a testnet
+deployment operated by one key, not as escrow that is safe for third-party
+funds.
