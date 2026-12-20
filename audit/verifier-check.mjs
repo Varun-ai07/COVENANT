@@ -61,11 +61,24 @@ const sub = await escrow.connect(worker).submitWork(taskId, deliverable);
 const rcSub = await sub.wait();
 console.log(`HASH\tsubmitWork\t${rcSub.hash}\t${link(rcSub.hash)}\tgas ${rcSub.gasUsed}`);
 
+// The client's approval exists before the verdict, so the gate can be tested
+// with a signature that is genuinely valid: only the missing verdict may refuse it.
+const chainId = Number((await p.getNetwork()).chainId);
+const digest = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskId, chainId, escrowAddr]);
+const approval = await client.signMessage(ethers.getBytes(digest));
+
+let refusedWithoutVerdict = false;
+try {
+  await escrow.connect(client).completeTask.staticCall(taskId, approval);
+} catch (e) {
+  refusedWithoutVerdict = true;
+}
+check(refusedWithoutVerdict, "the escrow refuses to release on a valid client signature alone", "completeTask reverts without a verdict", refusedWithoutVerdict ? "reverted" : "it paid");
+
 const { scoreRepository } = await import("../mcp/dist/lib/verify.js");
 const result = scoreRepository(ROOT, { repoUrl: ROOT, requirements: "agent task escrow", depth: "standard" });
 check(result.score >= 70 && result.verdict === "pass", "the real verifier scores this tree as a pass", ">= 70 and pass", `${result.score}/100 ${result.verdict}`);
 
-const chainId = Number((await p.getNetwork()).chainId);
 const issuedAt = BigInt(Number((await p.getBlock("latest")).timestamp));
 const nonce = BigInt(Number(await escrow.verdictNonce(taskId)) + 1);
 const value = { taskId, worker: worker.address, deliverableHash: deliverable, score: result.score, nonce, issuedAt };
@@ -86,13 +99,18 @@ const rcV = await vtx.wait();
 console.log(`HASH\tsubmitVerdict\t${rcV.hash}\t${link(rcV.hash)}\tgas ${rcV.gasUsed}`);
 check(await escrow.hasPassingVerdict(taskId), "the verdict on chain is passing", "true", String(await escrow.hasPassingVerdict(taskId)));
 
-const digest = ethers.solidityPackedKeccak256(["uint256", "uint256", "address"], [taskId, chainId, escrowAddr]);
-const approval = await client.signMessage(ethers.getBytes(digest));
+const clientBefore = await p.getBalance(client.address);
+const workerBefore = await p.getBalance(worker.address);
 const ctx = await escrow.connect(client).completeTask(taskId, approval);
 const rcC = await ctx.wait();
+const clientAfter = await p.getBalance(client.address);
+const workerAfter = await p.getBalance(worker.address);
+const taskPaid = await escrow.getTask(taskId);
 console.log(`HASH\tcompleteTask\t${rcC.hash}\t${link(rcC.hash)}\tgas ${rcC.gasUsed}`);
 const task = await escrow.getTask(taskId);
 check(Number(task.status) === 5, "the client releases the escrow on a signed verdict", "status Completed (5)", `status ${task.status}`);
+console.log(`NOTE\tclient spent ${ethers.formatEther(clientBefore - clientAfter)} ETH (task ${ethers.formatEther(amount)} plus gas)`);
+console.log(`NOTE\tworker received ${ethers.formatEther(workerAfter - workerBefore)} ETH`);
 
 console.log(`SUMMARY\t${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);
