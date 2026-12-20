@@ -5,6 +5,12 @@
 import { ethers } from "ethers";
 import { withChain, runCapture, CONTRACTS_DIR, ROOT } from "../proof/lib/chain.mjs";
 
+// This flow scores the repository as its own deliverable, and verifier/calibration/
+// fixtures carries planted credentials on purpose. Tell the engine it is looking at
+// the corpus, exactly as proof/run.mjs does, or the secrets gate fails the tree and
+// the score drops below the release threshold for the wrong reason.
+process.env.COVENANT_VERIFIER_CORPUS = "1";
+
 const eth = (v) => `${ethers.formatEther(v)} ETH`;
 let passCount = 0, failCount = 0;
 function check(ok, name, expected, actual) {
@@ -61,9 +67,17 @@ const body = async (addresses) => {
   await tA.wait(); h("A3 escrow.createTask (0.5 ETH escrowed)", tA);
   const taskA = await escrow.taskCount();
 
-  const deliverableA = ethers.id("deliverable-A-commit");
-  const sA = await escrow.connect(worker).submitWork(taskA, deliverableA);
-  await sA.wait(); h("A4 escrow.submitWork", sA);
+  // A submission carries a worker-signed attestation now; the bare hash this flow
+  // used to pass reverts AttestationRequired on the upgraded escrow.
+  const { submitAttested } = await import("../proof/lib/attestation.mjs");
+  const sA = await submitAttested(escrow, worker, taskA, {
+    repoUrl: "https://github.com/Varun-ai07/COVENANT",
+    seed: "flow-A",
+  });
+  h("A4 escrow.submitWork(attestation)", { hash: sA });
+  // The verdict binds to what the escrow stored, which is keccak(attestation),
+  // not a URL hash this flow computed by hand.
+  const deliverableA = (await taskRecord(taskA)).metaHash;
 
   // Real verifier score on the tree that is being released.
   const { scoreRepository } = await import("../mcp/dist/lib/verify.js");
@@ -92,8 +106,11 @@ const body = async (addresses) => {
   const tB = await escrow.connect(client).createTask(worker.address, ethers.parseEther("0.4"), deadlineB, ethers.id("spec-B"), { value: ethers.parseEther("0.4") });
   await tB.wait(); h("B1 escrow.createTask (0.4 ETH escrowed)", tB);
   const taskB = await escrow.taskCount();
-  const sB = await escrow.connect(worker).submitWork(taskB, ethers.id("deliverable-B"));
-  await sB.wait(); h("B2 escrow.submitWork", sB);
+  const sB = await submitAttested(escrow, worker, taskB, {
+    repoUrl: "https://github.com/Varun-ai07/COVENANT",
+    seed: "flow-B",
+  });
+  h("B2 escrow.submitWork(attestation)", { hash: sB });
 
   const dB = await arbitration.connect(client).createDispute(taskB, ethers.id("evidence-B"));
   await dB.wait(); h("B3 arbitration.createDispute", dB);
@@ -105,14 +122,23 @@ const body = async (addresses) => {
   check(onChainArbiter === arbiter.address, "the arbiter is its own key, not the deployer", arbiter.address, `${onChainArbiter}${onChainArbiter === deployer.address ? " (the deployer)" : ""}`);
 
   const rulingMsg = ethers.solidityPackedKeccak256(["uint256", "uint8", "uint16", "uint256", "address"], [disputeB, 1, 0, chainId, arbAddr]);
-  // The owner cannot rule, even holding the proxy: only the arbiter key can.
-  let ownerRuleErr = "";
-  try {
-    const badSig = await deployer.signMessage(ethers.getBytes(rulingMsg));
-    const bad = await arbitration.connect(deployer).submitRuling(disputeB, 1, 0, badSig);
-    await bad.wait();
-  } catch (e) { ownerRuleErr = (e.shortMessage || e.message || "").slice(0, 120); }
-  check(ownerRuleErr.length > 0, "the proxy owner cannot submit a ruling", "submitRuling reverts for a non-arbiter", ownerRuleErr || "it succeeded");
+  // The owner cannot rule, even holding the proxy: only the arbiter key can. That is
+  // only a fact where the arbiter is a key of its own. The local deployment sets the
+  // arbiter to the deployer (contracts/scripts/deploy-v5.cjs initializes
+  // CovenantArbitration with [escrow, deployer.address], and proof section 2 signs
+  // rulings with the deployer), so on a local chain the owner IS the arbiter and
+  // there is no second key to refuse.
+  if (onChainArbiter === deployer.address) {
+    note("local chain: the arbiter is the deployer, so the owner-ruling refusal is not assertable here");
+  } else {
+    let ownerRuleErr = "";
+    try {
+      const badSig = await deployer.signMessage(ethers.getBytes(rulingMsg));
+      const bad = await arbitration.connect(deployer).submitRuling(disputeB, 1, 0, badSig);
+      await bad.wait();
+    } catch (e) { ownerRuleErr = (e.shortMessage || e.message || "").slice(0, 120); }
+    check(ownerRuleErr.length > 0, "the proxy owner cannot submit a ruling", "submitRuling reverts for a non-arbiter", ownerRuleErr || "it succeeded");
+  }
 
   const rulingSig = await arbiter.signMessage(ethers.getBytes(rulingMsg));
   const rlB = await arbitration.connect(arbiter).submitRuling(disputeB, 1, 0, rulingSig);
