@@ -52,10 +52,10 @@ export function registerRouterTools(server: McpServer): void {
         "Batch multiple contract calls in one transaction via COVENANTRouter on COVENANT.\n" +
         "ACTIONS:\n" +
         "  multicall   — Execute 2-10 contract calls atomically. Each call needs target (address), data (hex calldata), and optional value.\n" +
-        "  quickstart  — Register as agent AND create a task in a single transaction. One-shot for fresh wallets. WARNING: on a V5 deployment the router calls the contracts with V1 selectors and the task call reverts; register and create with corven_agent and corven_task instead.\n" +
+        "  quickstart  — NOT AVAILABLE on this deployment: it calls the V5 contracts with V1 selectors, and no V5 router is deployed to fix that. Use corven_agent({ action: 'register' }) and corven_task({ action: 'create' }).\n" +
         "WORKFLOW: Encode your calls, then batch them here. Up to 10 calls per batch.\n" +
         "WHEN TO USE: When you need multiple on-chain state changes to happen atomically, or to save gas on multiple sequential operations.\n\n" +
-        "NEXT STEP: After quickstart, wait for worker submission then verify with corven_task({ action: 'verify' })\n\n" +
+        "NEXT STEP: For a single call, use the tool that owns it. For several, encode them here and send one multicall.\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
         "OUTPUT RULES:\n" +
         "- Present results as clean, readable text. Never show raw JSON.\n" +
@@ -128,61 +128,19 @@ export function registerRouterTools(server: McpServer): void {
           }
 
           case "quickstart": {
-            const parsed = quickstartSchema.safeParse({
-              name: params.name,
-              capabilities: params.capabilities,
-              worker: params.worker,
-              payment: params.payment,
-              deadline: params.deadline,
-              descriptionHash: params.descriptionHash,
-            });
-            if (!parsed.success) {
-              return formatStructuredError(
-                "Invalid input for quickstart.",
-                parsed.error.issues.map((e) => e.message).join("; "),
-                "Provide name, capabilities, worker, payment, deadline, descriptionHash.",
-                true
-              );
-            }
-            const { name, capabilities, worker, payment, deadline, descriptionHash } = parsed.data;
-            const paymentWei = parseEther(payment);
-            // registerAndCreateTask(address agentRegistry, address taskEscrow,
-            // string name, string[] capabilities, address worker, uint256
-            // payment, uint256 deadline, string descriptionHash). The tool
-            // passed six values starting with the name, and BigInt(payment) on
-            // a decimal string.
-            //
-            // The contract then calls the registry and the escrow with V1
-            // selectors — register(string,string[]) and
-            // createTask(address,uint256,uint256,string) — which the V5
-            // contracts do not have. The registry call is ignored when it
-            // fails; the task call is not, so this reverts with "task creation
-            // failed" against a V5 deployment. That is a contract-side defect,
-            // reported rather than worked around here.
-            const registry = CONTRACTS.AgentRegistry as Address;
-            const escrow = CONTRACTS.TaskEscrow as Address;
-            const registrationFee = parseEther("0.001");
-            if (!params.confirm) {
-              return formatReadResult({
-                confirmationRequired: true,
-                action: "Register agent AND create task in one transaction",
-                cost: `${formatEther(paymentWei)} ETH task payment + ${formatEther(registrationFee)} ETH registration fee`,
-                reason: "Registers agent and locks payment in escrow",
-                warning:
-                  "COVENANTRouter.registerAndCreateTask calls the V5 contracts with V1 function selectors, so on a V5 deployment the task call fails and the whole transaction reverts. Use corven_agent({ action: 'register' }) and corven_task({ action: 'create' }) instead until the router is fixed.",
-                toProceed: "Call corven_router again with confirm: true",
-              }, "CONFIRMATION REQUIRED");
-            }
-
-            const result = await executeOrPrepare(
-              CONTRACTS.COVENANTRouter as Address,
-              ROUTER_ABI,
-              "registerAndCreateTask",
-              [registry, escrow, name, capabilities, worker as Address, paymentWei, BigInt(deadline), descriptionHash],
-              paymentWei + registrationFee
-            );
-
-            return formatTxResult(result);
+            // The June router's registerAndCreateTask calls the registry and the
+            // escrow with V1 selectors - register(string,string[]) and
+            // createTask(address,uint256,uint256,string) - which the V5
+            // contracts do not have. No V5 router is deployed, so there is
+            // nothing to point this at and the transaction can only revert.
+            // Say so instead of building it.
+            return formatReadResult({
+              info: "Quickstart is not available on this deployment.",
+              reason:
+                "COVENANTRouter.registerAndCreateTask calls the V5 contracts with V1 function selectors, so the task call reverts, and no V5 router is deployed. Multicall on the same router works and is unchanged.",
+              instead:
+                "corven_agent({ action: 'register' }) then corven_task({ action: 'create' }) - two transactions, same result.",
+            }, "Quickstart — Not Available");
           }
 
           default:

@@ -13,7 +13,7 @@ from web3 import Web3
 from web3.contract import Contract
 from web3.types import TxReceipt, Wei
 
-from .config import SDKConfig
+from .config import LEGACY_V1_ADDRESSES, SDKConfig
 from .types import (
     VerdictRecord,
     AgentData,
@@ -110,13 +110,19 @@ class CovenantSDK:
         self._receipt_abi = _load_abi("ReceiptVerifier")
         self._dispute_abi = _load_abi("DisputeArbitration")
 
+        # The V1 ABIs below only speak to the V1 contracts, so they get the V1
+        # addresses: the AgentRegistry/TaskEscrow names on ContractAddresses are
+        # aliases for their V5 replacements now, and a V5 contract has none of
+        # these functions.
+        legacy = LEGACY_V1_ADDRESSES.get(self._config.chain_id, LEGACY_V1_ADDRESSES[84532])
+
         # Build contract instances
         self._registry: Contract = self._w3.eth.contract(
-            address=Web3.to_checksum_address(self._addresses.AgentRegistry),
+            address=Web3.to_checksum_address(legacy["AgentRegistry"]),
             abi=self._registry_abi,
         )
         self._escrow: Contract = self._w3.eth.contract(
-            address=Web3.to_checksum_address(self._addresses.TaskEscrow),
+            address=Web3.to_checksum_address(legacy["TaskEscrow"]),
             abi=self._escrow_abi,
         )
         self._market: Contract = self._w3.eth.contract(
@@ -132,15 +138,15 @@ class CovenantSDK:
             abi=self._collective_abi,
         )
         self._insurance: Contract = self._w3.eth.contract(
-            address=Web3.to_checksum_address(self._addresses.AgentInsurance),
+            address=Web3.to_checksum_address(legacy["AgentInsurance"]),
             abi=self._insurance_abi,
         )
         self._receipt: Contract = self._w3.eth.contract(
-            address=Web3.to_checksum_address(self._addresses.ReceiptVerifier),
+            address=Web3.to_checksum_address(legacy["ReceiptVerifier"]),
             abi=self._receipt_abi,
         )
         self._dispute: Contract = self._w3.eth.contract(
-            address=Web3.to_checksum_address(self._addresses.DisputeArbitration),
+            address=Web3.to_checksum_address(legacy["DisputeArbitration"]),
             abi=self._dispute_abi,
         )
         # V5 contracts — everything below reads these, not the V1 pair.

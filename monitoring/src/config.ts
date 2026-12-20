@@ -6,6 +6,17 @@ export const SUBGRAPH_URL =
   "https://api.studio.thegraph.com/query/1753884/local";
 export const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL ?? "";
 
+/**
+ * The five contracts this service watches.
+ *
+ * They are the V2-era deployment, not the V5 contracts the rest of the repo
+ * uses: the ABIs in ./abis.ts are V2-shaped (AgentRegistered(agent, did,
+ * timestamp), not V5's AgentRegistered(agent, stake)) and the metrics collector
+ * reads V2 views. Pointing these five at the current V5 deployment without
+ * porting the ABIs would leave the listener subscribed to nothing and failing
+ * quietly, so the addresses stay where they are until that port happens. Treat
+ * this service as a V2 monitor; it does not watch the current deployment.
+ */
 export const CONTRACTS = {
   AgentRegistry: (process.env.AGENT_REGISTRY ?? "0x0003072b15d2c299d46bC5FfE7785E803895E614") as `0x${string}`,
   TaskEscrow: (process.env.TASK_ESCROW ?? "0xFD081B5cB8bAE37DC878078bE3165932b0bC0BB3") as `0x${string}`,

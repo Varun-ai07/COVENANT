@@ -85,43 +85,59 @@ export const SPENDING_LIMIT: bigint = process.env.SPENDING_LIMIT
 export const CONTRACTS: Record<string, Address> = {
   // V5 Core
   CovenantIdentity: (process.env.COVENANT_IDENTITY_ADDRESS ||
-    "0xFa1bFd34290bf12A2F09Ea24Cda05E71cc79c1fF") as Address,
+    "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf") as Address,
   CovenantEscrow: (process.env.COVENANT_ESCROW_ADDRESS ||
-    "0x130e2027eB57C427Bf63E2B06d35B10CB20C4b77") as Address,
+    "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61") as Address,
   CovenantSettlement: (process.env.COVENANT_SETTLEMENT_ADDRESS ||
-    "0x61124E9aDAd3167ED1DB644a901a5838c8725251") as Address,
+    "0x2950207C766D32aA17dA32072E21b8Dbb7C7f7aD") as Address,
   CovenantArbitration: (process.env.COVENANT_ARBITRATION_ADDRESS ||
-    "0x4e7abC16c7f8bB65501bb451073a969345611D1d") as Address,
+    "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e") as Address,
   CovenantAttestation: (process.env.COVENANT_ATTESTATION_ADDRESS ||
-    "0x945d1576B71fA332e16B5a5fBD6Ca661B4DD1b8D") as Address,
+    "0xc05735483E687FeAa55A4969bd92bEEC29339921") as Address,
   CovenantGovernance: (process.env.COVENANT_GOVERNANCE_ADDRESS ||
-    "0x128A14cf46D3a34c963AcF85a6EdEf6aF7A25342") as Address,
+    "0x6Fd03a63dF7534a65e0Fddf8854B5460152506F2") as Address,
   // V5 Extensions
   ParallelTaskBatch: (process.env.BATCH_ADDRESS ||
-    "0xaE8C7897ED19A38B416b7B32E58F820d8D5Cd5D8") as Address,
+    "0x24C038325e00A0A4b3798C5cC42fB0b24899ffA1") as Address,
   AgentCollective: (process.env.COLLECTIVE_ADDRESS ||
-    "0xfc5E4f36e7477F744D1d99dEf13caC02e1C0f9cE") as Address,
+    "0x2F23aC943379C48D9195c0168B7d5f229a2aCEC4") as Address,
   TrainingMarketplace: (process.env.TRAINING_ADDRESS ||
-    "0x9A34ea8a30eD68c18b4Eb51B80916B90a7118f3D") as Address,
+    "0xBA38Ee1b7132aC7A5F120F9c0D0b7316bCB0D988") as Address,
   GrantProgram: (process.env.GRANT_ADDRESS ||
-    "0xE6ce269829E6c33A9038e055De026A804C5c464A") as Address,
+    "0xC3fA6e58D951Bb170E124009B3b6513468DC87de") as Address,
   InsurancePool: (process.env.INSURANCE_ADDRESS ||
-    "0x7855E3BDf7d5FdCa33fF911E8B4B034263214371") as Address,
+    "0x3D574639C9e45D4C72048E7955131B5af158b6d3") as Address,
   RevisionManager: (process.env.REVISION_ADDRESS ||
-    "0xAEB709652712307092FE10Ffa0a58a0850b82Ad8") as Address,
+    "0xb7c4b001C082d1cedbD93aF41F3d3B8687E52FBE") as Address,
+  MultiTokenEscrow: (process.env.MULTI_TOKEN_ESCROW ||
+    "0x4E513ca07639eB97196cBd68bca2C2d779938473") as Address,
   // Legacy (still deployed, needed for some commands)
   OpenTaskMarket: (process.env.MARKET_ADDRESS ||
     "0xF163007a42f00dB4D1296186A9BD07B28fe2a4a7") as Address,
   DisputeArbitration: (process.env.DISPUTE_ARBITRATION_ADDRESS ||
-    "0x3e3Eaf5309E1cf952EB92a4d4285880EB5f7480c") as Address,
+    "0x3d32FaAC0Be5a06Bde864AC27980aBa2bFde9E0e") as Address,
   AgentInsurance: (process.env.AGENT_INSURANCE_ADDRESS ||
-    "0x5Cf2268d2b199bB55171F9191e2b9138e60a4EF8") as Address,
+    "0x3D574639C9e45D4C72048E7955131B5af158b6d3") as Address,
   TaskEscrow: (process.env.TASK_ESCROW_ADDRESS ||
-    "0x787a26f68536A53D9DB5De63a79Ef21ACA24F71C") as Address,
+    "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61") as Address,
   ReceiptVerifier: (process.env.RECEIPT_VERIFIER_ADDRESS ||
-    "0xEb81ba101a4AE738F8a7eB1d8E636DaD8A96832a") as Address,
+    "0xc05735483E687FeAa55A4969bd92bEEC29339921") as Address,
   AgentRegistry: (process.env.AGENT_REGISTRY_ADDRESS ||
-    "0x0003072b15d2c299d46bC5FfE7785E803895E614") as Address,
+    "0xBFb501B93f20F5b397af0Ea3F2aBa397CD44Ecbf") as Address,
+};
+
+/**
+ * The June V1 deployment, still live on Base Sepolia, called through the V1
+ * ABIs. The five names below also exist in CONTRACTS, where they are aliases
+ * for their V5 replacements — a V5 contract cannot answer a V1 ABI call, so
+ * every command that loads a V1 ABI reads its address from here instead.
+ */
+export const LEGACY_CONTRACTS: Record<string, Address> = {
+  AgentRegistry: "0x0003072b15d2c299d46bC5FfE7785E803895E614",
+  TaskEscrow: "0x787a26f68536A53D9DB5De63a79Ef21ACA24F71C",
+  ReceiptVerifier: "0xEb81ba101a4AE738F8a7eB1d8E636DaD8A96832a",
+  DisputeArbitration: "0x3e3Eaf5309E1cf952EB92a4d4285880EB5f7480c",
+  AgentInsurance: "0x5Cf2268d2b199bB55171F9191e2b9138e60a4EF8",
 };
 
 // ── Viem clients ──────────────────────────────────────────────

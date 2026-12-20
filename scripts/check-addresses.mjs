@@ -3,18 +3,25 @@
  * Fail when the address tables the clients ship disagree with the deployment
  * record, or with each other.
  *
- * Four files carry Base Sepolia addresses: the canonical shared-types package,
- * the MCP's inlined copy, the CLI's CONTRACTS map and the Python SDK's
- * DEFAULT_ADDRESSES. The V5 redeploy on 2026-06-26 updated three of them and
- * missed shared-types, so the published SDK kept pointing at the previous
- * TrainingMarketplace, GrantProgram and RevisionManager while every other
- * client used the new proxies. Nothing caught it, because no check compared the
- * tables.
+ * Five files carry Base Sepolia addresses: the canonical shared-types package,
+ * the MCP's inlined copy (the one that ships in the tarball), the CLI's
+ * CONTRACTS map, the ElizaOS plugin's V5_ADDRESSES and the Python SDK's
+ * DEFAULT_ADDRESSES.
  *
- * contracts/v5/deployed-addresses.json is the record of what was deployed. Every
- * table must agree with it on the ten V5 contracts.
+ * Two drifts are on record. The V5 redeploy on 2026-06-26 updated three tables
+ * and missed shared-types, so the published SDK kept pointing at the previous
+ * TrainingMarketplace, GrantProgram and RevisionManager. Then the redeploy on
+ * 2026-12-20 moved every V5 contract and updated no table at all, because this
+ * check still validated against the June record. Both went unnoticed because
+ * nothing compared the tables to the deployment that is actually current.
  *
- * Exit codes: 0 in agreement, 1 a table disagrees or a V5 address is missing.
+ * contracts/v5/deployed-addresses.baseSepolia.json is the record of what is
+ * deployed now, and it is the source of truth here. The older
+ * contracts/v5/deployed-addresses.json and contracts/deployed-addresses.json
+ * (V1) are read too, so that names the current deployment does not cover — the
+ * router, the V1 verifiers — are still pinned to the deployment that owns them.
+ *
+ * Exit codes: 0 in agreement, 1 a table disagrees or a current address is missing.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -23,34 +30,51 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => readFileSync(join(ROOT, rel), "utf8");
 
-const V5_RECORD = JSON.parse(read("contracts/v5/deployed-addresses.json")).contracts;
+const CURRENT_RECORD_FILE = "contracts/v5/deployed-addresses.baseSepolia.json";
+const CURRENT_RECORD = JSON.parse(read(CURRENT_RECORD_FILE)).contracts;
+const PREVIOUS_V5_RECORD = JSON.parse(read("contracts/v5/deployed-addresses.json")).contracts;
 const V1_RECORD = JSON.parse(read("contracts/deployed-addresses.json"));
-const V5 = Object.keys(V5_RECORD);
+const CURRENT = Object.keys(CURRENT_RECORD);
 const ZERO = "0x0000000000000000000000000000000000000000";
 
 /**
- * Every address the two deployment records pin, keyed by contract name. The V5
- * record wins over the V1 one, and the V1 one wins over nothing: a name that
- * appears in both is a V5 contract and takes the V5 address.
- *
- * This is what catches the class of drift the router had: the same name with two
- * addresses in different files, one of them not the deployment.
+ * The five V1 names the tables also carry. They are not V1 contracts any more:
+ * each one is an alias for the V5 contract that replaced it, and a table must
+ * point it at that replacement. The one exception is the MCP, whose tools call
+ * the settlement stream through the ReceiptVerifier name, so it may also point
+ * there.
+ */
+const V1_ALIASES = {
+  AgentRegistry: ["CovenantIdentity"],
+  TaskEscrow: ["CovenantEscrow"],
+  ReceiptVerifier: ["CovenantAttestation", "CovenantSettlement"],
+  DisputeArbitration: ["CovenantArbitration"],
+  AgentInsurance: ["InsurancePool"],
+};
+
+/**
+ * Every other address the deployment records pin, keyed by contract name. The
+ * current V5 record wins over the June one, and the June one over the V1
+ * record: a name that appears in several is the contract the newest deployment
+ * actually put on chain.
  */
 const TRUTH = new Map();
-for (const [name, address] of Object.entries(V5_RECORD)) TRUTH.set(name, address);
-for (const [name, address] of Object.entries(V1_RECORD)) {
-  if (typeof address === "string" && /^0x[0-9a-fA-F]{40}$/.test(address) && !TRUTH.has(name)) {
-    TRUTH.set(name, address);
+for (const record of [V1_RECORD, PREVIOUS_V5_RECORD, CURRENT_RECORD]) {
+  for (const [name, address] of Object.entries(record)) {
+    if (typeof address === "string" && /^0x[0-9a-fA-F]{40}$/.test(address)) TRUTH.set(name, address);
   }
 }
 for (const [name, address] of Object.entries(V1_RECORD.V5 ?? {})) {
   if (!TRUTH.has(name)) TRUTH.set(name, address);
 }
+for (const [name, address] of Object.entries(CURRENT_RECORD)) TRUTH.set(name, address);
+for (const name of Object.keys(V1_ALIASES)) TRUTH.delete(name);
 
 /**
  * The slice of each file that holds its Base Sepolia table. Slicing first keeps
  * the extractor away from the type declarations above it and from the other
- * chains' tables below.
+ * chains' tables below. `complete` is false for a table that carries only the
+ * contracts its plugin uses.
  */
 const TABLES = [
   {
@@ -58,24 +82,35 @@ const TABLES = [
     from: "export const BASE_SEPOLIA_ADDRESSES",
     to: "\n};",
     separator: ":",
+    complete: true,
   },
   {
     file: "mcp/src/shared-types.ts",
     from: "export const BASE_SEPOLIA_ADDRESSES",
     to: "\n};",
     separator: ":",
+    complete: true,
   },
   {
     file: "cli/src/config.ts",
-    from: "export const CONTRACTS: Record<string, Address> = {",
+    from: "export const CONTRACTS",
     to: "\n};",
     separator: ":",
+    complete: true,
+  },
+  {
+    file: "elizaos-plugin/src/index.ts",
+    from: "const V5_ADDRESSES",
+    to: "\n};",
+    separator: ":",
+    complete: false,
   },
   {
     file: "covenant-sdk-python/covenant_sdk/config.py",
     from: "84532: ContractAddresses(",
     to: "# Hardhat Local",
     separator: "=",
+    complete: true,
   },
 ];
 
@@ -102,12 +137,10 @@ for (const table of TABLES) {
   const end = source.indexOf(table.to, start);
   const slice = source.slice(start, end === -1 ? undefined : end);
 
-  // Every name the table carries that a deployment record also pins must match
-  // the record. The ten V5 contracts must additionally be present.
   for (const [name, expected] of TRUTH) {
     const actual = addressOf(slice, name, table.separator);
     if (!actual) {
-      if (V5.includes(name)) {
+      if (table.complete && CURRENT.includes(name)) {
         problems.push(`${table.file}: no Base Sepolia address for ${name} (deployed at ${expected})`);
       }
       continue;
@@ -118,10 +151,27 @@ for (const table of TABLES) {
       problems.push(`${table.file}: ${name} is ${actual}, deployed at ${expected}`);
     }
   }
+
+  for (const [alias, replacements] of Object.entries(V1_ALIASES)) {
+    const actual = addressOf(slice, alias, table.separator);
+    if (!actual) {
+      if (table.complete) {
+        problems.push(`${table.file}: no Base Sepolia address for ${alias}`);
+      }
+      continue;
+    }
+    const permitted = replacements.map((name) => CURRENT_RECORD[name]);
+    if (!permitted.some((address) => address && address.toLowerCase() === actual.toLowerCase())) {
+      problems.push(
+        `${table.file}: ${alias} is ${actual}; it is an alias for ${replacements.join(" or ")} ` +
+          `(${permitted.join(", ")}), and the V1 contract it used to name is not the deployment`
+      );
+    }
+  }
 }
 
 if (problems.length) {
-  console.error("Address tables disagree with contracts/v5/deployed-addresses.json:\n");
+  console.error(`Address tables disagree with ${CURRENT_RECORD_FILE}:\n`);
   for (const problem of problems) console.error(`  - ${problem}`);
   console.error("\nThe deployment record is the source of truth. Fix the table, or fix the record if the");
   console.error("deployment really changed.");
@@ -129,6 +179,7 @@ if (problems.length) {
 }
 
 console.log(
-  `Address check passed: ${TRUTH.size} addresses pinned by the deployment records agree across ` +
-    `${TABLES.length} address tables (shared-types, MCP, CLI, Python SDK), including the ten V5 contracts.`
+  `Address check passed: ${CURRENT.length} contracts from ${CURRENT_RECORD_FILE} and ` +
+    `${TRUTH.size - CURRENT.length} older addresses agree across ${TABLES.length} tables ` +
+    `(shared-types, MCP, CLI, ElizaOS plugin, Python SDK), aliases included.`
 );

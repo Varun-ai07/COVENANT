@@ -7,7 +7,7 @@
  */
 import { Command } from "commander";
 import { parseEther } from "viem";
-import { loadAbi, CONTRACTS } from "../config.js";
+import { loadAbi, LEGACY_CONTRACTS } from "../config.js";
 import {
   readContract,
   writeContract,
@@ -41,7 +41,7 @@ async function fileDispute(taskId: string, bond: string): Promise<void> {
   printField("Bond", `${bond} ETH`);
 
   const result = await writeContract(
-    CONTRACTS.DisputeArbitration,
+    LEGACY_CONTRACTS.DisputeArbitration,
     ABI,
     "fileDispute",
     [BigInt(id)],
@@ -71,7 +71,7 @@ async function vote(disputeId: string, forWorker: string): Promise<void> {
   printField("In Favor of Worker", inFavor ? "Yes" : "No");
 
   const result = await writeContract(
-    CONTRACTS.DisputeArbitration,
+    LEGACY_CONTRACTS.DisputeArbitration,
     ABI,
     "castVote",
     [BigInt(id), inFavor]
@@ -89,7 +89,7 @@ async function getDispute(disputeId: string): Promise<void> {
   if (isNaN(id) || id < 0) throw new Error("Dispute ID must be a non-negative integer");
 
   const data = (await readContract(
-    CONTRACTS.DisputeArbitration,
+    LEGACY_CONTRACTS.DisputeArbitration,
     ABI,
     "getDispute",
     [BigInt(id)]
