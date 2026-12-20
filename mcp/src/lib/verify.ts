@@ -1970,6 +1970,14 @@ export function parseNodeTestCommand(command: string): { flags: string[]; globs:
       continue;
     }
     if (t.startsWith("--test-reporter")) { if (!t.includes("=")) i++; continue; }
+    // After `--test`, a flag is still the runner's flag, not a file. Dropping it
+    // silently changed how the project's own suite ran (`--test-force-exit` is
+    // what stops a server test holding the process open).
+    if (t.startsWith("-")) {
+      flags.push(t);
+      if (FLAGS_WITH_VALUE.test(t)) flags.push(tokens[++i] ?? "");
+      continue;
+    }
     globs.push(t);
   }
   return { flags, globs };
@@ -2392,12 +2400,11 @@ async function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): P
       args: [
         ...parsed.flags,
         "--test",
-        // Both reporter flags must precede the test files: node treats everything
-        // after the first positional argument as another file, so a reporter named
-        // last was ignored and its summary printed instead. A reporter given by
-        // path also needs an explicit destination, or node keeps its own summary.
+        // The reporter has to precede the files: node treats everything after the
+        // first positional argument as another file, so a reporter named last was
+        // ignored and node's own summary printed instead. With no files named it
+        // discovers the suite itself, which is why the old command worked.
         `--test-reporter=${join(EVIDENCE_DIR, "node-test-reporter.mjs")}`,
-        "--test-reporter-destination=stdout",
         ...files,
       ],
       cwd: plan.test!.cwd,

@@ -36,6 +36,12 @@ test("the project's own reporter is dropped, because the verifier supplies one",
   assert.deepEqual(parsed.globs, ["test/*.js"]);
 });
 
+test("a runner flag after --test is kept, not read as a file", () => {
+  const parsed = parseNodeTestCommand("node --test --test-force-exit test/*.ts");
+  assert.deepEqual(parsed.flags, ["--test-force-exit"]);
+  assert.deepEqual(parsed.globs, ["test/*.ts"]);
+});
+
 test("flags with values are kept as pairs, not split", () => {
   const parsed = parseNodeTestCommand("node --experimental-strip-types --test src/a.test.ts");
   assert.deepEqual(parsed.flags, ["--experimental-strip-types"]);

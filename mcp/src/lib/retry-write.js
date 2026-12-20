@@ -1,0 +1,99 @@
+/**
+ * Writing to the escrow when the network is having a bad day.
+ *
+ * A verdict that is signed and recorded but never followed by completion leaves
+ * the task Submitted with the money still in escrow, and the loop used to report
+ * it as handled. The two failure shapes need opposite treatment:
+ *
+ * - A transport failure means the transaction never reached the chain. Nothing
+ *   happened, so resending is safe, and it should be resent with backoff.
+ * - A revert means the chain considered it and said no. Resending the same
+ *   transaction produces the same revert, so it stops at once and is reported.
+ *
+ * Anything unrecognised is treated as transport but with the same bounded
+ * attempt count, because an unknown error is not evidence that the write landed.
+ */
+const TRANSPORT_PATTERNS = [
+    /ECONNREFUSED/i,
+    /ECONNRESET/i,
+    /ETIMEDOUT/i,
+    /ENOTFOUND/i,
+    /EPIPE/i,
+    /socket hang up/i,
+    /fetch failed/i,
+    /Request failed/i,
+    /timed out/i,
+    /timeout/i,
+    /\b50[234]\b/,
+    /\b429\b/,
+    /rate limit/i,
+    /nonce too low/i,
+    /replacement transaction underpriced/i,
+    /gateway/i,
+];
+const REVERT_PATTERNS = [
+    /reverted/i,
+    /ContractFunctionExecutionError/,
+    /ContractFunctionRevertedError/,
+    /execution reverted/i,
+    /InvalidVerdictSignature/,
+    /NotSubmitted/,
+    /InsufficientStake/,
+    /AlreadyRegistered/,
+    /NotAuthorized/,
+    /insufficient funds/i,
+];
+export function classifyWriteError(err) {
+    const text = [
+        err instanceof Error ? err.message : String(err),
+        err?.shortMessage ?? "",
+        err?.details ?? "",
+        err?.cause?.message ?? "",
+    ]
+        .filter(Boolean)
+        .join(" | ");
+    // A revert can also carry a transport word ("Request failed: reverted"), so the
+    // revert test runs first: the chain answered, and that answer is final.
+    if (REVERT_PATTERNS.some((p) => p.test(text)))
+        return "revert";
+    if (TRANSPORT_PATTERNS.some((p) => p.test(text)))
+        return "transport";
+    return "transport";
+}
+/**
+ * The same rule for a read. A transport failure is silence, so it is retried; a
+ * revert is an answer, so it is not. The completion leg used to read the task
+ * before writing and throw on the first transport failure, which left a task
+ * Submitted with its verdict already on chain.
+ */
+export async function readWithRetry(fn, options = {}) {
+    const result = await writeWithRetry(fn, options);
+    if (!result.ok)
+        throw result.error;
+    return result.value;
+}
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export async function writeWithRetry(fn, options = {}) {
+    const attempts = options.attempts ?? 4;
+    const base = options.baseDelayMs ?? 300;
+    const max = options.maxDelayMs ?? 4000;
+    const sleep = options.sleep ?? realSleep;
+    let last = null;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            const value = await fn();
+            return { ok: true, value, attempts: attempt };
+        }
+        catch (error) {
+            const kind = classifyWriteError(error);
+            last = { kind, error };
+            options.onAttempt?.(attempt, kind, error);
+            // A revert is an answer from the chain: stop.
+            if (kind === "revert" || attempt === attempts)
+                break;
+            const delay = Math.min(max, base * 2 ** (attempt - 1));
+            await sleep(delay);
+        }
+    }
+    return { ok: false, kind: last.kind, error: last.error, attempts: last ? attempts : 0 };
+}
