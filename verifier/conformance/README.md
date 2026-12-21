@@ -103,6 +103,25 @@ engine by its built path, so a redirected build never reaches it. The harness
 therefore carries its own `local:no-bwrap-inprocess`, which does. The corpus
 case is kept because it also proves the child sees the same behaviour.
 
+## When a case fails
+
+A failing case carries the tail of its own output into the report: the last 800
+characters of what its build and test commands printed, taken from the engine's
+command record. The cap is there because a case may print a megabyte
+(`adv:attack/build-prints-gigabytes` does on purpose) and a report nobody can read
+is the same as no report.
+
+This exists because the opposite cost more than once. A case reported "21/fail"
+with no further word, and the reason it failed was invisible in CI while the same
+case passed locally in 628 ms. The harness's own opening lesson is the same one:
+a step that fails and reports nothing looks like a project with no tests.
+
+The parity rows carry the same idea in a different place. When the binary declines
+to score a case the golden scored, the row names the refusal codes rather than
+printing null: the two engines disagreeing about whether a case was judgeable is a
+worse bug than disagreeing about the number, and it should be readable from the
+log.
+
 ## Adding a guard
 
 1. Add the entry to `guards.json`: id, code, name, what it stops, the cases, and

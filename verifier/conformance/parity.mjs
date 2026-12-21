@@ -218,7 +218,19 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
   const evidence = want.evidence ? compareEvidence(want.evidence, got) : null;
   const extra = EXTRA[caseId] ? EXTRA[caseId](got) : [];
   const same = scoreSame && (!evidence || evidence.ok) && extra.length === 0;
-  const scoreNote = want.score === null ? "no score recorded" : `${got.verdict.score}/${got.band}${scoreSame ? "" : ` (golden ${want.score}/${want.band} [${want.failedGates}])`}`;
+  // A binary that declines to score a case the engine scored is a disagreement
+  // about whether the case was judgeable, which is worse than a disagreement
+  // about the number: name it, and say what the binary refused with, rather than
+  // printing null/null and leaving the reader to guess.
+  const declined = got.verdict === null || got.verdict === undefined;
+  const refusalNote = declined
+    ? `the binary declined to score it${Array.isArray(got.refusals) && got.refusals.length ? `: ${got.refusals.map((r) => r.code ?? JSON.stringify(r)).slice(0, 4).join(", ")}` : got.status ? ` (status ${got.status})` : " with no reason given"}`
+    : "";
+  const scoreNote = declined
+    ? refusalNote
+    : want.score === null
+      ? "no score recorded"
+      : `${got.verdict.score}/${got.band}${scoreSame ? "" : ` (golden ${want.score}/${want.band} [${want.failedGates}])`}`;
   const evidenceNote = evidence
     ? " | " +
       evidence.fields
@@ -247,5 +259,8 @@ if (asJson) {
   console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "));
 }
 
-// Parity is green only when every case matched and none is unaccounted for.
-process.exitCode = rows.every((r) => r.status === "MATCH" || r.status === "EV-MATCH") ? 0 : 1;
+// Parity is green when every case matched or is accounted for as not comparable.
+// N/A is the harness's own verdict on a case the golden cannot compare (no score
+// and no evidence): counting it as a failure made a correctly accounted case fail
+// the step, which is the same silent-outage shape the corpus exists to catch.
+process.exitCode = rows.every((r) => r.status === "MATCH" || r.status === "EV-MATCH" || r.status === "N/A") ? 0 : 1;

@@ -1389,6 +1389,25 @@ mkdirSync(MARKERS, { recursive: true });
 const rows = [];
 let bugs = 0;
 
+/**
+ * How much of a failing case's own output the report carries.
+ *
+ * A case that fails with "21/fail" and nothing else is undiagnosable, and the
+ * harness's own README calls that its most expensive lesson. The tail of what the
+ * deliverable's commands printed is the evidence; 800 characters is enough to
+ * hold a test command's summary and the first error, and small enough that a case
+ * which prints a megabyte cannot swamp the report.
+ */
+const OUTPUT_CAP = 800;
+
+function commandTail(result) {
+  const cmds = Array.isArray(result?.commands) ? result.commands : [];
+  const printed = cmds.filter((c) => c && typeof c.output === "string" && c.output.trim());
+  if (!printed.length) return "";
+  const tail = printed[printed.length - 1].output.trim();
+  return tail.length > OUTPUT_CAP ? `...${tail.slice(-OUTPUT_CAP)}` : tail;
+}
+
 for (const c of selected) {
   const dir = join(WORK, c.id);
   mkdirSync(dir, { recursive: true });
@@ -1409,7 +1428,17 @@ for (const c of selected) {
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
     if (!check.ok) bugs++;
-    rows.push({ group: c.group, id: c.id, expected: c.expected, actual, result: check.ok ? "OK" : "BUG", ms: Date.now() - started });
+    rows.push({
+      group: c.group,
+      id: c.id,
+      expected: c.expected,
+      actual,
+      result: check.ok ? "OK" : "BUG",
+      // Only on a failure: a passing case's output is noise, a failing one's is
+      // the whole diagnosis.
+      ...(check.ok ? {} : { detail: commandTail(result) }),
+      ms: Date.now() - started,
+    });
   } catch (err) {
     bugs++;
     actual = `threw: ${err.message}`;

@@ -162,7 +162,9 @@ function runAdversarial() {
       rows.push({
         case: `adv:${c.group}/${c.id}`,
         ok: c.result === "OK",
-        note: c.actual,
+        // A failing case carries the tail of its own output, so the report says
+        // why it failed instead of only that it did.
+        note: c.result === "OK" || !c.detail ? c.actual : `${c.actual} | ${c.detail}`,
         ...norm,
         ms: c.ms,
       });
