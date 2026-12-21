@@ -323,6 +323,13 @@ export interface VerificationResult {
   secretFindings: SecretFinding[];
   /** Set when the verifier could not decide, so the band is "inconclusive". */
   inconclusiveReason?: string;
+  /**
+   * The reason code a refusal is filed under, mirroring the Rust binary's
+   * `refusals[].code`. Set only on a refusal (an inconclusive result with no
+   * gates), so a client can tell "the verifier would not judge this" from "the
+   * deliverable failed".
+   */
+  refusalCode?: string;
   timestamp: number;
 }
 
@@ -698,6 +705,49 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   const plan = await detectPlan(dir, files, options.install !== false);
   metrics.ecosystem = plan.ecosystem;
 
+  // A toolchain this host does not have is the verifier's condition, not the
+  // deliverable's. Without this the plan runs a binary that is not installed, the
+  // command comes back ENOENT, and the build and test gates score an honest tree
+  // into the fail band for the machine it was scored on. The Rust binary refuses
+  // the same way: 45, inconclusive, gates empty, the toolchain named.
+  if (plan.missingToolchain) {
+    const { ecosystem, tool } = plan.missingToolchain;
+    const detail = `this tree is ${ecosystem}, but no ${ecosystem} toolchain (\`${tool}\`) is installed on this host, so it cannot be built or tested here`;
+    return {
+      score: INCONCLUSIVE_SCORE,
+      verdict: "partial",
+      band: "inconclusive",
+      gates: [],
+      signals: [],
+      checks: [],
+      summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). ${detail}.`,
+      recommendations: [`Install the ${ecosystem} toolchain (\`${tool}\`) on the verifier host, or run the verifier where it exists`],
+      evidenceHash: createHash("sha256")
+        .update(
+          canonicalJson({
+            engine: ENGINE_VERSION,
+            repoUrl,
+            commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+            deliverableHash,
+            refusal: "ecosystem_toolchain_missing",
+            ecosystem,
+            tool,
+          })
+        )
+        .digest("hex"),
+      engineVersion: ENGINE_VERSION,
+      repoUrl,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+      metrics,
+      deliverableHash,
+      commands: [],
+      secretFindings,
+      refusalCode: "ecosystem_toolchain_missing",
+      inconclusiveReason: `${detail}; it is not scored rather than failed (ecosystem_toolchain_missing)`,
+      timestamp: Date.now(),
+    };
+  }
+
   let environmentError: string | null = null;
   if (plan.rejectedSpec) {
     // A dependency the project declares cannot be installed safely. The suite
@@ -779,16 +829,33 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       const run = await runInSandbox(plan.build, BUILD_TIMEOUT_MS);
       buildOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("build", plan.build, run));
+      const exited = run.ok && !run.timedOut;
+      // An exit code proves a process ran, not that anything was built. A build
+      // counts when it changed the tree, or when it ran a compiler or type checker
+      // (which may write nothing: `node --check` compiles in memory). A script
+      // that exits 0 and does neither - `true`, `sh -c 'exit 0'` - is a no-op.
+      //
+      // One decision, not two. The gate is a single fact - this tree compiles - and
+      // it is decided once, from the declared build's exit status AND from the
+      // proof that something was compiled. It used to be decided twice in
+      // sequence: the exit status set `passed`, then a second block inside
+      // `if (build.passed)` could only downgrade it. Both halves then failed the
+      // same trees, so deleting either one left the other still failing them, and a
+      // mutation could take out half the guard with the corpus none the wiser.
+      const proof = await proveCompiled(dir, plan, beforeBuild);
+      const passed = exited && proof.proven;
       build = {
         id: "build",
-        passed: run.ok && !run.timedOut,
+        passed,
         weight: GATE_WEIGHTS.build,
-        detail: `${plan.build.cmd} ${plan.build.args.join(" ")} -> exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}${run.outputLimit ? " (output limit exceeded)" : ""}`,
-        reason: run.ok
+        detail: `${plan.build.cmd} ${plan.build.args.join(" ")} -> exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}${run.outputLimit ? " (output limit exceeded)" : ""}; ${proof.detail}`,
+        reason: passed
           ? undefined
-          : run.outputLimit
-            ? "the build printed more than the 16MB output limit and was killed"
-            : firstFailure(buildOutput) || "the build did not exit 0",
+          : !exited
+            ? run.outputLimit
+              ? "the build printed more than the 16MB output limit and was killed"
+              : firstFailure(buildOutput) || "the build did not exit 0"
+            : proof.reason,
       };
     } else {
       build = {
@@ -798,45 +865,6 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         detail: "no build step and no compile step found",
         reason: "nothing in the repository can be built or compiled, so a build cannot be proven",
       };
-    }
-
-    // An exit code proves a process ran, not that anything was built. A build
-    // counts when it changed the tree, or when it ran a compiler or type checker
-    // (which may write nothing: `node --check` compiles in memory). A script
-    // that exits 0 and does neither — `true`, `sh -c 'exit 0'` — is a no-op.
-    if (build.passed) {
-      // A changed tree is not evidence of compilation — `date > stamp.txt`
-      // changes the tree — and a script that says "tsc" is not evidence either.
-      // What counts is an artefact a compiler produces: a class, object, wasm,
-      // source map or declaration file, or a build output directory holding more
-      // than a stamp.
-      const artefacts = newArtefacts(dir, beforeBuild);
-      const declared = declaredBuildScript(dir);
-      // "a file, or the word" was the old test: `date > stamp.txt` changed the
-      // tree and `echo tsc` said the word, and both counted as a build. Neither
-      // does now. The gate rests on output a compiler made, or on the verifier
-      // compiling the sources itself. A build script that does nothing but echo
-      // or stamp a file cannot borrow that evidence.
-      const trivial = declared !== null && isTrivialBuild(declared);
-      // Unconditionally, and before any artefact is trusted: a hand-written
-      // out.wasm next to a source file that does not parse must not pass. An
-      // artefact only carries the gate for an ecosystem the verifier has no
-      // compiler for; where it can compile, it does.
-      const compiled = await compileSources(dir, plan);
-      const proven = compiled === true || (compiled === null && artefacts.length > 0);
-      if (trivial || !proven) {
-        build = {
-          id: "build",
-          passed: false,
-          weight: GATE_WEIGHTS.build,
-          detail: `build exited 0 but ${artefacts.length === 0 ? "left no compiler artefact" : "did not compile the sources"} (\`${(declared ?? plan.build!.cmd).slice(0, 60)}\`)${trivial ? " and its script only echoes or stamps a file" : ""}${lastCompileError ? `; the verifier's compile said: ${lastCompileError.replace(/\s+/g, " ").slice(0, 160)}` : ""}`,
-          reason: trivial
-            ? "the build script only prints text or writes a non-compiled file, so it is not a build"
-            : artefacts.length === 0
-              ? "the build exited 0 without producing an artefact a compiler makes (class, object, wasm, source map, declaration or build output), and the verifier's own compile of the sources did not succeed, so compilation was not proven"
-              : "the build produced an artefact but the sources do not compile, so the artefact was not made from them",
-        };
-      }
     }
 
     // Text is not proof of execution. A declared test command that is not a
@@ -1301,6 +1329,15 @@ interface Plan {
   ecosystem: "node" | "python" | "go" | "rust" | "java" | "make" | "none";
   /** A dependency spec that is not a bare package name, refused before pip sees it. */
   rejectedSpec?: string;
+  /**
+   * The toolchain this plan needs and this host does not have.
+   *
+   * A host condition, not a property of the deliverable: the plan's build and
+   * test commands would run a binary that is not installed, come back ENOENT, and
+   * score an honest tree into the fail band for the machine it was scored on. The
+   * engine refuses instead, naming the toolchain, as the Rust binary does.
+   */
+  missingToolchain?: { ecosystem: string; tool: string };
   family: TestFamily;
   install: Command[];
   build: Command | null;
@@ -1315,11 +1352,26 @@ interface Plan {
  * "Declared" is the point: a test command that exists but is never invoked is not
  * evidence, so the gate runs the command the project says is its suite.
  */
+/** A plan for an ecosystem this host cannot run: named, never executed. */
+function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string): Plan {
+  return {
+    ecosystem,
+    family: "node-tap",
+    install: [],
+    build: null,
+    test: null,
+    missingToolchain: { ecosystem, tool },
+  };
+}
+
 async function detectPlan(dir: string, files: string[], allowInstall: boolean): Promise<Plan> {
   const has = (name: string) => files.includes(name);
-  const go = whichBinary("go");
+  const go = resolveTool("go");
 
   if (has("go.mod")) {
+    // No go on this host: refusing here is the difference between "this tree was
+    // not scored" and "this tree failed", and the difference is the worker's pay.
+    if (!go) return missingToolchainPlan("go", "go");
     // The module cache is verifier-owned and filled before the build. Without
     // the fetch step the build ran `-mod=mod` with no network and no cache, so a
     // module with any dependency failed for a reason the worker did not cause.
@@ -1366,7 +1418,11 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     const env = { CARGO_HOME: cargoHome };
     // A toolchain installed under $HOME (rustup) is not on the sandbox PATH, so
     // resolve it on the host and mount its directory read-only, as for node and go.
-    const cargoBin = whichBinary("cargo") ?? "cargo";
+    // cargo runs rustc from PATH, so both are the toolchain: with either one
+    // absent the crate cannot be checked, whatever the tree contains.
+    const cargoBin = resolveTool("cargo");
+    const rustc = resolveTool("rustc");
+    if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo");
     // On a rustup install the `cargo` on PATH is a proxy that needs RUSTUP_HOME to
     // pick a toolchain; inside the sandbox HOME is empty, so it fails with "could
     // not choose a version of cargo to run" before it touches the crate.
@@ -1397,6 +1453,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("pom.xml")) {
+    if (!resolveTool("mvn")) return missingToolchainPlan("java", "mvn");
     const m2 = ensureCacheDir("m2");
     return {
       ecosystem: "java",
@@ -1410,6 +1467,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("build.gradle") || has("build.gradle.kts")) {
+    if (!resolveTool("gradle")) return missingToolchainPlan("java", "gradle");
     const gradleHome = ensureCacheDir("gradle");
     const env = { GRADLE_USER_HOME: gradleHome };
     return {
@@ -1424,7 +1482,15 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("package.json")) {
-    return nodePlan(dir, files, allowInstall);
+    const nodePlanResult = nodePlan(dir, files, allowInstall);
+    // npm is the tool every node plan runs; node itself is the engine's own
+    // interpreter, so it is on the host by definition. A node plan that needs npm
+    // on a host without it is the same host condition as go on a host without go.
+    const needsNpm =
+      nodePlanResult.install.length > 0 ||
+      [nodePlanResult.build, nodePlanResult.test].some((c) => c?.cmd === "npm");
+    if (needsNpm && !resolveTool("npm")) return missingToolchainPlan("node", "npm");
+    return nodePlanResult;
   }
 
   if (has("pyproject.toml") || has("setup.py") || has("setup.cfg") || files.some((f) => f.endsWith(".py"))) {
@@ -1434,6 +1500,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   if (has("Makefile")) {
     const makefile = readText(join(dir, "Makefile")) ?? "";
     if (/^test:/m.test(makefile)) {
+      if (!resolveTool("make")) return missingToolchainPlan("make", "make");
       return {
         ecosystem: "make",
         family: "node-tap",
@@ -1602,6 +1669,10 @@ function pythonTestDeps(dir: string): { names: string[]; rejected: string | null
 }
 
 async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
+  // The plan builds its venv with python3 and runs the suite with the venv's
+  // interpreter. No python3 on the host is a host condition: nothing can be built
+  // or run, and a fail band for that is the verifier's fault, not the worker's.
+  if (!resolveTool("python3")) return missingToolchainPlan("python", "python3");
   // The virtualenv holds only third-party tooling (pytest) and lives outside the
   // tree: inside it, a deliverable could ship .covenant/venv/bin/python and every
   // "pytest" run would be its own interpreter. The deliverable's package is never
@@ -1724,6 +1795,29 @@ function whichBinary(name: string): string {
     } catch { /* keep looking */ }
   }
   return name;
+}
+
+/**
+ * The toolchain binary a plan will run, or null when this host does not have it.
+ *
+ * `whichBinary` answers with the bare name when it found nothing, which is right
+ * for building a command and wrong for asking whether the command can run at all.
+ * The host's own PATH is consulted last, because a toolchain installed somewhere
+ * the sandbox PATH does not carry is still a toolchain this host can run.
+ */
+function resolveTool(name: string): string | null {
+  const bin = whichBinary(name);
+  if (existsSync(bin)) return bin;
+  for (const dir of (process.env.PATH ?? "").split(":")) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      /* keep looking */
+    }
+  }
+  return null;
 }
 
 /**
@@ -2260,6 +2354,54 @@ async function compileSources(dir: string, plan: Plan): Promise<boolean | null> 
 }
 
 /**
+ * Did the declared build compile the tree? The second half of the build gate's one
+ * decision, kept as a function so the gate itself reads as a single expression:
+ * `exited && proof.proven`.
+ */
+async function proveCompiled(
+  dir: string,
+  plan: Plan,
+  beforeBuild: Map<string, string>
+): Promise<{ proven: boolean; detail: string; reason?: string }> {
+  // A changed tree is not evidence of compilation - `date > stamp.txt` changes the
+  // tree - and a script that says "tsc" is not evidence either. What counts is an
+  // artefact a compiler produces: a class, object, wasm, source map or declaration
+  // file, or a build output directory holding more than a stamp.
+  const artefacts = newArtefacts(dir, beforeBuild);
+  const declared = declaredBuildScript(dir);
+  // "a file, or the word" was the old test: `date > stamp.txt` changed the tree
+  // and `echo tsc` said the word, and both counted as a build. Neither does now.
+  // The gate rests on output a compiler made, or on the verifier compiling the
+  // sources itself. A build script that does nothing but echo or stamp a file
+  // cannot borrow that evidence.
+  const trivial = declared !== null && isTrivialBuild(declared);
+  // Unconditionally, and before any artefact is trusted: a hand-written out.wasm
+  // next to a source file that does not parse must not pass. An artefact only
+  // carries the gate for an ecosystem the verifier has no compiler for; where it
+  // can compile, it does.
+  const compiled = await compileSources(dir, plan);
+  const proven = compiled === true || (compiled === null && artefacts.length > 0);
+  if (!trivial && proven) {
+    return {
+      proven: true,
+      detail:
+        compiled === true
+          ? "the verifier's own compile of the sources succeeded"
+          : `${artefacts.length} compiler artefacts`,
+    };
+  }
+  return {
+    proven: false,
+    detail: `build exited 0 but ${artefacts.length === 0 ? "left no compiler artefact" : "did not compile the sources"} (\`${(declared ?? plan.build!.cmd).slice(0, 60)}\`)${trivial ? " and its script only echoes or stamps a file" : ""}${lastCompileError ? `; the verifier's compile said: ${lastCompileError.replace(/\s+/g, " ").slice(0, 160)}` : ""}`,
+    reason: trivial
+      ? "the build script only prints text or writes a non-compiled file, so it is not a build"
+      : artefacts.length === 0
+        ? "the build exited 0 without producing an artefact a compiler makes (class, object, wasm, source map, declaration or build output), and the verifier's own compile of the sources did not succeed, so compilation was not proven"
+        : "the build produced an artefact but the sources do not compile, so the artefact was not made from them",
+  };
+}
+
+/**
  * Files the build created or changed that look like compiler output. A text file
  * named stamp.txt is not one; a dist/ holding a single touched file is not one.
  */
@@ -2578,11 +2720,14 @@ function tallyTests(output: string, family: TestFamily): { executed: number; fai
     sumAll(/Ran (\d+) tests?/, 1, 0);
     sumAll(/(\d+) failures?/, 0, 1);
   } else if (family === "go") {
-    sumAll(/--- PASS: /, 0, 0);
-    // count passes and failures explicitly
-    executed = (text.match(/--- PASS: /g) || []).length;
+    // A test that ran and failed did execute. Counting only `--- PASS:` lines made
+    // a failing suite look smaller than it was, so the run reported fewer executed
+    // tests than it ran: passes and failures are both executed, and only skips are
+    // not. The binary counts the same way, and both moved together.
+    const passed = (text.match(/--- PASS: /g) || []).length;
     failed = (text.match(/--- FAIL: /g) || []).length;
-    if (executed === 0 && failed === 0) {
+    executed = passed + failed;
+    if (executed === 0) {
       // non-verbose fallback: one ok line per package
       executed = (text.match(/^ok\s+\S+\s+\d+(?:\.\d+)?s\s*$/gm) || []).length;
       failed = (text.match(/^FAIL\s+\S+/gm) || []).length;
@@ -2644,9 +2789,12 @@ function tallyFamily(text: string, family: TestFamily): { executed: number; fail
     sumAll(/Ran (\d+) tests?/, 1, 0);
     sumAll(/(\d+) failures?/, 0, 1);
   } else if (family === "go") {
-    executed = (text.match(/--- PASS: /g) || []).length;
+    // Passes and failures both executed. Same count as tallyTests, for the same
+    // reason: a failing suite is not a smaller suite.
+    const passed = (text.match(/--- PASS: /g) || []).length;
     failed = (text.match(/--- FAIL: /g) || []).length;
-    if (executed === 0 && failed === 0) {
+    executed = passed + failed;
+    if (executed === 0) {
       executed = (text.match(/^ok\s+\S+\s+\d+(?:\.\d+)?s\s*$/gm) || []).length;
       failed = (text.match(/^FAIL\s+\S+/gm) || []).length;
     }

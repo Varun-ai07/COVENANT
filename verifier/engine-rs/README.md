@@ -113,14 +113,14 @@ test could have printed:
   without crediting it as executed, and tell three different failures apart:
   a test that failed, a test that panicked, and a package that never compiled.
   A package's `fail` event with no failing test under it is the last of those.
-- `executed_tests` is the pass count, which is exactly what the reference engine
-  reports. That count is wrong in one direction and the two engines agree on it
-  anyway: a test that ran and failed did execute, and the engine counts
-  `--- PASS:` lines only, so a failing suite undercounts by its failures. Two
-  numbers for one fact across two implementations of one verdict is the drift
-  that makes a verifier untrustworthy, so the binary matches the engine today,
-  and both move together when the count is fixed. The failed tests are named
-  separately (`go_failed_tests`), so nothing is lost while they wait.
+- `executed_tests` is passed + failed, on both sides. It used to be the pass
+  count alone, on both sides: the engine counted `--- PASS:` lines and this
+  binary matched it on purpose, because two numbers for one fact across two
+  implementations of one verdict is the drift that makes a verifier untrustworthy.
+  The count was wrong in one direction - a test that ran and failed did execute,
+  so a failing suite undercounted by its failures - and it was fixed in both at
+  once rather than in one place. `go_passed` still reports the passes alone, and
+  the failed tests are named separately (`go_failed_tests`).
 - `GOMODCACHE` is verifier-owned, read-only while the build runs, and the only
   cache that survives a run. The build cache is not shared: it is the sandbox's
   own ephemeral HOME, gone with the run. A shared build cache would be a second

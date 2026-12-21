@@ -246,13 +246,14 @@ G25) so none of them can pass by accident:
 | `local:go-panic` | a test that indexes out of range | a panicking test is a reported failure, not a crash of the verifier |
 | `local:go-build-failure` | a package that does not compile | a tree that does not build fails the build gate, not merely the suite |
 
-`executed_tests` is the pass count on both sides. That is worth knowing, because
-it is the wrong count: a test that ran and failed did execute, and counting only
-`--- PASS:` lines makes a failing suite look smaller than it was. The binary
-matched the engine deliberately rather than reporting a better number in a second
-place - two numbers for one fact is the drift that makes a verifier
-untrustworthy - so the undercount is written down here, the failed tests are
-named separately, and both engines should move together when the count is fixed.
+`executed_tests` is passed + failed on both sides, and it used to be the pass
+count alone on both sides. That count was wrong in one direction: a test that ran
+and failed did execute, and counting only `--- PASS:` lines made a failing suite
+look smaller than it was. The binary matched the engine deliberately rather than
+reporting a better number in a second place - two numbers for one fact is the
+drift that makes a verifier untrustworthy - so the undercount was written down
+here and the two moved together when it was fixed, which is what happened. The
+failed tests are still named separately.
 
 The binary also reports what the engine does not: the name of the failing test,
 the names of skipped tests, the tests that panicked, and the packages that did
@@ -260,11 +261,15 @@ not build (`go_failed_tests`, `go_skipped_tests`, `go_panicked_tests`,
 `go_packages_not_built`). `parity.mjs` checks those names against the binary's
 own output, because a golden recorded from the engine has no field to hold them.
 
-One gap this exposed, named rather than fixed here: with no go toolchain on the
-host the engine runs `go` from PATH, gets ENOENT, and scores the deliverable into
-the fail band, which blames the worker for the verifier's host. The binary
-refuses instead (`ecosystem_toolchain_missing`, 45/inconclusive). The engine
-needs the same refusal; that change belongs to whoever is hardening `verify.ts`.
+One gap this exposed, now closed in the engine as well: with no go toolchain on
+the host the engine used to run `go` from PATH, get ENOENT, and score the
+deliverable into the fail band, which blames the worker for the verifier's host.
+The binary refused instead (`ecosystem_toolchain_missing`, 45/inconclusive), and
+`verify.ts` now refuses the same way for every ecosystem it can plan for - go,
+rust, maven, gradle, npm, python and make - naming the toolchain that is missing
+and leaving `gates` empty. The tree that proved it: a go module scored with the
+toolchain hidden scored 9/fail before and 45/inconclusive after, with
+`refusalCode: "ecosystem_toolchain_missing"`.
 
 The go module is written by `run.mjs` into its work directory rather than
 committed under `verifier/calibration/fixtures`. It used to be committed there,

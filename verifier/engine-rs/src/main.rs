@@ -736,13 +736,14 @@ fn score(job: &Job) -> Result<Result_, String> {
                             }
                         }
                     }
-                    // Passes only, which is the engine's count. A test that ran
-                    // and failed did execute, so the engine undercounts here and
-                    // the binary used to read higher; two numbers for one fact
-                    // across two implementations of one verdict is the drift that
-                    // makes a verifier untrustworthy, so the two agree, and both
-                    // move together when the count is fixed.
-                    executed = t.passed;
+                    // Passes and failures both executed; only skips did not. The
+                    // engine counted `--- PASS:` lines alone, which made a failing
+                    // suite look smaller than it was, and this binary matched that
+                    // count on purpose rather than reporting a better number in a
+                    // second place. Both moved together when the count was fixed:
+                    // executed is passed + failed on both sides, and go_passed
+                    // still reports the passes alone.
+                    executed = t.passed + t.failed;
                     failed_tests = t.failed;
                     metrics.insert("executed_tests".into(), executed.into());
                     metrics.insert("go_passed".into(), t.passed.into());

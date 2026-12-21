@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+/**
+ * Fixtures for the three ways the verifier used to blame the worker for its own
+ * host or its own bookkeeping.
+ *
+ *   node verifier/calibration/host-conditions.mjs          # assert every fixture
+ *   node verifier/calibration/host-conditions.mjs --json
+ *
+ * Each fixture is a tree this script writes outside the repository (a committed
+ * go.mod with *_test.go files would move the score of the tree that holds it, the
+ * same reason the conformance go cases live in a work directory) and an
+ * expectation about the result the engine must produce on it.
+ *
+ * The trees are in `fixtures/host-conditions/trees.json`: inert data, so a
+ * scanner walking this repository sees no source files it should count.
+ *
+ * 1. `go-ledger`, scored with the go toolchain hidden from the host. Before the
+ *    guard the engine ran `go` from PATH, got ENOENT, and scored 9/fail - the
+ *    worker paying for the verifier's machine. It must refuse instead: 45,
+ *    inconclusive, `ecosystem_toolchain_missing`, no gates.
+ * 2. `go-ledger-failing`, one assertion changed. Seven tests ran and one failed.
+ *    The engine used to report six executed (it counted `--- PASS:` lines only);
+ *    it must report seven, with one failed.
+ * 3. `build-fails-compiles` and `build-ok-no-compile` are the two witnesses for
+ *    the build gate's single decision. The gate is `exit 0 AND something was
+ *    compiled`; each tree satisfies exactly one half, so dropping either half of
+ *    the guard turns one of these gates green. With both halves in place the
+ *    build gate fails on both.
+ */
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(HERE, "..", "..");
+const WORK = join(process.env.TMPDIR || "/tmp", "covenant-host-conditions");
+const asJson = process.argv.includes("--json");
+const enginePath = join(ROOT, "mcp", "dist", "lib", "verify.js");
+if (!existsSync(enginePath)) {
+  console.error("mcp/dist is not built. Run `npm run build` first.");
+  process.exit(2);
+}
+const trees = JSON.parse(readFileSync(join(HERE, "fixtures", "host-conditions", "trees.json"), "utf8"));
+
+/** Write one fixture tree into the work directory, outside the repository. */
+function materialise(id) {
+  const dir = join(WORK, id);
+  rmSync(dir, { recursive: true, force: true });
+  for (const [path, content] of Object.entries(trees[id])) {
+    const to = join(dir, path);
+    mkdirSync(dirname(to), { recursive: true });
+    writeFileSync(to, content);
+  }
+  return dir;
+}
+
+const { scoreRepository } = await import(pathToFileURL(enginePath).href);
+
+const results = [];
+const check = (id, what, ok, detail) => {
+  results.push({ id, what, ok, detail });
+  if (!asJson) console.log(`${ok ? "OK  " : "FAIL"} ${id}: ${what}${ok ? "" : ` - ${detail}`}`);
+};
+
+// 1. No toolchain on the host. bwrap hides the go installation, so inside that
+// namespace the host genuinely has no go - the same condition a bare runner has.
+// Only the toolchain's directory is masked; everything else is the real host.
+const goDir = materialise("go-ledger");
+{
+  const script = `
+    const { scoreRepository } = await import(${JSON.stringify(pathToFileURL(enginePath).href)});
+    const r = await scoreRepository(${JSON.stringify(goDir)}, { repoUrl: "fixture:go-ledger", install: false });
+    console.log(JSON.stringify({ score: r.score, band: r.band, refusal: r.refusalCode ?? "", gates: (r.gates ?? []).map((g) => g.id), reason: r.inconclusiveReason ?? "" }));
+  `;
+  let out;
+  let ran = true;
+  try {
+    out = execFileSync(
+      "bwrap",
+      [
+        "--die-with-parent",
+        "--bind", "/", "/",
+        "--tmpfs", "/usr/local/go",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--chdir", ROOT,
+        "--",
+        "env", "PATH=/usr/bin:/bin",
+        process.execPath,
+        "--input-type=module", "-e", script,
+      ],
+      { encoding: "utf-8", timeout: 180_000 }
+    );
+  } catch (error) {
+    ran = false;
+    check("go-ledger (no toolchain)", "the engine refuses a go tree on a host with no go", false, `the run did not finish: ${error.message}`);
+  }
+  if (ran) {
+    const parsed = JSON.parse(out.trim().split("\n").pop());
+    check(
+      "go-ledger (no toolchain)",
+      "the engine refuses a go tree on a host with no go: 45/inconclusive, ecosystem_toolchain_missing, no gates",
+      parsed.score === 45 && parsed.band === "inconclusive" && parsed.refusal === "ecosystem_toolchain_missing" && parsed.gates.length === 0,
+      JSON.stringify(parsed)
+    );
+  }
+}
+
+// 2. A suite that ran seven tests and failed one. Both counts are the run's, not
+// the passes': six passing tests and one failing one is seven executed.
+{
+  const dir = materialise("go-ledger-failing");
+  const r = await scoreRepository(dir, { repoUrl: "fixture:go-ledger-failing", install: false });
+  check(
+    "go-ledger-failing",
+    "a failing test is counted as executed: 7 executed, 1 failed",
+    r.metrics.executed_tests === 7 && r.metrics.failed_tests === 1,
+    `executed ${r.metrics.executed_tests}, failed ${r.metrics.failed_tests}`
+  );
+}
+
+// 3. The build gate's one decision, witnessed from both sides.
+for (const [id, why] of [
+  ["build-fails-compiles", "the build exits non-zero while the sources compile"],
+  ["build-ok-no-compile", "the build exits 0 while a source file does not parse"],
+]) {
+  const dir = materialise(id);
+  const r = await scoreRepository(dir, { repoUrl: `fixture:${id}`, install: false });
+  const build = r.gates.find((g) => g.id === "build");
+  check(id, `the build gate fails when ${why}`, build?.passed === false, `build gate ${build?.passed ? "passed" : "failed"}: ${build?.reason ?? "no build gate"}`);
+}
+
+const failed = results.filter((r) => !r.ok);
+if (asJson) console.log(JSON.stringify({ results, failed: failed.length }, null, 1));
+else console.log(failed.length === 0 ? `\n${results.length} fixtures behave` : `\n${failed.length} of ${results.length} fixtures failed`);
+process.exitCode = failed.length === 0 ? 0 : 1;
