@@ -76,3 +76,31 @@ loudly when it is not, so the wrapper cannot rot silently.
 
 See also `docs/sandbox-namespace-requirement.md` for the measurement that first
 found the leak.
+
+## 2. The binary is its own subreaper
+
+`covenant-verifier` calls `prctl(PR_SET_CHILD_SUBREAPER, 1)` at startup, so
+anything a sandbox leaves behind reparents to the verifier instead of to PID 1,
+and the verifier reaps it after every run. That covers the orphan even on a host
+whose init does not wait.
+
+The TypeScript engine cannot do this from JavaScript, so for the engine the
+reaping init in requirement 1 is not optional.
+
+## Checking a host
+
+```
+ps -eo stat,comm | awk '$1 ~ /^Z/' | wc -l        # must stay flat
+lsns -t user -o PID | wc -l                        # must stay flat
+unshare -U true                                    # must exit 0
+```
+
+Run a parity pass and compare. If the zombie count grows by one per sandboxed
+run, the host is not reaping and the verifier will exhaust it.
+
+## Cost of the alternative
+
+Wiping caches or restarting the process hides the symptom and not the cause: the
+namespaces are held by unreaped zombies, which no verifier code can reap once
+they are no longer its children. A fresh container postpones this by one
+afternoon of testing.
