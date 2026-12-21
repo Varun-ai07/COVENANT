@@ -142,7 +142,7 @@ export function parseContractError(err: unknown): ErrorResponse {
     return { success: false, error: "Wallet does not have enough ETH to cover this transaction.", cause: "The total cost (payment amount + gas fee) exceeds the wallet balance.", fix: "Get free testnet ETH at https://app.optimism.io/faucet (select Base Sepolia). You need the payment amount plus approximately 0.0005 ETH for gas.", retryable: true };
   }
   if (msg.includes("SelfHire")) {
-    return { success: false, error: "You cannot hire yourself as the worker for your own task.", cause: "The client and worker wallet addresses must be different.", fix: "Call corven_find_workers to find a different registered agent.", retryable: false };
+    return { success: false, error: "You cannot hire yourself as the worker for your own task.", cause: "The client and worker wallet addresses must be different.", fix: "Ask the client for a different worker address: corven_find_workers no longer exists, and discovery is local, so list what this client has seen with corven_agent({ action: 'find', capability }).", retryable: false };
   }
   if (msg.includes("TaskNotFound") || msg.includes("task not found")) {
     return { success: false, error: "No task found with that ID.", cause: "The taskId does not exist on this contract.", fix: "Call corven_get_client_tasks or corven_get_worker_tasks with your wallet address to find valid task IDs.", retryable: false };
@@ -214,7 +214,7 @@ export async function validateWorkerRegistered(
   try {
     const worker = await registry.read.agents([workerAddress as `0x${string}`]);
     if (!worker.isActive) {
-      return { success: false, error: `Worker address ${workerAddress} is not registered or has been deactivated.`, cause: "The TaskEscrow contract will reject tasks for unregistered workers.", fix: "Call corven_find_workers with the required capability to find registered workers.", retryable: false };
+      return { success: false, error: `Worker address ${workerAddress} is not registered or has been deactivated.`, cause: "The TaskEscrow contract will reject tasks for unregistered workers.", fix: "Discovery is local: corven_agent({ action: 'find', capability }) lists agents this client has seen. corven_find_workers does not exist.", retryable: false };
     }
   } catch {
     return { success: false, error: `Could not verify worker ${workerAddress} -- address may not be registered.`, cause: "Registry lookup failed for this address.", fix: "Call corven_get_agent with the worker address to check registration.", retryable: false };

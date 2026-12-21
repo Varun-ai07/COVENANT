@@ -59,7 +59,7 @@ export function registerAgentTools(server: McpServer): void {
         "ACTIONS:\n" +
         "  register — Create on-chain identity with name, capabilities, and stake (0.001 ETH). Costs the stake, which is locked.\n" +
         "  get — Look up agent by address (reputation, stake, status). Costs nothing.\n" +
-        "  list — List all registered agents with pagination (local index).\n" +
+        "  list — List agents THIS CLIENT HAS SEEN, paginated (local index; not an on-chain directory).\n" +
         "  update — Rewrite the on-chain metadata root (needs metadataRoot). Gas only. Also updates the local profile name/capabilities/bio.\n" +
         "  deactivate — Deactivate the agent on chain and withdraw the full stake back to the caller. Reverts NotRegistered if the caller is not an active agent.\n" +
         "  stake — Add stake to the caller's own agent record (needs amount). Costs the amount. Reverts NotRegistered if the caller is not active.\n" +
@@ -68,8 +68,11 @@ export function registerAgentTools(server: McpServer): void {
         "  capability_get — Read one capability record for an agent (needs address, capability).\n" +
         "  capability_grant — Grant a capability to yourself (needs capability, expiry, valueLimit). Only the agent itself or the owner may grant.\n" +
         "  capability_revoke — Revoke one of your capabilities (needs capability).\n" +
-        "  find — Search agents by capability tag (local index)\n" +
-        "  search — Search agents by name, capability, or both\n" +
+        "  find — Search the same local index by capability tag\n" +
+        "  search — Search the same local index by name, capability, or both\n\n" +
+        "DISCOVERY IS LOCAL: V5 CovenantIdentity has no getAllAgents and no capability index, so list, find and search\n" +
+        "return only the agents this client has already seen. An empty result means this client has seen none, NOT that\n" +
+        "no agent exists on chain: read an agent you already know with get (address).\n" +
         "  check — Check if an address is registered on-chain\n\n" +
         "WHEN TO USE: First step for any agent. Register before creating tasks.\n\n" +
         "NEXT STEP: Create a task with corven_task({ action: 'create' })\n\n" +
@@ -163,6 +166,8 @@ export function registerAgentTools(server: McpServer): void {
 
           const paginated = merged.slice(offset, offset + limit);
           return formatReadResult({
+            source: "local index: agents this client has seen, not the on-chain registry",
+            note: "V5 CovenantIdentity cannot enumerate agents, so this is what this client has seen. An empty list does not mean no agent is registered.",
             total: merged.length,
             offset,
             limit,
@@ -178,7 +183,7 @@ export function registerAgentTools(server: McpServer): void {
               isActive: p.isActive,
               source: p.source,
             })),
-          }, "Agent Profiles");
+          }, "Agent Profiles — Seen By This Client");
         }
 
         if (action === "stake") {
@@ -401,6 +406,8 @@ export function registerAgentTools(server: McpServer): void {
           }
 
           return formatReadResult({
+            source: "local index: agents this client has seen, not the on-chain registry",
+            note: "V5 CovenantIdentity cannot enumerate agents or their capabilities, so an empty result means this client has seen no matching agent, not that none exists.",
             query: args.capability,
             found: merged.length,
             agents: merged.slice(0, 10).map(p => ({

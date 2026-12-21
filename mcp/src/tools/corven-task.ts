@@ -190,9 +190,10 @@ export function registerTaskTools(server: McpServer): void {
         "  dispute — File a dispute on a task. Moves the task to Disputed and freezes release until it is settled.\n" +
         "  cancel — Cancel a task and refund escrowed funds to the client. Refused once a worker is assigned.\n" +
         "  get — Get task details by ID.\n" +
-        "  list — List all tasks.\n" +
-        "  submit_milestone — Legacy milestone submission (no V5 escrow equivalent; reverts on CovenantEscrow).\n" +
-        "  verify_milestone — Legacy milestone approval (no V5 escrow equivalent; reverts on CovenantEscrow).\n\n" +
+        "  list — List tasks, newest first, read from the chain (no local index). It walks back from the newest task id and\n" +
+        "    stops after 200 ids, so a filtered list can come back short even when matching tasks exist further back.\n" +
+        "  submit_milestone / verify_milestone — NOT AVAILABLE: V5 has no milestones. These two names are kept only so a\n" +
+        "    caller that still asks for them is told why; they send nothing. Use submit and verify on a single task instead.\n\n" +
         "VERDICT GATE: CovenantEscrow will not release money for a task until a verifier-signed verdict whose score clears the escrow threshold is recorded for it. 'verify' and 'claim' both check this first and explain the gap instead of letting the call revert. Read the current state with action 'verdict'. The escrow requiring a verdict does not make the verifier's score a reason to pay: the verifier is experimental and is being hardened, and its verdict should not be the only thing gating a payment.\n\n" +
         "WORKFLOW: create -> fund -> submit -> (verdict recorded) -> verify (client) or claim (worker, after deadline)\n" +
         "STATUS VALUES: None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.\n" +
@@ -502,51 +503,17 @@ export function registerTaskTools(server: McpServer): void {
           return formatTxResult(await waitAndFormat(hash));
         }
 
-        if (action === "submit_milestone") {
-          if (!args.confirm) {
-            return formatReadResult({
-              confirmationRequired: true,
-              action: "Submit milestone #" + args.milestoneIndex + " for task #" + args.taskId,
-              cost: "0 ETH (gas only)",
-              reason: "Commits your milestone deliverable on-chain",
-              toProceed: "Call corven_task again with confirm: true",
-            }, "CONFIRMATION REQUIRED");
-          }
-          const publicClient = getPublicClient();
-          const walletClient = (await import("../config.js")).getWalletClient();
-          if (!walletClient) return formatError(new Error("Wallet required for submit_milestone"));
-          const hash = await walletClient.writeContract({
-            address: CONTRACTS.TaskEscrow,
-            abi: loadAbi("TaskEscrow"),
-            functionName: "submitMilestone",
-            args: [requireTaskId(args.taskId), BigInt(args.milestoneIndex || 0), args.deliverableHash || ""],
-            chain: (await import("../config.js")).CHAIN,
-            account: (await import("../config.js")).getAccount(),
-          });
-          return formatTxResult(await waitAndFormat(hash));
-        }
-
-        if (action === "verify_milestone") {
-          if (!args.confirm) {
-            return formatReadResult({
-              confirmationRequired: true,
-              action: "Verify milestone #" + args.milestoneIndex + " for task #" + args.taskId,
-              cost: "ETH released from escrow for this milestone",
-              reason: "Approving releases milestone payment to worker",
-              toProceed: "Call corven_task again with confirm: true",
-            }, "CONFIRMATION REQUIRED");
-          }
-          const walletClient = (await import("../config.js")).getWalletClient();
-          if (!walletClient) return formatError(new Error("Wallet required for verify_milestone"));
-          const hash = await walletClient.writeContract({
-            address: CONTRACTS.TaskEscrow,
-            abi: loadAbi("TaskEscrow"),
-            functionName: "verifyMilestone",
-            args: [requireTaskId(args.taskId), BigInt(args.milestoneIndex || 0), args.success !== false],
-            chain: (await import("../config.js")).CHAIN,
-            account: (await import("../config.js")).getAccount(),
-          });
-          return formatTxResult(await waitAndFormat(hash));
+        if (action === "submit_milestone" || action === "verify_milestone") {
+          // V5 CovenantEscrow has no milestone surface: no submitMilestone, no
+          // verifyMilestone, no milestone data. These actions used to send those
+          // V1 calls at the V5 escrow address, so every one of them reverted.
+          // They are kept only to answer a caller that still asks by name.
+          return formatStructuredError(
+            `${action} is not available: V5 has no milestones.`,
+            "CovenantEscrow has no submitMilestone or verifyMilestone and stores no milestone data, so there is nothing on chain for this action to call. It used to encode the V1 function against the V5 escrow, which reverted every time.",
+            "Use one task with one deliverable: corven_task({ action: 'submit' }) then corven_task({ action: 'verify' }). For staged payments, create separate tasks.",
+            false
+          );
         }
 
         if (action === "cancel") {
@@ -802,6 +769,8 @@ export function registerTaskTools(server: McpServer): void {
             totalTasks: count,
             filtered: filterWorker || filterStatus ? true : false,
             returned: tasks.length,
+            scanned: Math.max(0, start - end),
+            note: "Read from the chain, not from a local index. The scan is bounded to the most recent 200 task ids, so a short or empty filtered list does not mean no matching task exists.",
             tasks,
           }, "Task List");
         }
