@@ -53,19 +53,6 @@ int main(int argc, char **argv) {
     pid_t pid = waitpid(-1, &wstatus, 0);
     if (pid < 0) {
       if (errno == EINTR) continue;
-      /* ECHILD: nothing is ours right now. That is not the same as "nothing is
-       * coming": a descendant can be forked but not yet reparented when the
-       * last wait returns, and the child that escapes holds a pid namespace for
-       * the life of the host. One window per step is small; a hundred sandboxed
-       * steps is a hundred chances, and the measurement caught exactly one
-       * escape in a hundred. Wait once more before believing the tree is empty,
-       * and go back to blocking if anything arrived. */
-      usleep(200000);
-      pid = waitpid(-1, &wstatus, WNOHANG);
-      if (pid > 0) {
-        if (pid == child) status = wstatus;
-        continue;
-      }
       break;
     }
     if (pid == child) status = wstatus;

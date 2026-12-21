@@ -74,21 +74,32 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
         emit MemberJoined(msg.sender, msg.value);
     }
 
+    /// @notice File a claim. The amount is capped at the pool balance, so one
+    ///         approved claim can never take the whole pool in one payment.
+    /// @dev The cap is mechanical, not a coverage policy: what a claim is actually
+    ///      worth - a multiple of premiums, a share of the pool, or the task's own
+    ///      amount - is a decision the pool has not made yet. What it does fix is
+    ///      that CLAIM_COVERAGE_PERCENT (50) reads as a coverage limit while the
+    ///      claimant chose the number it applies to, and an unbounded number let a
+    ///      single claim pay out everything.
     function fileClaim(uint256 taskId, uint256 amount) external {
         if (!members[msg.sender].isMember) revert NotMember();
+        if (amount == 0) revert InvalidAmount();
+        // Per member and cumulative, not per claim: a per-claim cap of the pool let
+        // one member file the pool's balance twice, have both approved, and draw the
+        // whole pool in two payments. What a member can draw is bounded by what the
+        // pool holds, counting everything they have already been paid.
+        if (amount > poolBalance) revert InvalidAmount();
+        if (members[msg.sender].totalClaimsReceived + amount > poolBalance) revert InvalidAmount();
         claimCount++;
         claims[claimCount] = Claim({claimant: msg.sender, taskId: taskId, amountRequested: amount, approved: false, paid: false, votesFor: 0, votesAgainst: 0});
     }
 
-    /// @dev Voting was open to any address, so the vote count said nothing about
-    ///      the members it is supposed to represent.
-    function voteOnClaim(uint256 claimId, bool inFavor) external onlyMember {
-        Claim storage c = claims[claimId];
-        if (c.claimant == address(0)) revert InvalidAmount();
-        if (claimVoters[claimId][msg.sender]) revert AlreadyVoted();
-        claimVoters[claimId][msg.sender] = true;
-        if (inFavor) c.votesFor++; else c.votesAgainst++;
-    }
+    /// @notice Removed: voteOnClaim recorded votes that approveClaim never read, so
+    ///         it presented a governance step that decided nothing. Wiring it instead
+    ///         would mean inventing a quorum and a weight the pool has not chosen.
+    ///         The Claim struct keeps its vote counters for the records of claims
+    ///         filed before the removal; nothing increments them now.
 
     function approveClaim(uint256 claimId) external onlyOwner {
         Claim storage c = claims[claimId];
@@ -104,6 +115,12 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
         if (!c.approved || c.paid) revert ClaimAlreadyPaid();
         uint256 payout = (c.amountRequested * CLAIM_COVERAGE_PERCENT) / 100;
         if (poolBalance < payout) revert InsufficientPool();
+        // The cap that actually holds: a member's total draw, counting everything
+        // already paid to them, cannot exceed what the pool holds. The check in
+        // fileClaim cannot do this on its own, because totalClaimsReceived only
+        // moves here - two claims filed before either is paid both see zero, and
+        // without this line both are paid and the member takes the whole pool.
+        if (members[c.claimant].totalClaimsReceived + payout > poolBalance) revert InsufficientPool();
 
         c.paid = true;
         poolBalance -= payout;

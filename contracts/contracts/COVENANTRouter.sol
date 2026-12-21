@@ -10,7 +10,7 @@ import "./ReceiptVerifier.sol";
  * @notice Multicall router for gas-efficient batch operations
  * @dev Allows packing multiple contract calls into a single transaction
  */
-contract COVENANTRouter {
+contract LegacyCOVENANTRouter {
     // Custom errors
     error CallFailed();
     error WrongTotalValue();

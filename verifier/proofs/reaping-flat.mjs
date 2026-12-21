@@ -41,20 +41,7 @@ const zombies = () => count("ps -eo stat= | grep -c '^Z' || true");
 const namespaces = () => count("ls -l /proc/*/ns/pid 2>/dev/null | awk '{print $NF}' | sort -u | wc -l");
 
 const snapshot = () => ({ processes: processes(), zombies: zombies(), namespaces: namespaces() });
-
-/** Every process, so a count that moves can name what moved it. */
-const processList = () =>
-  execFileSync("sh", ["-c", "ps -eo pid=,ppid=,etimes=,args= 2>/dev/null | head -2000"], { encoding: "utf-8" })
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
-      return m ? { pid: Number(m[1]), ppid: Number(m[2]), etimes: Number(m[3]), args: m[4].slice(0, 160) } : null;
-    })
-    .filter(Boolean);
-
 const before = snapshot();
-const beforeList = processList();
 for (let i = 0; i < steps; i++) {
   await runIsolatedAsync("sh", ["-c", "echo step"], { cwd: "/tmp", timeoutMs: 20000 });
 }
@@ -97,13 +84,6 @@ if (assertFlat) {
   const grew = Object.entries(delta).filter(([, v]) => v !== 0);
   if (grew.length > 0) {
     console.error(`reaping-flat: counts moved under the wrapper: ${grew.map(([k, v]) => `${k} +${v}`).join(", ")}`);
-    // A count that moved is only half a report. Name the processes that were not
-    // there before, so the next reader does not have to guess whether this is an
-    // escaped sandbox, the measurement's own shell, or something on the host.
-    const beforePids = new Set(beforeList.map((p) => p.pid));
-    const appeared = processList().filter((p) => !beforePids.has(p.pid));
-    console.error(`reaping-flat: processes that appeared (${appeared.length}):`);
-    for (const p of appeared.slice(0, 12)) console.error(`  pid ${p.pid} ppid ${p.ppid} age ${p.etimes}s ${p.args}`);
     process.exit(1);
   }
   console.log(`reaping-flat: flat over ${steps} steps`);

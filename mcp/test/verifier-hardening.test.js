@@ -132,7 +132,14 @@ test("a below-bar verdict is not replaced by a lower or equal score", () => {
 });
 test("a passing verdict is never replaced, even by a higher score", () => {
     assert.equal(verdictDecision(88, 70, 95), "keep-passing");
-    assert.equal(verdictDecision(70, 70, 99), "keep-passing");
+    // A score that clears the bar it was recorded against but not the pass line is
+    // not "passing": 70 recorded at 70 releases nothing, so the verifier must record
+    // the 99 rather than keep a verdict the escrow refuses. This is the re-score
+    // path; its escrow side is proved in contracts/scripts/prove-money-fixes.cjs
+    // ("item 1b").
+    assert.equal(verdictDecision(70, 70, 99), "record");
+    // And the pass line itself is still never lowered.
+    assert.equal(verdictDecision(80, 70, 99), "keep-passing");
 });
 // ── the runner's directory is not writable by the code it scores ──
 // The toolchain is mounted read-only: the deliverable runs as the same user, so

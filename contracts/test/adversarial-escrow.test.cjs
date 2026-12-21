@@ -653,35 +653,32 @@ describe("Adversarial — CovenantEscrow V5.1", function () {
       expect(await escrow.hasPassingVerdict(id)).to.equal(true);
     });
 
-    it("the threshold cannot be set to 0, can be set to 100, and 100 gates 99 out", async function () {
-      await expect(escrow.connect(owner).setVerificationThreshold(0))
-        .to.be.revertedWithCustomError(escrow, "InvalidScore");
-      await escrow.connect(owner).setVerificationThreshold(100);
+    it("the threshold is confined to the verifier's band, so it can neither pay a fail nor refuse a pass", async function () {
+      // F2: the bar is the line between "the verifier called this a pass" and "it
+      // did not". 0 and 69 would pay for a score the verifier calls a failure or an
+      // inconclusive; 81 and 100 would refuse the lowest score it calls a pass.
+      for (const bad of [0, 30, 69, 70, 75, 81, 90, 100]) {
+        await expect(escrow.connect(owner).setVerificationThreshold(bad))
+          .to.be.revertedWithCustomError(escrow, "ThresholdOutOfBand");
+      }
+      await escrow.connect(owner).setVerificationThreshold(80);
       const id = await submitted();
-      await ensureVerdict(id, 99);
-      expect(await escrow.hasPassingVerdict(id)).to.equal(false);
-      await expect(escrow.connect(client).completeTask(id, await clientApproval(escrow, client, id)))
-        .to.be.revertedWithCustomError(escrow, "NoPassingVerdict");
-      await escrow.connect(owner).setVerificationThreshold(70);
+      await ensureVerdict(id, 80);
+      expect(await escrow.hasPassingVerdict(id)).to.equal(true);
     });
 
-    it("raising the threshold after a verdict does not strand an already-passing task", async function () {
+    it("the bar is the verifier's pass floor, so there is no policy change to strand a task with", async function () {
+      // The old test here raised the bar after a 75 had passed at 70. There is no
+      // such move any more: 70 is not an acceptable bar and 75 is not a pass, so
+      // nothing can be stranded by a change that cannot happen.
       const id = await submitted();
-      await ensureVerdict(id, 75);
-      expect(await escrow.hasPassingVerdict(id)).to.equal(true);
-
-      await escrow.connect(owner).setVerificationThreshold(90);
-      // The verdict was judged against the bar in force when it was accepted, so
-      // the task can still be released: a policy change cannot freeze its money.
+      await ensureVerdict(id, 85);
       expect(await escrow.hasPassingVerdict(id)).to.equal(true);
       await escrow.connect(client).completeTask(id, await clientApproval(escrow, client, id));
       expect((await escrow.getTask(id)).status).to.equal(BigInt(STATUS.Completed));
 
-      // New submissions are judged against the new bar.
-      const next = await submitted();
-      await ensureVerdict(next, 75, 1);
-      expect(await escrow.hasPassingVerdict(next)).to.equal(false);
-      await escrow.connect(owner).setVerificationThreshold(70);
+      await expect(escrow.connect(owner).setVerificationThreshold(70))
+        .to.be.revertedWithCustomError(escrow, "ThresholdOutOfBand");
     });
 
     it("a verdict cannot be replayed after a second submission changes the deliverable", async function () {
