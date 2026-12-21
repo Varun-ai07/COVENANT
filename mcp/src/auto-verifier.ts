@@ -64,6 +64,23 @@ const COVENANT_ESCROW = CONTRACTS.TaskEscrow as Address;
 const PENDING_STORE = "pending_completions";
 const TASK_STATUS_SUBMITTED = 3;
 
+/**
+ * The reconciliation pass: a bounded sweep for work the event poll cannot see.
+ *
+ * `pollEvents()` reads one log (`TaskSubmitted`) inside a block window. A task
+ * whose submission is older than that window, or was submitted while this process
+ * was not running and whose event has since fallen out of it, produces no job at
+ * all - which is how a task with a verdict recorded below the pass line sat in
+ * `Submitted` with nothing looking at it.
+ *
+ * The window is counted in tasks, not blocks, because the escrow keeps tasks and
+ * not history: `taskCount()` is the only cheap index there is. 200 newest tasks
+ * covers a busy day on the live proxy and costs 200 reads a pass, which at a five
+ * minute interval is nothing next to a clone and a build. A task older than the
+ * window is reachable by naming it in COVENANT_RECONCILE_TASKS.
+ */
+const RECONCILE_STORE = "verifier_reconciled";
+
 interface PendingCompletion {
   taskId: number;
   worker: string;
@@ -73,6 +90,18 @@ interface PendingCompletion {
   kind: string;
   at: number;
 }
+/** A verdict record the reconciliation pass has already handed to a job. */
+interface ReconciledRecord {
+  /** The verdict nonce that was on chain when the pass picked the task up. */
+  nonce: number;
+  /** The score that record carried, 0 when the task had no verdict at all. */
+  recorded: number;
+  /** The score this service wrote, once it has written one. */
+  score?: number;
+  verdictTx?: string;
+  at: number;
+}
+
 const COVENANT_IDENTITY = CONTRACTS.AgentRegistry as Address;
 
 export const ESCROW_ABI = [
@@ -438,6 +467,11 @@ export class AutoVerifier {
   private running = false;
   /** Score a deliverable must reach before this service signs a passing verdict. */
   private threshold: number = VERDICT_THRESHOLD;
+  /** The reconciliation pass, and the records it has already handled. */
+  private reconcileInterval: ReturnType<typeof setInterval> | null = null;
+  private reconciling = false;
+  /** `${taskId}:${nonce}` of every verdict record this service has acted on. */
+  private reconciled: Set<string> = new Set();
 
   constructor(config: {
     rpcUrl?: string;
@@ -553,6 +587,24 @@ export class AutoVerifier {
 
     console.error(`[AutoVerifier] Started. Waiting for TaskSubmitted events... (rpc: ${describeRpcServing()})`);
 
+    // The poll can only see events inside the lookback window, and only the ones it
+    // has not seen before. A task that is already stranded - submitted long ago, or
+    // submitted while this process was down - is invisible to it. The reconciliation
+    // pass reads the escrow's state instead, so it finds those without being told
+    // which ones to look for.
+    this.loadReconciled();
+    const reconcileMs = Number(process.env.COVENANT_RECONCILE_INTERVAL_MS ?? 300_000);
+    void this.reconcile();
+    this.reconcileInterval = setInterval(() => {
+      if (!this.running) return;
+      void this.reconcile();
+    }, reconcileMs);
+    console.error(
+      `[AutoVerifier] Reconciliation every ${Math.round(reconcileMs / 1000)}s over the newest ` +
+        `${Number(process.env.COVENANT_RECONCILE_WINDOW ?? 200)} tasks` +
+        `${process.env.COVENANT_RECONCILE_TASKS ? ` plus ${process.env.COVENANT_RECONCILE_TASKS}` : ""}.`
+    );
+
     // A previous run may have signed a verdict and then failed to complete the
     // task. That money is still in escrow; finish it before taking new work.
     void this.resumePendingCompletions().catch((e) =>
@@ -565,6 +617,10 @@ export class AutoVerifier {
     if (this.pollInterval) {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
+    }
+    if (this.reconcileInterval) {
+      clearInterval(this.reconcileInterval);
+      this.reconcileInterval = null;
     }
     this.publishJobs();
     console.error("[AutoVerifier] Stopped.");
@@ -599,6 +655,201 @@ export class AutoVerifier {
 
       // Queue verification
       this.queueVerification(taskId, worker, `0x${deliverableHash.slice(2)}`, event.blockNumber);
+    }
+  }
+
+  // ─── Reconciliation ────────────────────────────────────────
+
+  /**
+   * Find tasks the event poll will never hand us, and queue them.
+   *
+   * Everything about this pass is bounded: a window of the newest tasks, one read
+   * per task, and a cap on how many jobs one pass may add. A task outside the
+   * window is not lost, it is out of scope for the automatic pass - naming it in
+   * COVENANT_RECONCILE_TASKS examines it on the next pass regardless of age, and
+   * `verifier-bot.ts pending` lists what is in Submitted for an operator who would
+   * rather look first.
+   */
+  private async reconcile(): Promise<void> {
+    if (!this.running || this.reconciling) return;
+    this.reconciling = true;
+    try {
+      const queued = await this.findStrandedTasks();
+      if (queued > 0) console.error(`[AutoVerifier] Reconciliation queued ${queued} stranded task(s).`);
+    } catch (e) {
+      console.error("[AutoVerifier] Reconciliation pass failed:", e instanceof Error ? e.message : e);
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  /** The tasks in Submitted with no passing verdict, newest first. */
+  private async findStrandedTasks(): Promise<number> {
+    const windowSize = Number(process.env.COVENANT_RECONCILE_WINDOW ?? 200);
+    const maxJobs = Number(process.env.COVENANT_RECONCILE_MAX ?? 10);
+    const named = (process.env.COVENANT_RECONCILE_TASKS ?? "")
+      .split(",")
+      .map((v) => Number(v.trim()))
+      .filter((v) => Number.isInteger(v) && v > 0);
+
+    const count = Number(
+      await readWithRetry(
+        () =>
+          this.publicClient.readContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "taskCount",
+          }) as Promise<bigint>
+      )
+    );
+
+    const ids: number[] = [...named];
+    const oldest = Math.max(1, count - windowSize + 1);
+    for (let id = count; id >= oldest; id--) if (!ids.includes(id)) ids.push(id);
+
+    let queued = 0;
+    for (const taskId of ids) {
+      if (queued >= maxJobs) break;
+
+      // A task already being worked on needs nothing from this pass. A task whose
+      // job finished in this process is examined again only if its verdict record
+      // changed, which the nonce check below decides.
+      const inFlight = this.jobs.get(taskId);
+      if (inFlight && inFlight.status !== "completed" && inFlight.status !== "failed") continue;
+
+      const live = await readWithRetry(
+        () =>
+          this.publicClient.readContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "getTask",
+            args: [BigInt(taskId)],
+          }) as Promise<readonly [Address, Address, bigint, number, number, number, `0x${string}`]>
+      ).catch(() => null);
+      if (!live || Number(live[4]) !== TASK_STATUS_SUBMITTED) continue;
+
+      const passing = await readWithRetry(
+        () =>
+          this.publicClient.readContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "hasPassingVerdict",
+            args: [BigInt(taskId)],
+          }) as Promise<boolean>
+      ).catch(() => null);
+      // An unreadable record is not evidence of a stranded task: leave it for the
+      // next pass rather than scoring a task this service cannot see the state of.
+      if (passing === null || passing) continue;
+
+      const nonce = Number(
+        await readWithRetry(
+          () =>
+            this.publicClient.readContract({
+              address: COVENANT_ESCROW,
+              abi: ESCROW_ABI,
+              functionName: "verdictNonce",
+              args: [BigInt(taskId)],
+            }) as Promise<bigint>
+        ).catch(() => -1)
+      );
+      if (nonce < 0) continue;
+
+      // One job per verdict record. A record this service already re-scored is not
+      // re-scored again because the pass runs every five minutes.
+      const key = `${taskId}:${nonce}`;
+      if (this.reconciled.has(key)) continue;
+
+      let recorded = 0;
+      if (nonce > 0) {
+        const previous = await readWithRetry(
+          () =>
+            this.publicClient.readContract({
+              address: COVENANT_ESCROW,
+              abi: ESCROW_ABI,
+              functionName: "getVerdict",
+              args: [BigInt(taskId)],
+            }) as Promise<{ score: number; threshold: number }>
+        ).catch(() => null);
+        if (!previous) continue;
+        recorded = Number(previous.score);
+      }
+
+      console.error(
+        `[AutoVerifier] Reconciliation: task ${taskId} is Submitted with ` +
+          (nonce === 0
+            ? "no verdict on record"
+            : `a verdict of ${recorded} below the pass line of ${this.threshold}`) +
+          "; re-scoring the deliverable."
+      );
+
+      this.rememberReconciled(taskId, nonce, recorded);
+
+      // The attestation log lives in the block the submission was mined in, and a
+      // reconciliation job has no event to carry that block. Find it the same way
+      // the poll would have, inside the same lookback the service already trusts.
+      const submissionBlock = await this.submissionBlockFor(taskId);
+      await this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock);
+      queued++;
+    }
+    return queued;
+  }
+
+  /** The block a task's submission was mined in, if it is inside the lookback. */
+  private async submissionBlockFor(taskId: number): Promise<bigint | undefined> {
+    try {
+      const tip = await this.publicClient.getBlockNumber();
+      const lookback = BigInt(process.env.COVENANT_LOOKBACK_BLOCKS ?? 6000);
+      const from = tip > lookback ? tip - lookback : 0n;
+      const logs = await this.publicClient.getLogs({
+        address: COVENANT_ESCROW,
+        event: SUBMISSION_ATTESTED_EVENT,
+        args: { taskId: BigInt(taskId) },
+        fromBlock: from,
+        toBlock: tip,
+      });
+      return logs.length > 0 ? logs[0].blockNumber : undefined;
+    } catch (e) {
+      console.error(
+        `[AutoVerifier] Task ${taskId}: could not find its submission block:`,
+        e instanceof Error ? e.message : e
+      );
+      return undefined;
+    }
+  }
+
+  private loadReconciled(): void {
+    try {
+      const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
+      for (const [taskId, record] of Object.entries(store)) this.reconciled.add(`${taskId}:${record.nonce}`);
+      if (Object.keys(store).length > 0) {
+        console.error(`[AutoVerifier] Reconciliation store: ${Object.keys(store).length} record(s) already handled.`);
+      }
+    } catch (e) {
+      console.error("[AutoVerifier] Could not read the reconciliation store:", e instanceof Error ? e.message : e);
+    }
+  }
+
+  private rememberReconciled(taskId: number, nonce: number, recorded: number): void {
+    this.reconciled.add(`${taskId}:${nonce}`);
+    try {
+      const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
+      store[String(taskId)] = { ...store[String(taskId)], nonce, recorded, at: Math.floor(Date.now() / 1000) };
+      saveStore(RECONCILE_STORE, store);
+    } catch (e) {
+      console.error("[AutoVerifier] Could not write the reconciliation store:", e instanceof Error ? e.message : e);
+    }
+  }
+
+  /** Record the score this service wrote, so the store says what came of the pass. */
+  private noteVerdictWritten(taskId: number, score: number, verdictTx: string): void {
+    try {
+      const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
+      const existing = store[String(taskId)];
+      if (!existing) return;
+      store[String(taskId)] = { ...existing, score, verdictTx, at: Math.floor(Date.now() / 1000) };
+      saveStore(RECONCILE_STORE, store);
+    } catch (e) {
+      console.error("[AutoVerifier] Could not update the reconciliation store:", e instanceof Error ? e.message : e);
     }
   }
 
@@ -1089,6 +1340,7 @@ export class AutoVerifier {
       );
 
       job.verdictTx = hash;
+      this.noteVerdictWritten(Number(job.taskId), message.score, hash);
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
