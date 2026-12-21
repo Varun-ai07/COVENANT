@@ -27,7 +27,38 @@ const SUBMISSION_TYPES = {
   ],
 };
 
-const KEY_SCHEME = { openpgp: 1, ssh: 2, secp256k1: 3 };
+// The same numbers as SIGNATURE_SCHEMES in mcp/src/lib/commit-signature.ts. The
+// Solidity job has no build of that package to import, so they are declared here
+// too, and mcp/test-src/scheme-constants.ts reads this line and fails if the two
+// definitions differ. Add a scheme in both places.
+const KEY_SCHEME = { openpgp: 1, ssh: 2 };
+
+/**
+ * Which scheme signed a commit, read from the commit object.
+ *
+ * A test that declares the scheme agrees with itself and can disagree with the
+ * verifier; this asks the commit. The two numbers below are the ones
+ * `mcp/src/lib/commit-signature.ts` uses (`SIGNATURE_SCHEMES`), and the contracts
+ * job has no build of that package to import, so if those ever change this helper
+ * has to change with them - the live end-to-end is what catches a divergence,
+ * because the verifier refuses a scheme the commit does not have.
+ */
+function schemeOfCommit(repoDir, ref) {
+  const { execFileSync } = require("child_process");
+  const object = execFileSync("git", ["-C", repoDir, "cat-file", "-p", ref], { encoding: "utf-8" });
+  const lines = object.split("\n");
+  const start = lines.findIndex((l) => l.startsWith("gpgsig ") || l.startsWith("gpgsig-sha256 "));
+  if (start < 0) throw new Error(`commit ${ref} carries no signature`);
+  // The armor's own blank line is stored as a line of one space, so the header is
+  // read line by line: "everything up to the blank line" cuts the signature in
+  // the wrong place.
+  const parts = [lines[start].replace(/^gpgsig(-sha256)? /, "")];
+  for (let i = start + 1; i < lines.length && lines[i].startsWith(" "); i++) parts.push(lines[i].slice(1));
+  const armor = parts.join("\n").trim();
+  if (armor.startsWith("-----BEGIN SSH SIGNATURE-----")) return KEY_SCHEME.ssh;
+  if (armor.startsWith("-----BEGIN PGP SIGNATURE-----")) return KEY_SCHEME.openpgp;
+  throw new Error(`commit ${ref} carries a signature this suite does not know: ${armor.slice(0, 40)}`);
+}
 
 function sha256Hex(bytes) {
   return "0x" + createHash("sha256").update(Buffer.from(ethers.getBytes(bytes))).digest("hex");
@@ -134,6 +165,7 @@ function hashStruct(struct) {
 }
 
 module.exports = {
+  schemeOfCommit,
   SUBMISSION_TYPES,
   KEY_SCHEME,
   attestationArgs,

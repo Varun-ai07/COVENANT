@@ -20,6 +20,10 @@ import { join } from "path";
 import type { Hex } from "viem";
 
 /** 1 OpenPGP, 2 SSH. Mirrors KEY_SCHEME in deliverable.ts and the attestation. */
+// Two places carry these numbers: this one, and KEY_SCHEME in
+// contracts/test/helpers/attestation.cjs, which the Solidity job cannot import
+// from here. mcp/test/scheme-constants.test.ts asserts they are equal, so a new
+// scheme is added in both places or that check fails.
 export const SIGNATURE_SCHEMES = { openpgp: 1, ssh: 2 } as const;
 
 export interface CommitSignature {

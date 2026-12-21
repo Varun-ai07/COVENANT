@@ -5,6 +5,7 @@ const { mkdtempSync, rmSync, writeFileSync, readFileSync } = require("fs");
 const { tmpdir } = require("os");
 const { join } = require("path");
 const { signVerdict } = require("./helpers/verdict.cjs");
+const { schemeOfCommit } = require("./helpers/attestation.cjs");
 
 /**
  * The whole path, against a real repository and a real signed commit.
@@ -98,7 +99,9 @@ describe("Submission end to end — a real signed commit", function () {
       pathHash: ethers.keccak256(ethers.toUtf8Bytes("")),
       artifactHash: ethers.keccak256(ethers.toUtf8Bytes(treeId)),
       keyFingerprint: "0x" + require("crypto").createHash("sha256").update(Buffer.from(keyMaterial.slice(2), "hex")).digest("hex"),
-      keyScheme: 2,
+      // Derived from the commit, never declared: the verifier refuses a scheme the
+      // commit does not carry, and a hardcoded one here would agree with itself.
+      keyScheme: schemeOfCommit(repoDir, commit),
       issuedAt: now,
     };
     const types = {
