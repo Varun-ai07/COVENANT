@@ -95,7 +95,7 @@ function harness(engineDir, guardId) {
     out = execFileSync(process.execPath, [RUN, "--only", guardId, "--engine-dir", engineDir, "--json"], {
       encoding: "utf-8",
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, PRIVATE_KEY: "canary-private-key-that-must-not-reach-a-child" },
+      env: { ...process.env, PRIVATE_KEY: "fake-canary-private-key-that-must-not-reach-a-child" },
     });
   } catch (e) {
     if (typeof e.stdout === "string" && e.stdout.trim().startsWith("{")) out = e.stdout;

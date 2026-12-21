@@ -1310,13 +1310,33 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // build. The build cache is not: go must write it, and a read-only GOCACHE
     // fails the build before it compiles anything, so it stays in the sandbox's
     // own ephemeral HOME.
-    const env = { GOPATH: gopath, GOMODCACHE: join(gopath, "pkg", "mod"), GOFLAGS: "-mod=mod" };
+    //
+    // The toolchain itself is resolved on the host and mounted read-only, as the
+    // cargo plan does. A go install is not always under a path the sandbox
+    // binds: a CI runner keeps it in a tool cache under /opt, and a symlink into
+    // /usr/local resolves back out of the namespace, so the command dies with
+    // ENOENT before it reads the module and the build gate blames the worker for
+    // the verifier's host. GOROOT is set for the same reason: go finds its
+    // standard library relative to the binary, and inside the sandbox the binary
+    // is at the host's path, not at a path go can derive.
+    const goRoot = goRootOf(go);
+    const goDirs = [...(existsSync(go) ? [dirname(go)] : []), ...(goRoot ? [goRoot] : [])];
+    const goPath = existsSync(go) ? `${dirname(go)}:${SANDBOX_PATH}` : undefined;
+    const env = {
+      GOPATH: gopath,
+      GOMODCACHE: join(gopath, "pkg", "mod"),
+      GOFLAGS: "-mod=mod",
+      ...(goRoot ? { GOROOT: goRoot } : {}),
+      ...(goPath ? { PATH: goPath } : {}),
+    };
     return {
       ecosystem: "go",
       family: "go",
-      install: allowInstall ? [{ cmd: go ?? "go", args: ["mod", "download"], cwd: dir, binds: [gopath], env, network: true }] : [],
-      build: { cmd: go ?? "go", args: ["build", "./..."], cwd: dir, roBinds: [gopath], env },
-      test: { cmd: go ?? "go", args: ["test", "./...", "-count=1", "-v"], cwd: dir, roBinds: [gopath], env },
+      install: allowInstall
+        ? [{ cmd: go, args: ["mod", "download"], cwd: dir, binds: [gopath], roBinds: goDirs, env, network: true }]
+        : [],
+      build: { cmd: go, args: ["build", "./..."], cwd: dir, roBinds: [...goDirs, gopath], env },
+      test: { cmd: go, args: ["test", "./...", "-count=1", "-v"], cwd: dir, roBinds: [...goDirs, gopath], env },
     };
   }
 
@@ -1686,6 +1706,24 @@ function whichBinary(name: string): string {
     } catch { /* keep looking */ }
   }
   return name;
+}
+
+/**
+ * The GOROOT of a go binary found on the host, or null when it will not say.
+ *
+ * `go env GOROOT` is asked rather than guessed from the binary's path: a
+ * distribution install, a tool-cache install and a wrapper all answer correctly,
+ * and dirname(dirname(bin)) does not.
+ */
+function goRootOf(bin: string): string | null {
+  if (!existsSync(bin)) return null;
+  try {
+    const r = spawnSync(bin, ["env", "GOROOT"], { encoding: "utf-8", timeout: 15000 });
+    const root = (r.stdout ?? "").trim();
+    return r.status === 0 && root ? root : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
