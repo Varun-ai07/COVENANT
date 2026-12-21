@@ -1455,39 +1455,15 @@ export class AutoVerifier {
   }
 
   /**
-   * A completion that could not be written. The verdict is already on chain and
-   * the money is still in escrow, so this is not "handled": it is written down
-   * with the task id and the verdict transaction, logged where an operator will
-   * see it, and retried on the next start.
-   */
-  private recordPendingCompletion(
-    job: VerificationJob,
-    result: VerificationResult,
-    kind: string,
-    error: unknown
-  ): void {
-    const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
-    store[String(job.taskId)] = {
-      taskId: Number(job.taskId),
-      worker: job.worker,
-      score: result.score,
-      verdictTx: job.verdictTx,
-      reason: error instanceof Error ? error.message : String(error),
-      kind,
-      at: Math.floor(Date.now() / 1000),
-    };
-    saveStore(PENDING_STORE, store);
-    console.error(
-      `[AutoVerifier] Task ${job.taskId} IS NOT COMPLETED: the verdict is on chain (${job.verdictTx ?? "tx unknown"}) and the money is still in escrow. ` +
-        `${kind} failure: ${error instanceof Error ? error.message : String(error)}. ` +
-        `Recorded in ${PENDING_STORE}; it will be retried on the next start, and a human can finish it with completeTask(${job.taskId}) signed by the client.`
-    );
-  }
-
-  /**
-   * Finish what a previous run could not. A completion is idempotent from this
-   * side: the escrow refuses it once the task is no longer Submitted, so a
-   * resumed attempt cannot pay twice.
+   * Finish a completion an older build could not write.
+   *
+   * Nothing writes this store any more: the only writer was the auto-complete path,
+   * which could never run because the escrow refuses a verdict from a verifier that
+   * is a party to the task (VerifierIsParty). The reader stays because builds that
+   * shipped with that path may have left records behind, and a record there means a
+   * verdict is on chain with the money still in escrow - exactly the state a human
+   * can finish with completeTask. It is a legacy reader, not a safety net for this
+   * code, and it can be deleted once no such build is running.
    */
   private async resumePendingCompletions(): Promise<void> {
     const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
