@@ -21,7 +21,6 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
-const ARTIFACTS = join(ROOT, "contracts", "artifacts", "contracts", "v5");
 
 const CONTRACTS = [
   { export: "agentRegistryAbi", name: "CovenantIdentity", path: "core/CovenantIdentity.sol/CovenantIdentity.json" },
@@ -34,6 +33,13 @@ const CONTRACTS = [
 const keep = (entry) =>
   entry.type === "event" || (entry.type === "function" && (entry.stateMutability === "view" || entry.stateMutability === "pure"));
 
+/**
+ * Build the generated module's text. Exported so scripts/check-abis.mjs can
+ * regenerate it in memory and fail when the committed file is stale, without
+ * writing anything.
+ */
+export function buildAbis(root = ROOT) {
+  const ARTIFACTS = join(root, "contracts", "artifacts", "contracts", "v5");
 const parts = [
   "/**",
   " * Minimal ABIs for monitoring — every event and every read function, taken from",
@@ -54,5 +60,12 @@ for (const contract of CONTRACTS) {
   parts.push("");
 }
 
-writeFileSync(join(ROOT, "monitoring", "src", "abis.ts"), parts.join("\n"));
-console.log(`Wrote monitoring/src/abis.ts from ${CONTRACTS.length} V5 artifacts.`);
+  return parts.join("\n");
+}
+
+// Write only when run directly: importing this module (the ABI check does) must
+// not touch the tree.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  writeFileSync(join(ROOT, "monitoring", "src", "abis.ts"), buildAbis());
+  console.log(`Wrote monitoring/src/abis.ts from ${CONTRACTS.length} V5 artifacts.`);
+}

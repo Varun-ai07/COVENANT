@@ -14,12 +14,6 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 const ABI = loadAbi("MultiTokenEscrow");
 
-/**
- * submitWork is on the deployed MultiTokenEscrow but not in the bundled ABI
- * JSON, which was generated before it was added; calling it through that
- * manifest fails with "Function not found on ABI".
- */
-const SUBMIT_ABI = parseAbi(["function submitWork(uint256 taskId)"]);
 
 const ERC20_ABI = parseAbi([
   "function balanceOf(address) view returns (uint256)",
@@ -291,7 +285,7 @@ export function registerMultiTools(server: McpServer): void {
             }
             const result = await executeOrPrepare(
               contractAddress,
-              SUBMIT_ABI as any,
+              ABI,
               "submitWork",
               [BigInt(taskId)]
             );

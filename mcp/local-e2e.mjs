@@ -150,6 +150,23 @@ log("multi verify (reject)", multiVerify);
 const heldAfter = await escrowContract.totalHeld(addrs.Token);
 check(heldAfter === 0n, "T1: rejecting a submitted task refunded the tokens (totalHeld back to 0)");
 
+// ── T1 caveat, closed: submit from an address that is not the worker
+const otherWorker = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+const foreignCreate = await write("corven_multi", {
+  action: "create",
+  worker: otherWorker,
+  payment: "1.0",
+  deadline: now + 3600,
+  tokenAddress: addrs.Token,
+  confirm: true,
+});
+const foreignIdMatch = text(foreignCreate).match(/Task #(\d+)/);
+const foreignId = foreignIdMatch ? Number(foreignIdMatch[1]) : null;
+check(foreignId !== null, "T1: create for a different worker reports the task id");
+const foreignSubmit = await write("corven_multi", { action: "submit", taskId: foreignId, deliverableHash: "cid", confirm: true });
+log("submit from a non-worker", foreignSubmit);
+check(/notworker|revert|rejected|not the worker/i.test(text(foreignSubmit)), "T1: submit from an address that is not the worker is refused on chain (NotWorker)");
+
 // ── Collective: a member's uncommitted stake comes back out
 const collectiveCreate = await write("corven_collective", { action: "create", minContribution: "0.01", maxMembers: 3, confirm: true });
 log("collective create", collectiveCreate);

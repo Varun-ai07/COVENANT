@@ -16,14 +16,13 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 const ABI = loadAbi("AgentCollective");
 
 /**
- * The member-side exit, declared here rather than taken from the shipped ABI
- * JSON, which does not carry refundMember yet. refundMember pays
- * contributions[msg.sender] minus committed[msg.sender] to the caller and
- * reverts NothingToRefund when the difference is zero; refundableOf is the
- * view that returns the same three numbers so the tool can show them.
+ * refundableOf is declared here because no deployed AgentCollective has it yet:
+ * the accounting fix that adds it is on its own branch. Everything else the tool
+ * calls (refundMember, getCollective, joinCollective) comes from the regenerated
+ * manifest. When the accounting branch lands, run scripts/sync-abis.cjs and this
+ * fragment can go.
  */
-const MEMBER_ABI = parseAbi([
-  "function refundMember(uint256 collectiveId)",
+const REFUNDABLE_ABI = parseAbi([
   "function refundableOf(uint256 collectiveId, address member) view returns (uint256 contributed, uint256 committed, uint256 refundable)",
 ]);
 
@@ -35,7 +34,7 @@ export async function readMemberStake(
   try {
     const [contributed, committed, refundable] = (await readContract(
       CONTRACTS.AgentCollective,
-      MEMBER_ABI as any,
+      REFUNDABLE_ABI as any,
       "refundableOf",
       [BigInt(collectiveId), member],
       { skipCache: true }
@@ -264,7 +263,7 @@ export function registerCollectiveTools(server: McpServer): void {
           }
           const result = await executeOrPrepare(
             CONTRACTS.AgentCollective,
-            MEMBER_ABI as any,
+            ABI,
             "refundMember",
             [BigInt(args.collectiveId)]
           );

@@ -1,6 +1,31 @@
 {
-  "_comment": "Every committed copy of a V5 core ABI. sync-abis.cjs writes these; scripts/check-abis.mjs fails the build when one drifts from the compiled artifact.",
-  "contracts": ["CovenantEscrow", "CovenantIdentity", "CovenantArbitration"],
+  "_comment": "Every committed copy of a contract ABI, and where its compiled artifact lives. contracts/scripts/sync-abis.cjs writes these copies; scripts/check-abis.mjs fails when one drifts from the compiled artifact. Add a contract here when a package starts shipping its ABI.",
+  "artifactRoot": "contracts/artifacts/contracts",
+  "contracts": {
+    "CovenantIdentity": "v5/core/CovenantIdentity.sol/CovenantIdentity.json",
+    "CovenantEscrow": "v5/core/CovenantEscrow.sol/CovenantEscrow.json",
+    "CovenantArbitration": "v5/core/CovenantArbitration.sol/CovenantArbitration.json",
+    "CovenantAttestation": "v5/core/CovenantAttestation.sol/CovenantAttestation.json",
+    "CovenantSettlement": "v5/core/CovenantSettlement.sol/CovenantSettlement.json",
+    "CovenantGovernance": "v5/core/CovenantGovernance.sol/CovenantGovernance.json",
+    "AgentCollective": "v5/extensions/AgentCollective.sol/AgentCollective.json",
+    "COVENANTRouter": "v5/extensions/COVENANTRouter.sol/COVENANTRouter.json",
+    "GrantProgram": "v5/extensions/GrantProgram.sol/GrantProgram.json",
+    "InsurancePool": "v5/extensions/InsurancePool.sol/InsurancePool.json",
+    "MultiTokenEscrow": "v5/extensions/MultiTokenEscrow.sol/MultiTokenEscrow.json",
+    "ParallelTaskBatch": "v5/extensions/ParallelTaskBatch.sol/ParallelTaskBatch.json",
+    "RevisionManager": "v5/extensions/RevisionManager.sol/RevisionManager.json",
+    "TrainingMarketplace": "v5/extensions/TrainingMarketplace.sol/TrainingMarketplace.json",
+    "AgentRegistry": "AgentRegistry.sol/AgentRegistry.json",
+    "AgentInsurance": "AgentInsurance.sol/AgentInsurance.json",
+    "AgentWallet": "AgentWallet.sol/AgentWallet.json",
+    "DisputeArbitration": "DisputeArbitration.sol/DisputeArbitration.json",
+    "LitProtocolIntegration": "LitProtocolIntegration.sol/LitProtocolIntegration.json",
+    "OpenTaskMarket": "OpenTaskMarket.sol/OpenTaskMarket.json",
+    "ReceiptVerifier": "ReceiptVerifier.sol/ReceiptVerifier.json",
+    "TaskEscrow": "TaskEscrow.sol/TaskEscrow.json",
+    "Groth16Verifier": "CapabilityVerifier.sol/Groth16Verifier.json"
+  },
   "copies": [
     "mcp/src/abis",
     "covenant-sdk/src/contracts",
@@ -9,5 +34,18 @@
   ],
   "buildOutput": [
     "mcp/dist/abis"
-  ]
+  ],
+  "generated": [
+    {
+      "path": "monitoring/src/abis.ts",
+      "generator": "monitoring/scripts/generate-abis.mjs",
+      "command": "node monitoring/scripts/generate-abis.mjs"
+    }
+  ],
+  "unavailable": {
+    "CapabilityVerifier": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile",
+    "Groth16VerifierCapability": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile",
+    "Groth16VerifierReputation": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile",
+    "ReputationVerifier": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile"
+  }
 }
