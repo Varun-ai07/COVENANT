@@ -272,9 +272,14 @@ await runSection("2. failure paths", async () => {
     surplus.reverted ? `reverted: ${surplus.error}` : `escrow still ${eth(await p.getBalance(escrowAddress))}`
   );
 
-  // ── E. a verdict keeps the threshold it was accepted under ─────
-  // A verdict accepted at 70 must still release after the owner raises the bar
-  // to 80: the verdict record snapshots the threshold it was judged against.
+  // ── E. a verdict below the pass line does not release, a re-score does ─
+  // The pass line is absolute: a score recorded below 80 releases nothing, even
+  // when the bar it was recorded against was 70. This section used to assert the
+  // opposite - that a verdict keeps the threshold it was accepted under and a 70
+  // recorded at 70 still releases after the bar rises to 80 - which is the hole the
+  // pass line closes: an owner could set the bar to 30 and a 35 the verifier calls a
+  // failure would pay out. The way out of a below-line record is a fresh verdict,
+  // which replaces it because a below-line verdict is never final.
   const taskE = await newTask("0.1");
   await (await escrow.connect(worker).submitWork(taskE.id, ...(await attestationArgs(escrow, worker, taskE.id)))).wait();
   await submitVerdict(deployer, {
@@ -284,18 +289,37 @@ await runSection("2. failure paths", async () => {
     score: 70,
   });
   const passingAt70 = await escrow.hasPassingVerdict(taskE.id);
-  await (await escrow.connect(deployer).setVerificationThreshold(80)).wait();
-  const passingAfterRaise = await escrow.hasPassingVerdict(taskE.id);
   const eBefore = await p.getBalance(worker.address);
   const eComplete = await reverts(escrow.connect(client).completeTask(taskE.id, await clientSig(taskE.id)));
   const eAfter = await p.getBalance(worker.address);
-  const taskEAfter = await taskRecord(taskE.id);
+  const taskEStuck = await taskRecord(taskE.id);
   check(
-    "a verdict accepted at 70 still releases after the threshold rises to 80",
-    passingAt70 && passingAfterRaise && !eComplete.reverted && taskEAfter.status === 5,
-    "hasPassingVerdict true before and after the raise, completeTask succeeds, status 5",
-    `passing before ${passingAt70}, after ${passingAfterRaise}, complete ${eComplete.reverted ? "reverted: " + eComplete.error : "succeeded"}, ` +
-      `status ${STATUS[taskEAfter.status]}, worker +${eth(eAfter - eBefore)}`
+    "a verdict below the pass line does not release, even at the bar it was recorded against",
+    !passingAt70 && eComplete.reverted && taskEStuck.status === 3 && eAfter === eBefore,
+    "hasPassingVerdict false, completeTask reverts NoPassingVerdict, status 3 Submitted, worker paid nothing",
+    `passing ${passingAt70}, complete ${eComplete.reverted ? "reverted: " + eComplete.error : "succeeded"}, ` +
+      `status ${STATUS[taskEStuck.status]}, worker +${eth(eAfter - eBefore)}`
+  );
+
+  // The recovery path: the verifier re-scores and the task is paid.
+  await submitVerdict(deployer, {
+    taskId: taskE.id,
+    worker: worker.address,
+    deliverableHash: (await taskRecord(taskE.id)).metaHash,
+    score: 85,
+    nonce: 2,
+  });
+  const passingAfterRescore = await escrow.hasPassingVerdict(taskE.id);
+  const rBefore = await p.getBalance(worker.address);
+  const eComplete2 = await reverts(escrow.connect(client).completeTask(taskE.id, await clientSig(taskE.id)));
+  const rAfter = await p.getBalance(worker.address);
+  const taskEDone = await taskRecord(taskE.id);
+  check(
+    "a re-score at the pass line releases the same task and pays the worker",
+    passingAfterRescore && !eComplete2.reverted && taskEDone.status === 5 && rAfter - rBefore > ethers.parseEther("0.09"),
+    "hasPassingVerdict true, completeTask succeeds, status 5 Completed, worker +0.1 ETH",
+    `passing ${passingAfterRescore}, complete ${eComplete2.reverted ? "reverted: " + eComplete2.error : "succeeded"}, ` +
+      `status ${STATUS[taskEDone.status]}, worker +${eth(rAfter - rBefore)}`
   );
 
   // ── F. a verified worker can claim the escrow after the deadline ─
