@@ -1,0 +1,249 @@
+/**
+ * The brief's acceptance criterion, v0: one capability, one symbol, one edge.
+ *
+ * The class this exists to catch: a tree where every test passes and where the
+ * engine's coupling measure is satisfied only because a non-test source file sits
+ * in the same directory (or an unrelated import resolves), while nothing in any
+ * test calls the thing the brief asked for. Before this, that tree scores in the
+ * pass band. It still scores there — v0 adds no gate and no points — but it now
+ * comes back with a finding that names the capability and the missing edge.
+ *
+ * Every check is a node:test subtest, matching the rest of this suite.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { test as nodeTest } from "node:test";
+import { extractCapability, extractCapabilities, reviewBrief } from "../src/lib/brief-criteria.js";
+import { isTestFile, scoreRepository } from "../src/lib/verify.js";
+const test = (name, fn) => {
+    nodeTest(name, async () => {
+        await fn();
+    });
+};
+/** A tree on disk, deleted when the check ends. */
+async function withTree(files, fn) {
+    const dir = mkdtempSync(join(tmpdir(), "covenant-brief-"));
+    try {
+        for (const [rel, content] of Object.entries(files)) {
+            const full = join(dir, rel);
+            mkdirSync(join(full, ".."), { recursive: true });
+            writeFileSync(full, content);
+        }
+        await fn(dir);
+    }
+    finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+const GO_SOURCE = `package fee
+
+// ComputeFee returns the protocol fee for an amount, in basis points.
+func ComputeFee(amount int) int {
+	return amount / 100
+}
+
+func unrelated() int {
+	return 1
+}
+`;
+const GO_TEST_CALLS = `package fee
+
+import "testing"
+
+func TestComputeFee(t *testing.T) {
+	if ComputeFee(1000) != 10 {
+		t.Fatal("fee")
+	}
+}
+`;
+const GO_TEST_NEVER_CALLS = `package fee
+
+import "testing"
+
+func TestUnrelated(t *testing.T) {
+	if unrelated() != 1 {
+		t.Fatal("unrelated")
+	}
+}
+`;
+const GO_TEST_CALLS_UNDEFINED = `package fee
+
+import "testing"
+
+func TestFee(t *testing.T) {
+	if ComputeFee(1000) != 10 {
+		t.Fatal("fee")
+	}
+}
+`;
+const filesOf = (files) => Object.keys(files).sort();
+// ─── extraction: how a capability is taken from prose ────────
+test("a code span in the brief wins over every other token", () => {
+    const capability = extractCapability("A public function computes the protocol fee. The `compute_fee` function takes an amount and a tier.");
+    assert.equal(capability?.name, "compute_fee");
+    assert.equal(capability?.kind, "symbol");
+});
+test("an endpoint path is extracted as a path, not a symbol", () => {
+    const capability = extractCapability("The server exposes GET /api/fee for a single amount.");
+    assert.equal(capability?.kind, "path");
+    assert.equal(capability?.name, "/api/fee");
+});
+test("a CLI verb named by its cue is extracted", () => {
+    const capability = extractCapability("The CLI gains the subcommand named charge that takes an amount.");
+    assert.equal(capability?.kind, "verb");
+    assert.equal(capability?.name, "charge");
+});
+test("a bare camelCase token is extracted only when the brief marked nothing", () => {
+    const capability = extractCapability("The fee is computed by computeFee from an amount.");
+    assert.equal(capability?.name, "computeFee");
+});
+test("prose with no nameable capability resolves nothing", () => {
+    assert.equal(extractCapability("Make it good and ship it."), null);
+    assert.equal(extractCapability("The repository builds and the tests pass."), null);
+    assert.equal(extractCapability(""), null);
+});
+test("the ranking is stable and total: same brief, same order, every call", () => {
+    const brief = "The `charge` function calls the endpoint /api/fee and then charge().";
+    const once = extractCapabilities(brief).map((c) => `${c.rank}:${c.kind}:${c.name}`);
+    const twice = extractCapabilities(brief).map((c) => `${c.rank}:${c.kind}:${c.name}`);
+    assert.deepEqual(once, twice);
+    assert.equal(once[0], "1:symbol:charge");
+});
+// ─── the edge: defined and called ───────────────────────────
+test("defined and called from a test: no finding", async () => {
+    const files = { "fee.go": GO_SOURCE, "fee_test.go": GO_TEST_CALLS };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "A function `ComputeFee` returns the fee.", filesOf(files), ["fee_test.go"]);
+        assert.equal(review.status, "checked");
+        assert.deepEqual(review.findings, []);
+        assert.match(review.note, /fee\.go:4/);
+        assert.match(review.note, /fee_test\.go:6/);
+    });
+});
+// ─── the edge: defined, never called ────────────────────────
+test("defined and never called: a finding that cites the definition", async () => {
+    const files = { "fee.go": GO_SOURCE, "fee_test.go": GO_TEST_NEVER_CALLS };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "A function `ComputeFee` returns the fee.", filesOf(files), ["fee_test.go"]);
+        assert.equal(review.findings.length, 1);
+        const finding = review.findings[0];
+        assert.equal(finding.rule, "criteria/v0/uncalled");
+        assert.equal(finding.category, "criteria");
+        assert.equal(finding.confidence, "confirmed");
+        assert.deepEqual(finding.citations, [{ path: "fee.go", line_start: 4, line_end: 4 }]);
+        assert.equal(finding.absence?.side, "call");
+        assert.match(finding.message, /ComputeFee/);
+    });
+});
+// ─── the edge: called, never defined ────────────────────────
+test("called and not defined: a finding that names the absence", async () => {
+    const files = { "fee_test.go": GO_TEST_CALLS_UNDEFINED };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "A function `ComputeFee` returns the fee.", filesOf(files), ["fee_test.go"]);
+        assert.equal(review.findings.length, 1);
+        const finding = review.findings[0];
+        assert.equal(finding.rule, "criteria/v0/undefined");
+        assert.deepEqual(finding.citations, [{ path: "fee_test.go", line_start: 6, line_end: 6 }]);
+        assert.equal(finding.absence?.side, "definition");
+        assert.match(finding.absence?.detail ?? "", /no definition of ComputeFee/);
+    });
+});
+test("neither defined nor called: a finding with both absences named", async () => {
+    const files = { "unrelated.go": "package fee\n\nfunc unrelated() int {\n\treturn 1\n}\n" };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "A function `ComputeFee` returns the fee.", filesOf(files), []);
+        assert.equal(review.findings.length, 1);
+        assert.equal(review.findings[0].rule, "criteria/v0/absent");
+        assert.deepEqual(review.findings[0].citations, []);
+        assert.equal(review.findings[0].absence?.side, "both");
+    });
+});
+// ─── no nameable capability: nothing rather than a guess ────
+test("a brief that names nothing resolvable produces no finding and says why", async () => {
+    const files = { "fee.go": GO_SOURCE, "fee_test.go": GO_TEST_NEVER_CALLS };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "Make the module good.", filesOf(files), ["fee_test.go"]);
+        assert.equal(review.status, "unresolved");
+        assert.deepEqual(review.findings, []);
+        assert.equal(review.capability, null);
+        assert.match(review.note, /names no resolvable capability/);
+    });
+});
+// ─── reproducibility ────────────────────────────────────────
+test("same tree, same brief, same finding id and lines, every run", async () => {
+    const files = { "fee.go": GO_SOURCE, "fee_test.go": GO_TEST_NEVER_CALLS };
+    await withTree(files, (dir) => {
+        const a = reviewBrief(dir, "A function `ComputeFee` returns the fee.", filesOf(files), ["fee_test.go"]);
+        const b = reviewBrief(dir, "A function `ComputeFee` returns the fee.", filesOf(files), ["fee_test.go"]);
+        assert.deepEqual(a, b);
+        assert.equal(a.findings[0].id, b.findings[0].id);
+    });
+});
+// ─── the acceptance case, against the real engine ───────────
+/** A node tree whose tests pass and whose coupling is satisfied by an unrelated import. */
+function nodeTree() {
+    const tierLines = Array.from({ length: 60 }, (_, i) => `  { upTo: ${(i + 1) * 1000}, rate: ${i + 1} },`).join("\n");
+    return {
+        "package.json": JSON.stringify({ name: "fee-fixture", version: "1.0.0", type: "module", scripts: { test: "node --test test/" } }, null, 2),
+        // The capability the brief asks for. Nothing in the suite calls it.
+        "src/fee.js": `export const TIERS = [\n${tierLines}\n];\n\nexport function computeFee(amount) {\n  for (const tier of TIERS) {\n    if (amount <= tier.upTo) return tier.rate;\n  }\n  return 0;\n}\n`,
+        // The sibling the tests do import: this is what makes the coupling measure pass.
+        "src/helper.js": "export const helper = (n) => n + 1;\nexport const other = (n) => n * 2;\n",
+        "test/fee.test.js": `import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { helper, other } from "../src/helper.js";\n\ntest("adds one", () => {\n  assert.equal(helper(1), 2);\n  assert.equal(helper(2), 3);\n  assert.equal(helper(3), 4);\n});\n\ntest("doubles", () => {\n  assert.equal(other(1), 2);\n  assert.equal(other(2), 4);\n  assert.equal(other(3), 6);\n});\n\ntest("composes", () => {\n  assert.equal(other(helper(1)), 4);\n  assert.equal(other(helper(2)), 6);\n  assert.equal(other(helper(3)), 8);\n});\n\ntest("is monotonic", () => {\n  assert.ok(other(4) > other(3));\n  assert.ok(helper(4) > helper(3));\n  assert.equal(other(0), 0);\n});\n`,
+    };
+}
+test("a passing, coupled tree that never calls the brief's capability still scores the same, and now carries a finding", async () => {
+    const files = nodeTree();
+    await withTree(files, async (dir) => {
+        const withBrief = await scoreRepository(dir, { requirements: "A function `computeFee` returns the fee for an amount." });
+        const withoutBrief = await scoreRepository(dir, { requirements: "" });
+        // The check must not move any existing verdict. Every gate, the score, the
+        // band and the evidence hash are identical with and without a brief.
+        assert.deepEqual(withBrief.gates.map((g) => [g.id, g.passed, g.detail]), withoutBrief.gates.map((g) => [g.id, g.passed, g.detail]));
+        assert.equal(withBrief.score, withoutBrief.score);
+        assert.equal(withBrief.band, withoutBrief.band);
+        assert.equal(withBrief.evidenceHash, withoutBrief.evidenceHash);
+        // The class this test exists for: every gate green and a score in the pass
+        // band, on a tree that never calls what the brief asked for. Where no sandbox
+        // is available the run is inconclusive by design, so the band is asserted
+        // only when the engine could execute the suite.
+        if (withBrief.band === "pass") {
+            assert.ok(withBrief.score >= 80, `expected the pass band, got ${withBrief.score}`);
+            assert.ok(withBrief.gates.every((g) => g.passed), "every gate should pass on this fixture");
+        }
+        else {
+            assert.equal(withBrief.band, "inconclusive");
+            assert.match(withBrief.inconclusiveReason ?? "", /bubblewrap/);
+        }
+        // The coupling measure is satisfied: the suite imports a real sibling file.
+        assert.ok(Number(withBrief.metrics.coupled_test_files) >= 1);
+        assert.equal(withBrief.briefReview?.status, "checked");
+        assert.equal(withBrief.briefReview?.capability?.name, "computeFee");
+        const finding = withBrief.briefReview?.findings[0];
+        assert.ok(finding, "the tree defines computeFee and never calls it: a finding is required");
+        assert.equal(finding.rule, "criteria/v0/uncalled");
+        const definitionLine = files["src/fee.js"].split("\n").findIndex((l) => l.includes("function computeFee")) + 1;
+        assert.deepEqual(finding.citations, [{ path: "src/fee.js", line_start: definitionLine, line_end: definitionLine }]);
+        assert.equal(finding.absence?.side, "call");
+        // A brief that names nothing adds no finding, and says so.
+        assert.deepEqual(withoutBrief.briefReview?.findings, []);
+        assert.equal(withoutBrief.briefReview?.status, "unresolved");
+    });
+});
+test("the same tree with a test that does call the capability produces no finding", async () => {
+    const files = nodeTree();
+    files["test/fee.test.js"] += `\nimport { computeFee } from "../src/fee.js";\n\ntest("fees", () => {\n  assert.equal(computeFee(500), 1);\n  assert.equal(computeFee(1500), 2);\n  assert.equal(computeFee(2500), 3);\n});\n`;
+    await withTree(files, async (dir) => {
+        const result = await scoreRepository(dir, { requirements: "A function `computeFee` returns the fee for an amount." });
+        assert.equal(result.briefReview?.status, "checked");
+        assert.deepEqual(result.briefReview?.findings, []);
+    });
+});
+// ─── the test-file list this review trusts is the engine's ──
+test("the review reads the same test-file list the score does", () => {
+    assert.equal(isTestFile("test/fee.test.js"), true);
+    assert.equal(isTestFile("fee_test.go"), true);
+    assert.equal(isTestFile("src/fee.js"), false);
+});
