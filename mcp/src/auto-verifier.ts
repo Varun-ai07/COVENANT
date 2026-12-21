@@ -89,16 +89,28 @@ interface PendingCompletion {
   kind: string;
   at: number;
 }
-/** A verdict record the reconciliation pass has already handed to a job. */
+/** What the reconciliation pass did with one verdict record. */
 interface ReconciledRecord {
   /** The verdict nonce that was on chain when the pass picked the task up. */
   nonce: number;
   /** The score that record carried, 0 when the task had no verdict at all. */
   recorded: number;
+  /**
+   * `handled` means the job reached a terminal state and there is nothing left to
+   * do; `failed` means it did not, and the task stays visible and is retried.
+   */
+  status: "handled" | "failed";
+  /** Why the last attempt failed, in the verifier's words. */
+  reason?: string;
+  attempts?: number;
   /** The score this service wrote, once it has written one. */
   score?: number;
   verdictTx?: string;
   at: number;
+  /** When a failed record may be tried again. */
+  nextAt?: number;
+  /** The block budget in force when it was tried, so a raised budget retries it. */
+  blockWindow?: number;
 }
 
 const COVENANT_IDENTITY = CONTRACTS.AgentRegistry as Address;
@@ -402,6 +414,9 @@ interface VerificationJob {
   verdictTx?: string;
   /** When the next attempt is due, for a job waiting on a fixable precondition. */
   retryAt?: number;
+  /** Set when the reconciliation pass queued this job, so its outcome is recorded. */
+  reconcileKey?: string;
+  reconcileRecorded?: number;
 }
 
 /**
@@ -484,8 +499,12 @@ export class AutoVerifier {
   /** The reconciliation pass, and the records it has already handled. */
   private reconcileInterval: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
-  /** `${taskId}:${nonce}` of every verdict record this service has acted on. */
-  private reconciled: Set<string> = new Set();
+  /**
+   * `${taskId}:${nonce}` -> what the pass did with that record. The pass writes an
+   * entry only when a job finishes, never when it is queued: a task it can see and
+   * cannot score has to stay visible rather than being consumed silently.
+   */
+  private reconciledRecords: Map<string, ReconciledRecord> = new Map();
 
   constructor(config: {
     rpcUrl?: string;
@@ -768,10 +787,25 @@ export class AutoVerifier {
       );
       if (nonce < 0) continue;
 
-      // One job per verdict record. A record this service already re-scored is not
-      // re-scored again because the pass runs every five minutes.
+      // One job per verdict record. A record whose job finished is not scored again
+      // because the pass runs every five minutes; a record whose job failed is said
+      // out loud every cycle and tried again when it is due.
       const key = `${taskId}:${nonce}`;
-      if (this.reconciled.has(key)) continue;
+      const prior = this.reconciledRecords.get(key);
+      if (prior?.status === "handled") continue;
+      if (prior?.status === "failed") {
+        const budgetChanged = prior.blockWindow !== this.reconcileBlockWindow();
+        const due = prior.nextAt !== undefined && Date.now() >= prior.nextAt;
+        if (!budgetChanged && !due) {
+          console.error(
+            `[AutoVerifier] Reconciliation: task ${taskId} is still stranded - ` +
+              `${nonce === 0 ? "no verdict" : `verdict ${prior.recorded} below the pass line of ${this.threshold}`} - ` +
+              `and attempt ${prior.attempts ?? 1} at ${new Date(prior.at).toISOString()} failed: ${prior.reason}. ` +
+              `Next attempt ${prior.nextAt ? `after ${new Date(prior.nextAt).toISOString()}` : "on the next pass"}.`
+          );
+          continue;
+        }
+      }
 
       let recorded = 0;
       if (nonce > 0) {
@@ -796,13 +830,15 @@ export class AutoVerifier {
           "; re-scoring the deliverable."
       );
 
-      this.rememberReconciled(taskId, nonce, recorded);
 
       // The attestation log lives in the block the submission was mined in, and a
       // reconciliation job has no event to carry that block. Find it the same way
       // the poll would have, inside the same lookback the service already trusts.
       const submissionBlock = await this.submissionBlockFor(taskId);
-      await this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock);
+      await this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock, {
+        key,
+        recorded,
+      });
       queued++;
     }
     return queued;
@@ -857,37 +893,60 @@ export class AutoVerifier {
   private loadReconciled(): void {
     try {
       const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
-      for (const [taskId, record] of Object.entries(store)) this.reconciled.add(`${taskId}:${record.nonce}`);
+      for (const [key, record] of Object.entries(store)) this.reconciledRecords.set(key, record);
+      const handled = Object.values(store).filter((r) => r.status === "handled").length;
+      const failed = Object.keys(store).length - handled;
       if (Object.keys(store).length > 0) {
-        console.error(`[AutoVerifier] Reconciliation store: ${Object.keys(store).length} record(s) already handled.`);
+        console.error(
+          `[AutoVerifier] Reconciliation store: ${handled} record(s) handled, ${failed} failed and still being retried.`
+        );
       }
     } catch (e) {
       console.error("[AutoVerifier] Could not read the reconciliation store:", e instanceof Error ? e.message : e);
     }
   }
 
-  private rememberReconciled(taskId: number, nonce: number, recorded: number): void {
-    this.reconciled.add(`${taskId}:${nonce}`);
+  /**
+   * Write down what became of a job the reconciliation pass queued.
+   *
+   * Only a finished job is recorded. Marking the record at queue time is what made
+   * a task the pass could see but not score disappear: the entry existed, so every
+   * later pass skipped it, naming it did not help, and raising the block budget did
+   * not either. A failure is now kept with its reason, logged on every pass, and
+   * retried on a widening delay - or immediately when the budget that made it fail
+   * has changed.
+   */
+  private noteReconciledOutcome(job: VerificationJob, status: "handled" | "failed", reason?: string): void {
+    const key = job.reconcileKey;
+    if (!key) return;
+    const previous = this.reconciledRecords.get(key);
+    const attempts = (previous?.attempts ?? 0) + 1;
+    const delays = [5 * 60_000, 30 * 60_000, 2 * 3600_000, 6 * 3600_000];
+    const record: ReconciledRecord = {
+      nonce: Number(key.slice(key.lastIndexOf(":") + 1)),
+      recorded: job.reconcileRecorded ?? previous?.recorded ?? 0,
+      status,
+      reason,
+      attempts,
+      score: job.result?.score,
+      verdictTx: job.verdictTx,
+      at: Date.now(),
+      nextAt: status === "failed" ? Date.now() + (delays[Math.min(attempts, delays.length) - 1] ?? delays[0]) : undefined,
+      blockWindow: this.reconcileBlockWindow(),
+    };
+    this.reconciledRecords.set(key, record);
     try {
       const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
-      store[String(taskId)] = { ...store[String(taskId)], nonce, recorded, at: Math.floor(Date.now() / 1000) };
+      store[key] = record;
       saveStore(RECONCILE_STORE, store);
     } catch (e) {
       console.error("[AutoVerifier] Could not write the reconciliation store:", e instanceof Error ? e.message : e);
     }
   }
 
-  /** Record the score this service wrote, so the store says what came of the pass. */
-  private noteVerdictWritten(taskId: number, score: number, verdictTx: string): void {
-    try {
-      const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
-      const existing = store[String(taskId)];
-      if (!existing) return;
-      store[String(taskId)] = { ...existing, score, verdictTx, at: Math.floor(Date.now() / 1000) };
-      saveStore(RECONCILE_STORE, store);
-    } catch (e) {
-      console.error("[AutoVerifier] Could not update the reconciliation store:", e instanceof Error ? e.message : e);
-    }
+  /** The block budget the submission-log search uses; a change retries failed records. */
+  private reconcileBlockWindow(): number {
+    return Number(process.env.COVENANT_RECONCILE_BLOCK_WINDOW ?? 200_000);
   }
 
   // ─── Verification Queue ────────────────────────────────────
@@ -896,7 +955,8 @@ export class AutoVerifier {
     taskId: bigint,
     worker: Address,
     deliverableHash: string,
-    blockNumber?: bigint
+    blockNumber?: bigint,
+    reconcile?: { key: string; recorded: number }
   ): Promise<void> {
     const job: VerificationJob = {
       taskId,
@@ -906,6 +966,8 @@ export class AutoVerifier {
       status: "pending",
       attempts: 0,
       submissionBlock: blockNumber,
+      reconcileKey: reconcile?.key,
+      reconcileRecorded: reconcile?.recorded,
     };
 
     this.jobs.set(Number(taskId), job);
@@ -1012,6 +1074,7 @@ export class AutoVerifier {
       job.result = result;
       job.reason = undefined;
       job.completedAt = Date.now();
+      this.noteReconciledOutcome(job, "handled");
       this.publishJobs();
 
       const duration = (job.completedAt - job.startedAt!) / 1000;
@@ -1047,6 +1110,7 @@ export class AutoVerifier {
 
       job.status = "failed";
       job.completedAt = Date.now();
+      this.noteReconciledOutcome(job, "failed", reason);
       console.error(
         `[AutoVerifier] Task ${job.taskId} failed${retryable ? " (retries exhausted)" : ""}:`,
         reason
@@ -1378,7 +1442,6 @@ export class AutoVerifier {
       );
 
       job.verdictTx = hash;
-      this.noteVerdictWritten(Number(job.taskId), message.score, hash);
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
