@@ -68,21 +68,26 @@ const missingArtifacts = [];
 const drift = [];
 let compared = 0;
 
-for (const [contract, artifactRel] of Object.entries(MANIFEST.contracts)) {
+// Copies come in two shapes: artifact-shaped objects with an `abi` member, and
+// bare ABI arrays. The comparison is on the ABI either way.
+const abiOf = (parsed) => (Array.isArray(parsed) ? parsed : parsed.abi);
+
+for (const entry of MANIFEST.contracts) {
+  const { artifact: artifactRel, copy: name } = entry;
   const artifactPath = join(ARTIFACT_ROOT, artifactRel);
   if (!existsSync(artifactPath)) {
-    missingArtifacts.push(`${contract} (${artifactRel})`);
+    missingArtifacts.push(`${name} (${artifactRel})`);
     continue;
   }
-  const artifact = JSON.parse(readFileSync(artifactPath, "utf8"));
+  const artifactAbi = abiOf(JSON.parse(readFileSync(artifactPath, "utf8")));
 
   for (const dir of targets) {
-    const copyPath = join(ROOT, dir, `${contract}.json`);
+    const copyPath = join(ROOT, dir, `${name}.json`);
     if (!existsSync(copyPath)) continue; // not every package ships every ABI
-    const copy = JSON.parse(readFileSync(copyPath, "utf8"));
+    const copyAbi = abiOf(JSON.parse(readFileSync(copyPath, "utf8")));
     compared++;
-    if (JSON.stringify(copy.abi) !== JSON.stringify(artifact.abi)) {
-      drift.push({ path: join(dir, `${contract}.json`), detail: describeDrift(artifact.abi, copy.abi) });
+    if (JSON.stringify(copyAbi) !== JSON.stringify(artifactAbi)) {
+      drift.push({ path: join(dir, `${name}.json`), detail: describeDrift(artifactAbi, copyAbi) });
     }
   }
 }
@@ -142,6 +147,6 @@ if (drift.length > 0) {
 }
 
 console.log(
-  `ABI check passed: ${Object.keys(MANIFEST.contracts).length} contracts x ${targets.length} locations in sync ` +
+  `ABI check passed: ${MANIFEST.contracts.length} contract copies x ${targets.length} locations in sync ` +
     `(${compared} file(s) compared, ${unavailable.length} named as unverifiable).`
 );
