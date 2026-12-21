@@ -46,7 +46,8 @@ export function registerInsuranceTools(server: McpServer): void {
         "  vote — Governance vote on an insurance claim (requires claimId, inFavor)\n" +
         "  get — Get claim details, pool balance, or coverage info\n\n" +
         "WORKFLOW: join pool → pay premium per task → if task fails → claim → vote → payout\n" +
-        "COVERAGE: Protocol-wide coverage percentage (e.g. 80%). Premium is ~5% of task payment.\n\n" +
+        "COVERAGE: the pool pays CLAIM_COVERAGE_PERCENT of an approved claim, which is 50% on this deployment.\n" +
+        "There is no premium function: InsurancePool has no payPremium, and members fund claims by joining the pool.\n\n" +
         "WHEN TO USE: When you want financial protection against worker non-delivery or task failure.\n\n" +
         "NEXT STEP: Pay a premium for a task with corven_insurance({ action: 'premium' })\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
@@ -169,7 +170,7 @@ export function registerInsuranceTools(server: McpServer): void {
         if (action === "get") {
           if (args.claimId !== undefined) {
             const data = await readContract(CONTRACTS.AgentInsurance, ABI, "claims", [BigInt(args.claimId)]);
-            const enriched = { ...(data as any), amountEth: (data as any).amount ? formatEther((data as any).amount) : "0" };
+            const enriched = { ...(data as any), amountEth: (data as any).amountRequested !== undefined ? formatEther((data as any).amountRequested) : "0" };
             return formatReadResult(enriched, `Insurance Claim #${args.claimId}`);
           }
           if (args.agent) {

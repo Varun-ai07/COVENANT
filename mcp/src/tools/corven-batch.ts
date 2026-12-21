@@ -18,14 +18,16 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 interface BatchTaskStatus {
   taskId: number;
   status: string;
-  score: number;
+  /** null unless something on chain produced a score: aggregateResults returns a hash, not a score. */
+  score: number | null;
 }
 
 interface BatchStatusRecord {
   tasks: BatchTaskStatus[];
   createdAt: number;
   completedAt: number | null;
-  cancelled: boolean;
+  /** Subtask indices whose escrow money the client has reclaimed on chain. */
+  reclaimed: number[];
 }
 
 const ABI = loadAbi("ParallelTaskBatch");
@@ -38,13 +40,53 @@ const BATCH_STATUS: Record<number, string> = {
   4: "Failed",
 };
 
+/**
+ * The batch id the chain assigned, or null when the counter did not move.
+ *
+ * createBatch returns the id but a sent transaction does not, so the id has to
+ * be read back from batchCounter. The tool used to fall back to the receipt
+ * block number, which is not a batch id, so progress and cancel answered
+ * "Batch not found" for the batch that had just been created.
+ */
+export function resolveCreatedBatchId(counterBefore: bigint, counterAfter: bigint): number | null {
+  if (counterAfter <= counterBefore) return null;
+  return Number(counterAfter);
+}
+
+/** Statuses that mean aggregateResults really ran. */
+const AGGREGATED_STATUSES = ["Completed", "Aggregated"];
+
+/**
+ * The record to keep after an aggregate, or null when the chain did not
+ * aggregate the batch.
+ *
+ * aggregateResults reverts NotAllSubmitted unless every subtask is Submitted,
+ * and it stores a hash rather than a per-task score. The tool used to write
+ * "completed" and a score of 100 into the store before sending anything, so a
+ * reverted aggregate left 100% progress and a score no verifier produced.
+ */
+export function batchRecordAfterAggregate(
+  rec: BatchStatusRecord | undefined,
+  statusLabel: string,
+  now: number = Date.now()
+): BatchStatusRecord | null {
+  if (!AGGREGATED_STATUSES.includes(statusLabel)) return null;
+  if (!rec) return null;
+  return {
+    ...rec,
+    tasks: rec.tasks.map((t) => ({ ...t, status: "completed", score: null })),
+    completedAt: now,
+  };
+}
+
 const actionSchema = z.enum([
-  "create", "submit", "verify", "get", "check", "progress", "cancel",
+  "create", "submit", "verify", "get", "check", "progress", "cancel", "withdraw",
 ]);
 
 const schema = z.object({
   action: actionSchema,
   batchId: z.number().optional(),
+  index: z.number().optional().describe("Subtask index to reclaim (for cancel). Omit to reclaim the first subtask not yet reclaimed."),
   workers: z.array(z.string()).optional(),
   payments: z.array(z.string()).optional(),
   deadlines: z.array(z.number()).optional(),
@@ -67,7 +109,10 @@ export function registerBatchTools(server: McpServer): void {
         "  get — Get batch details or total count (pass batchId for details, omit for count)\n" +
         "  check — Check if all subtasks are submitted (requires batchId)\n" +
         "  progress — Get real-time batch progress with per-task status (requires batchId)\n" +
-        "  cancel — Mark a batch as cancelled (requires batchId)\n\n" +
+        "  cancel — Reclaim the client's money from ONE subtask whose deadline has passed (requires batchId, optional index).\n" +
+        "           ParallelTaskBatch has no batch-wide cancel: the escrow task for each worker can only be refunded to the\n" +
+        "           client after that subtask's own deadline, one at a time, and the refund lands in withdraw().\n" +
+        "  withdraw — Take back every refund cancel() has credited to you (requires nothing else)\n\n" +
         "WORKFLOW: create → workers execute → check (all submitted?) → verify (aggregate)\n" +
         "FEE: 1% protocol fee per subtask. Max 50 workers per batch.\n\n" +
         "WHEN TO USE: When you need to execute multiple related tasks in parallel and aggregate results.\n\n" +
@@ -105,6 +150,9 @@ export function registerBatchTools(server: McpServer): void {
           const descBytes32 = stringsToBytes32(args.descriptionHashes);
           const aggBytes32 = stringToBytes32(args.aggregationSpec);
 
+          const counterBefore = BigInt(
+            (await readContract(CONTRACTS.ParallelTaskBatch, ABI, "batchCounter", [], { skipCache: true })) as bigint
+          );
           const result = await executeOrPrepare(
             CONTRACTS.ParallelTaskBatch, ABI, "createBatch",
             [
@@ -116,39 +164,58 @@ export function registerBatchTools(server: McpServer): void {
             ],
             totalPayment
           );
-          const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
           const txResult = result as any;
-          const newBatchId = txResult?.batchId ?? txResult?.receipt?.blockNumber?.toString() ?? String(Object.keys(batchStatusStore).length);
-          batchStatusStore[newBatchId] = {
+          if (txResult?.status !== "success") {
+            // Nothing is recorded for a write the chain did not take.
+            return formatTxResult(result);
+          }
+          const counterAfter = BigInt(
+            (await readContract(CONTRACTS.ParallelTaskBatch, ABI, "batchCounter", [], { skipCache: true })) as bigint
+          );
+          const newBatchId = resolveCreatedBatchId(counterBefore, counterAfter);
+          if (newBatchId === null) {
+            return formatStructuredError(
+              "The batch transaction succeeded but no batch id could be read back.",
+              "ParallelTaskBatch.batchCounter did not advance, so the id the chain assigned is unknown.",
+              "Do not treat this batch as tracked. Check the transaction on the explorer before retrying.",
+              false
+            );
+          }
+          const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
+          batchStatusStore[String(newBatchId)] = {
             tasks: args.workers.map((_: string, i: number) => ({
               taskId: i,
               status: "pending",
-              score: 0,
+              score: null,
             })),
             createdAt: Date.now(),
             completedAt: null,
-            cancelled: false,
+            reclaimed: [],
           };
           saveStore("batch_status", batchStatusStore);
-          return formatTxResult(result);
+          return formatReadResult(
+            {
+              batchId: newBatchId,
+              subtasks: args.workers.length,
+              totalCostEth: formatEther(totalPayment),
+              txHash: txResult.txHash,
+              note: "Track it with corven_batch({ action: 'progress', batchId: " + newBatchId + " }).",
+            },
+            `Batch #${newBatchId} Created`
+          );
         }
 
         if (action === "submit") {
           if (args.batchId === undefined) {
             return formatStructuredError("Missing required field.", "submit requires batchId.", "Provide the batchId.", false);
           }
+          // No local status is written here. Whether a subtask is submitted is
+          // the escrow's fact, not this store's, and this action cannot reach it.
           const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
           const rec = batchStatusStore[String(args.batchId)];
-          if (rec && !rec.cancelled) {
-            const pendingTask = rec.tasks.find(t => t.status === "pending");
-            if (pendingTask) {
-              pendingTask.status = "submitted";
-            }
-            saveStore("batch_status", batchStatusStore);
-          }
           return formatReadResult({
             info: "Batch subtask submission is not available in V5 ParallelTaskBatch.",
-            reason: "V5 batches use createBatch + aggregateResults. Individual subtask submission is handled differently.",
+            reason: "The worker submits through the escrow task itself; the batch contract has no submit path and this action sends no transaction.",
             batchId: args.batchId,
             trackedStatus: rec ? rec.tasks.map(t => ({ taskId: t.taskId, status: t.status })) : null,
           }, "Batch Submit — Not Available");
@@ -158,22 +225,39 @@ export function registerBatchTools(server: McpServer): void {
           if (args.batchId === undefined) {
             return formatStructuredError("Missing required field.", "verify requires batchId.", "Provide the batchId.", false);
           }
-          const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
-          const rec = batchStatusStore[String(args.batchId)];
-          if (rec && !rec.cancelled) {
-            rec.tasks.forEach(t => {
-              t.status = "completed";
-              t.score = 100;
-            });
-            rec.completedAt = Date.now();
-            saveStore("batch_status", batchStatusStore);
-          }
           const result = await executeOrPrepare(
             CONTRACTS.ParallelTaskBatch, ABI, "aggregateResults",
             [BigInt(args.batchId)],
             0n
           );
-          return formatTxResult(result);
+          const txResult = result as any;
+          if (txResult?.status !== "success") {
+            // The record is left alone: a reverted aggregateResults used to leave
+            // "completed, score 100" behind for a batch that never aggregated.
+            return formatTxResult(result);
+          }
+          const chainBatch = (await readContract(
+            CONTRACTS.ParallelTaskBatch, ABI, "getBatch", [BigInt(args.batchId)], { skipCache: true }
+          )) as any;
+          const statusLabel = BATCH_STATUS[chainBatch?.status] ?? "Unknown";
+          if (statusLabel !== "Completed" && statusLabel !== "Aggregated") {
+            return formatStructuredError(
+              "The transaction succeeded but the batch is not aggregated on chain.",
+              `The chain still reports batch #${args.batchId} as ${statusLabel}.`,
+              "Do not report this batch as verified. Re-read it with corven_batch({ action: 'get' }).",
+              false
+            );
+          }
+          const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
+          const updated = batchRecordAfterAggregate(batchStatusStore[String(args.batchId)], statusLabel);
+          if (updated) {
+            batchStatusStore[String(args.batchId)] = updated;
+            saveStore("batch_status", batchStatusStore);
+          }
+          return formatReadResult(
+            { batchId: args.batchId, status: statusLabel, txHash: txResult.txHash },
+            `Batch #${args.batchId} Aggregated`
+          );
         }
 
         if (action === "get") {
@@ -215,7 +299,7 @@ export function registerBatchTools(server: McpServer): void {
           const total = rec.tasks.length;
           return formatReadResult({
             batchId: args.batchId,
-            cancelled: rec.cancelled,
+            reclaimed: rec.reclaimed ?? [],
             completed,
             total,
             percentage: total > 0 ? Math.round((completed / total) * 100) : 0,
@@ -229,22 +313,140 @@ export function registerBatchTools(server: McpServer): void {
           if (args.batchId === undefined) {
             return formatStructuredError("Missing required field.", "cancel requires batchId.", "Provide the batchId.", false);
           }
+          const account = getAccount();
+          if (!account) {
+            return formatStructuredError("No private key configured.", "Reclaiming a batch refund needs a wallet.", "Set up a wallet to perform write operations.", false);
+          }
+          const batch = (await readContract(
+            CONTRACTS.ParallelTaskBatch, ABI, "getBatch", [BigInt(args.batchId)], { skipCache: true }
+          )) as any;
+          if (!batch || String(batch.client) === "0x0000000000000000000000000000000000000000") {
+            return formatStructuredError(
+              `Batch #${args.batchId} does not exist on chain.`,
+              "ParallelTaskBatch.getBatch returned an empty batch.",
+              "Check the batch id with corven_batch({ action: 'get' }).",
+              false
+            );
+          }
+          if (String(batch.client).toLowerCase() !== account.address.toLowerCase()) {
+            return formatStructuredError(
+              `Only the client of batch #${args.batchId} can reclaim its money.`,
+              `The batch client is ${batch.client}; this wallet is ${account.address}.`,
+              "Ask the client wallet to reclaim.",
+              false
+            );
+          }
+          const taskIds: bigint[] = (batch.taskIds ?? []).map((t: bigint) => BigInt(t));
+
+          // Which subtasks are already reclaimed is the chain's answer.
+          const already: number[] = [];
+          for (let i = 0; i < taskIds.length; i++) {
+            const done = await readContract(
+              CONTRACTS.ParallelTaskBatch, ABI, "taskReclaimed", [BigInt(args.batchId), BigInt(i)], { skipCache: true }
+            );
+            if (done) already.push(i);
+          }
+          const target = args.index !== undefined ? args.index : [...taskIds.keys()].find(i => !already.includes(i));
+          if (target === undefined) {
+            const claimable = (await readContract(CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true })) as bigint;
+            return formatReadResult(
+              {
+                batchId: args.batchId,
+                alreadyReclaimed: already,
+                claimableEth: formatEther(claimable),
+                note: "Every subtask has already been reclaimed. Take the refund with corven_batch({ action: 'withdraw' }).",
+              },
+              `Batch #${args.batchId} — Nothing Left To Reclaim`
+            );
+          }
+          if (target < 0 || target >= taskIds.length) {
+            return formatStructuredError(
+              `Subtask ${target} does not exist in batch #${args.batchId}.`,
+              `The batch has ${taskIds.length} subtasks, indexed from 0.`,
+              "Pass index within that range.",
+              false
+            );
+          }
+
+          const result = await executeOrPrepare(
+            CONTRACTS.ParallelTaskBatch, ABI, "reclaimExpiredTask",
+            [BigInt(args.batchId), BigInt(target)],
+            0n
+          );
+          const txResult = result as any;
+          if (txResult?.status !== "success") {
+            return formatTxResult(result);
+          }
+          const nowReclaimed = (await readContract(
+            CONTRACTS.ParallelTaskBatch, ABI, "taskReclaimed", [BigInt(args.batchId), BigInt(target)], { skipCache: true }
+          )) as boolean;
+          if (!nowReclaimed) {
+            return formatStructuredError(
+              "The reclaim transaction succeeded but the subtask is still not marked reclaimed.",
+              "ParallelTaskBatch.taskReclaimed is still false for this index, so no refund was credited.",
+              "Do not report the money as recovered. Check the transaction on the explorer.",
+              false
+            );
+          }
+          const remaining = [...taskIds.keys()].filter(i => i !== target && !already.includes(i));
+          const claimable = (await readContract(CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true })) as bigint;
           const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
           const rec = batchStatusStore[String(args.batchId)];
-          if (!rec) {
-            return formatStructuredError("Batch not found.", "No tracked status for batch " + args.batchId, "Ensure the batch was created via corven_batch create.", false);
+          if (rec) {
+            rec.reclaimed = [...new Set([...(rec.reclaimed ?? []), target])];
+            saveStore("batch_status", batchStatusStore);
           }
-          if (rec.cancelled) {
-            return formatReadResult({ batchId: args.batchId, alreadyCancelled: true }, `Batch #${args.batchId} Already Cancelled`);
+          return formatReadResult(
+            {
+              batchId: args.batchId,
+              reclaimedSubtask: target,
+              txHash: txResult.txHash,
+              claimableEth: formatEther(claimable),
+              subtasksStillFunded: remaining,
+              note: remaining.length
+                ? `Reclaimed subtask ${target} only. ${remaining.length} subtask(s) are still funded; each can be reclaimed once its own deadline passes.`
+                : "Every subtask is now reclaimed. Take the refund with corven_batch({ action: 'withdraw' }).",
+            },
+            `Batch #${args.batchId} — Subtask ${target} Reclaimed`
+          );
+        }
+
+        if (action === "withdraw") {
+          const account = getAccount();
+          if (!account) {
+            return formatStructuredError("No private key configured.", "Withdrawing needs a wallet.", "Set up a wallet to perform write operations.", false);
           }
-          rec.cancelled = true;
-          rec.tasks.forEach(t => { t.status = "cancelled"; });
-          saveStore("batch_status", batchStatusStore);
-          return formatReadResult({
-            batchId: args.batchId,
-            cancelled: true,
-            tasks: rec.tasks.map(t => ({ taskId: t.taskId, status: t.status })),
-          }, `Batch #${args.batchId} Cancelled`);
+          const before = (await readContract(
+            CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true }
+          )) as bigint;
+          if (before === 0n) {
+            return formatStructuredError(
+              "There is nothing to withdraw.",
+              "ParallelTaskBatch.claimable is 0 for this wallet: no reclaimed batch refund is waiting.",
+              "Reclaim a subtask first with corven_batch({ action: 'cancel', batchId }).",
+              false
+            );
+          }
+          const result = await executeOrPrepare(CONTRACTS.ParallelTaskBatch, ABI, "withdraw", [], 0n);
+          const txResult = result as any;
+          if (txResult?.status !== "success") {
+            return formatTxResult(result);
+          }
+          const after = (await readContract(
+            CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true }
+          )) as bigint;
+          if (after !== 0n) {
+            return formatStructuredError(
+              "The withdraw transaction succeeded but the claimable balance did not clear.",
+              `claimable is still ${formatEther(after)} ETH.`,
+              "Do not report the refund as received. Check the transaction on the explorer.",
+              false
+            );
+          }
+          return formatReadResult(
+            { withdrawnEth: formatEther(before), txHash: txResult.txHash },
+            `Withdrew ${formatEther(before)} ETH`
+          );
         }
 
         return formatReadResult({ error: "Unknown action" }, "Error");
