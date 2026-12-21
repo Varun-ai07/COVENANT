@@ -1434,32 +1434,6 @@ export class AutoVerifier {
   }
 
   /** The client-signed completion, with the same retry rule as the live path. */
-  private async completeSigned(job: VerificationJob): Promise<void> {
-    if (!this.walletClient?.account) throw new Error("no wallet configured");
-    const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
-    const chainId = await this.publicClient.getChainId();
-    const rawMessage = `0x${pad32(job.taskId)}${pad32(chainId)}${COVENANT_ESCROW.toLowerCase().slice(2)}`;
-    const signature = await this.walletClient.signMessage({
-      account: this.walletClient.account,
-      message: { raw: keccak256(rawMessage as `0x${string}`) },
-    });
-    const walletClient = this.walletClient;
-    const write = await writeWithRetry(() =>
-      sendSerialised(this.writes, () =>
-        walletClient.writeContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "completeTask",
-          args: [job.taskId, signature],
-          chain: this.chain,
-          account: walletClient.account,
-        })
-      )
-    );
-    if (!write.ok) throw write.error instanceof Error ? write.error : new Error(String(write.error));
-    console.error(`[AutoVerifier] Task ${job.taskId} completed on resume. TX: ${write.value}`);
-  }
-
   // ─── Auto-Decision ─────────────────────────────────────────
 
   private async autoDecide(job: VerificationJob, result: VerificationResult): Promise<void> {
