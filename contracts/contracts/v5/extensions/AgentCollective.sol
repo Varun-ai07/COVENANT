@@ -156,7 +156,6 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         emit TaskLaunched(collectiveId, worker, c.taskId, payment);
     }
 
-    /// @notice Owner can only take the surplus that no collective still holds.
     /// @notice Take back every contribution that the collective has not committed.
     /// @dev Works before a launch (all of it) and after one (whatever the member's
     ///      share of the payment did not consume), including while the task is still
@@ -196,19 +195,37 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         c.reclaimed = true;
         if (returned == 0 || c.payment == 0) return;
 
+        // The escrow sent the members' money back, so this contract is holding it
+        // for them again. Without this credit every wei a reclaim returned counted
+        // as surplus: launchCollectiveTask debits totalHeld when it funds the task,
+        // and nothing added it back, so emergencyWithdraw saw balance - totalHeld as
+        // owner surplus and could take members' money out of the contract.
+        totalHeld += returned;
+
         uint256 distributed;
         for (uint256 i = 0; i < c.members.length; i++) {
             address m = c.members[i];
             uint256 share = (returned * c.committed[m]) / c.payment;
+            // Only the locked share is released. `contributions` was never reduced
+            // at launch, so crediting the share back to it would double-count the
+            // member's money: they could then refund more than the contract holds.
+            // If the escrow returned less than was committed, the member loses the
+            // difference, and only the difference.
+            if (c.committed[m] > share) c.contributions[m] -= (c.committed[m] - share);
             c.committed[m] = 0;
-            c.contributions[m] += share;
             distributed += share;
         }
+        // Rounding dust belongs to the first member rather than to nobody.
         if (distributed < returned && c.members.length > 0) {
             c.contributions[c.members[0]] += returned - distributed;
         }
     }
 
+    /// @notice Owner can only take the surplus that no collective still holds.
+    /// @dev `totalHeld` is the whole brake: joinCollective and reclaimExpiredTask add
+    ///      to it, launchCollectiveTask and refundMember take from it. A path that
+    ///      moves member money without moving this counter turns that money into
+    ///      withdrawable surplus.
     function emergencyWithdraw(address to, uint256 amount) external onlyOwner nonReentrant {
         if (to == address(0)) revert InvalidContribution();
         uint256 balance = address(this).balance;

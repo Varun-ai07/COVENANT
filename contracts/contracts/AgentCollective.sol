@@ -10,7 +10,7 @@ import "./AgentRegistry.sol";
  * @notice Enables many-to-one task pooling where multiple clients fund a task none could afford alone.
  * @notice Implements 2D enhancement: Many-to-One (Agent Collective - Pooling Resources)
  */
-contract AgentCollective is Ownable {
+contract LegacyAgentCollective is Ownable {
     // ============ Custom Errors ============
     error InvalidContribution();
     error NotEnoughFunds();

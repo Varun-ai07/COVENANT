@@ -53,13 +53,17 @@ describe("UUPS storage layout", function () {
       "verificationThreshold@359+20",
       "_verdicts@360+0",
       "verdictNonce@361+0",
-      "__gap@362+0",
+      // -- added with the verifier-rotation fix, appended after every slot above --
+      "verifierEpoch@362+0",
+      "verdictEpoch@363+0",
+      "__gap@364+0",
     ]);
 
-    // 4 slots were taken (totalEscrowed, verifier+threshold packed, _verdicts,
-    // verdictNonce), so the gap went from 49 to 45 and the footprint is unchanged.
-    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)45_storage");
-    expect(362 + 45).to.equal(353 + 54); // old footprint: 5 fields + a 49-slot gap
+    // 6 slots were taken (totalEscrowed, verifier+threshold packed, _verdicts,
+    // verdictNonce, verifierEpoch, verdictEpoch), so the gap went from 49 to 43 and
+    // the footprint is unchanged.
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)43_storage");
+    expect(364 + 43).to.equal(353 + 54); // old footprint: 5 fields + a 49-slot gap
   });
 
   it("CovenantIdentity keeps every pre-existing slot and fits the new fields in the gap", async function () {
