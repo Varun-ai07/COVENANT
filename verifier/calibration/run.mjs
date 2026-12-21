@@ -44,7 +44,7 @@ const cases = manifest.cases.filter((c) => !only || c.id === only);
 const contract = manifest.contract;
 
 /** A fresh copy of the case: a pinned clone, or a copy of the committed fixture. */
-function materialise(entry) {
+async function materialise(entry) {
   const dir = join(WORK, entry.id);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(WORK, { recursive: true });
@@ -59,8 +59,8 @@ function materialise(entry) {
   return dir;
 }
 
-function score(entry) {
-  const dir = materialise(entry);
+async function score(entry) {
+  const dir = await materialise(entry);
   // The corpus carries planted credentials by design. This flag is the only way
   // the engine learns it is scoring the corpus itself; it cannot be set from
   // inside a deliverable.
@@ -94,7 +94,7 @@ let violations = 0;
 
 for (const entry of cases) {
   const runs = [];
-  for (let i = 0; i < repeat; i++) runs.push(score(entry));
+  for (let i = 0; i < repeat; i++) runs.push(await score(entry));
   const first = runs[0];
   const stable = runs.every((r) => r.score === first.score && r.band === first.band);
   const failedGate = first.gates.find((g) => !g.passed);
