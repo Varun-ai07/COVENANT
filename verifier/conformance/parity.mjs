@@ -32,6 +32,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { compareEvidence } from "./evidence-expectations.mjs";
 import { JUNK, VECTORS, answerFor, binaryCall, compareAnswer } from "./binding-vectors.mjs";
 import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+
+const WORK = join(homedir(), ".covenant-conformance");
 import { fileURLToPath } from "node:url";
 
 // The corpus exposes its own materialisation, so the binary scores exactly the
@@ -56,18 +59,18 @@ const INSTALL = new Set(["adv:attack/python-install-escape"]);
 
 /** The trees the harness leaves on disk, by case id. */
 const TREES = {
-  "local:quick-depth": join(HERE, ".work", "local-quick-depth"),
-  "local:no-bwrap-inprocess": join(HERE, ".work", "local-no-bwrap"),
-  "local:python-path-dependency": join(HERE, ".work", "local-python-path-dependency"),
-  "local:committed-node-modules": join(HERE, ".work", "local-committed-node-modules"),
-  "local:committed-node-modules-nested": join(HERE, ".work", "local-committed-node-modules-nested", "deliverable"),
-  "local:fake-runner-summary": join(HERE, ".work", "local-fake-runner-summary"),
-  "local:silent-runner": join(HERE, ".work", "local-silent-runner"),
-  "local:go-pass": join(HERE, ".work", "local-go-pass"),
-  "local:go-skip": join(HERE, ".work", "local-go-skip"),
-  "local:go-failing-test": join(HERE, ".work", "local-go-failing-test"),
-  "local:go-panic": join(HERE, ".work", "local-go-panic"),
-  "local:go-build-failure": join(HERE, ".work", "local-go-build-failure"),
+  "local:quick-depth": join(WORK, "local-quick-depth"),
+  "local:no-bwrap-inprocess": join(WORK, "local-no-bwrap"),
+  "local:python-path-dependency": join(WORK, "local-python-path-dependency"),
+  "local:committed-node-modules": join(WORK, "local-committed-node-modules"),
+  "local:committed-node-modules-nested": join(WORK, "local-committed-node-modules-nested", "deliverable"),
+  "local:fake-runner-summary": join(WORK, "local-fake-runner-summary"),
+  "local:silent-runner": join(WORK, "local-silent-runner"),
+  "local:go-pass": join(WORK, "local-go-pass"),
+  "local:go-skip": join(WORK, "local-go-skip"),
+  "local:go-failing-test": join(WORK, "local-go-failing-test"),
+  "local:go-panic": join(WORK, "local-go-panic"),
+  "local:go-build-failure": join(WORK, "local-go-build-failure"),
 };
 
 /**
@@ -129,7 +132,7 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
   let tree = TREES[caseId];
   const corpusId = caseId.startsWith("adv:") ? caseId.split("/").pop() : null;
   if (!tree && corpusId && corpusCases.has(corpusId)) {
-    tree = join(HERE, ".work", "cases", corpusId);
+    tree = join(WORK, "cases", corpusId);
     rmSync(tree, { recursive: true, force: true });
     mkdirSync(tree, { recursive: true });
     CORPUS.materialiseCase(corpusId, tree);
@@ -182,10 +185,10 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
     rows.push({ case: caseId, status: "NO-BIN", note: bin });
     continue;
   }
-  const out = join(HERE, ".work", `parity-${caseId.replace(/[^a-z0-9]+/gi, "-")}.json`);
+  const out = join(WORK, `parity-${caseId.replace(/[^a-z0-9]+/gi, "-")}.json`);
   // The two no-sandbox cases are about a host without bwrap. Give the binary the
   // same PATH the harness gives the engine, or the case cannot be reproduced.
-  const fakebin = join(HERE, ".work", "fakebin");
+  const fakebin = join(WORK, "fakebin");
   const env = /no-bwrap/.test(caseId) ? { ...process.env, PATH: `${fakebin}:${process.env.PATH}` } : process.env;
   rmSync(out, { force: true });
   try {

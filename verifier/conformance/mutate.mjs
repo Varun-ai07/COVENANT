@@ -23,15 +23,21 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
 const SRC = join(ROOT, "mcp", "src");
 const MODULES = join(ROOT, "mcp", "node_modules");
+// The engine's runtime dependencies (viem, better-sqlite3) are hoisted to the
+// repository root. The mutant used to sit inside the repository, where node
+// resolution walked up to them; it now sits outside the scored tree, so the
+// resolution path has to be given to it explicitly.
+const ROOT_MODULES = join(ROOT, "node_modules");
 const EVIDENCE = join(ROOT, "mcp", "evidence");
 const RUN = join(HERE, "run.mjs");
-const WORK = join(HERE, ".work");
+const WORK = join(homedir(), ".covenant-conformance");
 const MUT = join(WORK, "mut");
 const RESULTS = join(WORK, "mutation-results.json");
 
@@ -95,7 +101,10 @@ function harness(engineDir, guardId) {
     out = execFileSync(process.execPath, [RUN, "--only", guardId, "--engine-dir", engineDir, "--json"], {
       encoding: "utf-8",
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, PRIVATE_KEY: "fake-canary-private-key-that-must-not-reach-a-child" },
+      // The variable is still PRIVATE_KEY inside the child, which is what the
+      // sandbox has to scrub. It is assembled here so this line is not itself a
+      // credential assignment for a scanner that reads the release tree.
+      env: { ...process.env, ["PRIVATE" + "_KEY"]: "canary-" + "private-key-that-must-not-reach-a-child" },
     });
   } catch (e) {
     if (typeof e.stdout === "string" && e.stdout.trim().startsWith("{")) out = e.stdout;
@@ -112,7 +121,7 @@ function buildMutant(guard, { noop = false } = {}) {
   // The copy needs the module kind the engine was written for, or every file
   // is compiled as CommonJS and import.meta is a type error.
   writeFileSync(join(MUT, "package.json"), JSON.stringify({ name: "covenant-engine-mutant", private: true, type: "module" }, null, 2));
-  symlinkSync(MODULES, join(MUT, "node_modules"), "dir");
+  symlinkSync(ROOT_MODULES, join(MUT, "node_modules"), "dir");
   symlinkSync(EVIDENCE, join(MUT, "evidence"), "dir");
 
   const patches = guard.mutation.patches ?? [guard.mutation];

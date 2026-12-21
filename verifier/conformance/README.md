@@ -221,7 +221,7 @@ G25) so none of them can pass by accident:
 
 | case | tree | what it proves |
 | --- | --- | --- |
-| `local:go-pass` | `calibration/fixtures/go-ledger` | a go module is built and its suite is counted: 7 tests executed, pass band |
+| `local:go-pass` | a go module `run.mjs` writes itself | a go module is built and its suite is counted: 7 tests executed, pass band |
 | `local:go-skip` | the same, plus a `t.Skip` | a skipped test is counted as skipped and not as executed |
 | `local:go-failing-test` | one assertion changed | a failing suite fails the run, and the failing test is named |
 | `local:go-panic` | a test that indexes out of range | a panicking test is a reported failure, not a crash of the verifier |
@@ -246,3 +246,12 @@ host the engine runs `go` from PATH, gets ENOENT, and scores the deliverable int
 the fail band, which blames the worker for the verifier's host. The binary
 refuses instead (`ecosystem_toolchain_missing`, 45/inconclusive). The engine
 needs the same refusal; that change belongs to whoever is hardening `verify.ts`.
+
+The go module is written by `run.mjs` into its work directory rather than
+committed under `verifier/calibration/fixtures`. It used to be committed there,
+and a committed `go.mod` with two `*_test.go` files changed how the verifier
+scored this repository when it scored the tree being released: a conformance
+fixture must not be able to move the score of the deliverable it lives in. The
+same rule is why the work trees now live outside the repository, in
+`~/.covenant-conformance`: a case that plants a credential in a tree is a case,
+and a scanner walking the release tree cannot tell it from a leak.

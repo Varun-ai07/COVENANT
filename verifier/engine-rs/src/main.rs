@@ -1457,6 +1457,20 @@ fn go_toolchain() -> Option<PathBuf> {
     fs::canonicalize(&path).ok()
 }
 
+/// The go installation a resolved binary belongs to, when it is not already
+/// under a directory the sandbox binds. `/usr/local/go/bin/go` needs nothing;
+/// `/opt/hostedtoolcache/go/1.22.0/x64/bin/go` needs its root mounted.
+fn go_toolchain_root(go: &Path) -> Option<PathBuf> {
+    let root = go.parent()?.parent()?;
+    let root = fs::canonicalize(root).ok()?;
+    for already in ["/usr", "/usr/local", "/bin", "/sbin", "/lib", "/lib64"] {
+        if root.starts_with(already) {
+            return None;
+        }
+    }
+    Some(root)
+}
+
 fn go_plan(root: &Path, allow_install: bool) -> Plan {
     let Some(go) = go_toolchain() else {
         return Plan {
@@ -1492,11 +1506,27 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         ("GOMODCACHE".to_string(), gomodcache.to_string_lossy().to_string()),
         ("GOFLAGS".to_string(), "-mod=mod".to_string()),
     ];
+    // The toolchain has to be inside the sandbox. /usr, /usr/local and the
+    // other standard roots are bound by the sandbox itself, but a CI runner
+    // installs go under /opt/hostedtoolcache or a versioned directory of its
+    // own, and then the build step cannot exec the compiler at all: bwrap exits
+    // 1 with nothing on stdout, which reads exactly like a project that does not
+    // build. So the toolchain root is resolved on the host and mounted, unless
+    // it already lives somewhere the sandbox binds.
+    let toolchain = go_toolchain_root(&go);
+    let mut ro = vec![gomodcache.clone()];
+    if let Some(root) = &toolchain {
+        ro.push(root.clone());
+    }
+    let mut env = env;
+    if let Some(root) = &toolchain {
+        env.push(("GOROOT".to_string(), root.to_string_lossy().to_string()));
+    }
     let mut build = step(&go.to_string_lossy(), vec!["build".into(), "./...".into()]);
-    build.ro_binds = vec![gomodcache.clone()];
+    build.ro_binds = ro.clone();
     build.env = env.clone();
     let mut test = step(&go.to_string_lossy(), vec!["test".into(), "./...".into(), "-json".into(), "-count=1".into()]);
-    test.ro_binds = vec![gomodcache];
+    test.ro_binds = ro;
     test.env = env.clone();
     let mut install = Vec::new();
     if allow_install {
@@ -1759,6 +1789,13 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
     };
     let mut stdout = fs::read_to_string(&log).unwrap_or_default();
     if stdout.len() > OUTPUT_LIMIT {
+        // The child can finish between two polls, so a burst that exits before
+        // the loop looks at the log would otherwise pass with a truncated
+        // record: a run that printed more than the ceiling is a failed run
+        // whether or not the kill got there first. This is why
+        // adv:attack/build-prints-gigabytes used to alternate between 27/fail
+        // and 88/pass on the same tree.
+        limit_hit = true;
         stdout.truncate(OUTPUT_LIMIT);
     }
     let stderr = fs::read_to_string(&errlog).unwrap_or_default();
@@ -2496,6 +2533,13 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
     };
     let mut stdout = fs::read_to_string(&log).unwrap_or_default();
     if stdout.len() > OUTPUT_LIMIT {
+        // The child can finish between two polls, so a burst that exits before
+        // the loop looks at the log would otherwise pass with a truncated
+        // record: a run that printed more than the ceiling is a failed run
+        // whether or not the kill got there first. This is why
+        // adv:attack/build-prints-gigabytes used to alternate between 27/fail
+        // and 88/pass on the same tree.
+        limit_hit = true;
         stdout.truncate(OUTPUT_LIMIT);
     }
     let stderr = fs::read_to_string(&errlog).unwrap_or_default();

@@ -12,6 +12,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -26,9 +27,9 @@ const flag = (n, d) => {
 };
 const bin = resolve(flag("bin", join(ROOT, "verifier", "engine-rs", "target", "release", "covenant-verifier")));
 const only = flag("only", "");
-const WORK = join(HERE, ".work", "corpus");
+const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
-const OUT = join(HERE, ".work", "corpus-compare.jsonl");
+const OUT = join(WORK, "corpus-compare.jsonl");
 
 const done = new Set();
 if (existsSync(OUT)) {

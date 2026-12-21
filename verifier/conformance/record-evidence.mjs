@@ -8,6 +8,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { EXTRACTORS, compareEvidence } from "./evidence-expectations.mjs";
 
@@ -38,7 +39,7 @@ const CASES = {
 const write = process.argv.includes("--write");
 const goldenPath = join(HERE, "golden.json");
 const golden = JSON.parse(readFileSync(goldenPath, "utf-8"));
-const WORK = join(HERE, ".work", "evidence");
+const WORK = join(homedir(), ".covenant-conformance", "evidence");
 mkdirSync(WORK, { recursive: true });
 
 for (const [caseId, spec] of Object.entries(CASES)) {
