@@ -288,8 +288,17 @@ jobs:
       # before run.mjs can score anything.
       - name: Build every workspace package
         run: npm run build
-      - name: Go is on the path the engine will use
-        run: go version
+      # The sandbox does not inherit the runner's PATH: it binds a fixed one and
+      # the engine looks for a go toolchain at /usr/local/go/bin. setup-go
+      # installs under /opt/hostedtoolcache, so without this the go cases fail at
+      # the build gate (9/fail, 0 tests) instead of running. Link the whole
+      # toolchain, not just the binary: go finds its GOROOT relative to it.
+      - name: Put the go toolchain where the sandbox can see it
+        run: |
+          go version
+          echo "GOROOT=$(go env GOROOT)"
+          sudo ln -sfn "$(go env GOROOT)" /usr/local/go
+          /usr/local/go/bin/go version
       - name: Engine tests
         working-directory: verifier/engine-rs
         run: cargo test --release
