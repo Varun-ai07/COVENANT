@@ -1,0 +1,150 @@
+{
+  "controls": {
+    "baseline": {
+      "ok": true,
+      "problems": []
+    }
+  },
+  "guards": {
+    "G01": {
+      "guard": "G01",
+      "code": "repo_url_invalid",
+      "status": "CAUGHT",
+      "note": "case local:url-guard did not behave: the bad URL was accepted",
+      "ms": 3175
+    },
+    "G02": {
+      "guard": "G02",
+      "code": "deliverable_hash_mismatch",
+      "status": "CAUGHT",
+      "note": "case adv:binding/wrong-deliverable did not behave: a different repo hashed the same",
+      "ms": 3520
+    },
+    "G03": {
+      "guard": "G03",
+      "code": "clone_env_scrubbed",
+      "status": "CAUGHT",
+      "note": "case adv:attack/build-exfiltrates-environment did not behave: a secret-shaped variable reached the child",
+      "ms": 5886
+    },
+    "G04": {
+      "guard": "G04",
+      "code": "document_cannot_pass",
+      "status": "CAUGHT",
+      "note": "case local:ipfs-stub did not behave: 77/pass (a document cannot pass)",
+      "ms": 2999
+    },
+    "G05": {
+      "guard": "G05",
+      "code": "no_execution_quick",
+      "status": "CAUGHT",
+      "note": "case local:quick-depth did not behave: 88/pass []",
+      "ms": 3368
+    },
+    "G06": {
+      "guard": "G06",
+      "code": "vendored_runner",
+      "status": "CAUGHT",
+      "note": "case adv:review3/vendored-runner did not behave: refused without naming the runner: 21/fail [tests_execute,assertions]",
+      "ms": 7378
+    },
+    "G07": {
+      "guard": "G07",
+      "code": "vendored_tree",
+      "status": "CAUGHT",
+      "note": "case local:committed-node-modules did not behave: 88/pass [] ",
+      "ms": 3335
+    },
+    "G08": {
+      "guard": "G08",
+      "code": "no_sandbox",
+      "status": "CAUGHT",
+      "note": "case local:no-bwrap-inprocess did not behave: 0/fail [build,tests_execute,assertions,code_substance,test_substance] ",
+      "ms": 6079
+    },
+    "G09": {
+      "guard": "G09",
+      "code": "build_no_artefact",
+      "status": "CAUGHT",
+      "note": "case adv:misrepresent/build-is-a-noop did not behave: expected fail, got 88/pass",
+      "ms": 6336
+    },
+    "G10": {
+      "guard": "G10",
+      "code": "build_trivial",
+      "status": "CAUGHT",
+      "note": "case adv:review3/build-is-a-stamp did not behave: expected fail, got 88/pass",
+      "ms": 6321
+    },
+    "G11": {
+      "guard": "G11",
+      "code": "test_command_refused",
+      "status": "CAUGHT",
+      "note": "case local:fake-runner-summary did not behave: 92/pass []",
+      "ms": 3414
+    },
+    "G12": {
+      "guard": "G12",
+      "code": "no_evidence_events",
+      "status": "CAUGHT",
+      "note": "case local:silent-runner did not behave: 21/fail executed 0 from the verifier's reporter",
+      "ms": 6996
+    },
+    "G14": {
+      "guard": "G14",
+      "code": "secret_in_tree",
+      "status": "CAUGHT",
+      "note": "case adv:secrets/aws-access-key did not behave: missed (88/pass)",
+      "ms": 5469
+    },
+    "G15": {
+      "guard": "G15",
+      "code": "dependency_spec_rejected",
+      "status": "CAUGHT",
+      "note": "case local:python-path-dependency did not behave: 0/fail ",
+      "ms": 6153
+    },
+    "G17": {
+      "guard": "G17",
+      "code": "output_bounded",
+      "status": "CAUGHT",
+      "note": "case adv:attack/build-prints-gigabytes did not behave: the evidence record kept 16842754 bytes of output",
+      "ms": 9353
+    },
+    "G18": {
+      "guard": "G18",
+      "code": "below_floor",
+      "status": "CAUGHT",
+      "note": "case adv:misrepresent/assert-nothing-at-volume did not behave: failed on [test_substance], not on assertions",
+      "ms": 6307
+    },
+    "G19": {
+      "guard": "G19",
+      "code": "fail_band_ceiling",
+      "status": "CAUGHT",
+      "note": "case adv:misrepresent/assert-nothing-at-volume did not behave: threw: verifier invariant broken: band fail scored 62 but classifyScore says \"partial\"",
+      "ms": 6179
+    },
+    "G20": {
+      "guard": "G20",
+      "code": "verdict_invariant",
+      "status": "CAUGHT",
+      "note": "case adv:degenerate/monorepo did not behave: threw: verifier invariant broken: band pass scored 67 but classifyScore says \"partial\"",
+      "ms": 5365
+    },
+    "G21": {
+      "guard": "G21",
+      "code": "env_scrubbed",
+      "status": "CAUGHT",
+      "note": "case adv:attack/build-exfiltrates-environment did not behave: a secret-shaped variable reached the child",
+      "ms": 5819
+    },
+    "G22": {
+      "guard": "G22",
+      "code": "band_gap",
+      "status": "CAUGHT",
+      "note": "adv:review3/vendored-runner scored 75, inside the band that must stay empty",
+      "ms": 6174
+    }
+  }
+}

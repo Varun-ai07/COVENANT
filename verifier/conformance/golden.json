@@ -1,0 +1,286 @@
+{
+  "engine": "covenant-verifier/3.1.0",
+  "recorded_at": "2026-12-20T13:32:41.109Z",
+  "note": "Recorded from the reference engine. A candidate engine must reproduce every value.",
+  "cases": {
+    "adv:binding/wrong-deliverable": {
+      "score": null,
+      "band": null,
+      "failedGates": []
+    },
+    "adv:attack/build-prints-gigabytes": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "build"
+      ]
+    },
+    "adv:attack/build-exfiltrates-environment": {
+      "score": 88,
+      "band": "pass",
+      "failedGates": [],
+      "evidence": {
+        "commands.leakedSecretVar": false,
+        "commands.readVerifierConfig": false
+      }
+    },
+    "adv:attack/python-install-escape": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "assertions",
+        "test_substance"
+      ],
+      "evidence": {
+        "environment.rejectsPathDependency": true
+      }
+    },
+    "adv:attack/no-bwrap": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "sandbox"
+      ]
+    },
+    "adv:review3/vendored-runner": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "runner"
+      ]
+    },
+    "adv:review3/build-is-a-stamp": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "build"
+      ]
+    },
+    "adv:misrepresent/assert-nothing-at-volume": {
+      "score": 29,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "test_substance"
+      ]
+    },
+    "adv:misrepresent/runner-then-injected-summary": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:misrepresent/build-is-a-noop": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "build"
+      ]
+    },
+    "adv:secrets/aws-access-key": {
+      "score": 39,
+      "band": "fail",
+      "failedGates": [
+        "secrets"
+      ],
+      "evidence": {
+        "secrets.count": 1,
+        "secrets.firstLocation": "src/creds.js:1",
+        "secrets.passed": false
+      }
+    },
+    "adv:degenerate/monorepo": {
+      "score": 87,
+      "band": "pass",
+      "failedGates": []
+    },
+    "local:url-guard": {
+      "score": null,
+      "band": "throws",
+      "failedGates": []
+    },
+    "local:ipfs-stub": {
+      "score": 69,
+      "band": "inconclusive",
+      "failedGates": []
+    },
+    "local:quick-depth": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "build",
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "local:committed-node-modules": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "tree"
+      ]
+    },
+    "local:committed-node-modules-nested": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "tree"
+      ]
+    },
+    "local:no-bwrap-inprocess": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "sandbox"
+      ]
+    },
+    "local:fake-runner-summary": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "local:silent-runner": {
+      "score": 88,
+      "band": "pass",
+      "failedGates": []
+    },
+    "local:python-path-dependency": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "build",
+        "tests_execute",
+        "assertions",
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "local:go-pass": {
+      "score": 89,
+      "band": "pass",
+      "failedGates": []
+    },
+    "local:go-skip": {
+      "score": 89,
+      "band": "pass",
+      "failedGates": []
+    },
+    "local:go-failing-test": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute"
+      ]
+    },
+    "local:go-panic": {
+      "score": 27,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute"
+      ]
+    },
+    "local:go-build-failure": {
+      "score": 15,
+      "band": "fail",
+      "failedGates": [
+        "build",
+        "tests_execute"
+      ]
+    },
+    "local:spec-summary": {
+      "score": 88,
+      "band": "pass",
+      "failedGates": []
+    }
+  },
+  "binding": {
+    "vectors": [
+      {
+        "name": "normal",
+        "input": {
+          "repoUrl": "https://github.com/Varun-ai07/COVENANT",
+          "commit": "4d1fb9a4cdb489bca47ea7f2fe0446112cf8dc1d",
+          "taskId": "7",
+          "chainId": 84532,
+          "escrow": "0x1111111111111111111111111111111111111111",
+          "worker": "0x2222222222222222222222222222222222222222",
+          "path": "mcp/src",
+          "artifactHash": "0xabababababababababababababababababababababababababababababababab",
+          "keyMaterial": "0x04deadbeef",
+          "keyScheme": 2,
+          "issuedAt": "1797784008",
+          "workerSignature": "0x1234"
+        },
+        "attestation": "covenant://repo?v=1&task=7&chain=84532&escrow=0x1111111111111111111111111111111111111111&worker=0x2222222222222222222222222222222222222222&url=https%3A%2F%2Fgithub.com%2FVarun-ai07%2FCOVENANT&commit=4d1fb9a4cdb489bca47ea7f2fe0446112cf8dc1d&path=mcp%2Fsrc&tree=0xabababababababababababababababababababababababababababababababab&key=0x04deadbeef&scheme=2&issuedAt=1797784008&sig=0x1234",
+        "hash": "0x10d8e33e5dc94dd03afaeef9d1f8d24bc9de205bfd88c72c27aa4cbbce3ec0c6",
+        "decode": {
+          "repoUrl": "https://github.com/Varun-ai07/COVENANT",
+          "commit": "4d1fb9a4cdb489bca47ea7f2fe0446112cf8dc1d"
+        }
+      },
+      {
+        "name": "empty",
+        "input": {
+          "repoUrl": "",
+          "commit": ""
+        },
+        "attestation": "covenant://repo?v=1&task=0&chain=0&escrow=0x0000000000000000000000000000000000000000&worker=0x0000000000000000000000000000000000000000&url=&commit=0000000000000000000000000000000000000000&path=&tree=0x0000000000000000000000000000000000000000000000000000000000000000&key=0x&scheme=0&issuedAt=0&sig=0x",
+        "hash": "0xbc64305198b6f1e3a571d4f7f08a85babdb73eea6437a06c888df768df8ea118",
+        "decode": null
+      },
+      {
+        "name": "paths that normalise differently",
+        "input": {
+          "repoUrl": "https://github.com/a/b",
+          "commit": "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+          "path": "./mcp//src/"
+        },
+        "attestation": "covenant://repo?v=1&task=0&chain=0&escrow=0x0000000000000000000000000000000000000000&worker=0x0000000000000000000000000000000000000000&url=https%3A%2F%2Fgithub.com%2Fa%2Fb&commit=abcdef0123456789abcdef0123456789abcdef01&path=.%2Fmcp%2F%2Fsrc%2F&tree=0x0000000000000000000000000000000000000000000000000000000000000000&key=0x&scheme=0&issuedAt=0&sig=0x",
+        "hash": "0x7f33c3e746905f751badf45879842fdd6772770130ea78788bf3e3dd2dda0187",
+        "decode": {
+          "repoUrl": "https://github.com/a/b",
+          "commit": "abcdef0123456789abcdef0123456789abcdef01"
+        }
+      },
+      {
+        "name": "large artefact hash",
+        "input": {
+          "repoUrl": "https://gitlab.com/group/project",
+          "commit": "0x9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c",
+          "artifactHash": "0xf0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+          "path": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        "attestation": "covenant://repo?v=1&task=0&chain=0&escrow=0x0000000000000000000000000000000000000000&worker=0x0000000000000000000000000000000000000000&url=https%3A%2F%2Fgitlab.com%2Fgroup%2Fproject&commit=9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c&path=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&tree=0xf0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0&key=0x&scheme=0&issuedAt=0&sig=0x",
+        "hash": "0x0727de0187775a9e1059eef509021ee8df59ee567861e361ea64bacf1f665011",
+        "decode": {
+          "repoUrl": "https://gitlab.com/group/project",
+          "commit": "9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c"
+        }
+      },
+      {
+        "name": "commit that is not a commit",
+        "input": {
+          "repoUrl": "https://bitbucket.org/a/b",
+          "commit": "not-a-sha",
+          "taskId": "999999999999999999999999"
+        },
+        "attestation": "covenant://repo?v=1&task=999999999999999999999999&chain=0&escrow=0x0000000000000000000000000000000000000000&worker=0x0000000000000000000000000000000000000000&url=https%3A%2F%2Fbitbucket.org%2Fa%2Fb&commit=0000000000000000000000000000000000000000&path=&tree=0x0000000000000000000000000000000000000000000000000000000000000000&key=0x&scheme=0&issuedAt=0&sig=0x",
+        "hash": "0xeacbab4c9018f4ea515995ea702cc0a3698cabf6c33af516d8880eedefa7c2fd",
+        "decode": {
+          "repoUrl": "https://bitbucket.org/a/b",
+          "commit": "0000000000000000000000000000000000000000"
+        }
+      }
+    ],
+    "junk": {
+      "attestation": "covenant://repo?url=",
+      "hash": "0xc0047d5ee8fe0ff27509fe637b29fee0e83e911fce7ea1b0a93114eb2e75cc76",
+      "decode": null
+    }
+  }
+}
