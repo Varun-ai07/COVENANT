@@ -2877,11 +2877,31 @@ const EVIDENCE_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "
  * over the project's config, and fd 3 belongs to the verifier.
  */
 async function evidenceCommand(plan: Plan, kind: ReporterKind, token: string): Promise<Command> {
+  // The plan's own environment first, then the two values the pipe needs. The
+  // command run here is the plan's command, so everything it was given to start
+  // has to survive into this copy of it.
   const env: Record<string, string> = {
+    ...(plan.test!.env ?? {}),
     COVENANT_EVIDENCE_FD: "3",
     COVENANT_EVIDENCE_TOKEN: token,
   };
-  const roBinds = [EVIDENCE_DIR, ...(plan.test!.binds ?? [])];
+  // The plan's command, plus our reporter. The plan's writable mounts become
+  // read-only here, because the tree must not be able to replace the runner
+  // between the build and the test.
+  //
+  // HAZARD: plan.test is the source of truth for how the test command runs, and
+  // this function re-derives its mounts and environment by hand. Any field added
+  // to Command later is silently dropped here unless it is added in both places.
+  //
+  // That is not hypothetical: for a python tree plan.test.roBinds is the prefix
+  // the venv's bin/python symlinks into, and dropping it mounted the venv without
+  // the interpreter the venv points at. exec then failed with ENOENT, no events
+  // reached the pipe, and the deliverable was failed for where the host keeps its
+  // python - the same defect the plan fixed one commit earlier, alive on the one
+  // path that re-derived the command instead of running the plan's.
+  const roBinds = [
+    ...new Set([EVIDENCE_DIR, ...(plan.test!.binds ?? []), ...(plan.test!.roBinds ?? [])]),
+  ];
   if (kind === "node-tap") {
     // Keep whatever the tree needed to run its own suite - a TypeScript loader,
     // its file globs - and add only the reporter. Dropping the loader would run
