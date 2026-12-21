@@ -214,7 +214,7 @@ export function disputeOutcome(input: {
       "No dispute id exists, so no arbiter has this dispute and no ruling can come. " +
       "The only exits from here are the escrow owner settling the task, or a 14-day void that leaves the escrow locked.",
     next:
-      "Retry only the filing half, which is idempotent while the task stays Disputed: " +
+      "Retry only the filing half. CovenantArbitration refuses a second dispute for the same task (DisputeAlreadyFiled) and names the one that exists, so the retry cannot double-file: " +
       `corven_arbitration({ action: 'create', taskId: ${taskId}, evidenceHash: '<the same 0x... hash>', confirm: true }). ` +
       "Do not run corven_task dispute again: the freeze already happened.",
     result: null,
@@ -770,60 +770,59 @@ export function registerTaskTools(server: McpServer): void {
           // written before VerdictRecord carried a signer reads back null, which is
           // not the same as the zero address: it means the record predates the field
           // and cannot release money.
+          // Everything below is read tolerantly. The escrow's ABI grew fields
+          // (the signer word, verifierEpoch, PASS_SCORE) and the implementation
+          // behind the proxy may be older than this server: a six-field decode of a
+          // five-field return throws "Position 191 is out of bounds", and one
+          // missing selector must not cost the caller the whole answer. Each field
+          // that cannot be read is reported as unavailable, and the one that decides
+          // money - hasPassingVerdict - is asked directly rather than recomputed.
           const escrowAbi = loadAbi("CovenantEscrow");
           const publicClient = getPublicClient();
-          const [rawVerdict, liveVerifier, liveEpoch, recordEpoch] = await Promise.all([
-            publicClient.readContract({
-              address: CONTRACTS.TaskEscrow,
-              abi: escrowAbi,
-              functionName: "getVerdict",
-              args: [taskIdBig],
-            }) as Promise<any>,
-            publicClient.readContract({
-              address: CONTRACTS.TaskEscrow,
-              abi: escrowAbi,
-              functionName: "verifier",
-              args: [],
-            }) as Promise<string>,
-            publicClient.readContract({
-              address: CONTRACTS.TaskEscrow,
-              abi: escrowAbi,
-              functionName: "verifierEpoch",
-              args: [],
-            }) as Promise<bigint>,
-            publicClient.readContract({
-              address: CONTRACTS.TaskEscrow,
-              abi: escrowAbi,
-              functionName: "verdictEpoch",
-              args: [taskIdBig],
-            }) as Promise<bigint>,
+          const readOrNull = async <T,>(fn: string, callArgs: unknown[] = []): Promise<T | null> => {
+            try {
+              return (await publicClient.readContract({
+                address: CONTRACTS.TaskEscrow,
+                abi: escrowAbi,
+                functionName: fn,
+                args: callArgs,
+              })) as T;
+            } catch {
+              return null;
+            }
+          };
+          const [rawVerdict, liveVerifier, liveEpoch, recordEpoch, passScore] = await Promise.all([
+            readOrNull<any>("getVerdict", [taskIdBig]),
+            readOrNull<string>("verifier"),
+            readOrNull<bigint>("verifierEpoch"),
+            readOrNull<bigint>("verdictEpoch", [taskIdBig]),
+            readOrNull<bigint>("PASS_SCORE"),
           ]);
-          const rawSigner = rawVerdict?.signer ?? rawVerdict?.[5];
+          // The signer is the sixth word when the implementation records one. An
+          // older implementation returns five, so a missing word is "not recorded",
+          // not the zero address.
+          const rawSigner = Array.isArray(rawVerdict) ? rawVerdict[5] : rawVerdict?.signer;
           const signer =
             rawSigner === undefined || rawSigner === null || /^0x0{40}$/i.test(String(rawSigner))
               ? null
               : String(rawSigner);
+          const unavailable = "unavailable on this escrow implementation";
           return formatReadResult({
             taskId: String(taskIdBig),
             hasVerdict: verdict.nonce !== 0n,
             score: verdict.score,
             thresholdWhenAccepted: verdict.threshold,
             thresholdNow: liveThreshold,
-            passScore: await publicClient.readContract({
-              address: CONTRACTS.TaskEscrow,
-              abi: escrowAbi,
-              functionName: "PASS_SCORE",
-              args: [],
-            }),
+            passScore: passScore === null ? unavailable : String(passScore),
             passes: passing,
             nonce: verdict.nonce.toString(),
             issuedAt: verdict.issuedAt.toString(),
             deliverableHash: verdict.deliverableHash,
             signer: signer ?? "none recorded",
-            verifierNow: liveVerifier,
-            signerIsVerifier: signer ? signer.toLowerCase() === liveVerifier.toLowerCase() : false,
-            epochWhenAccepted: recordEpoch.toString(),
-            epochNow: liveEpoch.toString(),
+            verifierNow: liveVerifier ?? unavailable,
+            signerIsVerifier: signer && liveVerifier ? signer.toLowerCase() === liveVerifier.toLowerCase() : unavailable,
+            epochWhenAccepted: recordEpoch === null ? unavailable : recordEpoch.toString(),
+            epochNow: liveEpoch === null ? unavailable : liveEpoch.toString(),
             note: signer
               ? "signer is the address that signed this verdict; verifierNow is the address whose verdicts the escrow honours now. When they differ, or when the epochs differ, this verdict releases nothing: the verifier was rotated after it was recorded and a fresh verdict from verifierNow is required. thresholdWhenAccepted is the bar it was judged against; the pass line itself is passScore."
               : "signer is 'none recorded': this verdict predates the field that records its signer, so it cannot be audited and it releases nothing. Submit a fresh verdict.",

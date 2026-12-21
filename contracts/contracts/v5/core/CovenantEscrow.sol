@@ -655,7 +655,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             signer: signer
         });
 
-        passed = score >= snapshotThreshold;
+        // `passed` is the answer to "would this release money", so it is the pass
+        // line AND the bar recorded with the verdict, exactly as the gate reads it.
+        passed = score >= PASS_SCORE && score >= snapshotThreshold;
         emit VerdictSubmitted(taskId, uint8(score), nonce, passed, task.metaHash);
     }
 
@@ -721,6 +723,10 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             && verdictEpoch[taskId] == verifierEpoch
             && verdict.signer != task.worker
             && verdict.signer != task.client
+            // The pass line itself, not just the bar recorded with the verdict. A
+            // proxy upgraded from a version that stored 70 has verdicts recorded at
+            // threshold 70, and this is the check that keeps a 75 out of them.
+            && verdict.score >= PASS_SCORE
             && verdict.score >= verdict.threshold;
     }
 
@@ -1006,6 +1012,19 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
             verifierEpoch++;
         }
         emit VerifierUpdated(addr);
+    }
+
+    /// @notice Stamp the stored bar with the pass line on an upgraded proxy.
+    /// @dev initialize() only runs once. A proxy deployed under the old policy stores
+    ///      70, and every read that reports the bar would then disagree with the gate
+    ///      - which is exactly how a tool ends up telling a client a verdict passes
+    ///      and the transaction then reverts. Callable by the owner, idempotent, and
+    ///      the upgrade scripts call it.
+    function migratePassLine() external onlyOwner {
+        if (verificationThreshold != PASS_SCORE) {
+            verificationThreshold = PASS_SCORE;
+            emit VerificationThresholdUpdated(PASS_SCORE);
+        }
     }
 
     /// @notice Kept for ABI compatibility, and it accepts only the one value that is

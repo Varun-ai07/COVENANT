@@ -113,13 +113,14 @@ describe("UUPS storage layout", function () {
       "rulingDelay@318+0",
       "minArbiterBond@319+0",
       "arbiterBondBps@320+0",
-      "__gap@321+0",
+      "openDisputeOfTask@321+0",
+      "__gap@322+0",
     ]);
-    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)34_storage");
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)33_storage");
     // The footprint is the invariant, not the gap number: whatever a future change
     // appends must come out of the gap, so the last slot of the contract is where
     // it always was. Adding a field without shrinking the gap fails here.
-    const gapStart = 321;
+    const gapStart = 322;
     const gapSize = Number(/t_array\(t_uint256\)(\d+)_storage/.exec(own[own.length - 1].type)[1]);
     expect(gapStart + gapSize).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
     // 301..306 are the six slots that existed before the arbiter fields, and the

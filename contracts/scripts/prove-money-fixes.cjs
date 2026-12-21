@@ -189,6 +189,56 @@ async function main() {
   out("TX", "refundExpiredTask", await hash(multi.connect(client).refundExpiredTask(multiTaskId)));
   out("STATE", "after refund", `clientTokens=${await token.balanceOf(client.address)}`, `escrowTokens=${await token.balanceOf(await multi.getAddress())}`, `totalHeld=${await multi.totalHeld(await token.getAddress())}`);
 
+  // ── item 1: the pass line on a proxy that stored 70 ─────────────────────
+  out("", "== item 1: upgraded proxy, stored threshold 70 ==");
+  {
+    const E2 = await ethers.getContractFactory("CovenantEscrow");
+    const proxy = await upgrades.deployProxy(E2, [await identity.getAddress()], { kind: "uups" });
+    await hash(proxy.setVerifier(verifier.address));
+    const slot = ethers.toBeHex(359, 32);
+    const raw = ethers.getBytes(await ethers.provider.getStorage(await proxy.getAddress(), slot));
+    raw[31 - 20] = 70;
+    await network.provider.send("hardhat_setStorageAt", [await proxy.getAddress(), slot, ethers.hexlify(raw)]);
+    out("STATE", "stored threshold", String(await proxy.verificationThreshold()), "PASS_SCORE", String(await proxy.PASS_SCORE()));
+    await hash(proxy.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+    const t = await proxy.taskCount();
+    const a = await submitAttested(proxy, worker, t);
+    await submitVerdict(proxy, verifier, { taskId: t, worker: worker.address, deliverableHash: a.attestationHash, score: 75 });
+    out("PROBE", "75 recorded at 70", "hasPassingVerdict=" + String(await proxy.hasPassingVerdict(t)));
+    await expectRevert("PROBE", proxy.connect(client).completeTask(t, await clientApproval(proxy, client, t)), "NoPassingVerdict");
+    out("TX", "migratePassLine", await hash(proxy.connect(owner).migratePassLine()), "threshold=" + String(await proxy.verificationThreshold()));
+    await submitVerdict(proxy, verifier, { taskId: t, worker: worker.address, deliverableHash: a.attestationHash, score: 80, nonce: 2 });
+    out("STATE", "80 after migration", "hasPassingVerdict=" + String(await proxy.hasPassingVerdict(t)));
+    out("TX", "completeTask(80)", await hash(proxy.connect(client).completeTask(t, await clientApproval(proxy, client, t))));
+  }
+
+  // ── item 4: a second dispute for the same task is refused ───────────────
+  out("", "== item 4: one open dispute per task ==");
+  {
+    await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+    const id = await escrow.taskCount();
+    await escrow.connect(worker).submitWork(id, ...(await attestationArgs(escrow, worker, id)));
+    await hash(arbitration.connect(client).createDispute(id, ethers.ZeroHash));
+    const first = await arbitration.disputeCount();
+    out("STATE", "openDisputeOfTask", String(await arbitration.openDisputeOfTask(id)), "disputeId=" + String(first));
+    await expectRevert("PROBE second createDispute", arbitration.connect(client).createDispute(id, ethers.ZeroHash), "DisputeAlreadyFiled");
+  }
+
+  // ── item 6: a claim cannot exceed the pool ──────────────────────────────
+  out("", "== item 6: insurance claim capped at the pool ==");
+  {
+    const Pool = await ethers.getContractFactory("InsurancePool");
+    const pool = await upgrades.deployProxy(Pool, [], { kind: "uups" });
+    await hash(pool.connect(memberA).joinPool({ value: ETH("0.01") }));
+    await hash(pool.connect(memberB).joinPool({ value: ETH("0.01") }));
+    const bal = await pool.poolBalance();
+    out("STATE", "poolBalance", ethers.formatEther(bal));
+    await expectRevert("PROBE claim of twice the pool", pool.connect(memberA).fileClaim(1, bal * 2n), "InvalidAmount");
+    await hash(pool.connect(memberA).fileClaim(1, bal));
+    await hash(pool.connect(owner).approveClaim(1));
+    out("TX", "payClaim(50% of the claim)", await hash(pool.connect(owner).payClaim(1)), "poolBalanceAfter=" + ethers.formatEther(await pool.poolBalance()));
+  }
+
   out("", "done");
 }
 
