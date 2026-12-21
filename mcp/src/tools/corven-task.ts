@@ -221,6 +221,27 @@ export function disputeOutcome(input: {
   };
 }
 
+/**
+ * What to tell a client whose task has a verdict that cannot release.
+ *
+ * The escrow refuses it with NoPassingVerdict, which is accurate and useless: the
+ * worker is waiting to be paid and the client needs to know what to do next. The
+ * pass line is 80, so a verdict recorded below it - including one recorded when the
+ * escrow's bar was still 70 - releases nothing, and the way out is a fresh verdict
+ * from the verifier, which replaces the record because a below-line verdict is
+ * never treated as final.
+ */
+export function belowPassLineMessage(taskId: string, verdict: { score: number; threshold: number }): string {
+  return (
+    `Task #${taskId} has a verdict of ${verdict.score}/100, which is below the pass line of 80, so the escrow will not release payment. ` +
+    (verdict.threshold < 80
+      ? `It was recorded when the escrow's bar was ${verdict.threshold}, and that bar no longer decides anything: the pass line is absolute, so an old 75 does not become a pass. `
+      : "") +
+    "The way out is a fresh verdict from the verifier at 80 or above: re-score the deliverable (corven_verify), and the new verdict replaces this one on chain. " +
+    "If the work genuinely does not clear the line, ask for a revision, or dispute the task and let the arbiter settle it."
+  );
+}
+
 export function registerTaskTools(server: McpServer): void {
   server.registerTool(
     "corven_task",
@@ -504,7 +525,7 @@ export function registerTaskTools(server: McpServer): void {
               new Error(
                 verdict.nonce === 0n
                   ? `Task #${args.taskId} has no verifier verdict on chain yet, so the escrow will not release payment. The verifier must attest first (corven_verify deep, then the verifier submits the verdict).`
-                  : `Task #${args.taskId} scored ${verdict.score}/100, below the escrow's threshold, so payment cannot release. Ask for a revision, or dispute the task and let the arbiter settle it.`
+                  : belowPassLineMessage(String(args.taskId), verdict)
               )
             );
           }
@@ -705,10 +726,7 @@ export function registerTaskTools(server: McpServer): void {
             return formatStructuredError(
               verdict.nonce === 0n
                 ? `Task #${args.taskId} has no verdict on chain, so the escrow will not pay out.`
-                : `Task #${args.taskId} scored ${verdict.score}/100. The pass line is 80, so this verdict does not release the escrow` +
-                  (verdict.threshold < 80
-                    ? ` (it was recorded when the bar was ${verdict.threshold}, which is below the pass line the escrow now enforces).`
-                    : `.`),
+                : belowPassLineMessage(String(args.taskId), verdict),
               "claimVerifiedTask requires a passing verdict (escrow error NoPassingVerdict).",
               "Get a verdict recorded first (action 'submit_verdict'), or ask the client to release.",
               false
@@ -826,8 +844,13 @@ export function registerTaskTools(server: McpServer): void {
             signerIsVerifier: signer && liveVerifier ? signer.toLowerCase() === liveVerifier.toLowerCase() : unavailable,
             epochWhenAccepted: recordEpoch === null ? unavailable : recordEpoch.toString(),
             epochNow: liveEpoch === null ? unavailable : liveEpoch.toString(),
+            next: passing
+              ? "This verdict releases the escrow: the client can approve with action 'verify', or the worker can 'claim' after the deadline."
+              : signer
+                ? "This verdict releases nothing. Re-score the deliverable so the verifier records a fresh verdict at or above the pass line; a below-line verdict is never final."
+                : "This verdict predates the field that records its signer, so it cannot be audited and it releases nothing. Submit a fresh verdict.",
             note: signer
-              ? "signer is the address that signed this verdict; verifierNow is the address whose verdicts the escrow honours now. When they differ, or when the epochs differ, this verdict releases nothing: the verifier was rotated after it was recorded and a fresh verdict from verifierNow is required. thresholdWhenAccepted is the bar it was judged against; the pass line itself is passScore."
+              ? "signer is the address that signed this verdict; verifierNow is the address whose verdicts the escrow honours now. When they differ, or when the epochs differ, this verdict releases nothing: the verifier was rotated after it was recorded and a fresh verdict from verifierNow is required. thresholdWhenAccepted is the bar it was judged against; the pass line itself is passScore, and a score below it never releases however old the bar was."
               : "signer is 'none recorded': this verdict predates the field that records its signer, so it cannot be audited and it releases nothing. Submit a fresh verdict.",
           }, `Verdict for task #${taskIdBig}`);
         }

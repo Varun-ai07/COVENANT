@@ -113,18 +113,18 @@ async function main() {
     await expectRevert(`PROBE setVerificationThreshold(${bad})`, escrow.connect(owner).setVerificationThreshold(bad), "ThresholdOutOfBand");
   }
   await hash(escrow.connect(owner).setVerificationThreshold(80));
-  out("TX", "setVerificationThreshold(80)", "accepted");
+  out("TX", "setVerificationThreshold(80)", "accepted (the only value it accepts)");
   await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
   const lowId = await escrow.taskCount();
   const low = await submitAttested(escrow, worker, lowId);
   await submitVerdict(escrow, stranger, { taskId: lowId, worker: worker.address, deliverableHash: low.attestationHash, score: 35 });
-  out("PROBE", "score 35 at the lowest allowed bar", "hasPassingVerdict=" + String(await escrow.hasPassingVerdict(lowId)));
+  out("PROBE", "score 35 against the pass line", "hasPassingVerdict=" + String(await escrow.hasPassingVerdict(lowId)));
   await expectRevert("PROBE", escrow.connect(client).completeTask(lowId, await clientApproval(escrow, client, lowId)), "NoPassingVerdict");
   await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
   const highId = await escrow.taskCount();
   const high = await submitAttested(escrow, worker, highId);
   await submitVerdict(escrow, stranger, { taskId: highId, worker: worker.address, deliverableHash: high.attestationHash, score: 80 });
-  out("PROBE", "score 80 at the highest allowed bar", "hasPassingVerdict=" + String(await escrow.hasPassingVerdict(highId)));
+  out("PROBE", "score 80 at the pass line", "hasPassingVerdict=" + String(await escrow.hasPassingVerdict(highId)));
   out("TX", "completeTask(80)", await hash(escrow.connect(client).completeTask(highId, await clientApproval(escrow, client, highId))));
 
   // ── F3: rejectByVerdict carries the release path's guards ──────────────
@@ -210,6 +210,25 @@ async function main() {
     await submitVerdict(proxy, verifier, { taskId: t, worker: worker.address, deliverableHash: a.attestationHash, score: 80, nonce: 2 });
     out("STATE", "80 after migration", "hasPassingVerdict=" + String(await proxy.hasPassingVerdict(t)));
     out("TX", "completeTask(80)", await hash(proxy.connect(client).completeTask(t, await clientApproval(proxy, client, t))));
+
+    // The re-score path, end to end: a task whose verdict was recorded below the
+    // pass line is recoverable by a fresh verdict, and the worker is paid.
+    out("", "== item 1b: a below-line record is recovered by a re-score ==");
+    await hash(proxy.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+    const stuck = await proxy.taskCount();
+    const sa = await submitAttested(proxy, worker, stuck);
+    await submitVerdict(proxy, verifier, { taskId: stuck, worker: worker.address, deliverableHash: sa.attestationHash, score: 75 });
+    out("STATE", "stuck task", "status=Submitted", "score=75 at threshold 70", "hasPassingVerdict=" + String(await proxy.hasPassingVerdict(stuck)));
+    await expectRevert("PROBE completeTask on the below-line record", proxy.connect(client).completeTask(stuck, await clientApproval(proxy, client, stuck)), "NoPassingVerdict");
+
+    const { verdictDecision } = await import("file:///tmp/cov/mcp/src/auto-verifier.js");
+    out("STATE", "verdictDecision(recorded 75, threshold 70, next 85)", verdictDecision(75, 70, 85), "(record means it will submit the new score)");
+
+    await submitVerdict(proxy, verifier, { taskId: stuck, worker: worker.address, deliverableHash: sa.attestationHash, score: 85, nonce: 2 });
+    out("STATE", "after the re-score", "hasPassingVerdict=" + String(await proxy.hasPassingVerdict(stuck)));
+    const before = await ethers.provider.getBalance(worker.address);
+    out("TX", "completeTask after re-score", await hash(proxy.connect(client).completeTask(stuck, await clientApproval(proxy, client, stuck))));
+    out("STATE", "worker paid", ethers.formatEther((await ethers.provider.getBalance(worker.address)) - before), "escrowBalance=" + ethers.formatEther(await ethers.provider.getBalance(await proxy.getAddress())));
   }
 
   // ── item 4: a second dispute for the same task is refused ───────────────
