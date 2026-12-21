@@ -84,10 +84,12 @@ test("every watcher subscription is an event entry of the shipped artifact", () 
  * rather than defaulted into silence.
  */
 const DELIBERATELY_UNWATCHED = new Set([
-  // money and lifecycle, all reachable through the task itself or through events that
-  // are watched: TaskFunded/TaskFailed/TaskCancelled/TaskClaimedByWorker all land on a
-  // task whose TaskCreated and TaskCompleted/VerdictSubmitted/TaskSettled the watcher
-  // already sees.
+  // money and lifecycle. These are not redundant with the watched set: a task that is
+  // disputed and then voided after the void window emits TaskDisputed and nothing the
+  // watcher sees, so a watcher without it sees a submitted task that stopped. An agent
+  // that needs to act on a dispute has to read the task's disputeCount from getTask
+  // rather than wait for an event. TaskFunded/TaskFailed/TaskCancelled/
+  // TaskClaimedByWorker do land on a task the watcher already tracks by taskId.
   "TaskFunded",
   "TaskFailed",
   "TaskCancelled",
@@ -110,6 +112,39 @@ const DELIBERATELY_UNWATCHED = new Set([
   "Unpaused",
   "EIP712DomainChanged",
 ]);
+
+/**
+ * The verdict record the contract declares, in order.
+ *
+ * This is the one failure the four decoders are structurally unable to see: they read
+ * five words and an optional sixth, so a field appended after `signer` is silently
+ * ignored and a field inserted before it would be read as the signer. The ABI is the
+ * only thing that knows the real order, so the order is asserted here, against the
+ * artifact, with no chain and no RPC.
+ */
+const VERDICT_RECORD_FIELDS = ["score", "issuedAt", "nonce", "deliverableHash", "threshold"];
+
+test("the escrow's getVerdict returns the fields the reader knows, in order", () => {
+  const entry = escrowAbi.find((e) => e.type === "function" && e.name === "getVerdict");
+  assert.ok(entry, "the escrow artifact has no getVerdict");
+
+  const components = entry.outputs[0].components as { name: string; type: string }[];
+  const names = components.map((component) => component.name);
+  const types = components.map((component) => component.type);
+
+  assert.deepEqual(types, ["uint8", "uint64", "uint256", "bytes32", "uint8", "address"].slice(0, names.length));
+
+  if (names.length === VERDICT_RECORD_FIELDS.length) {
+    assert.deepEqual(names, VERDICT_RECORD_FIELDS, "the live shape, five fields, in this order");
+    return;
+  }
+
+  assert.deepEqual(
+    names,
+    [...VERDICT_RECORD_FIELDS, "signer"],
+    "the queued shape: the five fields, then signer. A seventh field, a rename or a reorder has to be handled here and in all four readers before it can ship.",
+  );
+});
 
 test("the watcher covers every escrow event except the ones named above", () => {
   const watched = new Set(
