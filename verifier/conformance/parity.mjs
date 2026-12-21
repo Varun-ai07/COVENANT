@@ -111,8 +111,21 @@ const EXTRA = {
   },
 };
 
+// --only narrows the run to one case, for the cases that take a go build apiece.
+const only = (() => {
+  const i = argv.indexOf("--only");
+  if (i === -1) return null;
+  const out = [];
+  for (const a of argv.slice(i + 1)) {
+    if (a.startsWith("--")) break;
+    out.push(a);
+  }
+  return out;
+})();
+
 const rows = [];
 for (const [caseId, want] of Object.entries(golden.cases)) {
+  if (only && !only.includes(caseId)) continue;
   let tree = TREES[caseId];
   const corpusId = caseId.startsWith("adv:") ? caseId.split("/").pop() : null;
   if (!tree && corpusId && corpusCases.has(corpusId)) {

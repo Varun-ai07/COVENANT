@@ -710,11 +710,13 @@ fn score(job: &Job) -> Result<Result_, String> {
                 records.push(record("test", &test.label(), &run));
                 if plan.family == Family::GoJson {
                     let t = tally_go_json(&run.stdout);
-                    // A test that ran and failed did execute; a skipped test did
-                    // not. The engine counts passes only, so this reads one higher
-                    // on a failing suite, and the difference is reported rather
-                    // than hidden.
-                    executed = t.passed + t.failed;
+                    // Passes only, which is the engine's count. A test that ran
+                    // and failed did execute, so the engine undercounts here and
+                    // the binary used to read higher; two numbers for one fact
+                    // across two implementations of one verdict is the drift that
+                    // makes a verifier untrustworthy, so the two agree, and both
+                    // move together when the count is fixed.
+                    executed = t.passed;
                     failed_tests = t.failed;
                     metrics.insert("executed_tests".into(), executed.into());
                     metrics.insert("go_passed".into(), t.passed.into());
@@ -1477,25 +1479,24 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // fails the whole sandbox, which reads as a project that did not build.
     let gopath = std::env::temp_dir().join("covenant-go");
     let gomodcache = gopath.join("mod");
-    // The build cache is verifier-owned and shared between runs. It is keyed by
-    // content, so it can never make a changed file compile from a stale entry,
-    // and without it every run recompiles the standard library from scratch.
-    let gocache = gopath.join("build-cache");
     let _ = fs::create_dir_all(&gomodcache);
-    let _ = fs::create_dir_all(&gocache);
+    // No GOCACHE of its own: the build cache is the sandbox's own ephemeral
+    // HOME, thrown away with the run. A shared build cache would be a second
+    // dependency source beside the module cache, so the same deliverable could
+    // score differently cold than warm, and a verdict that depends on what the
+    // verifier happened to verify before is not a verdict. Recompiling the
+    // standard library costs about twenty seconds a run; that is the cheaper of
+    // the two prices.
     let env = vec![
         ("GOPATH".to_string(), gopath.to_string_lossy().to_string()),
         ("GOMODCACHE".to_string(), gomodcache.to_string_lossy().to_string()),
-        ("GOCACHE".to_string(), gocache.to_string_lossy().to_string()),
         ("GOFLAGS".to_string(), "-mod=mod".to_string()),
     ];
     let mut build = step(&go.to_string_lossy(), vec!["build".into(), "./...".into()]);
     build.ro_binds = vec![gomodcache.clone()];
-    build.binds = vec![gocache.clone()];
     build.env = env.clone();
     let mut test = step(&go.to_string_lossy(), vec!["test".into(), "./...".into(), "-json".into(), "-count=1".into()]);
     test.ro_binds = vec![gomodcache];
-    test.binds = vec![gocache];
     test.env = env.clone();
     let mut install = Vec::new();
     if allow_install {

@@ -113,15 +113,21 @@ test could have printed:
   without crediting it as executed, and tell three different failures apart:
   a test that failed, a test that panicked, and a package that never compiled.
   A package's `fail` event with no failing test under it is the last of those.
-- `executed_tests` is passes plus failures, because a test that ran and failed
-  did execute. The reference engine counts `--- PASS:` lines only, so on a
-  failing suite this number reads one higher; the gates agree, and the difference
-  is reported rather than papered over.
-- `GOMODCACHE` is verifier-owned and read-only while the build runs.
-  `GOCACHE` is verifier-owned and writable: without it every run recompiles the
-  standard library from scratch, and with it a warm run finishes in under a
-  second. Both live under `/tmp/covenant-go` and are shared between runs; the
-  build cache is keyed by content, so it cannot hide a changed file.
+- `executed_tests` is the pass count, which is exactly what the reference engine
+  reports. That count is wrong in one direction and the two engines agree on it
+  anyway: a test that ran and failed did execute, and the engine counts
+  `--- PASS:` lines only, so a failing suite undercounts by its failures. Two
+  numbers for one fact across two implementations of one verdict is the drift
+  that makes a verifier untrustworthy, so the binary matches the engine today,
+  and both move together when the count is fixed. The failed tests are named
+  separately (`go_failed_tests`), so nothing is lost while they wait.
+- `GOMODCACHE` is verifier-owned, read-only while the build runs, and the only
+  cache that survives a run. The build cache is not shared: it is the sandbox's
+  own ephemeral HOME, gone with the run. A shared build cache would be a second
+  dependency source beside the module cache, so the same deliverable could score
+  differently cold than warm, and a verdict that depends on what the verifier
+  happened to verify before is not a verdict. It costs about twenty seconds a
+  run to recompile the standard library, which is the cheaper of the two prices.
 - With `--install`, `go mod download` runs with the network and the module cache
   writable, and only that step. Without it the build is offline: a module whose
   dependencies are not already cached fails the build, and the run says so.

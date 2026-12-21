@@ -227,11 +227,13 @@ G25) so none of them can pass by accident:
 | `local:go-panic` | a test that indexes out of range | a panicking test is a reported failure, not a crash of the verifier |
 | `local:go-build-failure` | a package that does not compile | a tree that does not build fails the build gate, not merely the suite |
 
-The go cases are the first ones where the two engines disagree on a *number*
-without disagreeing on a verdict: the reference engine counts `--- PASS:` lines,
-so `executed_tests` on a failing suite is the pass count, while the binary counts
-passes plus failures because a test that ran and failed did execute. The gates
-and the score agree; the difference is named here rather than smoothed away.
+`executed_tests` is the pass count on both sides. That is worth knowing, because
+it is the wrong count: a test that ran and failed did execute, and counting only
+`--- PASS:` lines makes a failing suite look smaller than it was. The binary
+matched the engine deliberately rather than reporting a better number in a second
+place - two numbers for one fact is the drift that makes a verifier
+untrustworthy - so the undercount is written down here, the failed tests are
+named separately, and both engines should move together when the count is fixed.
 
 The binary also reports what the engine does not: the name of the failing test,
 the names of skipped tests, the tests that panicked, and the packages that did
