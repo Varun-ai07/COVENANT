@@ -24,7 +24,10 @@ const p = provider();
 
 const escrow = new ethers.Contract(escrowAddr, [
   "function createTask(address,uint128,uint32,bytes32) payable returns (uint256)",
-  "function submitWork(uint256,bytes32)",
+  // The attestation form. The legacy submitWork(uint256,bytes32) is a pure stub on
+  // the deployed escrow that reverts AttestationRequired, so a bare hash no longer
+  // names work: the worker signs a struct that names the commit and the tree.
+  "function submitWork(uint256, tuple(uint8 version, uint256 taskId, uint256 chainId, address escrow, address worker, bytes20 commit, bytes32 repoHash, bytes32 pathHash, bytes32 artifactHash, bytes32 keyFingerprint, uint8 keyScheme, uint64 issuedAt) att, string repoUrl, string path, bytes keyMaterial, bytes workerSignature)",
   "function submitVerdict(uint256,uint16,uint256,uint64,bytes) returns (bool)",
   "function hasPassingVerdict(uint256) view returns (bool)",
   "function completeTask(uint256,bytes)",
@@ -57,8 +60,20 @@ const rcCreate = await created.wait();
 const taskId = await escrow.taskCount();
 console.log(`HASH\tcreateTask\t${rcCreate.hash}\t${link(rcCreate.hash)}\tgas ${rcCreate.gasUsed}`);
 
-const deliverable = ethers.id("deliverable-harness");
-const sub = await escrow.connect(worker).submitWork(taskId, deliverable);
+const { attestationArgs } = await import("../proof/lib/attestation.mjs");
+const attestation = await attestationArgs(escrow, worker, taskId, {
+  repoUrl: "https://github.com/Varun-ai07/COVENANT",
+  path: "",
+  seed: `audit-${taskId}`,
+});
+// The escrow records keccak256(abi.encode(struct)) as the task's metaHash, and that
+// is what a verdict has to name.
+const SUBMISSION_ABI_TYPE =
+  "tuple(uint8 version,uint256 taskId,uint256 chainId,address escrow,address worker,bytes20 commit,bytes32 repoHash,bytes32 pathHash,bytes32 artifactHash,bytes32 keyFingerprint,uint8 keyScheme,uint64 issuedAt)";
+const deliverable = ethers.keccak256(
+  ethers.AbiCoder.defaultAbiCoder().encode([SUBMISSION_ABI_TYPE], [attestation[0]])
+);
+const sub = await escrow.connect(worker).submitWork(taskId, ...attestation);
 const rcSub = await sub.wait();
 console.log(`HASH\tsubmitWork\t${rcSub.hash}\t${link(rcSub.hash)}\tgas ${rcSub.gasUsed}`);
 
