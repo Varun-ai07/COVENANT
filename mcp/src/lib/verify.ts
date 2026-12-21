@@ -65,6 +65,7 @@ import { DECLARATION_PATH, judgeDeclaredEvidence, parseDeclaration, type Evidenc
 import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
 import { runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
+import { reviewBrief, type BriefReview } from "./brief-criteria.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -321,6 +322,12 @@ export interface VerificationResult {
   commands: CommandEvidence[];
   /** Live credentials found in the tree, with the file and line that carry them. */
   secretFindings: SecretFinding[];
+  /**
+   * The one acceptance criterion this run checked, from the brief's text: the
+   * capability it names, whether the tree defines it, whether a test calls it,
+   * and a finding when either side is missing. It never moves the score.
+   */
+  briefReview?: BriefReview;
   /** Set when the verifier could not decide, so the band is "inconclusive". */
   inconclusiveReason?: string;
   /**
@@ -695,6 +702,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   metrics.coupled_test_files = coupledTestFiles;
 
   const sourceLoc = metrics.source_loc as number;
+
+  // ── the brief: does the tree do what the task asked ───────
+  // One criterion, one symbol, one edge, from the same walk and the same test
+  // file list the score uses. A finding here is reported, never scored: v0 adds
+  // no gate and no points, so a run that passed before this ran still passes.
+  const briefReview = reviewBrief(dir, requirements, files, testFiles);
+  if (briefReview.status === "unresolved" && requirements.trim() !== "") {
+    // A criterion the verifier cannot resolve is never silently skipped, so it
+    // says so where a human reading the verifier's output will see it.
+    console.warn(`[verifier] brief criterion not checked: ${briefReview.note}`);
+  }
 
   // ── the tree itself: deliverable hash and live credentials ─
   const deliverableHash = hashTree(dir);
@@ -1283,6 +1301,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     deliverableHash,
     commands,
     secretFindings,
+    briefReview,
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     timestamp: Date.now(),
   };
@@ -3141,7 +3160,7 @@ const TEST_DIR_NAMES = new Set([
 ]);
 
 /** Every tracked file, relative to the tree root, sorted so walks are deterministic. */
-function walk(dir: string, prefix = "", depth = 0): string[] {
+export function walk(dir: string, prefix = "", depth = 0): string[] {
   if (depth > 12) return [];
   let entries: string[];
   try {
@@ -3173,11 +3192,11 @@ function walk(dir: string, prefix = "", depth = 0): string[] {
   return out;
 }
 
-function isSourceFile(relPath: string): boolean {
+export function isSourceFile(relPath: string): boolean {
   return SOURCE_EXTS.has(extname(relPath).toLowerCase());
 }
 
-function isTestFile(relPath: string): boolean {
+export function isTestFile(relPath: string): boolean {
   const name = relPath.split("/").pop() ?? "";
   if (/\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/.test(name)) return true;
   if (/^test_.*\.py$/.test(name) || /_test\.py$/.test(name)) return true;
