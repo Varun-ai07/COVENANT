@@ -87,22 +87,22 @@ export function registerStreamTools(server: McpServer): void {
     {
       title: "Stream Manager",
       description:
-        "Pay-per-second streaming payments on COVENANT, held by CovenantSettlement.\\n\\n" +
-        "ACTIONS:\\n" +
-        "  create — Deposit the full amount and start a stream to a payee (requires worker, payment, startTime, endTime)\\n" +
-        "  withdraw — Payee withdraws everything accrued so far (requires streamId)\\n" +
-        "  cancel — Payer closes the stream; the payee is paid what accrued and the rest is refunded (requires streamId)\\n" +
-        "  get — Read the stream: rate, accrual, withdrawn, claimable now (requires streamId)\\n\\n" +
-        "REAL MONEY: create escrows the whole payment in CovenantSettlement, withdraw pays the payee on chain and cancel refunds the payer. Every action returns a transaction hash.\\n" +
-        "TIMING: the contract starts a stream at the current block time, so startTime must be within two minutes of now; it cannot backdate a stream.\\n" +
-        "WORKFLOW: create → time passes → payee withdraws → cancel, or the stream simply runs to its end time.\\n\\n" +
-        "WHEN TO USE: When paying for ongoing work like consulting, monitoring, or long-running tasks.\\n\\n" +
-        "NEXT STEP: The payee withdraws accrued funds with corven_stream({ action: 'withdraw', streamId }).\\n\\n" +
-        "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\\n\\n" +
-        "OUTPUT RULES:\\n" +
-        "- Present results as clean, readable text. Never show raw JSON.\\n" +
-        "- On error: Explain in plain language what went wrong and suggest next step.\\n" +
-        "- Always recommend a logical follow-up action.\\n" +
+        "Pay-per-second streaming payments on COVENANT, held by CovenantSettlement.\n\n" +
+        "ACTIONS:\n" +
+        "  create — Deposit the full amount and start a stream to a payee (requires worker, payment, startTime, endTime)\n" +
+        "  withdraw — Payee withdraws everything accrued so far (requires streamId)\n" +
+        "  cancel — Payer closes the stream; the payee is paid what accrued and the rest is refunded (requires streamId)\n" +
+        "  get — Read the stream: rate, accrual, withdrawn, claimable now (requires streamId)\n\n" +
+        "REAL MONEY: create escrows the whole payment in CovenantSettlement, withdraw pays the payee on chain and cancel refunds the payer. Every action returns a transaction hash.\n" +
+        "TIMING: the contract starts a stream at the current block time, so startTime must be within two minutes of now; it cannot backdate a stream.\n" +
+        "WORKFLOW: create → time passes → payee withdraws → cancel, or the stream simply runs to its end time.\n\n" +
+        "WHEN TO USE: When paying for ongoing work like consulting, monitoring, or long-running tasks.\n\n" +
+        "NEXT STEP: The payee withdraws accrued funds with corven_stream({ action: 'withdraw', streamId }).\n\n" +
+        "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
+        "OUTPUT RULES:\n" +
+        "- Present results as clean, readable text. Never show raw JSON.\n" +
+        "- On error: Explain in plain language what went wrong and suggest next step.\n" +
+        "- Always recommend a logical follow-up action.\n" +
         "- Never show stack traces, technical errors, or raw data.",
       inputSchema: schema.shape,
     },

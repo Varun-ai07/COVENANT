@@ -18,6 +18,7 @@ const ERC20_ABI = parseAbi([
   "function balanceOf(address) view returns (uint256)",
   "function allowance(address owner, address spender) view returns (uint256)",
   "function symbol() view returns (string)",
+  "function decimals() view returns (uint8)",
 ]);
 
 // Known token addresses (Base Sepolia)
@@ -41,9 +42,9 @@ const createSchema = z.object({
   worker: z.string().describe("Worker address"),
   payment: z.string().describe("Token amount (e.g. '100.50')"),
   deadline: z.number().int().positive().describe("Unix timestamp deadline"),
-  descriptionHash: z.string().describe("IPFS CID"),
+  descriptionHash: z.string().optional().describe("IPFS CID. Not accepted: createTaskERC20 has no description parameter."),
   tokenAddress: z.string().describe("ERC-20 token address"),
-  decimals: z.number().int().min(0).max(18).optional().default(18).describe("Token decimals (default 18, USDC=6)"),
+  decimals: z.number().int().min(0).max(18).optional().describe("Ignored unless the token does not report decimals(): the tool reads decimals() from the token itself."),
 });
 
 const submitSchema = z.object({
@@ -128,9 +129,52 @@ export function registerMultiTools(server: McpServer): void {
                 true
               );
             }
-            const { worker, payment, deadline, tokenAddress, decimals } = parsed.data;
-            const paymentWei = parseUnits(payment, decimals);
+            const { worker, payment, deadline, tokenAddress } = parsed.data;
             const tokenInfo = KNOWN_TOKENS[tokenAddress];
+            if (parsed.data.descriptionHash) {
+              // The schema used to require a CID that createTaskERC20 has no
+              // parameter for, so the task was created with no description while
+              // the caller believed the CID had been recorded.
+              return formatStructuredError(
+                "This escrow cannot store a description.",
+                "MultiTokenEscrow.createTaskERC20(worker, token, amount, deadline) takes no descriptionHash, so a CID supplied here would be silently dropped and the task would carry no description.",
+                "Create the task without descriptionHash and record the CID elsewhere, or use corven_task (ETH escrow) which stores it.",
+                false
+              );
+            }
+
+            // The amount is priced in base units, so the decimals have to come
+            // from the token rather than from the caller: a wrong value shifted
+            // the amount by orders of magnitude and the confirmation repeated the
+            // caller's own string, so it was invisible at approval time.
+            let decimals: number | undefined = tokenInfo?.decimals;
+            if (decimals === undefined) {
+              try {
+                const onChainDecimals = (await readContract(
+                  tokenAddress as Address, ERC20_ABI as any, "decimals", [], { skipCache: true }
+                )) as number;
+                decimals = Number(onChainDecimals);
+              } catch {
+                // Leave it undefined: the caller's decimals are not trusted.
+              }
+            }
+            if (decimals === undefined || !Number.isInteger(decimals)) {
+              return formatStructuredError(
+                `Could not read how many decimals ${tokenInfo?.symbol || tokenAddress} uses.`,
+                "The amount is priced in base units, so an assumed decimal count would move the wrong amount.",
+                "Pass decimals explicitly, or use a token whose decimals() can be read.",
+                false
+              );
+            }
+            if (parsed.data.decimals !== undefined && parsed.data.decimals !== decimals) {
+              return formatStructuredError(
+                `The token uses ${decimals} decimals, not ${parsed.data.decimals}.`,
+                `Pricing ${payment} with ${parsed.data.decimals} decimals would escrow the wrong amount of ${tokenInfo?.symbol || tokenAddress}.`,
+                `Retry without decimals, or with decimals: ${decimals}.`,
+                false
+              );
+            }
+            const paymentWei = parseUnits(payment, decimals);
             const account = getAccount();
             if (!account) {
               return formatStructuredError("No private key configured.", "Creating an escrow task needs a wallet.", "Set up a wallet to perform write operations.", false);
@@ -173,7 +217,7 @@ export function registerMultiTools(server: McpServer): void {
               return formatReadResult({
                 confirmationRequired: true,
                 action: "Create ERC-20 escrow task",
-                cost: payment + " " + (tokenInfo?.symbol || "tokens"),
+                cost: `${formatUnits(paymentWei, decimals)} ${tokenInfo?.symbol || tokenAddress} (${paymentWei.toString()} base units at ${decimals} decimals)`,
                 reason: "Payment locked in MultiTokenEscrow for worker",
                 toProceed: "Call corven_multi again with confirm: true",
               }, "CONFIRMATION REQUIRED");
@@ -183,14 +227,34 @@ export function registerMultiTools(server: McpServer): void {
             // uint256 deadline). The tool passed worker, amount, deadline,
             // descriptionHash and token, so the encoder had five values for
             // four parameters and the call never left the process.
+            const countBefore = BigInt(await readContract(contractAddress, ABI, "taskCount", [], { skipCache: true }));
             const result = await executeOrPrepare(
               contractAddress,
               ABI,
               "createTaskERC20",
               [worker as Address, tokenAddress as Address, paymentWei, BigInt(deadline)]
             );
-
-            return formatTxResult(result);
+            const txResult = result as any;
+            if (txResult?.status !== "success") {
+              return formatTxResult(result);
+            }
+            // taskCount is the task id: createTaskERC20 returns it but a sent
+            // transaction does not, so it is read back rather than guessed.
+            const countAfter = BigInt(await readContract(contractAddress, ABI, "taskCount", [], { skipCache: true }));
+            const taskId = countAfter > countBefore ? Number(countAfter) : null;
+            return formatReadResult(
+              {
+                taskId,
+                amount: `${formatUnits(paymentWei, decimals)} ${tokenInfo?.symbol || tokenAddress}`,
+                baseUnits: paymentWei.toString(),
+                worker,
+                txHash: txResult.txHash,
+                note: taskId === null
+                  ? "The transaction succeeded but taskCount did not advance, so the task id could not be read back."
+                  : "The worker calls corven_multi({ action: 'submit', taskId: " + taskId + " }) when the work is done.",
+              },
+              taskId === null ? "ERC-20 Escrow Created — Task ID Unreadable" : `ERC-20 Escrow Task #${taskId} Created`
+            );
           }
 
           case "submit": {
@@ -206,11 +270,25 @@ export function registerMultiTools(server: McpServer): void {
                 true
               );
             }
-            return formatReadResult({
-              info: "Work submission is not available in V5 MultiTokenEscrow.",
-              reason: "V5 MultiTokenEscrow uses createTaskERC20 + verifyTask directly. Work submission is handled through the main escrow.",
-              taskId: params.taskId,
-            }, "Submit Work — Not Available");
+            const { taskId } = parsed.data;
+            if (!params.confirm) {
+              return formatReadResult({
+                confirmationRequired: true,
+                action: `Mark escrow task #${taskId} as submitted`,
+                cost: "No cost — no tokens move",
+                reason:
+                  "verifyTask only releases or refunds a task in status Submitted, and submitWork is the only function that sets it. " +
+                  "Without this step a funded task could never be paid or refunded.",
+                toProceed: "Call corven_multi again with confirm: true",
+              }, "CONFIRMATION REQUIRED");
+            }
+            const result = await executeOrPrepare(
+              contractAddress,
+              ABI,
+              "submitWork",
+              [BigInt(taskId)]
+            );
+            return formatTxResult(result);
           }
 
           case "verify": {
@@ -259,7 +337,7 @@ export function registerMultiTools(server: McpServer): void {
             }
             return formatReadResult({
               info: "Task retrieval is not available in V5 MultiTokenEscrow.",
-              reason: "V5 MultiTokenEscrow does not have a getTask function. Use the main escrow (corven_task) to get task details.",
+              reason: "MultiTokenEscrow keeps tasks in a private mapping and exposes no getter, so the tool cannot read one back. The id to use is the taskCount value returned when the task was created.",
               taskId: params.taskId,
             }, "Get Task — Not Available");
           }

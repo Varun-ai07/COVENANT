@@ -98,7 +98,7 @@ export function registerGrantTools(server: McpServer): void {
               action: "Submit grant application",
               cost: "Gas only",
               amountRequested: `${args.amount} ETH from a treasury of ${formatEther(treasury)} ETH`,
-              reason: "Records the application on chain; approval needs three votes",
+              reason: "Records the application on chain; approval is decided by voting power, not a vote count (see the vote action)",
               toProceed: "Call corven_grants again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
@@ -117,7 +117,7 @@ export function registerGrantTools(server: McpServer): void {
             txHash: result.txHash,
             amountRequested: `${formatEther(amountWei)} ETH`,
             applicant: getAccount()?.address,
-            note: "GrantProgram stores the applicant and the amount only: title, description and category are not recorded on chain. Approval needs 3 votes in favour.",
+            note: "GrantProgram stores the applicant and the amount only: title, description and category are not recorded on chain. Approval is decided by voting power: votesFor must reach half of the voting-power snapshot taken at application, with more for than against. MIN_APPROVAL_VOTES is declared in the contract but never read.",
           }, "Grant Application Submitted");
         }
 
