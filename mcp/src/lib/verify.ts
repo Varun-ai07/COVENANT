@@ -2537,8 +2537,13 @@ function tallyTests(output: string, family: TestFamily): { executed: number; fai
   };
 
   if (family === "node-tap") {
-    sumAll(/# pass (\d+)/, 1, 0);
-    sumAll(/# fail (\d+)/, 0, 1);
+    // Node prints one of two summary shapes and which one is not the tree's
+    // choice: the TAP reporter writes "# pass 2", the spec reporter writes
+    // "ℹ pass 2". Reading only the first counted a suite that ran as zero tests
+    // on any host whose node defaulted to spec - the same tree, same suite,
+    // scored 0/fail on a CI runner and pass here.
+    sumAll(/(?:#|ℹ)\s*pass (\d+)/, 1, 0);
+    sumAll(/(?:#|ℹ)\s*fail (\d+)/, 0, 1);
   } else if (family === "vitest" || family === "jest") {
     // vitest: "Tests  63 passed (63)" / "Tests  1 failed | 7 passed (8)"
     // jest:   "Tests:       1 failed, 7 passed, 8 total"
