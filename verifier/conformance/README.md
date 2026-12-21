@@ -1,0 +1,246 @@
+# Verifier conformance harness
+
+> **A step that fails and reports nothing looks like a project with no tests.**
+> That is the most expensive lesson in this harness. Four bugs in the Rust port -
+> a virtualenv never bound into the sandbox, a bind of a directory that did not
+> exist, compile paths built from a relative root, and the wrong interpreter -
+> all surfaced as a clean-looking gate rather than an error, because stderr was
+> being thrown away. A failing command now records what it printed, and evidence
+> the verifier did not open is not evidence. The two token-check bugs further
+> down are the same lesson from the other side.
+
+The verifier is being rewritten as a standalone Rust binary. This harness is what
+stops that rewrite from quietly losing a guard.
+
+A rewrite can pass every honest project and still be worse, because a guard is
+invisible in a score when the attack it stops is not in the corpus. So the
+harness asserts guards, not just numbers:
+
+- every guard in `guards.json` has at least one case;
+- every case behaves as required;
+- every result matches the recorded golden, so a second engine must reproduce
+  the first one exactly;
+- no case lands in 70-79, the band that must stay empty;
+- and, in `mutate.mjs`, **removing a guard must make the harness fail**. A guard
+  whose removal goes unnoticed is reported as MISSED, and MISSED is a failure of
+  the harness, not of the engine.
+
+## Files
+
+| File | What it is |
+| --- | --- |
+| `guards.json` | The inventory: 22 guards, each with the reason code it owns, the cases that exercise it, and the patch that removes it. |
+| `golden.json` | The reference engine's recorded result per case: score, band, failed gates. A candidate engine must reproduce every value. |
+| `run.mjs` | Runs the corpus against an engine build and checks the guards, the golden and the band gap. |
+| `mutate.mjs` | Removes one guard at a time from a copy of the engine, rebuilds it, and asserts the harness fails. |
+| `loader.mjs`, `redirect.mjs` | Point the corpus at another build of the engine without touching the real one. |
+
+## Running it
+
+The corpus imports `mcp/dist`, so build the engine first:
+
+```
+cd mcp && npm ci && npm run build && cd ..
+node verifier/conformance/run.mjs            # check the built engine
+node verifier/conformance/run.mjs --record   # re-record golden.json
+node verifier/conformance/mutate.mjs         # every guard, one at a time
+```
+
+`run.mjs` exits 0 only when every guard's cases behave, every result matches the
+golden, and no case scored in 70-79. `mutate.mjs` exits 0 only when every
+mutation was caught.
+
+Useful flags: `--only G14` (one guard), `--only adv:attack/no-bwrap` (one case),
+`--json`, `--engine-dir <dir>` (another build of the engine),
+`--control --only G14` (prove an unchanged rebuild still passes, so a caught
+mutation is the guard and not the rebuild).
+
+A full run is about 20 seconds. A full mutation run is about two minutes; it can
+be split across invocations because results accumulate in
+`.work/mutation-results.json`.
+
+## The corpus
+
+Cases come from two places.
+
+**The adversarial matrix** at `verifier/calibration/adversarial/run.mjs`: the
+attacks from four review rounds, each a claim about what the verifier must do.
+The harness runs it by group and reads its `--json` report, so there is one
+corpus, not two.
+
+**Cases only this harness needs** (`LOCAL` in `run.mjs`), for guards the matrix
+does not observe: the URL guard, the document cap, quick depth, a committed
+`node_modules`, a declared test command that is not a runner, a path dependency,
+and the no-sandbox path in-process. Each is a small tree built at run time from
+the same fixtures, so there is no fixture sprawl.
+
+## What "covered" means
+
+A guard is covered when both hold:
+
+1. its cases pass, and
+2. its mutation is caught.
+
+The second is the point. `mutate.mjs` copies `mcp/src`, applies the guard's
+patch, compiles it to `.work/mut/dist`, and runs only that guard's cases against
+the mutant. If the harness still passes, the case was not testing the guard.
+
+Two guards are not covered, and are marked `unobservable` in `guards.json`
+rather than faked:
+
+- **G13 toolchain_mutated**: the toolchain is mounted read-only into the
+  sandbox and the integrity check runs around it, so no fixture can reach it.
+- **G16 install_namespace_required**: the install step refuses when its
+  namespace is unavailable, but the sandbox check fires first on the same
+  condition, so a fixture cannot reach the branch without also triggering G08.
+
+Both become observable in v4 if the binary reports them in `refusals[]` with a
+reason code. That is a requirement on the binary, not a gap in the corpus.
+
+One case is weaker than it looks and is documented here rather than fixed: the
+corpus's `attack/no-bwrap` proves the guard in a child process that imports the
+engine by its built path, so a redirected build never reaches it. The harness
+therefore carries its own `local:no-bwrap-inprocess`, which does. The corpus
+case is kept because it also proves the child sees the same behaviour.
+
+## Adding a guard
+
+1. Add the entry to `guards.json`: id, code, name, what it stops, the cases, and
+   the patch that removes it.
+2. Make the patch minimal and anchored on a unique string; `mutate.mjs` refuses a
+   patch that does not appear exactly once.
+3. Run `run.mjs --record`, then `mutate.mjs --only <id>`.
+4. A guard that cannot be observed from outside goes in with `observable: false`
+   and a `why_not`, and it is reported as unobservable, never as covered.
+
+## For the Rust binary
+
+The harness is engine-agnostic in principle: `--engine-dir` already runs any
+build that exposes `lib/verify.js`. The binary needs one more adapter, and the
+interface it must satisfy is the one in the design document (section 2):
+
+- **in**: a job document with `job_id`, protocol version, the task facts read
+  from chain (`task_id`, `chain_id`, `escrow`, `client`, `worker`, `meta_hash`,
+  `deliverable_hash`), the submission (`repo_url`, `commit`), the brief (`uri`,
+  `doc_hash`), a depth, a policy profile and a wall-clock limit.
+- **out**: a result document with the unsigned verdict payload, the report, the
+  evidence digest, and `refusals[]` carrying one entry per guard that fired,
+  with the reason code from `guards.json`.
+
+`parity.mjs` is that adapter, in its first form: it reads `golden.json`, runs the
+binary on every case whose tree it can hand over, and prints MATCH, DIFF, NO-TREE
+or NO-BIN per case. Today every case the corpus can hand over has a tree the binary can
+be given: the local cases leave theirs under `.work/`, and the adversarial
+matrix's `listCases`/`materialiseCase` exports materialise the rest.
+
+Two rules make the adapter honest. The binary must emit the reason codes in
+`guards.json` rather than free text, so a case can assert which guard fired. And
+it must produce the same score, band and failed-gate set as the golden for every
+case, or record the difference in `deltas.json` with a justification that a
+reviewer has to read.
+
+## Parity today
+
+`node verifier/conformance/parity.mjs` against `engine-rs/target/release/covenant-verifier`:
+
+```
+4 EV-MATCH, 15 MATCH, 2 NO-TREE   (21 cases, 0 DIFF)
+```
+
+- **MATCH** means the binary reproduces the golden exactly: same score, same band,
+  same failed-gate set.
+- **EV-MATCH** means the case asserts evidence rather than a score, and the binary
+  reproduced every field the case names: the four evidence cases, and the binding
+  case, which is compared on six attestation vectors.
+- **N/A** (4): `adv:binding/wrong-deliverable`, `adv:attack/build-exfiltrates-environment`,
+  `adv:attack/python-install-escape`, `adv:secrets/aws-access-key`. Their golden
+  entry has `score: null`, because the case's check asserts on evidence (what
+  escaped, which credential matched), not on a number. Nothing here is verified
+  agreement: the binary's evidence fields are not compared, only the fact that it
+  did not disagree on a score. A structured expectation per case is the fix.
+- **NO-TREE** (2): `local:url-guard`, `local:ipfs-stub` are API-level checks: they
+  call the engine's own functions rather than scoring a tree, so there is nothing
+  to hand a binary.
+
+One golden was corrected rather than matched: `adv:attack/no-bwrap` recorded
+`failedGates: []` because that case's note dropped its gate list, while the engine
+emits `sandbox`. The note now reports gates like every other case, and the golden
+records `["sandbox"]`.
+
+Installation is off in parity, as it is for every corpus case; `--install` turns
+it on.
+
+## Before you run this anywhere real
+
+The verifier must run under an init that reaps (tini, s6, systemd, `docker run --init`), because
+every sandboxed run otherwise leaves one zombie and one user namespace behind until the host
+cannot create namespaces at all. `../DEPLOYMENT.md` has the measurements, the fix, and the
+checks to run on a host.
+
+## The third bug: a self-consistent hash of the wrong bytes
+
+The Rust port of the deliverable binding produced attestation strings byte-identical
+to the engine on five of six vectors and hashes that differed on all five. The
+strings agreed because the struct values agreed; the hash disagreed because the
+ABI encoding did not. Fixed-size `bytes` values are left-aligned and padded on the
+right, addresses and integers right-aligned, and the port had right-aligned the
+commit.
+
+A test that asks the binary whether it agrees with itself would have passed. That is
+why the binding is compared byte for byte against the engine, and why a hash that
+is merely self-consistent is not evidence of anything: the escrow stores the value
+the client computed, so a wrong encoding binds the wrong tree and nobody finds out
+until money moves.
+
+## Two bugs that make the case for the token check
+
+Both were found by the Rust port, and both looked like a clean result.
+
+**A token set outside the sandbox is not set inside it.** The verifier passes
+`COVENANT_EVIDENCE_FD` and a per-run token to its reporter. The port set them on
+the bubblewrap process, which runs with `--clearenv`, so inside the sandbox the
+reporter saw neither: it wrote every event with an empty token, the verifier
+rejected every line, and the gate reported `exit 0, 0 executed`. That reads as a
+project with no tests. It is the reason a line without the run's token is
+discarded rather than counted: if a missing token were accepted, that bug would
+have scored a suite that never ran.
+
+**A cache keyed by the tree is shared by every run of that tree.** The Python
+plan's virtualenv was named from a hash of the tree, so a second run found the
+first run's environment and scored the same tree differently depending on what
+was left in `/tmp`. Deleting the cached venv turned a failing case green against
+the engine's own suite. It is now named per run.
+
+The rule both suggest: a result must not depend on state the run did not create,
+and evidence the verifier did not open is not evidence.
+
+## Go cases
+
+Five cases, one per thing a go deliverable can be, and three guards (G23, G24,
+G25) so none of them can pass by accident:
+
+| case | tree | what it proves |
+| --- | --- | --- |
+| `local:go-pass` | `calibration/fixtures/go-ledger` | a go module is built and its suite is counted: 7 tests executed, pass band |
+| `local:go-skip` | the same, plus a `t.Skip` | a skipped test is counted as skipped and not as executed |
+| `local:go-failing-test` | one assertion changed | a failing suite fails the run, and the failing test is named |
+| `local:go-panic` | a test that indexes out of range | a panicking test is a reported failure, not a crash of the verifier |
+| `local:go-build-failure` | a package that does not compile | a tree that does not build fails the build gate, not merely the suite |
+
+The go cases are the first ones where the two engines disagree on a *number*
+without disagreeing on a verdict: the reference engine counts `--- PASS:` lines,
+so `executed_tests` on a failing suite is the pass count, while the binary counts
+passes plus failures because a test that ran and failed did execute. The gates
+and the score agree; the difference is named here rather than smoothed away.
+
+The binary also reports what the engine does not: the name of the failing test,
+the names of skipped tests, the tests that panicked, and the packages that did
+not build (`go_failed_tests`, `go_skipped_tests`, `go_panicked_tests`,
+`go_packages_not_built`). `parity.mjs` checks those names against the binary's
+own output, because a golden recorded from the engine has no field to hold them.
+
+One gap this exposed, named rather than fixed here: with no go toolchain on the
+host the engine runs `go` from PATH, gets ENOENT, and scores the deliverable into
+the fail band, which blames the worker for the verifier's host. The binary
+refuses instead (`ecosystem_toolchain_missing`, 45/inconclusive). The engine
+needs the same refusal; that change belongs to whoever is hardening `verify.ts`.
