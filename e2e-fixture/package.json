@@ -1,0 +1,12 @@
+{
+  "name": "covenant-e2e-fixture",
+  "version": "1.0.0",
+  "description": "A small, dependency-free library used to exercise the COVENANT verification path end to end.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "MIT"
+}
