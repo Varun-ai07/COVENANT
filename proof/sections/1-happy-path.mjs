@@ -121,7 +121,17 @@ await runSection("1. full happy path", async () => {
     );
     observe(
       `verifier on this tree: score ${verification.score}, verdict ${verification.verdict}, engine ${verification.engineVersion || "?"}` +
-        (verification.gates ? `, gates: ${verification.gates.map((g) => `${g.id}=${g.passed ? "pass" : "fail"}`).join(" ")}` : "")
+        (verification.gates ? `, gates: ${verification.gates.map((g) => `${g.id}=${g.passed ? "pass" : "fail"}`).join(" ")}` : "") +
+        // A failed gate that reports only its name is a gate the worker cannot act
+        // on: the verifier says the tree leaked something and refuses to say what,
+        // so the only move is to guess or to strip files until it goes quiet. The
+        // engine already carries the file, the line and the rule for a secret.
+        (verification.gates
+          ? verification.gates
+              .filter((g) => !g.passed && g.detail)
+              .map((g) => `\n        ${g.id}: ${g.detail}`)
+              .join("")
+          : "")
     );
   }
 
