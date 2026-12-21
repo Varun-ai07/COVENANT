@@ -25,16 +25,20 @@ const ROOT = rootFlag > -1 ? path.resolve(process.argv[rootFlag + 1]) : path.joi
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(__dirname, "abi-copies.json"), "utf8"));
 const ARTIFACT_ROOT = path.join(ROOT, MANIFEST.artifactRoot);
 
-const TARGETS = [...MANIFEST.copies, ...MANIFEST.buildOutput];
+const includeBuildOutput = process.argv.includes("--include-build-output");
+// Build output is gitignored, so it is only worth rewriting when a build has just
+// run; by default the writer touches only what is committed.
+const TARGETS = MANIFEST.locations.filter((l) => l.kind === "committed" || includeBuildOutput);
 
 let updated = 0;
 let unchanged = 0;
 let skipped = 0;
 
-for (const dir of TARGETS) {
+for (const location of TARGETS) {
+  const dir = location.dir;
   const targetDir = path.join(ROOT, dir);
   if (!fs.existsSync(targetDir)) {
-    console.log(`skip (missing dir): ${dir}`);
+    console.log(`skip (missing dir): ${dir} [${location.kind}]`);
     skipped++;
     continue;
   }

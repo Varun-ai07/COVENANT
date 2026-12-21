@@ -1,5 +1,5 @@
 {
-  "_comment": "Every committed copy of a contract ABI, keyed by the artifact it must match rather than by contract name: contracts/contracts/CapabilityVerifier.sol and ReputationVerifier.sol both declare a contract called Groth16Verifier, so a name-keyed map silently compares only one of them. contracts/scripts/sync-abis.cjs writes these copies; scripts/check-abis.mjs fails when one drifts.",
+  "_comment": "Every copy of a contract ABI, keyed by the artifact it must match rather than by contract name: contracts/contracts/CapabilityVerifier.sol and ReputationVerifier.sol both declare a contract called Groth16Verifier, so a name-keyed map silently compares only one of them. Each location says whether it is committed to the tree or gitignored build output, because drift means different things in each: contracts/scripts/sync-abis.cjs writes the copies and scripts/check-abis.mjs fails on drift in the tree, and compares build output only when asked and only if it is newer than its sources.",
   "artifactRoot": "contracts/artifacts/contracts",
   "contracts": [
     {
@@ -103,15 +103,6 @@
       "copy": "Groth16VerifierReputation"
     }
   ],
-  "copies": [
-    "mcp/src/abis",
-    "covenant-sdk/src/contracts",
-    "agents/abis",
-    "covenant-sdk-python/covenant_sdk/abis"
-  ],
-  "buildOutput": [
-    "mcp/dist/abis"
-  ],
   "generated": [
     {
       "path": "monitoring/src/abis.ts",
@@ -122,5 +113,30 @@
   "unavailable": {
     "CapabilityVerifier": "the CapabilityVerifier wrapper contract's Solidity source is not in this tree, so hardhat compiles no artifact for it; only its Groth16Verifier is compiled and checked",
     "ReputationVerifier": "the ReputationVerifier wrapper contract's Solidity source is not in this tree, so hardhat compiles no artifact for it; only its Groth16Verifier is compiled and checked"
-  }
+  },
+  "locations": [
+    {
+      "dir": "mcp/src/abis",
+      "kind": "committed"
+    },
+    {
+      "dir": "covenant-sdk/src/contracts",
+      "kind": "committed"
+    },
+    {
+      "dir": "agents/abis",
+      "kind": "committed"
+    },
+    {
+      "dir": "covenant-sdk-python/covenant_sdk/abis",
+      "kind": "committed"
+    },
+    {
+      "dir": "mcp/dist/abis",
+      "kind": "build-output",
+      "builtFrom": "mcp/src/abis",
+      "buildCommand": "npm run build --workspace @varun-ai07/covenant-mcp",
+      "builtFromNote": "the ABI sources this build output is copied from. Not all of mcp/src: the build also rewrites src/*.js in place, so every build leaves src newer than dist and a whole-src comparison would always report stale."
+    }
+  ]
 }
