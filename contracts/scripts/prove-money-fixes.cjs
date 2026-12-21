@@ -170,6 +170,25 @@ async function main() {
   out("STATE", "challengeOpen(after refusal)", String(await arbitration.challengeOpen(disputeId)));
   out("TX", "resolveAppeal(non-party owner)", "see the F4 suite: a non-party owner still decides, proven in test/appeal-court-party.test.cjs");
 
+  // ── A: MultiTokenEscrow, the client exit that did not exist ─────────────
+  out("", "== A MultiTokenEscrow expired-task refund ==");
+  const Token = await ethers.getContractFactory("MockERC20");
+  const token = await Token.deploy("USD Coin", "USDC", ethers.parseUnits("1000000", 6));
+  const Multi = await ethers.getContractFactory("MultiTokenEscrow");
+  const multi = await upgrades.deployProxy(Multi, [owner.address], { kind: "uups" });
+  await hash(multi.setAcceptedToken(await token.getAddress(), true));
+  const amount = ethers.parseUnits("100", 6);
+  await hash(token.mint(client.address, amount));
+  await hash(token.connect(client).approve(await multi.getAddress(), amount));
+  await hash(multi.connect(client).createTaskERC20(worker.address, await token.getAddress(), amount, (await now()) + 2 * HOUR));
+  const multiTaskId = await multi.taskCount();
+  out("TX", "createTaskERC20", `taskId=${multiTaskId}`, `escrowHolds=${await token.balanceOf(await multi.getAddress())}`, `totalHeld=${await multi.totalHeld(await token.getAddress())}`);
+  await expectRevert("PROBE refund before the deadline", multi.connect(client).refundExpiredTask(multiTaskId), "DeadlineNotPassed");
+  await network.provider.send("evm_increaseTime", [3 * HOUR]);
+  await network.provider.send("evm_mine", []);
+  out("TX", "refundExpiredTask", await hash(multi.connect(client).refundExpiredTask(multiTaskId)));
+  out("STATE", "after refund", `clientTokens=${await token.balanceOf(client.address)}`, `escrowTokens=${await token.balanceOf(await multi.getAddress())}`, `totalHeld=${await multi.totalHeld(await token.getAddress())}`);
+
   out("", "done");
 }
 
