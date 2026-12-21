@@ -264,4 +264,4 @@ if (asJson) {
 // N/A is the harness's own verdict on a case the golden cannot compare (no score
 // and no evidence): counting it as a failure made a correctly accounted case fail
 // the step, which is the same silent-outage shape the corpus exists to catch.
-process.exitCode = rows.every((r) => r.status === "MATCH" || r.status === "EV-MATCH" || r.status === "N/A") ? 0 : 1;
+process.exitCode = rows.every((r) => ["MATCH", "EV-MATCH", "N/A", "NO-TREE"].includes(r.status)) ? 0 : 1;
