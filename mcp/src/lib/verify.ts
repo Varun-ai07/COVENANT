@@ -807,8 +807,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         // in its own manifest. A tree that prints a native-build failure into its
         // install output is not a native module, and does not get the refusal.
         const native = step.network ? null : nativeModuleNeedsNetwork(dir, output);
-        const optionalModule = native ? isOptionalDependency(dir, native.module) : false;
-        if (native && !(step.optional && optionalModule)) {
+        const optionality = native
+          ? dependencyOptionality(dir, native.module, native.ownerDir, step.cwd)
+          : "required";
+        if (native && optionality === "required") {
           const where = native.hosts.length > 0 ? native.hosts.join(" and ") : "the network";
           metrics.native_module = native.module;
           // The fetch belongs to the native build, not to the tree: prebuild-install
@@ -828,6 +830,15 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             commands,
             secretFindings,
           });
+        }
+        if (native) {
+          // The tree declared the module optional, or no manifest in it claims the
+          // module at all: the suite is expected to run without it, so nothing is
+          // refused and build and test decide the score. The failed build is still
+          // recorded under its own name, so a reader can see the tree was not
+          // installed as declared and that the score was earned without it.
+          metrics.native_module = native.module;
+          egressRecord("native_build_egress");
         }
         if (step.optional) {
           // An install script that failed offline is not the worker's fault for
@@ -1451,17 +1462,25 @@ const NATIVE_BUILD = /prebuild-install|node-gyp|gyp ERR!|node-pre-gyp|binding\.g
 const NEEDS_NETWORK =
   /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|getaddrinfo|https?:\/\/(?:github\.com|nodejs\.org|registry\.npmjs\.org)/;
 
-function nativeModuleNeedsNetwork(dir: string, output: string): { module: string; hosts: string[] } | null {
+function nativeModuleNeedsNetwork(
+  dir: string,
+  output: string
+): { module: string; hosts: string[]; ownerDir: string | null } | null {
   const text = stripAnsi(output);
   // The package name comes from npm's own error line, not from a token the tree
-  // could have printed: npm writes the path of the package whose script failed.
+  // could have printed: npm writes the path of the package whose script failed,
+  // and that path also says which package declared the dependency. A workspace
+  // package's manifest is the one that answers for it: the tree root of a
+  // monorepo declares nothing, and reading it would call an optional dependency
+  // required for every tree that keeps its manifests one level down.
   const failing = text.match(/npm (?:error|ERR!) path (.+?)\/node_modules\/((?:@[\w.\-]+\/)?[\w.\-]+)/);
   if (!failing) return null;
   const module = failing[2]!;
+  const ownerDir = failing[1] ?? null;
   if (!isNativeModule(dir, module)) return null;
   if (!NEEDS_NETWORK.test(text)) return null;
   const hosts = [...new Set([...text.matchAll(/getaddrinfo EAI_AGAIN ([\w.\-]+)/g)].map((m) => m[1]!))];
-  return { module, hosts };
+  return { module, hosts, ownerDir };
 }
 
 /**
@@ -1486,10 +1505,71 @@ function isNativeModule(dir: string, name: string): boolean {
   }
 }
 
-/** Is this dependency one the tree itself declared optional? */
-function isOptionalDependency(dir: string, name: string): boolean {
-  const pkg = readPackageJson(dir);
-  return Object.prototype.hasOwnProperty.call(pkg?.optionalDependencies ?? {}, name);
+/**
+ * Did the tree declare this dependency optional, or does it need it?
+ *
+ * A dependency a workspace package made optional is optional for the tree: the
+ * suite is expected to run without it, which is the whole reason the declaration
+ * exists. The manifest that answers is the one of the package that declared it,
+ * and npm's error line names that directory - but only as the fast route. The
+ * lookup is by path as well, because the fallback has to fail toward scoring: a
+ * tree whose manifests cannot be found is a tree this verifier cannot blame, and
+ * a refusal a worker cannot answer is worse than a score it can.
+ */
+export function dependencyOptionality(
+  dir: string,
+  name: string,
+  ownerDir: string | null,
+  installCwd?: string
+): "optional" | "required" | "unknown" {
+  const declares = (manifestDir: string | null | undefined): "optional" | "required" | null => {
+    if (!manifestDir) return null;
+    const pkg = readPackageJson(manifestDir);
+    if (!pkg) return null;
+    if (Object.prototype.hasOwnProperty.call(pkg.dependencies ?? {}, name)) return "required";
+    if (Object.prototype.hasOwnProperty.call(pkg.optionalDependencies ?? {}, name)) return "optional";
+    return null;
+  };
+  // The owning directory npm named, then the directory the install ran in, then
+  // the root: those three settle the ordinary case without walking anything.
+  for (const candidate of [ownerDir, installCwd, dir]) {
+    const verdict = declares(candidate);
+    if (verdict) return verdict;
+  }
+  // A workspace package keeps its manifest one level down from the root, so the
+  // answer is in the tree even when the log did not carry it.
+  const found: ("optional" | "required")[] = [];
+  for (const manifest of packageManifestsUnder(dir)) {
+    const verdict = declares(dirname(manifest));
+    if (verdict) found.push(verdict);
+  }
+  if (found.includes("required")) return "required";
+  if (found.includes("optional")) return "optional";
+  return "unknown";
+}
+
+/** package.json paths in the tree, two levels down, never inside node_modules. */
+function packageManifestsUnder(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (current: string, level: number): void => {
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    if (entries.some((e) => e.isFile() && e.name === "package.json")) {
+      out.push(join(current, "package.json"));
+    }
+    if (level === 0) return;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+      walk(join(current, entry.name), level - 1);
+    }
+  };
+  walk(dir, 2);
+  return out;
 }
 
 /** A plan for an ecosystem this host cannot run: named, never executed. */
