@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import { encodeFunctionData, type Hex } from "viem";
 import { decodeVerdictRecord, readVerdictRecord, VERDICT_RECORD_ABI } from "../src/verdict.js";
 
-const word = (value: bigint | number) => BigInt(value).toString(16).padStart(64, "0");
+const _word = (value: bigint | number) => BigInt(value).toString(16).padStart(64, "0");
 
 /**
  * The cases live in fixtures/verdict-records.json, loaded by the mcp, CLI and Python
