@@ -29,6 +29,7 @@ import {
   type Hex,
 } from "viem";
 import { loadAbi, CONTRACTS, CHAIN, getAccount, getWalletClient } from "../config.js";
+import { readVerdictRecord } from "../verdict.js";
 import {
   readContract,
   writeContract,
@@ -150,21 +151,24 @@ export async function readVerdictState(taskId: bigint): Promise<VerdictState> {
     readContract(escrow, ABI, "verificationThreshold", []),
     readContract(escrow, ABI, "verifier", []),
     readContract(escrow, ABI, "verdictNonce", [taskId]),
-    readContract(escrow, ABI, "getVerdict", [taskId]),
+    // Not through the shipped ABI: getVerdict answers five words on the escrow
+    // deployed today and six once the queued upgrade executes, and an ABI can only
+    // describe one of them. See verdict.ts.
+    readVerdictRecord(escrow, taskId),
     readContract(escrow, ABI, "hasPassingVerdict", [taskId]),
   ]);
 
-  const v = rawVerdict as Record<string, unknown>;
-  const score = Number(v.score ?? v[0] ?? 0);
-  const issuedAt = Number(v.issuedAt ?? v[1] ?? 0);
+  const v = rawVerdict;
+  const score = v.score;
+  const issuedAt = Number(v.issuedAt);
   const verdict: ChainVerdict | null =
-    score === 0 && issuedAt === 0 && String(v.deliverableHash ?? v[3] ?? "").match(/^0x0+$/)
+    score === 0 && issuedAt === 0 && v.deliverableHash.match(/^0x0+$/)
       ? null
       : {
           score,
           issuedAt,
-          nonce: BigInt((v.nonce ?? v[2] ?? 0) as bigint),
-          deliverableHash: String(v.deliverableHash ?? v[3] ?? ""),
+          nonce: v.nonce,
+          deliverableHash: v.deliverableHash,
         };
 
   return {
