@@ -71,6 +71,7 @@ const TREES = {
   "local:go-failing-test": join(WORK, "local-go-failing-test"),
   "local:go-panic": join(WORK, "local-go-panic"),
   "local:go-build-failure": join(WORK, "local-go-build-failure"),
+  "local:spec-summary": join(WORK, "local-spec-summary"),
 };
 
 /**

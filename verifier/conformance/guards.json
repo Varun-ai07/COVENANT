@@ -177,11 +177,12 @@
       "observable": true,
       "cases": [
         "local:silent-runner",
-        "adv:misrepresent/runner-then-injected-summary"
+        "adv:misrepresent/runner-then-injected-summary",
+        "local:spec-summary"
       ],
       "mutation": {
         "file": "src/lib/verify.ts",
-        "find": "      const runner = reporterFor(plan);",
+        "find": "      const runner = recognisedRunner;",
         "replace": "      const runner = null;"
       }
     },

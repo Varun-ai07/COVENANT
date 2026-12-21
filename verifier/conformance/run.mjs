@@ -519,6 +519,36 @@ const LOCAL = {
     };
   },
 
+  /**
+   * G26: node prints one of two summary shapes and which one is not the tree's
+   * choice. The TAP reporter writes "# pass 2"; the spec reporter writes
+   * "ℹ pass 2". A verifier that reads only the first scores a suite that ran as
+   * zero tests, which fails a working deliverable for the verifier's own
+   * default - and it does it on some hosts and not others, so the same commit
+   * passes on a laptop and fails on a runner.
+   *
+   * The tree asks for the spec reporter explicitly so the shape is not left to
+   * the host's TTY detection. It is named for what it is rather than for a
+   * number, so a failure here reads as "the summary shape" and not as a mystery.
+   */
+  "spec-summary": async (engine) => {
+    const dir = join(WORK, "local-spec-summary");
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    goodBase(dir);
+    tree(dir, { "package.json": pkg({ build: "node build.mjs", test: "node --test --test-reporter=spec" }) });
+    const r = await engine.scoreRepository(dir, { repoUrl: "case:spec-summary", install: false });
+    const tests = (r.gates ?? []).find((g) => g.id === "tests_execute");
+    const executed = r.metrics?.executed_tests ?? 0;
+    return {
+      ok: Boolean(tests && tests.passed) && executed > 0,
+      band: r.band,
+      score: r.score,
+      failedGates: failedGatesOf(r),
+      note: `${r.score}/${r.band} executed ${executed} from a spec-format summary`,
+    };
+  },
+
   /** G11: a declared test command that is not a runner is refused, not believed. */
   "fake-runner-summary": async (engine) => {
     const dir = join(WORK, "local-fake-runner-summary");

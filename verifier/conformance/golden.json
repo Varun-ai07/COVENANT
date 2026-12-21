@@ -191,6 +191,11 @@
         "build",
         "tests_execute"
       ]
+    },
+    "local:spec-summary": {
+      "score": 88,
+      "band": "pass",
+      "failedGates": []
     }
   },
   "binding": {

@@ -274,3 +274,12 @@ fixture must not be able to move the score of the deliverable it lives in. The
 same rule is why the work trees now live outside the repository, in
 `~/.covenant-conformance`: a case that plants a credential in a tree is a case,
 and a scanner walking the release tree cannot tell it from a leak.
+
+`local:spec-summary` (guard G12) exists because node prints one of two summary
+shapes and which one is not the tree's choice: TAP writes `# pass 2`, the spec
+reporter writes `i pass 2`. The tree asks for `--test-reporter=spec` explicitly,
+so the shape is not left to the host's TTY detection, and it is named for what it
+is so a failure reads as "the summary shape" rather than as a number that moved.
+It bit twice before it was a case, once in the engine and once in the binary, and
+both times only on a runner. Its golden is recorded from the engine scoring that
+tree, not from the binary agreeing with itself.
