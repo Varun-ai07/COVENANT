@@ -1427,6 +1427,14 @@ for (const c of selected) {
       : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
+    // A check that asserts evidence rather than a number still ran a scoring
+    // pass. Carry the score it saw, so the row says what the engine did and not
+    // only what the check looked at: without it a case that scored 88/pass reads
+    // as "null/null" and disagrees with its own golden.
+    if (result && typeof result.score === "number" && !/\d+\/(?:fail|pass|inconclusive)/.test(String(actual))) {
+      const failedGates = (result.gates ?? []).filter((g) => !g.passed).map((g) => g.id);
+      actual = `${result.score}/${result.band}${failedGates.length ? ` [${failedGates.join(",")}]` : ""} | ${actual}`;
+    }
     if (!check.ok) bugs++;
     rows.push({
       group: c.group,
