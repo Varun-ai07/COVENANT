@@ -2608,8 +2608,10 @@ function tallyFamily(text: string, family: TestFamily): { executed: number; fail
     }
   };
   if (family === "node-tap") {
-    sumAll(/# pass (\d+)/, 1, 0);
-    sumAll(/# fail (\d+)/, 0, 1);
+    // Both of node's own summary shapes: "# pass 2" from the TAP reporter,
+    // "ℹ pass 2" from the spec reporter. Reading one counted the other as zero.
+    sumAll(/(?:#|ℹ)\s*pass (\d+)/, 1, 0);
+    sumAll(/(?:#|ℹ)\s*fail (\d+)/, 0, 1);
   } else if (family === "vitest" || family === "jest") {
     sumAll(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed/, 2, 1);
     sumAll(/Tests:\s+(?:(\d+) failed,\s*)?(\d+) passed/, 2, 1);
