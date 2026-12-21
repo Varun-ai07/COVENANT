@@ -58,7 +58,13 @@ whatever is above it has to be something that waits.
 ## Proof
 
 `verifier/proofs/reaping-flat.mjs` counts processes, zombies and pid namespaces
-around a run of real sandboxed steps:
+around a run of real sandboxed steps, and counts only the ones this harness could
+have created. Kernel threads and host churn are excluded; descendants of the
+harness are attributed, and so is anything that started inside the window and was
+reparented to PID 1 or to a subreaper above the harness. Every run prints the
+table it judged - seen, kernel threads excluded, unattributable excluded,
+attributable - and names every process that appeared with the reason it was
+counted or excluded, so a red run says what moved it:
 
 ```
 node verifier/proofs/reaping-flat.mjs --steps 100                     # the leak
@@ -66,10 +72,16 @@ mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs \
   --steps 100 --assert-flat                                           # flat
 ```
 
-On this box, 300 steps under `covenant-init` moved none of the three counts: 213
-processes, 142 zombies and 205 namespaces before, and the same three numbers
-after. The 142 are the ones already there from earlier unwrapped runs, owned by
-the container's PID 1.
+The earlier raw-count measurement on this box was 213 processes, 142 zombies and
+205 namespaces before 300 steps under `covenant-init`, and the same three numbers
+after. The 142 zombies are the ones already there from earlier unwrapped runs:
+they started before any window, so they are unattributable now and neither fail a
+run nor hide a leak in it.
+
+The rules live in `verifier/proofs/lib/process-attribution.mjs` and are tested on
+their own (`node --test verifier/proofs/lib/process-attribution.test.mjs`), which
+CI runs before the proof, so a change that would stop the proof catching a leak
+fails in seconds instead of passing a green proof.
 
 CI runs the same proof on every push when a C compiler is present, and says so
 loudly when it is not, so the wrapper cannot rot silently.
