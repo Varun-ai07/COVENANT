@@ -84,7 +84,9 @@ CI runs before the proof, so a change that would stop the proof catching a leak
 fails in seconds instead of passing a green proof.
 
 CI runs the same proof on every push when a C compiler is present, and says so
-loudly when it is not, so the wrapper cannot rot silently.
+loudly when it is not, so the wrapper cannot rot silently. Where bubblewrap is
+unavailable the steps run unnamespaced, and the proof says that too: such a run
+can show that host churn does not fail it, not that a namespace was reaped.
 
 See also `docs/sandbox-namespace-requirement.md` for the measurement that first
 found the leak.

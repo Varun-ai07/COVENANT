@@ -41,7 +41,7 @@ if (!existsSync("/proc/uptime")) {
   console.error("reaping-flat: /proc is not readable, so process start times cannot be attributed.");
   process.exit(2);
 }
-const { runIsolatedAsync } = await import(sandboxPath);
+const { runIsolatedAsync, sandboxAvailable } = await import(sandboxPath);
 
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -49,6 +49,17 @@ const arg = (name, fallback) => {
 };
 const steps = Number(arg("steps", "100"));
 const assertFlat = process.argv.includes("--assert-flat");
+
+// Without bubblewrap the steps run unnamespaced: there is no pid namespace to
+// leak, so the run can only show that host churn does not fail it. Say so, rather
+// than printing a green that reads as "the wrapper reaps".
+const namespaced = sandboxAvailable();
+if (!namespaced) {
+  console.log(
+    "reaping-flat: bubblewrap is not available here, so these steps ran without a pid namespace: " +
+      "there is no namespace to leak and this run says nothing about reaping one.",
+  );
+}
 
 const HARNESS_PID = process.pid;
 // Every process that starts at or after this tick is inside the window, so an
@@ -136,5 +147,5 @@ if (assertFlat) {
     }
     process.exit(1);
   }
-  console.log(`reaping-flat: flat over ${steps} steps`);
+  console.log(`reaping-flat: flat over ${steps} steps${namespaced ? "" : " (unnamespaced)"}`);
 }
