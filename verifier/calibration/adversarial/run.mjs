@@ -1434,9 +1434,10 @@ for (const c of selected) {
       expected: c.expected,
       actual,
       result: check.ok ? "OK" : "BUG",
-      // Only on a failure: a passing case's output is noise, a failing one's is
-      // the whole diagnosis.
-      ...(check.ok ? {} : { detail: commandTail(result) }),
+      // On a failure, and on a case that produced no score at all: both are the
+      // harness saying "I could not tell you", and the output is the only thing
+      // that can. A case that scored is noise.
+      ...(check.ok && /\d+\/(?:fail|pass|inconclusive)/.test(String(actual)) ? {} : { detail: commandTail(result) }),
       ms: Date.now() - started,
     });
   } catch (err) {
