@@ -232,7 +232,7 @@ jobs:
       # The attribution rules decide what the proof is allowed to fail on. They
       # run first and need no build, so a change that would stop the proof
       # catching a real leak fails in seconds instead of passing a green proof.
-      - name: Attribution rules: a leak is red, host churn is green
+      - name: "Attribution rules: a leak is red, host churn is green"
         run: node --test verifier/proofs/lib/process-attribution.test.mjs
       - run: npm ci
       - name: Build every workspace package
