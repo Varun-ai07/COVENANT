@@ -132,7 +132,14 @@ test("a below-bar verdict is not replaced by a lower or equal score", () => {
 });
 test("a passing verdict is never replaced, even by a higher score", () => {
     assert.equal(verdictDecision(88, 70, 95), "keep-passing");
-    assert.equal(verdictDecision(70, 70, 99), "keep-passing");
+    assert.equal(verdictDecision(80, 80, 99), "keep-passing");
+});
+// This assertion used to read verdictDecision(70, 70, 99) === "keep-passing". It is
+// no longer a pass: the pass line is VERDICT_THRESHOLD, and an upgraded escrow
+// refuses a verdict recorded at the old 70 bar. Leaving it at keep-passing is how a
+// task that needed one more score could never be released.
+test("a verdict recorded at the old 70 bar is not passing at the pass line", () => {
+    assert.equal(verdictDecision(70, 70, 99), "record");
 });
 // ── the runner's directory is not writable by the code it scores ──
 // The toolchain is mounted read-only: the deliverable runs as the same user, so
