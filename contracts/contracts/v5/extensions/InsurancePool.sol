@@ -115,6 +115,12 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
         if (!c.approved || c.paid) revert ClaimAlreadyPaid();
         uint256 payout = (c.amountRequested * CLAIM_COVERAGE_PERCENT) / 100;
         if (poolBalance < payout) revert InsufficientPool();
+        // The cap that actually holds: a member's total draw, counting everything
+        // already paid to them, cannot exceed what the pool holds. The check in
+        // fileClaim cannot do this on its own, because totalClaimsReceived only
+        // moves here - two claims filed before either is paid both see zero, and
+        // without this line both are paid and the member takes the whole pool.
+        if (members[c.claimant].totalClaimsReceived + payout > poolBalance) revert InsufficientPool();
 
         c.paid = true;
         poolBalance -= payout;
