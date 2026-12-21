@@ -2,9 +2,13 @@
  * corven_insurance — Insurance pool
  *
  * Consolidates: corven_join_insurance_pool, corven_pay_premium,
- *               corven_claim_insurance, corven_vote_on_claim,
- *               corven_get_claim, corven_get_coverage_percent,
- *               corven_get_pool_balance, corven_get_member_info
+ *               corven_claim_insurance, corven_get_claim,
+ *               corven_get_coverage_percent, corven_get_pool_balance,
+ *               corven_get_member_info
+ *
+ * There is no vote action: the pool pays an approved claim and voting is not part
+ * of that path. The action was offered against a contract function that is being
+ * removed, so the tool would have built a call that reverts.
  */
 import { z } from "zod";
 import { parseEther, formatEther, type Address } from "viem";
@@ -17,7 +21,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 const ABI = loadAbi("InsurancePool");
 
 const actionSchema = z.enum([
-  "join", "premium", "claim", "vote", "get",
+  "join", "premium", "claim", "get",
 ]);
 
 const schema = z.object({
@@ -26,11 +30,30 @@ const schema = z.object({
   premium: z.string().optional(),
   amount: z.string().optional().describe("Amount to claim, in ETH (for claim)"),
   claimId: z.number().optional(),
-  inFavor: z.boolean().optional(),
   agent: z.string().optional(),
   contribution: z.string().optional(),
   confirm: z.boolean().optional().default(false).describe('NEVER set this yourself. ALWAYS ask the user first. Show the exact ETH cost and what will happen. Only set to true AFTER the user explicitly says yes.'),
 });
+
+/**
+ * What this member has already been paid by the pool, from the MemberInfo the
+ * contract keeps. Read rather than derived from claims, so it is the same number
+ * a cumulative cap is applied to.
+ */
+export async function readCumulativeClaims(
+  member: Address
+): Promise<{ paidWei: bigint } | null> {
+  try {
+    const info = (await readContract(
+      CONTRACTS.AgentInsurance, ABI, "members", [member], { skipCache: true }
+    )) as any;
+    const paid = info?.totalClaimsReceived ?? info?.[2];
+    if (paid === undefined) return null;
+    return { paidWei: BigInt(paid) };
+  } catch {
+    return null;
+  }
+}
 
 export function registerInsuranceTools(server: McpServer): void {
   server.registerTool(
@@ -43,10 +66,12 @@ export function registerInsuranceTools(server: McpServer): void {
         "  join — Join the insurance pool (requires contribution, min 0.01 ETH)\n" +
         "  premium — Pay premium for a specific task (requires taskId, premium)\n" +
         "  claim — File an insurance claim for a failed task (requires taskId and amount; the member must already be in the pool)\n" +
-        "  vote — Governance vote on an insurance claim (requires claimId, inFavor)\n" +
         "  get — Get claim details, pool balance, or coverage info\n\n" +
-        "WORKFLOW: join pool → pay premium per task → if task fails → claim → vote → payout\n" +
+        "WORKFLOW: join pool → if a task fails → claim → the owner approves and the pool pays the covered share\n" +
+        "There is no vote step: a claim is not decided by member voting, so nothing here asks you to vote on one.\n" +
         "COVERAGE: the pool pays CLAIM_COVERAGE_PERCENT of an approved claim, which is 50% on this deployment.\n" +
+        "The cap is on your claims taken together, not on one claim: the confirmation shows what you have already\n" +
+        "received (totalClaimsReceived), so you can see how much of your own coverage is spent.\n" +
         "There is no premium function: InsurancePool has no payPremium, and members fund claims by joining the pool.\n\n" +
         "WHEN TO USE: When you want financial protection against worker non-delivery or task failure.\n\n" +
         "NEXT STEP: Pay a premium for a task with corven_insurance({ action: 'premium' })\n\n" +
@@ -122,11 +147,23 @@ export function registerInsuranceTools(server: McpServer): void {
             return formatStructuredError("Invalid amount.", "A claim must request a non-zero amount.", "Pass amount as a decimal ETH string.", false);
           }
           if (!args.confirm) {
+            const coverage = Number(await readContract(CONTRACTS.AgentInsurance, ABI, "CLAIM_COVERAGE_PERCENT", []));
+            const coveredWei = (amountWei * BigInt(coverage)) / 100n;
+            // The cap applies to this member's claims together, so the
+            // confirmation shows the cumulative draw rather than this one claim
+            // alone: a caller can see how much of their coverage is already gone.
+            const cumulative = await readCumulativeClaims(account.address);
             return formatReadResult({
               confirmationRequired: true,
               action: "File insurance claim for failed task #" + args.taskId,
               cost: "0 ETH (gas only)",
-              amountRequested: `${args.amount} ETH (the pool pays 50% of it on approval)`,
+              amountRequested: `${formatEther(amountWei)} ETH`,
+              poolPaysOnApproval: `${formatEther(coveredWei)} ETH (${coverage}% of the claim)`,
+              yourCumulativeClaims: cumulative
+                ? `${formatEther(cumulative.paidWei)} ETH paid to you so far (totalClaimsReceived)`
+                : "unavailable: this deployment did not report totalClaimsReceived",
+              capNote:
+                "Coverage is capped on your claims together, not on this one claim. If your cumulative draw is already at the cap, an approval pays nothing more.",
               reason: "Records a claim that the owner can approve and pay",
               toProceed: "Call corven_insurance again with confirm: true",
             }, "CONFIRMATION REQUIRED");
@@ -144,27 +181,6 @@ export function registerInsuranceTools(server: McpServer): void {
             taskId: args.taskId,
             amountRequested: `${formatEther(amountWei)} ETH`,
           }, "Insurance Claim Filed");
-        }
-
-        if (action === "vote") {
-          if (args.claimId === undefined || args.inFavor === undefined) {
-            return formatStructuredError("Missing required fields.", "vote requires claimId and inFavor.", "Provide both parameters.", false);
-          }
-          if (!args.confirm) {
-            return formatReadResult({
-              confirmationRequired: true,
-              action: "Vote on insurance claim #" + args.claimId,
-              cost: "0 ETH (gas only)",
-              reason: "Vote records your position on the claim",
-              toProceed: "Call corven_insurance again with confirm: true",
-            }, "CONFIRMATION REQUIRED");
-          }
-          const result = await executeOrPrepare(
-            CONTRACTS.AgentInsurance, ABI, "voteOnClaim",
-            [BigInt(args.claimId), args.inFavor],
-            0n
-          );
-          return formatTxResult(result);
         }
 
         if (action === "get") {

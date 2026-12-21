@@ -3,7 +3,6 @@
  *
  *   join       — join the insurance pool
  *   file-claim — file an insurance claim
- *   vote       — vote on a claim
  *   approve    — approve a claim
  *   balance    — get pool balance
  *   count      — get claim count
@@ -74,35 +73,6 @@ async function fileClaim(taskId: string): Promise<void> {
   );
 
   printSuccess(`Claim filed — block ${result.blockNumber}`);
-}
-
-// ──────────────────────────────────────────────────────────────
-// vote on claim (V5 function name)
-// ──────────────────────────────────────────────────────────────
-
-async function voteOnClaim(claimId: string, inFavor: string): Promise<void> {
-  const id = parseInt(claimId, 10);
-  if (isNaN(id) || id < 0) throw new Error("Claim ID must be a non-negative integer");
-
-  const favor = inFavor.toLowerCase() === "true" || inFavor === "1";
-
-  await preWriteGuard(
-    `Vote on claim #${id} (${favor ? "approve" : "reject"}).`,
-    "0"
-  );
-
-  printHeader("Voting on Claim");
-  printField("Claim ID", String(id));
-  printField("In Favor", favor ? "Yes" : "No");
-
-  const result = await writeContract(
-    CONTRACTS.InsurancePool,
-    ABI,
-    "voteOnClaim",
-    [BigInt(id), favor]
-  );
-
-  printSuccess(`Vote cast — block ${result.blockNumber}`);
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -193,18 +163,6 @@ export function registerInsuranceCommand(parent: Command): void {
     .action(async (taskId) => {
       try {
         await fileClaim(taskId);
-      } catch (e) {
-        handleError(e);
-      }
-    });
-
-  insurance
-    .command("vote <claimId>")
-    .description("Vote on an insurance claim")
-    .requiredOption("--for <bool>", "true to approve, false to reject")
-    .action(async (claimId, opts) => {
-      try {
-        await voteOnClaim(claimId, opts.for);
       } catch (e) {
         handleError(e);
       }

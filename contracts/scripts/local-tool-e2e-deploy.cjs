@@ -32,6 +32,11 @@ async function main() {
   await collective.waitForDeployment();
   out.AgentCollective = await collective.getAddress();
 
+  const Insurance = await ethers.getContractFactory("contracts/v5/extensions/InsurancePool.sol:InsurancePool");
+  const insurance = await upgrades.deployProxy(Insurance, [], { kind: "uups" });
+  await insurance.waitForDeployment();
+  out.InsurancePool = await insurance.getAddress();
+
   const Token = await ethers.getContractFactory("MockERC20");
   const token = await Token.deploy("USD Coin", "USDC", 10n ** 24n);
   await token.waitForDeployment();

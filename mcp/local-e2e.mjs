@@ -19,6 +19,7 @@ process.env.SPENDING_LIMIT = "100";
 process.env.BATCH_ADDRESS = addrs.ParallelTaskBatch;
 process.env.COLLECTIVE_ADDRESS = addrs.AgentCollective;
 process.env.MULTI_TOKEN_ESCROW = addrs.MultiTokenEscrow;
+process.env.INSURANCE_ADDRESS = addrs.InsurancePool;
 process.env.ESCROW_ADDRESS = addrs.CovenantEscrow;
 
 const provider = new ethers.JsonRpcProvider("http://127.0.0.1:8545");
@@ -27,12 +28,14 @@ const signer = new ethers.Wallet(process.env.PRIVATE_KEY, provider);
 const { registerBatchTools } = await import("./dist/tools/corven-batch.js");
 const { registerMultiTools } = await import("./dist/tools/corven-multi.js");
 const { registerCollectiveTools } = await import("./dist/tools/corven-collective.js");
+const { registerInsuranceTools } = await import("./dist/tools/corven-insurance.js");
 
 const handlers = {};
 const stub = { registerTool: (name, _cfg, fn) => { handlers[name] = fn; } };
 registerBatchTools(stub);
 registerMultiTools(stub);
 registerCollectiveTools(stub);
+registerInsuranceTools(stub);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (r) => (r?.content ?? []).map((c) => c.text).join("\n");
@@ -149,6 +152,19 @@ const multiVerify = await write("corven_multi", { action: "verify", taskId: mult
 log("multi verify (reject)", multiVerify);
 const heldAfter = await escrowContract.totalHeld(addrs.Token);
 check(heldAfter === 0n, "T1: rejecting a submitted task refunded the tokens (totalHeld back to 0)");
+
+// ── Insurance: the claim confirmation shows the cumulative draw, and there is
+// no vote step to take.
+const insJoin = await write("corven_insurance", { action: "join", contribution: "0.01", confirm: true });
+log("insurance join", insJoin);
+const insClaimPreview = await write("corven_insurance", { action: "claim", taskId: 1, amount: "0.01" });
+log("insurance claim confirmation", insClaimPreview);
+check(/cumulative/i.test(text(insClaimPreview)), "insurance: the confirmation shows the member's cumulative draw");
+check(/cap/i.test(text(insClaimPreview)), "insurance: the confirmation says the cap is cumulative");
+check(/poolPaysOnApproval|50% of the claim/i.test(text(insClaimPreview)), "insurance: the covered share comes from the contract");
+const insVote = await handlers.corven_insurance({ action: "vote", claimId: 1, inFavor: true, confirm: true });
+log("insurance vote", insVote);
+check(/unknown action/i.test(text(insVote)), "insurance: there is no vote action to call");
 
 // ── T1 caveat, closed: submit from an address that is not the worker
 const otherWorker = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
