@@ -85,7 +85,12 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
     function fileClaim(uint256 taskId, uint256 amount) external {
         if (!members[msg.sender].isMember) revert NotMember();
         if (amount == 0) revert InvalidAmount();
+        // Per member and cumulative, not per claim: a per-claim cap of the pool let
+        // one member file the pool's balance twice, have both approved, and draw the
+        // whole pool in two payments. What a member can draw is bounded by what the
+        // pool holds, counting everything they have already been paid.
         if (amount > poolBalance) revert InvalidAmount();
+        if (members[msg.sender].totalClaimsReceived + amount > poolBalance) revert InvalidAmount();
         claimCount++;
         claims[claimCount] = Claim({claimant: msg.sender, taskId: taskId, amountRequested: amount, approved: false, paid: false, votesFor: 0, votesAgainst: 0});
     }
