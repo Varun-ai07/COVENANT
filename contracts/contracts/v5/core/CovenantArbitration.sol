@@ -586,6 +586,16 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     /// @notice The appeal court. A reversed ruling costs the arbiter its bond; an
     ///         upheld one costs the challenger its bond. Either way the loser pays.
+    /// @dev The court is held to the same rule as every other judge in the system: a
+    ///      party to the task may not decide the split it is paid. The arbiter is
+    ///      refused when it is a party (submitRuling), the escrow refuses a party
+    ///      settlement (settleDisputedTask), and this is that rule at the highest
+    ///      level. When the owner happens to be a party, the owner cannot answer the
+    ///      appeal; ownership is transferable, so the court is handed to a non-party
+    ///      rather than the party awarding itself the escrow. The cost of that rule
+    ///      is liveness, not safety: an appeal a party-owner will not hand over stays
+    ///      open, and settlement stays blocked - the same freeze an owner causes by
+    ///      simply not ruling, which no contract can prevent.
     function resolveAppeal(uint256 disputeId, uint16 clientBps) external onlyOwner nonReentrant {
         if (clientBps > 10000) revert InvalidSplit();
         if (!challengeOpen[disputeId]) revert NoChallenge();
@@ -593,6 +603,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
         DisputeStorage storage dispute = _disputes[disputeId];
         (address client, address worker, , , , , ) = _getTask(dispute.taskId);
+        if (msg.sender == client || msg.sender == worker) revert Unauthorized();
         uint16 ruledBps = _ruledClientBps(dispute);
         bool upheld = clientBps == ruledBps;
 

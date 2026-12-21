@@ -112,6 +112,17 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     /// @dev Highest verdict nonce consumed per task.
     mapping(uint256 => uint256) public verdictNonce;
 
+    /// @notice Bumped every time the owner rotates the verifier.
+    /// @dev Rotation is the only response to a compromised verifier key, so it has
+    ///      to withdraw that key's authority over money it has not yet released.
+    ///      A verdict carries the epoch it was accepted in, and only a verdict from
+    ///      the live epoch can release or refund. Comparing the epoch rather than
+    ///      only the signer address also means rotating back to a key that was
+    ///      replaced does not revive the verdicts it issued while compromised.
+    uint256 public verifierEpoch;
+    /// @notice The verifier epoch a task's verdict was accepted in.
+    mapping(uint256 => uint256) public verdictEpoch;
+
     uint256 public constant MIN_DEADLINE = 1 hours;
     uint256 public constant MAX_DEADLINE = 365 days;
     uint256 public constant MAX_BATCH_SIZE = 20;
@@ -124,6 +135,19 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     uint16 public constant MAX_SCORE = 100;
     /// @notice Default quality bar. Mirrors the client-side convention of 70/100.
     uint8 public constant DEFAULT_VERIFICATION_THRESHOLD = 70;
+
+    /// @notice Lowest threshold the owner may set: one above the highest score the
+    ///         verifier's non-pass bands can produce.
+    /// @dev The verifier bands are 0-39 fail, 40-69 inconclusive, 80-100 pass
+    ///      (mcp/src/lib/verify.ts: FAIL_BAND_MAX 39, INCONCLUSIVE_BAND_MAX 69,
+    ///      PASS_BAND_MIN 80). A threshold at or below 69 would pay for a score the
+    ///      verifier refuses to call a pass, and a document is capped in the
+    ///      inconclusive band precisely so it can never release money on its own.
+    uint8 public constant MIN_VERIFICATION_THRESHOLD = 70;
+
+    /// @notice Highest threshold the owner may set: the lowest score the verifier
+    ///         can ever call a pass. Above it the escrow would refuse a pass.
+    uint8 public constant MAX_VERIFICATION_THRESHOLD = 80;
 
     // ── Reputation deltas (see README "Reputation") ────────────────
     int16 public constant WORKER_COMPLETION_BONUS = 50;
@@ -260,6 +284,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         __EIP712_init("CovenantEscrow", "5");
         identity = _identity;
         verificationThreshold = DEFAULT_VERIFICATION_THRESHOLD;
+        verifierEpoch = 1;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -623,6 +648,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         // CEI: state update before any external interaction
         uint8 snapshotThreshold = verificationThreshold;
         verdictNonce[taskId] = nonce;
+        verdictEpoch[taskId] = verifierEpoch;
         _verdicts[taskId] = VerdictRecord({
             score: uint8(score),
             issuedAt: issuedAt,
@@ -651,6 +677,15 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         VerdictRecord storage verdict = _verdicts[taskId];
         if (verdictNonce[taskId] == 0) revert NoVerdict();
         if (verdict.deliverableHash != task.metaHash) revert NoVerdict();
+        // The same three checks the release path makes. A failing verdict moves the
+        // client's money, so it is worth exactly as much as a passing one: it has
+        // to name a signer, that signer cannot be a party to the task, and it has
+        // to be the verifier that holds the office now. Without this, a legacy
+        // self-judged verdict or one from a rotated-out key could force a refund.
+        if (verdict.signer == address(0)) revert NoVerdict();
+        if (verdict.signer != verifier) revert NoVerdict();
+        if (verdictEpoch[taskId] != verifierEpoch) revert NoVerdict();
+        if (verdict.signer == task.worker || verdict.signer == task.client) revert NoVerdict();
         if (verdict.score >= verdict.threshold) revert VerdictPassed();
 
         refunded = task.amount;
@@ -672,12 +707,17 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     }
 
     /// @notice Whether `taskId` currently holds a verdict that allows release.
+    /// @dev The single readable statement of the gate: same checks as
+    ///      _requirePassingVerdict, so a client that asks this question gets the
+    ///      answer completeTask and claimVerifiedTask will act on.
     function hasPassingVerdict(uint256 taskId) external view returns (bool) {
         TaskStorage storage task = _tasks[taskId];
         VerdictRecord storage verdict = _verdicts[taskId];
         return verdictNonce[taskId] != 0
             && verdict.deliverableHash == task.metaHash
             && verdict.signer != address(0)
+            && verdict.signer == verifier
+            && verdictEpoch[taskId] == verifierEpoch
             && verdict.signer != task.worker
             && verdict.signer != task.client
             && verdict.score >= verdict.threshold;
@@ -874,6 +914,10 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     ///      `verdictNonce` is the existence marker: nonce 0 is never accepted, so a
     ///      non-zero entry means a verdict was recorded. A task whose deliverable
     ///      hash happens to be zero still gets gated.
+    ///      The verdict must also come from the verifier that holds the office now,
+    ///      in the epoch it was accepted in. setVerifier is the only answer to a
+    ///      compromised verifier key, and a rotation that left the old key's verdicts
+    ///      releasable would not be an answer at all.
     function _requirePassingVerdict(uint256 taskId, TaskStorage storage task) internal view {
         VerdictRecord storage verdict = _verdicts[taskId];
         if (verdictNonce[taskId] == 0) revert NoPassingVerdict();
@@ -881,6 +925,12 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         // A verdict that does not name its signer was written before VerdictRecord
         // carried one. It cannot be audited, so it cannot release money.
         if (verdict.signer == address(0)) revert NoPassingVerdict();
+        // The verifier that signed it must still be the verifier. A rotated-out key
+        // keeps no authority over money it did not release.
+        if (verdict.signer != verifier) revert NoPassingVerdict();
+        // And it must be the same epoch, so rotating back to a key that was replaced
+        // does not revive the verdicts it issued in the meantime.
+        if (verdictEpoch[taskId] != verifierEpoch) revert NoPassingVerdict();
         // Belt and braces for verdicts recorded before submitVerdict refused a
         // self-judging signer: they stay on record, and they must not pay out.
         if (verdict.signer == task.worker || verdict.signer == task.client) revert NoPassingVerdict();
@@ -935,15 +985,32 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     function setAuthorizedArbitration(address addr) external onlyOwner { if (addr == address(0)) revert InvalidAddress(); authorizedArbitration = addr; }
 
     /// @notice Set the address whose EIP-712 verdict signature releases escrow.
+    /// @dev Rotation advances the epoch, which withdraws the outgoing verifier's
+    ///      authority over every verdict it already signed: those tasks go back to
+    ///      waiting for a verdict from the new key. The cost is deliberate and
+    ///      small - the task stays Submitted, submitVerdict has no deadline of its
+    ///      own, and the new verifier can re-score or re-sign from the deliverable in
+    ///      the attestation, so nothing is stranded; between the rotation and the
+    ///      new verdict, no task can be released.
     function setVerifier(address addr) external onlyOwner {
         if (addr == address(0)) revert InvalidAddress();
         verifier = addr;
+        unchecked {
+            verifierEpoch++;
+        }
         emit VerifierUpdated(addr);
     }
 
-    /// @notice Move the quality bar. Raising it re-gates every unspent verdict.
+    /// @notice Move the quality bar, inside the band the verifier's own scoring
+    ///         defines.
+    /// @dev The bar is not free policy: it is the line between "the verifier called
+    ///      this a pass" and "it did not". Outside MIN/MAX_VERIFICATION_THRESHOLD
+    ///      the escrow would either pay for a score the verifier calls a failure or
+    ///      an inconclusive, or refuse the lowest score it calls a pass.
     function setVerificationThreshold(uint8 threshold) external onlyOwner {
-        if (threshold == 0 || threshold > MAX_SCORE) revert InvalidScore();
+        if (threshold < MIN_VERIFICATION_THRESHOLD || threshold > MAX_VERIFICATION_THRESHOLD) {
+            revert ThresholdOutOfBand();
+        }
         verificationThreshold = threshold;
         emit VerificationThresholdUpdated(threshold);
     }
@@ -956,11 +1023,13 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     error NotCancellable();
     error WorkerAssigned();
     error ExcessiveWithdraw();
+    error ThresholdOutOfBand();
     receive() external payable {}
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
     // Four slots were taken above (verifier, verificationThreshold, _verdicts,
-    // verdictNonce), so the gap shrinks from 49 to 45.
-    uint256[45] private __gap;
+    // verdictNonce), and two more below (verifierEpoch, verdictEpoch), so the gap
+    // shrinks from 49 to 43.
+    uint256[43] private __gap;
 }
