@@ -6,7 +6,7 @@
  *               corven_check_batch_submitted, corven_get_aggregated_result
  */
 import { z } from "zod";
-import { parseEther, formatEther, type Address, isAddress } from "viem";
+import { parseEther, formatEther, parseAbi, type Address, isAddress } from "viem";
 import { loadAbi, CONTRACTS, getAccount } from "../config.js";
 import { executeOrPrepare, readContract } from "../handlers/wallet.js";
 import { formatTxResult, formatReadResult } from "../handlers/transactions.js";
@@ -31,6 +31,20 @@ interface BatchStatusRecord {
 }
 
 const ABI = loadAbi("ParallelTaskBatch");
+
+/**
+ * The reclaim exit, declared here because the bundled ABI JSON does not carry
+ * it: the deployed ParallelTaskBatch has reclaimExpiredTask, taskReclaimed,
+ * claimable and withdraw, but the manifest in src/abis was generated before
+ * they existed, so calling them through it fails with "Function not found on
+ * ABI". Found by running the tool against a local chain, not by reading.
+ */
+const RECLAIM_ABI = parseAbi([
+  "function reclaimExpiredTask(uint256 batchId, uint256 index) returns (uint128 refunded)",
+  "function taskReclaimed(uint256 batchId, uint256 index) view returns (bool)",
+  "function claimable(address account) view returns (uint256)",
+  "function withdraw()",
+]);
 
 const BATCH_STATUS: Record<number, string> = {
   0: "Pending",
@@ -342,13 +356,13 @@ export function registerBatchTools(server: McpServer): void {
           const already: number[] = [];
           for (let i = 0; i < taskIds.length; i++) {
             const done = await readContract(
-              CONTRACTS.ParallelTaskBatch, ABI, "taskReclaimed", [BigInt(args.batchId), BigInt(i)], { skipCache: true }
+              CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "taskReclaimed", [BigInt(args.batchId), BigInt(i)], { skipCache: true }
             );
             if (done) already.push(i);
           }
           const target = args.index !== undefined ? args.index : [...taskIds.keys()].find(i => !already.includes(i));
           if (target === undefined) {
-            const claimable = (await readContract(CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true })) as bigint;
+            const claimable = (await readContract(CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "claimable", [account.address], { skipCache: true })) as bigint;
             return formatReadResult(
               {
                 batchId: args.batchId,
@@ -369,7 +383,7 @@ export function registerBatchTools(server: McpServer): void {
           }
 
           const result = await executeOrPrepare(
-            CONTRACTS.ParallelTaskBatch, ABI, "reclaimExpiredTask",
+            CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "reclaimExpiredTask",
             [BigInt(args.batchId), BigInt(target)],
             0n
           );
@@ -378,7 +392,7 @@ export function registerBatchTools(server: McpServer): void {
             return formatTxResult(result);
           }
           const nowReclaimed = (await readContract(
-            CONTRACTS.ParallelTaskBatch, ABI, "taskReclaimed", [BigInt(args.batchId), BigInt(target)], { skipCache: true }
+            CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "taskReclaimed", [BigInt(args.batchId), BigInt(target)], { skipCache: true }
           )) as boolean;
           if (!nowReclaimed) {
             return formatStructuredError(
@@ -389,7 +403,7 @@ export function registerBatchTools(server: McpServer): void {
             );
           }
           const remaining = [...taskIds.keys()].filter(i => i !== target && !already.includes(i));
-          const claimable = (await readContract(CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true })) as bigint;
+          const claimable = (await readContract(CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "claimable", [account.address], { skipCache: true })) as bigint;
           const batchStatusStore = loadStore<Record<string, BatchStatusRecord>>("batch_status", {});
           const rec = batchStatusStore[String(args.batchId)];
           if (rec) {
@@ -417,7 +431,7 @@ export function registerBatchTools(server: McpServer): void {
             return formatStructuredError("No private key configured.", "Withdrawing needs a wallet.", "Set up a wallet to perform write operations.", false);
           }
           const before = (await readContract(
-            CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true }
+            CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "claimable", [account.address], { skipCache: true }
           )) as bigint;
           if (before === 0n) {
             return formatStructuredError(
@@ -427,13 +441,13 @@ export function registerBatchTools(server: McpServer): void {
               false
             );
           }
-          const result = await executeOrPrepare(CONTRACTS.ParallelTaskBatch, ABI, "withdraw", [], 0n);
+          const result = await executeOrPrepare(CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "withdraw", [], 0n);
           const txResult = result as any;
           if (txResult?.status !== "success") {
             return formatTxResult(result);
           }
           const after = (await readContract(
-            CONTRACTS.ParallelTaskBatch, ABI, "claimable", [account.address], { skipCache: true }
+            CONTRACTS.ParallelTaskBatch, RECLAIM_ABI as any, "claimable", [account.address], { skipCache: true }
           )) as bigint;
           if (after !== 0n) {
             return formatStructuredError(
