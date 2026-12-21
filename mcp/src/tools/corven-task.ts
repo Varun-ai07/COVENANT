@@ -238,6 +238,8 @@ export function belowPassLineMessage(taskId: string, verdict: { score: number; t
       ? `It was recorded when the escrow's bar was ${verdict.threshold}, and that bar no longer decides anything: the pass line is absolute, so an old 75 does not become a pass. `
       : "") +
     "The way out is a fresh verdict from the verifier at 80 or above: re-score the deliverable (corven_verify), and the new verdict replaces this one on chain. " +
+    "If this task is already in Submitted, the running auto-verifier now finds it on its own and re-scores it; no one has to resubmit. " +
+    "A fresh passing verdict still needs the client's signature to move the money: completeTask carries it, and the auto-verifier signs it only when its wallet is the task's client. " +
     "If the work genuinely does not clear the line, ask for a revision, or dispute the task and let the arbiter settle it."
   );
 }
