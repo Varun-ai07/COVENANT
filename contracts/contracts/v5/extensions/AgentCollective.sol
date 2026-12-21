@@ -176,6 +176,23 @@ contract AgentCollective is OwnableUpgradeable, ReentrancyGuardUpgradeable, Paus
         emit MemberRefunded(collectiveId, msg.sender, refundable);
     }
 
+    /// @notice What a member can take out right now, and why.
+    /// @dev `refundMember` is the only member-side exit, and it pays
+    ///      contributions - committed. Exposing the three numbers lets a tool show a
+    ///      member their own money instead of deriving it from events: after a
+    ///      reclaim, committed is zero and the whole contribution is refundable;
+    ///      after the task paid the worker, committed is what is gone for good.
+    function refundableOf(uint256 collectiveId, address member)
+        external
+        view
+        returns (uint256 contributed, uint256 committed, uint256 refundable)
+    {
+        Collective storage c = _collectives[collectiveId];
+        contributed = c.contributions[member];
+        committed = c.committed[member];
+        refundable = contributed > committed ? contributed - committed : 0;
+    }
+
     /// @notice Reclaim a launched task whose deadline passed with no submission and
     ///         hand every member their committed share back.
     /// @dev The collective is the escrow task's client, so only this contract can

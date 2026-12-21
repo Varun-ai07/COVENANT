@@ -72,6 +72,12 @@ describe("AgentCollective — a reclaimed task is held money again", function ()
       collective.connect(owner).emergencyWithdraw(owner.address, ETH("0.1"))
     ).to.be.revertedWithCustomError(collective, "NotEnoughFunds");
 
+    // The member-side surface a tool needs: what is refundable, before any refund.
+    const view = await collective.refundableOf(id, memberA.address);
+    expect(view.contributed).to.equal(ETH("1"));
+    expect(view.committed).to.equal(0n);
+    expect(view.refundable).to.equal(ETH("1"));
+
     // Each member can take back exactly what they put in, and the contract empties.
     await collective.connect(memberA).refundMember(id);
     expect(await collective.totalHeld()).to.equal(ETH("1"));
@@ -88,6 +94,10 @@ describe("AgentCollective — a reclaimed task is held money again", function ()
     await pass(3 * HOUR);
     await collective.reclaimExpiredTask(id);
     expect(await collective.totalHeld()).to.equal(ETH("3"));
+
+    // While the task was open, only the uncommitted 0.5 was refundable.
+    const midView = await collective.refundableOf(id, memberA.address);
+    expect(midView.refundable).to.equal(ETH("1.5"));
 
     // A member's whole contribution is theirs again: 1.5, not 2.5.
     await collective.connect(memberA).refundMember(id);
