@@ -16,7 +16,7 @@
     "check:addresses": "node scripts/check-addresses.mjs",
     "check:abi": "node scripts/check-abis.mjs",
     "check:pack": "node scripts/check-pack.mjs",
-    "verify": "npm run check:versions && npm run check:addresses && npm run build && npm run lint && npm test && npm run check:pack",
+    "verify": "npm run check:versions && npm run check:addresses && npm run build && npm run lint && npm test && npm run check:pack && npm run check:abi",
     "compile:contracts": "npm ci --prefix contracts && npm --prefix contracts run compile",
     "prove": "npm run build && npm run compile:contracts && node proof/run.mjs",
     "calibrate": "node verifier/calibration/run.mjs",

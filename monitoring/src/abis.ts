@@ -1325,6 +1325,19 @@ export const taskEscrowAbi = [
   },
   {
     "inputs": [],
+    "name": "PASS_SCORE",
+    "outputs": [
+      {
+        "internalType": "uint8",
+        "name": "",
+        "type": "uint8"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "REASON_DISPUTE_SETTLED",
     "outputs": [
       {
@@ -1872,6 +1885,25 @@ export const taskEscrowAbi = [
         "type": "uint256"
       }
     ],
+    "name": "verdictEpoch",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
     "name": "verdictNonce",
     "outputs": [
       {
@@ -1904,6 +1936,19 @@ export const taskEscrowAbi = [
         "internalType": "address",
         "name": "",
         "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "verifierEpoch",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
       }
     ],
     "stateMutability": "view",
@@ -3582,6 +3627,25 @@ export const disputeResolutionAbi = [
   {
     "inputs": [],
     "name": "minArbiterBond",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "name": "openDisputeOfTask",
     "outputs": [
       {
         "internalType": "uint256",

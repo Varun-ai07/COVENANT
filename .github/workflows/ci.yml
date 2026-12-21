@@ -309,3 +309,38 @@ jobs:
         run: node verifier/conformance/run.mjs
       - name: Parity — the binary reproduces the recorded golden
         run: node verifier/conformance/parity.mjs
+
+  abi:
+    # The manifests shipped in five places drifted from the contracts once already:
+    # ParallelTaskBatch lost reclaimExpiredTask, MultiTokenEscrow lost submitWork,
+    # AgentCollective lost refundMember, and monitoring's module was 645 lines
+    # behind. Tools written against those manifests could not work at all. The
+    # check existed and nothing ran it, so this job compiles the contracts and runs
+    # it. It must fail rather than skip when artifacts are missing, which is why the
+    # compile is a step here rather than a precondition on a cache.
+    name: ABI manifests — compile the contracts and check every copy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      # The contracts lockfile resolves one dependency over git+ssh. Runners have no
+      # SSH key, so rewrite it to https before installing, as the contracts job does.
+      - name: Allow public git dependencies over https
+        run: |
+          git config --global url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+      - name: Install the contracts toolchain
+        run: npm ci --prefix contracts
+      - name: Compile the contracts from scratch
+        run: |
+          rm -rf contracts/artifacts contracts/cache
+          npm --prefix contracts run compile
+      # The default run compares the four committed locations and skips the
+      # gitignored build output with a line saying so. A pass here therefore says
+      # nothing about mcp/dist, which is the honest thing for it to say.
+      - name: Every shipped manifest matches the compiled contracts
+        run: npm run check:abi
