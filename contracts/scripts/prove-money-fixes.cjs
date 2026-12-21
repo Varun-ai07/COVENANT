@@ -234,9 +234,17 @@ async function main() {
     const bal = await pool.poolBalance();
     out("STATE", "poolBalance", ethers.formatEther(bal));
     await expectRevert("PROBE claim of twice the pool", pool.connect(memberA).fileClaim(1, bal * 2n), "InvalidAmount");
+
+    // The sequence that broke the filing-time cap: both claims are filed BEFORE
+    // either is paid, so totalClaimsReceived is still zero for both of them.
     await hash(pool.connect(memberA).fileClaim(1, bal));
+    await hash(pool.connect(memberA).fileClaim(2, bal));
+    out("STATE", "claims filed, totalClaimsReceived", ethers.formatEther((await pool.members(memberA.address)).totalClaimsReceived));
     await hash(pool.connect(owner).approveClaim(1));
-    out("TX", "payClaim(50% of the claim)", await hash(pool.connect(owner).payClaim(1)), "poolBalanceAfter=" + ethers.formatEther(await pool.poolBalance()));
+    await hash(pool.connect(owner).approveClaim(2));
+    out("TX", "payClaim(1 of 2)", await hash(pool.connect(owner).payClaim(1)), "poolBalanceAfter=" + ethers.formatEther(await pool.poolBalance()));
+    await expectRevert("PROBE payClaim(2 of 2)", pool.connect(owner).payClaim(2), "InsufficientPool");
+    out("STATE", "final", "memberA drawn=" + ethers.formatEther((await pool.members(memberA.address)).totalClaimsReceived), "poolBalance=" + ethers.formatEther(await pool.poolBalance()));
   }
 
   out("", "done");
