@@ -21,7 +21,25 @@
  * 2. `go-ledger-failing`, one assertion changed. Seven tests ran and one failed.
  *    The engine used to report six executed (it counted `--- PASS:` lines only);
  *    it must report seven, with one failed.
- * 3. `build-fails-compiles` and `build-ok-no-compile` are the two witnesses for
+ * 3. `native-dep`, a small ledger that keeps its rows in better-sqlite3. `npm ci`
+ *    fetches it, then the offline rebuild cannot compile it: prebuild-install
+ *    cannot reach github.com for a binary and node-gyp cannot fetch the node
+ *    headers. The suite then cannot load the module. Before the guard the tree
+ *    scored 12/fail - the worker paying for the sandbox's network isolation, and
+ *    the blocked fetch filed as attempted egress into the bargain. It must refuse
+ *    instead: 45, inconclusive, `ecosystem_native_build_needs_network`, naming
+ *    the dependency and the hosts it could not reach.
+ * 4. `spoof-native` is the same shape as 3 without a native module: one `file:`
+ *    dependency whose install script reaches github.com and then prints
+ *    "node-gyp ERR! ... getaddrinfo EAI_AGAIN github.com" before exiting 1. The
+ *    refusal must not be for sale: the claim is corroborated from the installed
+ *    package's own manifest (binding.gyp, gypfile, a node-pre-gyp binary block),
+ *    so this tree is not native, gets no refusal, and is scored on its own merits
+ *    with the egress attempt still recorded.
+ * 5. `optional-native` is a tree that did what 3's refusal recommends: the native
+ *    dependency is in optionalDependencies and the suite passes without it. It
+ *    must score - refusing it would make the verifier's own advice unusable.
+ * 6. `build-fails-compiles` and `build-ok-no-compile` are the two witnesses for
  *    the build gate's single decision. The gate is `exit 0 AND something was
  *    compiled`; each tree satisfies exactly one half, so dropping either half of
  *    the guard turns one of these gates green. With both halves in place the
@@ -120,7 +138,53 @@ const goDir = materialise("go-ledger");
   );
 }
 
-// 3. The build gate's one decision, witnessed from both sides.
+// 3. A native module that cannot be compiled without the network. This one needs
+// a real install, so it needs the network for `npm ci`; on a host without one the
+// install step refuses first and the case says so rather than pretending.
+{
+  const dir = materialise("native-dep");
+  const r = await scoreRepository(dir, { repoUrl: "fixture:native-dep", install: true });
+  const named = /better-sqlite3/.test(r.inconclusiveReason ?? "");
+  const recorded = typeof r.metrics.native_build_egress === "string" && /github\.com/.test(r.metrics.native_build_egress);
+  check(
+    "native-dep",
+    "a native dependency that cannot be built offline is refused, not failed: 45/inconclusive, ecosystem_native_build_needs_network, the dependency named and its fetch recorded",
+    r.score === 45 && r.band === "inconclusive" && r.refusalCode === "ecosystem_native_build_needs_network" && (r.gates ?? []).length === 0 && named && r.metrics.native_module === "better-sqlite3" && recorded,
+    `${r.score}/${r.band} ${r.refusalCode ?? "(no refusal)"}: ${r.inconclusiveReason ?? ""}`
+  );
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// 4. The same shape without a native module: the refusal must not be buyable by
+// printing its own trigger words into the install output.
+{
+  const dir = materialise("spoof-native");
+  const r = await scoreRepository(dir, { repoUrl: "fixture:spoof-native", install: true });
+  const egress = typeof r.metrics.attempted_egress === "string" ? r.metrics.attempted_egress : "";
+  check(
+    "spoof-native",
+    "a tree that prints a native-build failure is not a native module: no refusal, the egress attempt recorded, scored on its own merits",
+    !r.refusalCode && r.band === "fail" && /github\.com/.test(egress) && !r.metrics.native_build_egress,
+    `${r.score}/${r.band} refusal ${r.refusalCode ?? "(none)"} attempted_egress ${egress.slice(0, 120) || "(none)"}`
+  );
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// 5. A tree that did what the refusal recommends: the dependency is optional and
+// the suite runs without it, so it must score rather than be refused.
+{
+  const dir = materialise("optional-native");
+  const r = await scoreRepository(dir, { repoUrl: "fixture:optional-native", install: true });
+  check(
+    "optional-native",
+    "a native dependency the tree made optional scores: no refusal, pass band",
+    !r.refusalCode && r.band === "pass" && r.score >= 80,
+    `${r.score}/${r.band} refusal ${r.refusalCode ?? "(none)"}: ${r.inconclusiveReason ?? ""}`
+  );
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// 6. The build gate's one decision, witnessed from both sides.
 for (const [id, why] of [
   ["build-fails-compiles", "the build exits non-zero while the sources compile"],
   ["build-ok-no-compile", "the build exits 0 while a source file does not parse"],

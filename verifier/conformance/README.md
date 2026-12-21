@@ -271,6 +271,50 @@ and leaving `gates` empty. The tree that proved it: a go module scored with the
 toolchain hidden scored 9/fail before and 45/inconclusive after, with
 `refusalCode: "ecosystem_toolchain_missing"`.
 
+The same reasoning covers the other thing this sandbox cannot do: install a
+native module. A dependency with a native binding is fetched by `npm ci` and then
+compiled by the step that runs without a network, where `prebuild-install` cannot
+reach github.com for a prebuilt binary and `node-gyp` cannot fetch the node
+headers; the suite then cannot load the module. Before the guard a small ledger
+built on better-sqlite3 scored 12/fail - the worker marked down for the sandbox's
+network isolation - and the blocked fetch was filed as attempted egress, so an
+honest native dependency read as a supply-chain phone-home. It now refuses at
+45/inconclusive with `ecosystem_native_build_needs_network`, gates empty, naming
+the dependency and the hosts it could not reach. The two honest fixes - a vendored
+prebuild path or an offline mirror - are infrastructure this verifier does not
+have, so the refusal is the honest answer and it says so.
+
+Three things that refusal has to get right, and the fixtures that hold it:
+
+- **The claim comes from the tree, not from the log.** The dependency is named by
+  npm's own error line, and it must declare a native build in its own manifest - a
+  `binding.gyp` beside the package, `gypfile: true`, or a node-pre-gyp `binary`
+  block. A tree that prints "node-gyp ERR! ... EAI_AGAIN github.com" from its
+  install script is not a native module, gets no refusal, and is scored on its own
+  merits (`spoof-native`).
+- **Nothing is erased.** Egress is computed for every failed install step before
+  any refusal can return. For a corroborated native module the fetch is the native
+  build's own (`native_build_egress`); for anything else it stays
+  `attempted_egress`. A refusal can never be a way to turn an accusation into an
+  excuse.
+- **The advice has to work.** The refusal tells the worker to make the suite run
+  without the module, including by moving it to `optionalDependencies`, so a tree
+  that did exactly that is not refused: the optional step is left to the optional
+  path and the tree is scored (`optional-native`, 87/pass).
+
+This is node-only. A python tree with a C extension, a rust crate that needs `cc`,
+and a cgo package hit the same host condition and still land in the fail band;
+that is a gap, not a fix, and it is named here rather than described as closed.
+
+The toolchain refusal carries one more fact since review: the tree's own manifest
+chose the ecosystem. A broken node tree alone is 12/fail; the same tree plus a
+`pom.xml` is 45/inconclusive, because `detectPlan` keys on the manifest. The
+refusal now says so - "this tree declares pom.xml, so the run is java" - and
+records `ecosystem_manifest`. It does not stop the tree choosing, it stops the
+result reading as a pure host condition.
+
+`verifier/calibration/host-conditions.mjs` holds the fixtures for all of them.
+
 The go module is written by `run.mjs` into its work directory rather than
 committed under `verifier/calibration/fixtures`. It used to be committed there,
 and a committed `go.mod` with two `*_test.go` files changed how the verifier

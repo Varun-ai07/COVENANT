@@ -99,6 +99,24 @@ two different facts: `ecosystem_not_supported` means this verifier has no plan
 for the ecosystem at all, `ecosystem_toolchain_missing` means it has one and this
 host cannot run it.
 
+A third fact is about install rather than the toolchain, and the TypeScript engine
+reports it under `ecosystem_native_build_needs_network`: the deliverable depends on
+a native module, and the step that compiles one runs without a network, so
+`prebuild-install` has nowhere to fetch a binary and `node-gyp` cannot fetch the
+node headers. The tree is refused at 45/inconclusive, gates empty, with the
+dependency and the hosts it could not reach named in the detail, because the
+alternative is scoring an honest tree into the fail band for the sandbox's
+isolation. The claim is corroborated from the installed package's own manifest
+(binding.gyp, gypfile, a node-pre-gyp binary block), never from text the tree
+printed, and a dependency the tree itself made optional is left to the optional
+path so the tree can still be scored.
+
+This refusal is **node-only today**. A python tree with a C extension, a rust
+crate that needs `cc`, and a cgo package hit the same condition and still fail for
+it; that is a gap in coverage, not a closed case, and it is written here rather
+than left to be discovered. This binary does not plan a node install yet, so it
+cannot reach the condition at all; when it does, it owes the same code.
+
 ## Go
 
 A go tree is built and tested the way a go developer would, and every number

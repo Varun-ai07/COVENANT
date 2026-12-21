@@ -711,41 +711,22 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // into the fail band for the machine it was scored on. The Rust binary refuses
   // the same way: 45, inconclusive, gates empty, the toolchain named.
   if (plan.missingToolchain) {
-    const { ecosystem, tool } = plan.missingToolchain;
-    const detail = `this tree is ${ecosystem}, but no ${ecosystem} toolchain (\`${tool}\`) is installed on this host, so it cannot be built or tested here`;
-    return {
-      score: INCONCLUSIVE_SCORE,
-      verdict: "partial",
-      band: "inconclusive",
-      gates: [],
-      signals: [],
-      checks: [],
-      summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). ${detail}.`,
-      recommendations: [`Install the ${ecosystem} toolchain (\`${tool}\`) on the verifier host, or run the verifier where it exists`],
-      evidenceHash: createHash("sha256")
-        .update(
-          canonicalJson({
-            engine: ENGINE_VERSION,
-            repoUrl,
-            commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
-            deliverableHash,
-            refusal: "ecosystem_toolchain_missing",
-            ecosystem,
-            tool,
-          })
-        )
-        .digest("hex"),
-      engineVersion: ENGINE_VERSION,
+    const { ecosystem, tool, manifest } = plan.missingToolchain;
+    // The tree's own manifest chose this ecosystem, so the refusal says so: it is
+    // still not the worker's failure, but it is not purely the host's condition
+    // either, and a reader has to be able to see which half is which.
+    metrics.ecosystem_manifest = manifest;
+    return refusalResult({
+      code: "ecosystem_toolchain_missing",
+      detail: `this tree declares ${manifest}, so the run is ${ecosystem}, but no ${ecosystem} toolchain (\`${tool}\`) is installed on this host, so it cannot be built or tested here`,
+      recommendation: `Install the ${ecosystem} toolchain (\`${tool}\`) on the verifier host, or run the verifier where it exists`,
       repoUrl,
       commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
-      metrics,
       deliverableHash,
+      metrics,
       commands: [],
       secretFindings,
-      refusalCode: "ecosystem_toolchain_missing",
-      inconclusiveReason: `${detail}; it is not scored rather than failed (ecosystem_toolchain_missing)`,
-      timestamp: Date.now(),
-    };
+    });
   }
 
   let environmentError: string | null = null;
@@ -803,22 +784,66 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         break;
       }
       if (!run.ok) {
+        const output = `${run.stdout}\n${run.stderr}`;
+        // Egress is computed for every failed install step, before any refusal can
+        // return, so a refusal can never be a way to erase the record of an
+        // attempt: "we could not score this, and it tried to reach github.com" is
+        // true where "this is a host condition" alone would be false.
+        const egress = detectAttemptedEgress(output);
+        const egressRecord = (key: string) => {
+          if (egress.length === 0) return;
+          metrics[key] = JSON.stringify(
+            egress.map((e) => ({ ...e, command: `${step.cmd} ${step.args.join(" ")}` }))
+          );
+        };
+        // A native module cannot be compiled here: the step that builds it runs
+        // without a network, so prebuild-install has nowhere to fetch a binary
+        // from and node-gyp cannot fetch its headers. Nothing about that is the
+        // worker's fault, and scoring it as a failed suite would say the code does
+        // not work when the truth is that this sandbox cannot install it.
+        //
+        // The claim is corroborated from the tree, not from the log: npm names the
+        // package whose script failed, and that package must declare a native build
+        // in its own manifest. A tree that prints a native-build failure into its
+        // install output is not a native module, and does not get the refusal.
+        const native = step.network ? null : nativeModuleNeedsNetwork(dir, output);
+        const optionalModule = native ? isOptionalDependency(dir, native.module) : false;
+        if (native && !(step.optional && optionalModule)) {
+          const where = native.hosts.length > 0 ? native.hosts.join(" and ") : "the network";
+          metrics.native_module = native.module;
+          // The fetch belongs to the native build, not to the tree: prebuild-install
+          // asks github.com for a binary and node-gyp asks nodejs.org for headers,
+          // and both are what the sandbox refuses. It is recorded, under its own
+          // name, so nothing is erased and nothing is misfiled as a supply-chain
+          // attempt either.
+          egressRecord("native_build_egress");
+          return refusalResult({
+            code: "ecosystem_native_build_needs_network",
+            detail: `the tree depends on ${native.module}, a native module that has to be compiled on this host, and compiling it needs ${where}; the sandbox that installs a deliverable has no network, so ${native.module} could not be installed and nothing was executed${egress.length > 0 ? `; the install step also tried to reach ${[...new Set(egress.map((e) => e.host))].join(" and ")} and that attempt is recorded` : ""}`,
+            recommendation: `Make the suite run without ${native.module}: ship a prebuilt binary for this platform, provide a pure-JS fallback, or move it to optionalDependencies so the suite passes without it. This verifier has no offline mirror for native builds`,
+            repoUrl,
+            commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+            deliverableHash,
+            metrics,
+            commands,
+            secretFindings,
+          });
+        }
         if (step.optional) {
           // An install script that failed offline is not the worker's fault for
           // scoring, but WHY it failed matters: a script that tried to reach the
           // network is how a supply-chain payload phones home. The two land in
           // different fields so a blocked fetch is never filed as a missing binary.
-          const output = `${run.stdout}\n${run.stderr}`;
-          const egress = detectAttemptedEgress(output);
-          if (egress.length > 0) {
-            metrics.attempted_egress = JSON.stringify(
-              egress.map((e) => ({ ...e, command: `${step.cmd} ${step.args.join(" ")}` }))
-            );
-          } else {
+          // An optional dependency that is itself optional for the tree is the
+          // tree's own design: the suite is expected to run without it, so it
+          // continues to the build and the tests, exactly as before this guard.
+          egressRecord("attempted_egress");
+          if (egress.length === 0) {
             metrics.optional_install_failed = `${step.cmd} ${step.args.join(" ")} exit ${run.exitCode}`;
           }
           continue;
         }
+        egressRecord("attempted_egress");
         environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
         break;
       }
@@ -1337,7 +1362,7 @@ interface Plan {
    * score an honest tree into the fail band for the machine it was scored on. The
    * engine refuses instead, naming the toolchain, as the Rust binary does.
    */
-  missingToolchain?: { ecosystem: string; tool: string };
+  missingToolchain?: { ecosystem: string; tool: string; manifest: string };
   family: TestFamily;
   install: Command[];
   build: Command | null;
@@ -1352,15 +1377,122 @@ interface Plan {
  * "Declared" is the point: a test command that exists but is never invoked is not
  * evidence, so the gate runs the command the project says is its suite.
  */
+/**
+ * The refusal shape both host-condition guards share: 45, inconclusive, no gates,
+ * and a reason code from the same vocabulary the Rust binary's `refusals[].code`
+ * uses. A refusal is not a verdict on the deliverable, so it never carries a
+ * failed gate a client could read as the worker's failure.
+ */
+function refusalResult(input: {
+  code: string;
+  detail: string;
+  recommendation: string;
+  repoUrl: string;
+  commit: string | null;
+  deliverableHash: string;
+  metrics: Record<string, number | string | boolean>;
+  commands: CommandEvidence[];
+  secretFindings: SecretFinding[];
+}): VerificationResult {
+  return {
+    score: INCONCLUSIVE_SCORE,
+    verdict: "partial",
+    band: "inconclusive",
+    gates: [],
+    signals: [],
+    checks: [],
+    summary: `Score: ${INCONCLUSIVE_SCORE}/100 (inconclusive). ${input.detail}.`,
+    recommendations: [input.recommendation],
+    evidenceHash: createHash("sha256")
+      .update(
+        canonicalJson({
+          engine: ENGINE_VERSION,
+          repoUrl: input.repoUrl,
+          commit: input.commit,
+          deliverableHash: input.deliverableHash,
+          refusal: input.code,
+          detail: input.detail,
+        })
+      )
+      .digest("hex"),
+    engineVersion: ENGINE_VERSION,
+    repoUrl: input.repoUrl,
+    commit: input.commit,
+    metrics: input.metrics,
+    deliverableHash: input.deliverableHash,
+    commands: input.commands,
+    secretFindings: input.secretFindings,
+    refusalCode: input.code,
+    inconclusiveReason: `${input.detail}; it is not scored rather than failed (${input.code})`,
+    timestamp: Date.now(),
+  };
+}
+
+/**
+ * A native module whose build needs the network the sandbox does not have.
+ *
+ * A dependency with a native binding is not installed by `npm ci`: it is fetched,
+ * then compiled by the step that runs without a network, where prebuild-install
+ * cannot reach github.com for a prebuilt binary and node-gyp cannot fetch the
+ * node headers. The suite then cannot load the module, and the tree is scored into
+ * the fail band for the verifier's isolation rather than for anything the worker
+ * wrote. Both facts are read from the same output: a native build tool ran, and it
+ * could not resolve a host.
+ */
+const NATIVE_BUILD = /prebuild-install|node-gyp|gyp ERR!|node-pre-gyp|binding\.gyp/;
+const NEEDS_NETWORK =
+  /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|getaddrinfo|https?:\/\/(?:github\.com|nodejs\.org|registry\.npmjs\.org)/;
+
+function nativeModuleNeedsNetwork(dir: string, output: string): { module: string; hosts: string[] } | null {
+  const text = stripAnsi(output);
+  // The package name comes from npm's own error line, not from a token the tree
+  // could have printed: npm writes the path of the package whose script failed.
+  const failing = text.match(/npm (?:error|ERR!) path (.+?)\/node_modules\/((?:@[\w.\-]+\/)?[\w.\-]+)/);
+  if (!failing) return null;
+  const module = failing[2]!;
+  if (!isNativeModule(dir, module)) return null;
+  if (!NEEDS_NETWORK.test(text)) return null;
+  const hosts = [...new Set([...text.matchAll(/getaddrinfo EAI_AGAIN ([\w.\-]+)/g)].map((m) => m[1]!))];
+  return { module, hosts };
+}
+
+/**
+ * Does the installed package declare a native build in its own manifest?
+ *
+ * Structural evidence only - a `binding.gyp` beside the package, `gypfile: true`,
+ * or a node-pre-gyp `binary` block. Text in a script is not evidence: a script
+ * that prints "node-gyp ERR!" is a script that prints, and the refusal it would
+ * otherwise earn is worth more to it than the fail it deserves.
+ */
+function isNativeModule(dir: string, name: string): boolean {
+  const pkgDir = join(dir, "node_modules", name);
+  if (existsSync(join(pkgDir, "binding.gyp"))) return true;
+  try {
+    const pkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
+      gypfile?: boolean;
+      binary?: unknown;
+    };
+    return pkg.gypfile === true || (pkg.binary !== undefined && pkg.binary !== null);
+  } catch {
+    return false;
+  }
+}
+
+/** Is this dependency one the tree itself declared optional? */
+function isOptionalDependency(dir: string, name: string): boolean {
+  const pkg = readPackageJson(dir);
+  return Object.prototype.hasOwnProperty.call(pkg?.optionalDependencies ?? {}, name);
+}
+
 /** A plan for an ecosystem this host cannot run: named, never executed. */
-function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string): Plan {
+function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manifest: string): Plan {
   return {
     ecosystem,
     family: "node-tap",
     install: [],
     build: null,
     test: null,
-    missingToolchain: { ecosystem, tool },
+    missingToolchain: { ecosystem, tool, manifest },
   };
 }
 
@@ -1371,7 +1503,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   if (has("go.mod")) {
     // No go on this host: refusing here is the difference between "this tree was
     // not scored" and "this tree failed", and the difference is the worker's pay.
-    if (!go) return missingToolchainPlan("go", "go");
+    if (!go) return missingToolchainPlan("go", "go", "go.mod");
     // The module cache is verifier-owned and filled before the build. Without
     // the fetch step the build ran `-mod=mod` with no network and no cache, so a
     // module with any dependency failed for a reason the worker did not cause.
@@ -1422,7 +1554,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // absent the crate cannot be checked, whatever the tree contains.
     const cargoBin = resolveTool("cargo");
     const rustc = resolveTool("rustc");
-    if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo");
+    if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo", "Cargo.toml");
     // On a rustup install the `cargo` on PATH is a proxy that needs RUSTUP_HOME to
     // pick a toolchain; inside the sandbox HOME is empty, so it fails with "could
     // not choose a version of cargo to run" before it touches the crate.
@@ -1453,7 +1585,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("pom.xml")) {
-    if (!resolveTool("mvn")) return missingToolchainPlan("java", "mvn");
+    if (!resolveTool("mvn")) return missingToolchainPlan("java", "mvn", "pom.xml");
     const m2 = ensureCacheDir("m2");
     return {
       ecosystem: "java",
@@ -1467,7 +1599,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("build.gradle") || has("build.gradle.kts")) {
-    if (!resolveTool("gradle")) return missingToolchainPlan("java", "gradle");
+    if (!resolveTool("gradle")) return missingToolchainPlan("java", "gradle", has("build.gradle") ? "build.gradle" : "build.gradle.kts");
     const gradleHome = ensureCacheDir("gradle");
     const env = { GRADLE_USER_HOME: gradleHome };
     return {
@@ -1489,7 +1621,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     const needsNpm =
       nodePlanResult.install.length > 0 ||
       [nodePlanResult.build, nodePlanResult.test].some((c) => c?.cmd === "npm");
-    if (needsNpm && !resolveTool("npm")) return missingToolchainPlan("node", "npm");
+    if (needsNpm && !resolveTool("npm")) return missingToolchainPlan("node", "npm", "package.json");
     return nodePlanResult;
   }
 
@@ -1500,7 +1632,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   if (has("Makefile")) {
     const makefile = readText(join(dir, "Makefile")) ?? "";
     if (/^test:/m.test(makefile)) {
-      if (!resolveTool("make")) return missingToolchainPlan("make", "make");
+      if (!resolveTool("make")) return missingToolchainPlan("make", "make", "Makefile");
       return {
         ecosystem: "make",
         family: "node-tap",
@@ -1672,7 +1804,10 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   // The plan builds its venv with python3 and runs the suite with the venv's
   // interpreter. No python3 on the host is a host condition: nothing can be built
   // or run, and a fail band for that is the verifier's fault, not the worker's.
-  if (!resolveTool("python3")) return missingToolchainPlan("python", "python3");
+  if (!resolveTool("python3")) {
+    const manifest = ["pyproject.toml", "setup.py", "setup.cfg"].find((f) => existsSync(join(dir, f))) ?? "its .py sources";
+    return missingToolchainPlan("python", "python3", manifest);
+  }
   // The virtualenv holds only third-party tooling (pytest) and lives outside the
   // tree: inside it, a deliverable could ship .covenant/venv/bin/python and every
   // "pytest" run would be its own interpreter. The deliverable's package is never
@@ -1759,6 +1894,7 @@ interface PackageJson {
   scripts?: Record<string, string>;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
 }
 
 function readPackageJson(dir: string): PackageJson | null {
