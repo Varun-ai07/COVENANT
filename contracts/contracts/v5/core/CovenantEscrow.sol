@@ -1018,8 +1018,10 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     /// @dev initialize() only runs once. A proxy deployed under the old policy stores
     ///      70, and every read that reports the bar would then disagree with the gate
     ///      - which is exactly how a tool ends up telling a client a verdict passes
-    ///      and the transaction then reverts. Callable by the owner, idempotent, and
-    ///      the upgrade scripts call it.
+    ///      and the transaction then reverts. Callable by the owner and idempotent.
+    ///      The upgrade path runs it in the SAME transaction as the upgrade, as the
+    ///      init data of upgradeToAndCall, so there is no window in which the new
+    ///      code is live with the old bar (see scripts/upgrade-escrow-pass-line.cjs).
     function migratePassLine() external onlyOwner {
         if (verificationThreshold != PASS_SCORE) {
             verificationThreshold = PASS_SCORE;

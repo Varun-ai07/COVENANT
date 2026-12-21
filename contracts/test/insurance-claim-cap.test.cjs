@@ -43,6 +43,18 @@ describe("InsurancePool — a claim cannot be larger than the pool", function ()
     await expect(pool.connect(member).fileClaim(1, 0)).to.be.revertedWithCustomError(pool, "InvalidAmount");
   });
 
+  it("bounds a member's total draw, not one claim: two claims cannot drain the pool", async function () {
+    const balance = await pool.poolBalance(); // 0.02 from two members
+    await pool.connect(member).fileClaim(1, balance);
+    await pool.connect(owner).approveClaim(1);
+    await pool.connect(owner).payClaim(1); // pays 50% of the claim
+    expect((await pool.members(member.address)).totalClaimsReceived).to.equal(balance / 2n);
+
+    // A second claim for the pool's balance would take the rest of it.
+    await expect(pool.connect(member).fileClaim(2, balance))
+      .to.be.revertedWithCustomError(pool, "InvalidAmount");
+  });
+
   it("has no member vote left to ignore", async function () {
     expect(pool.voteOnClaim).to.equal(undefined);
   });

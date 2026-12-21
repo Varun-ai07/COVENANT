@@ -705,7 +705,10 @@ export function registerTaskTools(server: McpServer): void {
             return formatStructuredError(
               verdict.nonce === 0n
                 ? `Task #${args.taskId} has no verdict on chain, so the escrow will not pay out.`
-                : `Task #${args.taskId} scored ${verdict.score}/100 against a threshold of ${verdict.threshold}, so it does not pass.`,
+                : `Task #${args.taskId} scored ${verdict.score}/100. The pass line is 80, so this verdict does not release the escrow` +
+                  (verdict.threshold < 80
+                    ? ` (it was recorded when the bar was ${verdict.threshold}, which is below the pass line the escrow now enforces).`
+                    : `.`),
               "claimVerifiedTask requires a passing verdict (escrow error NoPassingVerdict).",
               "Get a verdict recorded first (action 'submit_verdict'), or ask the client to release.",
               false
