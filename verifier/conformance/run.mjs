@@ -604,7 +604,11 @@ if (!record && existsSync(goldenPath)) {
     const want = golden.cases[row.case];
     if (!want) { parity.push(`${row.case}: not in the golden (new case; record it)`); continue; }
     if (want.score !== row.score || want.band !== row.band) {
-      parity.push(`${row.case}: golden ${want.score}/${want.band}, got ${row.score}/${row.band}`);
+      // Carry the case's own words into the parity line: "got null/null" alone is
+      // the report refusing to say what happened, which is how three rows cost a
+      // round trip each.
+      const said = row.note && row.note !== `${row.score}/${row.band}` ? ` | ${row.note}` : "";
+      parity.push(`${row.case}: golden ${want.score}/${want.band}, got ${row.score}/${row.band}${said}`);
     } else if (JSON.stringify(want.failedGates) !== JSON.stringify(row.failedGates)) {
       parity.push(`${row.case}: golden gates [${want.failedGates}], got [${row.failedGates}]`);
     }
