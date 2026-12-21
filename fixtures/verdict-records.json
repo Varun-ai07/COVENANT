@@ -1,0 +1,70 @@
+{
+  "about": [
+    "Raw getVerdict return values, and the fields each must decode to.",
+    "",
+    "getVerdict returns a struct whose arity depends on which escrow implementation",
+    "is behind the proxy: five words on the escrow deployed today, six once the",
+    "upgrade queued in the Safe at nonce 7 executes (a521864 appends `signer`).",
+    "",
+    "The decode is written three times - mcp/src/lib/verdict-record.ts,",
+    "covenant-sdk/src/verdict.ts, cli/src/verdict.ts and covenant-sdk-python's",
+    "covenant_sdk/verdict.py - because each package installs on its own and none can",
+    "import another's runtime. This file is the part that is single-sourced: the same",
+    "bytes and the same expectations are loaded by mcp/test-src/escrow-surface.ts,",
+    "covenant-sdk/test/verdict.test.ts, cli/test/verdict.test.ts and",
+    "covenant-sdk-python/tests/test_verdict.py, so the four cannot drift apart on the",
+    "cases that matter without a test failing in the package that drifted.",
+    "",
+    "Fields are strings where they are wider than a JSON number can carry exactly.",
+    "signer null means the implementation records no signer; the zero address means it",
+    "does and the verdict predates the field, which the upgraded contract treats as",
+    "not passing."
+  ],
+  "cases": [
+    {
+      "name": "live-five-words",
+      "note": "The escrow deployed on Base Sepolia today (implementation 0x68DBC81C).",
+      "raw": "0x000000000000000000000000000000000000000000000000000000000000005f000000000000000000000000000000000000000000000000000000006b27f6970000000000000000000000000000000000000000000000000000000000000001014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c0000000000000000000000000000000000000000000000000000000000000046",
+      "expect": {
+        "score": 95,
+        "issuedAt": "1797781143",
+        "nonce": "1",
+        "deliverableHash": "0x014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+        "threshold": 70,
+        "signer": null
+      }
+    },
+    {
+      "name": "queued-six-words",
+      "note": "The implementation waiting in the Safe at nonce 7 (commit a521864).",
+      "raw": "0x000000000000000000000000000000000000000000000000000000000000005f000000000000000000000000000000000000000000000000000000006b27f6970000000000000000000000000000000000000000000000000000000000000001014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c00000000000000000000000000000000000000000000000000000000000000460000000000000000000000007bce5baa1953295d207b26f4d78bec7dc9b931e0",
+      "expect": {
+        "score": 95,
+        "issuedAt": "1797781143",
+        "nonce": "1",
+        "deliverableHash": "0x014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+        "threshold": 70,
+        "signer": "0x7bce5baa1953295d207b26f4d78bec7dc9b931e0"
+      }
+    },
+    {
+      "name": "queued-six-words-zero-signer",
+      "note": "A verdict written before the signer field existed, read after the upgrade.",
+      "raw": "0x000000000000000000000000000000000000000000000000000000000000005f000000000000000000000000000000000000000000000000000000006b27f6970000000000000000000000000000000000000000000000000000000000000001014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c00000000000000000000000000000000000000000000000000000000000000460000000000000000000000000000000000000000000000000000000000000000",
+      "expect": {
+        "score": 95,
+        "issuedAt": "1797781143",
+        "nonce": "1",
+        "deliverableHash": "0x014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+        "threshold": 70,
+        "signer": "0x0000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "short-return-refused",
+      "note": "Four words is not a verdict record; padding it would read as a failing verdict on a task that has none.",
+      "raw": "0x000000000000000000000000000000000000000000000000000000000000005f000000000000000000000000000000000000000000000000000000006b27f6970000000000000000000000000000000000000000000000000000000000000001014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+      "refused": true
+    }
+  ]
+}

@@ -154,42 +154,47 @@ test("the tool layer resolves submitWork to the attestation form, never the lega
 // ─── 4: getVerdict in both arities ──────────────────────────────────────────
 
 const word = (value: bigint | number) => BigInt(value).toString(16).padStart(64, "0");
-const addressWord = (address: string) => address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
 
-const fiveWords =
-  "0x" +
-  word(95) + // score
-  word(1797781143) + // issuedAt
-  word(1) + // nonce
-  "01" + "4c".repeat(31) + // deliverableHash
-  word(70); // threshold
+/**
+ * The cases are not written here. fixtures/verdict-records.json holds the raw return
+ * values and the fields each must decode to, and the same file is loaded by the SDK,
+ * the CLI and the Python suite, so the four decoders cannot drift apart quietly.
+ */
+const fixtures = JSON.parse(
+  readFileSync(join(HERE, "..", "..", "fixtures", "verdict-records.json"), "utf8"),
+) as {
+  cases: {
+    name: string;
+    note: string;
+    raw: string;
+    refused?: boolean;
+    expect?: {
+      score: number;
+      issuedAt: string;
+      nonce: string;
+      deliverableHash: string;
+      threshold: number;
+      signer: string | null;
+    };
+  }[];
+};
 
-const sixWords = fiveWords + addressWord("0x7BCE5BaA1953295D207b26f4D78Bec7dc9B931E0");
-
-test("a five-word verdict record reads with no signer, which is the live escrow today", () => {
-  const record = decodeVerdictRecord(fiveWords as Hex);
-  assert.equal(record.score, 95);
-  assert.equal(record.issuedAt, 1797781143n);
-  assert.equal(record.nonce, 1n);
-  assert.equal(record.threshold, 70);
-  assert.equal(record.signer, null);
-});
-
-test("a six-word verdict record reads its signer, which is the queued upgrade", () => {
-  const record = decodeVerdictRecord(sixWords as Hex);
-  assert.equal(record.score, 95);
-  assert.equal(record.threshold, 70);
-  assert.equal(record.signer, "0x7bce5baa1953295d207b26f4d78bec7dc9b931e0");
-});
-
-test("a zero signer is an address, not a missing field", () => {
-  const record = decodeVerdictRecord((sixWords.slice(0, -40) + "00".repeat(20)) as Hex);
-  assert.equal(record.signer, "0x0000000000000000000000000000000000000000");
-});
-
-test("a short return value is refused rather than padded into a failing verdict", () => {
-  assert.throws(() => decodeVerdictRecord(fiveWords.slice(0, -64) as Hex), /not a verdict record/);
-});
+for (const fixture of fixtures.cases) {
+  test(`fixture ${fixture.name}: ${fixture.note}`, () => {
+    if (fixture.refused) {
+      assert.throws(() => decodeVerdictRecord(fixture.raw as Hex), /not a verdict record/);
+      return;
+    }
+    const record = decodeVerdictRecord(fixture.raw as Hex);
+    const expected = fixture.expect!;
+    assert.equal(record.score, expected.score);
+    assert.equal(record.issuedAt.toString(), expected.issuedAt);
+    assert.equal(record.nonce.toString(), expected.nonce);
+    assert.equal(record.deliverableHash, expected.deliverableHash);
+    assert.equal(record.threshold, expected.threshold);
+    assert.equal(record.signer, expected.signer);
+  });
+}
 
 test("the reader encodes getVerdict through the five-field view both implementations answer", () => {
   const data = encodeFunctionData({

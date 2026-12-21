@@ -7,6 +7,8 @@ single field is read. verdict.py reads the raw return instead; these checks pin
 that, in both arities, without a node or a client.
 """
 
+import json
+import pathlib
 import unittest
 
 from covenant_sdk.verdict import (
@@ -67,6 +69,45 @@ class DecodeVerdictRecordTest(unittest.TestCase):
 
     def test_calldata_is_the_get_verdict_selector_and_the_task_id(self):
         self.assertEqual(encode_get_verdict(31), "0x33f3e74b" + word(31))
+
+
+FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "verdict-records.json"
+
+
+class SharedFixtureTest(unittest.TestCase):
+    """The same cases the mcp, SDK and CLI suites run.
+
+    The decode exists in four places because each package installs on its own; the
+    fixture file is what keeps them from drifting apart on the cases that matter.
+    """
+
+    def setUp(self):
+        with open(FIXTURES) as handle:
+            self.cases = json.load(handle)["cases"]
+        self.assertGreaterEqual(len(self.cases), 4)
+
+    def test_every_shared_case_decodes_as_the_fixture_says(self):
+        for case in self.cases:
+            with self.subTest(case=case["name"]):
+                if case.get("refused"):
+                    with self.assertRaises(NotAVerdictRecord):
+                        decode_verdict_record(case["raw"])
+                    continue
+                record = decode_verdict_record(case["raw"])
+                expected = case["expect"]
+                self.assertEqual(record["score"], expected["score"])
+                self.assertEqual(str(record["issued_at"]), expected["issuedAt"])
+                self.assertEqual(str(record["nonce"]), expected["nonce"])
+                self.assertEqual(record["deliverable_hash"], expected["deliverableHash"])
+                self.assertEqual(record["threshold"], expected["threshold"])
+                self.assertEqual(record["signer"], expected["signer"])
+
+    def test_the_fixture_covers_both_arities_and_a_refusal(self):
+        names = {case["name"] for case in self.cases}
+        self.assertIn("live-five-words", names)
+        self.assertIn("queued-six-words", names)
+        self.assertIn("queued-six-words-zero-signer", names)
+        self.assertIn("short-return-refused", names)
 
 
 if __name__ == "__main__":

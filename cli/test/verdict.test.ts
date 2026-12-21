@@ -9,48 +9,53 @@
  * padded into a verdict that reads as failing.
  */
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 import { encodeFunctionData, type Hex } from "viem";
 import { decodeVerdictRecord, VERDICT_RECORD_ABI } from "../src/verdict.js";
 
 const word = (value: bigint | number) => BigInt(value).toString(16).padStart(64, "0");
-const addressWord = (address: string) => address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
 
-const FIVE = ("0x" +
-  word(95) +
-  word(1797781143) +
-  word(1) +
-  "01" +
-  "4c".repeat(31) +
-  word(70)) as Hex;
-
-const SIGNER = "0x7bce5baa1953295d207b26f4d78bec7dc9b931e0";
-const SIX = (FIVE + addressWord(SIGNER)) as Hex;
+/**
+ * The cases live in fixtures/verdict-records.json, loaded by the mcp, SDK and Python
+ * suites too: the decode exists in four places because each package installs on its
+ * own, and this file is what keeps them from drifting apart.
+ */
+const fixtures = JSON.parse(
+  readFileSync(new URL("../../fixtures/verdict-records.json", import.meta.url), "utf8"),
+) as {
+  cases: {
+    name: string;
+    note: string;
+    raw: string;
+    refused?: boolean;
+    expect?: {
+      score: number;
+      issuedAt: string;
+      nonce: string;
+      deliverableHash: string;
+      threshold: number;
+      signer: string | null;
+    };
+  }[];
+};
 
 describe("decodeVerdictRecord", () => {
-  it("reads a five-word record as the live escrow returns it, with no signer", () => {
-    const record = decodeVerdictRecord(FIVE);
-    expect(record.score).toBe(95);
-    expect(record.issuedAt).toBe(1797781143n);
-    expect(record.nonce).toBe(1n);
-    expect(record.threshold).toBe(70);
-    expect(record.signer).toBeNull();
-  });
-
-  it("reads the signer from a six-word record, which is the queued upgrade", () => {
-    const record = decodeVerdictRecord(SIX);
-    expect(record.score).toBe(95);
-    expect(record.threshold).toBe(70);
-    expect(record.signer).toBe(SIGNER);
-  });
-
-  it("treats a zero sixth word as an address, not a missing field", () => {
-    const record = decodeVerdictRecord((SIX.slice(0, -40) + "00".repeat(20)) as Hex);
-    expect(record.signer).toBe("0x0000000000000000000000000000000000000000");
-  });
-
-  it("refuses a return value that is not a verdict record", () => {
-    expect(() => decodeVerdictRecord(FIVE.slice(0, -64) as Hex)).toThrow(/not a verdict record/);
-  });
+  for (const fixture of fixtures.cases) {
+    it(`fixture ${fixture.name}: ${fixture.note}`, () => {
+      if (fixture.refused) {
+        expect(() => decodeVerdictRecord(fixture.raw as Hex)).toThrow(/not a verdict record/);
+        return;
+      }
+      const record = decodeVerdictRecord(fixture.raw as Hex);
+      const expected = fixture.expect!;
+      expect(record.score).toBe(expected.score);
+      expect(record.issuedAt.toString()).toBe(expected.issuedAt);
+      expect(record.nonce.toString()).toBe(expected.nonce);
+      expect(record.deliverableHash).toBe(expected.deliverableHash);
+      expect(record.threshold).toBe(expected.threshold);
+      expect(record.signer).toBe(expected.signer);
+    });
+  }
 
   it("encodes getVerdict through the five-field view both implementations answer", () => {
     const data = encodeFunctionData({ abi: VERDICT_RECORD_ABI, functionName: "getVerdict", args: [31n] });
