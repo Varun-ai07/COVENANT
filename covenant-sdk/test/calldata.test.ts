@@ -221,10 +221,19 @@ describe("CovenantArbitration calldata", () => {
 
 describe("V5 records decode correctly", () => {
   it("getVerdict carries the threshold it was judged against", async () => {
-    const readContract = vi.fn(async () => [85, 1_700_000_000n, 3n, `0x${"11".repeat(32)}`, 70]);
+    // getVerdict is read as raw bytes rather than through the shipped ABI, because
+    // the struct's arity depends on which escrow implementation is behind the
+    // proxy. Five words is the shape the live escrow answers.
+    const fiveWords = ("0x" +
+      BigInt(85).toString(16).padStart(64, "0") +
+      BigInt(1_700_000_000).toString(16).padStart(64, "0") +
+      BigInt(3).toString(16).padStart(64, "0") +
+      "11".repeat(32) +
+      BigInt(70).toString(16).padStart(64, "0")) as `0x${string}`;
+    const call = vi.fn(async () => ({ data: fiveWords }));
     const sdk = new CovenantSDK({
       chainId: 84532,
-      publicClient: { readContract } as unknown as PublicClient,
+      publicClient: { call } as unknown as PublicClient,
     });
     const verdict = await sdk.getVerdict(1n);
     expect(verdict.score).toBe(85);

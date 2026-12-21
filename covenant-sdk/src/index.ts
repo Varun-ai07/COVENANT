@@ -12,6 +12,7 @@ import type {
   CapabilityRecord,
 } from "./types.js";
 import { TaskStatusEnum, TASK_STATUS_V5 } from "./types.js";
+import { readVerdictRecord } from "./verdict.js";
 import {
   KEY_SCHEME,
   SUBMISSION_TYPES,
@@ -322,29 +323,9 @@ export class CovenantSDK {
    * `hasPassingVerdict` for the release question, or compare against this.
    */
   async getVerdict(taskId: bigint): Promise<VerdictRecord> {
-    const raw = (await this.publicClient.readContract({
-      address: this.addresses.CovenantEscrow,
-      abi: CovenantEscrowABI,
-      functionName: "getVerdict",
-      args: [taskId],
-    })) as unknown as
-      | readonly [number, bigint, bigint, `0x${string}`, number]
-      | {
-          score: number;
-          issuedAt: bigint;
-          nonce: bigint;
-          deliverableHash: `0x${string}`;
-          threshold: number;
-        };
-    const r = raw as unknown as Record<string, unknown>;
-    const arr = raw as readonly unknown[];
-    return {
-      score: Number(r.score ?? arr[0] ?? 0),
-      issuedAt: BigInt((r.issuedAt ?? arr[1] ?? 0n) as bigint),
-      nonce: BigInt((r.nonce ?? arr[2] ?? 0n) as bigint),
-      deliverableHash: (r.deliverableHash ?? arr[3]) as `0x${string}`,
-      threshold: Number(r.threshold ?? arr[4] ?? 0),
-    };
+    // Read through verdict.ts, not through the shipped ABI: the struct's arity
+    // depends on which escrow implementation is behind the proxy.
+    return readVerdictRecord(this.publicClient, this.addresses.CovenantEscrow, taskId);
   }
 
   async verdictNonce(taskId: bigint): Promise<bigint> {

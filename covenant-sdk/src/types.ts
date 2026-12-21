@@ -75,6 +75,11 @@ export interface VerdictRecord {
   nonce: bigint;
   deliverableHash: `0x${string}`;
   threshold: number;
+  /**
+   * The address that signed the verdict, or null while the escrow behind the proxy
+   * is the implementation that does not record one (see verdict.ts).
+   */
+  signer: `0x${string}` | null;
 }
 
 /** CovenantArbitration.DisputeStorage as the contract returns it. */
