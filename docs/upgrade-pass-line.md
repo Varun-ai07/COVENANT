@@ -54,9 +54,35 @@ The way out is the re-score path, and it works today:
 3. The escrow releases. `hasPassingVerdict` is true, `completeTask` pays the
    worker, and the escrow empties.
 
-The auto-verifier takes that path on its own: `verdictDecision` judges a recorded
+The auto-verifier takes that path on its own, with one condition that used to be
+missing: something has to hand it the task. `verdictDecision` judges a recorded
 verdict against `max(recordedThreshold, VERDICT_THRESHOLD)`, so a 75 recorded at 70
-is not "passing" to it and it records the new score rather than keeping the old one.
+is not "passing" to it and it records the new score rather than keeping the old one -
+but that decision only runs inside a verification job, and jobs came from one place:
+`pollEvents()`, a `TaskSubmitted` log query bounded by `COVENANT_LOOKBACK_BLOCKS`
+(6000 blocks, about 3.3 hours at Base's 2 second blocks). A task already carrying a
+verdict produces no new event, so before the reconciliation pass existed the service
+never looked at it again, and the only ways back were a restart inside that window
+or a human running `verifier-bot.ts`.
+
+The reconciliation pass closes that: `AutoVerifier.reconcile()` runs on start and
+every `COVENANT_RECONCILE_INTERVAL_MS` (default five minutes), reads the escrow's own
+state rather than its log, and queues a verification job for any task in `Submitted`
+with no passing verdict - `COVENANT_RECONCILE_WINDOW` newest tasks (default 200), at
+most `COVENANT_RECONCILE_MAX` jobs per pass (default 10), one job per (task, verdict
+nonce). What it has handled is written to the `verifier_reconciled` store, so a
+restart does not re-score a record it already acted on and the in-memory job table is
+a cache rather than the only record. A task older than the window is named explicitly
+in `COVENANT_RECONCILE_TASKS=<id,...>`, which the pass examines regardless of age;
+`verifier-bot.ts pending` lists everything in `Submitted` for an operator who would
+rather look before naming it.
+
+One bound on the promise, and it is escrow design rather than a defect: a fresh
+passing verdict makes the task releasable, but `completeTask` still needs the
+client's signature. `autoDecide` calls it only when the verifier's wallet is also
+the task's client; otherwise it notifies the client that the verdict is on chain and
+waits for their approval. "The worker is paid without a human" is true only in that
+first configuration, or where the client has already signed.
 
 Proved on a local chain, in `contracts/scripts/prove-money-fixes.cjs`:
 
