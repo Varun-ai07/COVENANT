@@ -477,6 +477,11 @@ export class AutoVerifier {
   /** The reconciliation pass, and the records it has already handled. */
   private reconcileInterval: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
+  /** Where the round-robin scan of the window got to. */
+  private scanCursor = 0;
+  /** A pass that could not finish waits this long; zero after a clean pass. */
+  private passBackoffMs = 0;
+  private nextPassAt = 0;
   /**
    * `${taskId}:${nonce}` -> what the pass did with that record. The pass writes an
    * entry only when a job finishes, never when it is queued: a task it can see and
@@ -490,6 +495,8 @@ export class AutoVerifier {
     pollIntervalMs?: number;
     maxConcurrent?: number;
     scoreThreshold?: number;
+    /** A client to read through instead of building one; the tests pass a stub. */
+    publicClient?: unknown;
   } = {}) {
     this.rpcUrl = config.rpcUrl || process.env.BASE_SEPOLIA_RPC_URL || process.env.RPC_URL || "https://sepolia.base.org";
     this.privateKey = config.privateKey;
@@ -501,14 +508,21 @@ export class AutoVerifier {
 
     // Every endpoint, in order, with a log line naming the one that answered.
     const urls = rpcUrls();
-    this.publicClient = createPublicClient({
-      chain: this.chain,
-      transport: (config: unknown) =>
-        failoverTransport(
-          urls.map((u) => http(u, { timeout: 15_000 })(config as never)),
-          urls
-        ) as never,
-    });
+    // One JSON-RPC request per group of reads where the provider takes a batch.
+    // The reconciliation pass reads a slice of tasks at a time, and 200 sequential
+    // round trips every five minutes is what a rate-limited endpoint throttles.
+    // COVENANT_RPC_BATCH=0 turns it off for a provider that refuses batches.
+    const batch = process.env.COVENANT_RPC_BATCH === "0" ? false : { wait: 8 };
+    this.publicClient =
+      config.publicClient ??
+      createPublicClient({
+        chain: this.chain,
+        transport: (config: unknown) =>
+          failoverTransport(
+            urls.map((u) => http(u, { timeout: 15_000, batch })(config as never)),
+            urls
+          ) as never,
+      });
 
     this.threshold = config.scoreThreshold ?? VERDICT_THRESHOLD;
     this.limiter = new ConcurrencyLimiter(config.maxConcurrent || 5);
@@ -678,148 +692,152 @@ export class AutoVerifier {
    */
   private async reconcile(): Promise<void> {
     if (!this.running || this.reconciling) return;
+    if (Date.now() < this.nextPassAt) return;
     this.reconciling = true;
     try {
-      const queued = await this.findStrandedTasks();
-      if (queued > 0) console.error(`[AutoVerifier] Reconciliation queued ${queued} stranded task(s).`);
+      const { queued, examined } = await this.findStrandedTasks();
+      this.passBackoffMs = 0;
+      this.nextPassAt = 0;
+      if (queued > 0) {
+        console.error(`[AutoVerifier] Reconciliation: examined ${examined} task(s), queued ${queued} re-score(s).`);
+      }
     } catch (e) {
-      console.error("[AutoVerifier] Reconciliation pass failed:", e instanceof Error ? e.message : e);
+      // A pass that could not read the window is not a pass that found nothing. It
+      // says so, consumes nothing, and waits longer before trying again - a provider
+      // that is throttling this service does not need it to retry on the same cadence.
+      const reason = e instanceof Error ? e.message : String(e);
+      const throttled = /429|rate.?limit|too many requests|timed? ?out|ETIMEDOUT|ECONNRESET|socket hang up|50[234]/i.test(reason);
+      const base = Math.max(Number(process.env.COVENANT_RECONCILE_INTERVAL_MS ?? 300_000), 60_000);
+      this.passBackoffMs = Math.min(this.passBackoffMs ? this.passBackoffMs * 2 : base, 3_600_000);
+      this.nextPassAt = Date.now() + this.passBackoffMs;
+      console.error(
+        `[AutoVerifier] Reconciliation pass did not finish (${throttled ? "throttled or unreachable" : "read failed"}): ${reason}. ` +
+          `No task was consumed by it; next pass in ${Math.round(this.passBackoffMs / 1000)}s.`
+      );
     } finally {
       this.reconciling = false;
     }
   }
 
-  /** The tasks in Submitted with no passing verdict, newest first. */
-  private async findStrandedTasks(): Promise<number> {
+  private async findStrandedTasks(): Promise<{ queued: number; examined: number }> {
     const windowSize = Number(process.env.COVENANT_RECONCILE_WINDOW ?? 200);
+    const scanBudget = Number(process.env.COVENANT_RECONCILE_SCAN ?? 50);
+    const batchSize = Math.max(1, Number(process.env.COVENANT_RECONCILE_BATCH ?? 10));
     const maxJobs = Number(process.env.COVENANT_RECONCILE_MAX ?? 10);
     const named = (process.env.COVENANT_RECONCILE_TASKS ?? "")
       .split(",")
       .map((v) => Number(v.trim()))
       .filter((v) => Number.isInteger(v) && v > 0);
 
-    const count = Number(
-      await readWithRetry(
-        () =>
-          this.publicClient.readContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "taskCount",
-          }) as Promise<bigint>
-      )
-    );
+    const count = Number(await this.readEscrow<bigint>("taskCount", []));
 
-    const ids: number[] = [...named];
+    // A slice of the window per pass, round robin. The cost of one pass is bounded
+    // by COVENANT_RECONCILE_SCAN whatever the window is, and every task in the
+    // window is looked at once every ceil(window / scan) passes.
     const oldest = Math.max(1, count - windowSize + 1);
-    for (let id = count; id >= oldest; id--) if (!ids.includes(id)) ids.push(id);
+    const span = Math.max(0, count - oldest + 1);
+    const ids: number[] = [];
+    if (span > 0) {
+      const take = Math.min(scanBudget, span);
+      for (let i = 0; i < take; i++) ids.push(oldest + ((this.scanCursor + i) % span));
+      this.scanCursor = (this.scanCursor + take) % span;
+    }
+    for (const id of named) if (!ids.includes(id)) ids.push(id);
 
     let queued = 0;
-    for (const taskId of ids) {
-      if (queued >= maxJobs) break;
+    let examined = 0;
+    for (let start = 0; start < ids.length; start += batchSize) {
+      const chunk = ids.slice(start, start + batchSize);
+      // Concurrent, so a transport that batches puts the group in one request.
+      const tasks = await Promise.all(chunk.map((id) => this.readEscrow<any>("getTask", [BigInt(id)])));
+      examined += chunk.length;
 
-      // A task already being worked on needs nothing from this pass. A task whose
-      // job finished in this process is examined again only if its verdict record
-      // changed, which the nonce check below decides.
-      const inFlight = this.jobs.get(taskId);
-      if (inFlight && inFlight.status !== "completed" && inFlight.status !== "failed") continue;
+      for (let i = 0; i < chunk.length; i++) {
+        if (queued >= maxJobs) break;
+        const taskId = chunk[i];
+        const live = tasks[i];
+        if (Number(live[4]) !== TASK_STATUS_SUBMITTED) continue;
 
-      const live = await readWithRetry(
-        () =>
-          this.publicClient.readContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "getTask",
-            args: [BigInt(taskId)],
-          }) as Promise<readonly [Address, Address, bigint, number, number, number, `0x${string}`]>
-      ).catch(() => null);
-      if (!live || Number(live[4]) !== TASK_STATUS_SUBMITTED) continue;
+        // A task already being worked on needs nothing from this pass.
+        const inFlight = this.jobs.get(taskId);
+        if (inFlight && inFlight.status !== "completed" && inFlight.status !== "failed") continue;
 
-      const passing = await readWithRetry(
-        () =>
-          this.publicClient.readContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "hasPassingVerdict",
-            args: [BigInt(taskId)],
-          }) as Promise<boolean>
-      ).catch(() => null);
-      // An unreadable record is not evidence of a stranded task: leave it for the
-      // next pass rather than scoring a task this service cannot see the state of.
-      if (passing === null || passing) continue;
+        const passing = await this.readEscrow<boolean>("hasPassingVerdict", [BigInt(taskId)]);
+        if (passing) continue;
 
-      const nonce = Number(
-        await readWithRetry(
-          () =>
-            this.publicClient.readContract({
-              address: COVENANT_ESCROW,
-              abi: ESCROW_ABI,
-              functionName: "verdictNonce",
-              args: [BigInt(taskId)],
-            }) as Promise<bigint>
-        ).catch(() => -1)
-      );
-      if (nonce < 0) continue;
-      // A task with no verdict at all is not this pass's work. It is a submission
-      // waiting for a verifier somebody chose, and writing one here would be the
-      // service starting a job nobody asked for rather than finishing one that is
-      // stranded by a verdict the escrow will not release.
-      if (nonce === 0) continue;
+        const nonce = Number(await this.readEscrow<bigint>("verdictNonce", [BigInt(taskId)]));
+        // A task with no verdict at all is not this pass's work. It is a submission
+        // waiting for a verifier somebody chose, and writing one here would be the
+        // service starting a job nobody asked for rather than finishing one that is
+        // stranded by a verdict the escrow will not release.
+        if (nonce === 0) continue;
 
-      // One job per verdict record. A record whose job finished is not scored again
-      // because the pass runs every five minutes; a record whose job failed is said
-      // out loud every cycle and tried again when it is due.
-      const key = `${taskId}:${nonce}`;
-      const prior = this.reconciledRecords.get(key);
-      if (prior?.status === "handled") continue;
-      if (prior?.status === "failed") {
-        const budgetChanged = prior.blockWindow !== this.reconcileBlockWindow();
-        const due = prior.nextAt !== undefined && Date.now() >= prior.nextAt;
-        if (!budgetChanged && !due) {
-          console.error(
-            `[AutoVerifier] Reconciliation: task ${taskId} is still stranded - ` +
-              `recorded ${prior.recorded} at threshold ${prior.recordedThreshold ?? "?"}, pass line ${this.threshold}, hasPassingVerdict false - ` +
-              `and attempt ${prior.attempts ?? 1} at ${new Date(prior.at).toISOString()} failed: ${prior.reason}. ` +
-              `Next attempt ${prior.nextAt ? `after ${new Date(prior.nextAt).toISOString()}` : "on the next pass"}.`
-          );
-          continue;
+        // One job per verdict record. A record whose job finished is not scored
+        // again because the pass runs every few minutes; a record whose job failed
+        // is said out loud every cycle and tried again when it is due.
+        const key = `${taskId}:${nonce}`;
+        const prior = this.reconciledRecords.get(key);
+        if (prior?.status === "handled") continue;
+        if (prior?.status === "failed") {
+          const budgetChanged = prior.blockWindow !== this.reconcileBlockWindow();
+          const due = prior.nextAt !== undefined && Date.now() >= prior.nextAt;
+          if (!budgetChanged && !due) {
+            console.error(
+              `[AutoVerifier] Reconciliation: task ${taskId} is still stranded - ` +
+                `recorded ${prior.recorded} at threshold ${prior.recordedThreshold ?? "?"}, pass line ${this.threshold}, hasPassingVerdict false - ` +
+                `and attempt ${prior.attempts ?? 1} at ${new Date(prior.at).toISOString()} failed: ${prior.reason}. ` +
+                `Next attempt ${prior.nextAt ? `after ${new Date(prior.nextAt).toISOString()}` : "on the next pass"}.`
+            );
+            continue;
+          }
         }
+
+        const previous = await this.readEscrow<{ score: number; threshold: number }>("getVerdict", [BigInt(taskId)]);
+        const recorded = Number(previous.score);
+        const recordedThreshold = Number(previous.threshold);
+
+        // The decision was the escrow's, not this service's: hasPassingVerdict
+        // false. The score, the bar it was judged against and the pass line are all
+        // printed, because they can disagree and a line naming the wrong one sends
+        // a reader looking at the wrong thing.
+        console.error(
+          `[AutoVerifier] Reconciliation: task ${taskId} is Submitted and hasPassingVerdict is false - ` +
+            `recorded ${recorded} at threshold ${recordedThreshold}, pass line ${this.threshold} - re-scoring the deliverable.`
+        );
+
+        // The attestation log lives in the block the submission was mined in, and a
+        // reconciliation job has no event to carry that block. Find it the same way
+        // the poll would have, inside the budget the search is allowed.
+        const submissionBlock = await this.submissionBlockFor(taskId);
+        // Not awaited: the pass must not hold itself open for a clone and a build.
+        void this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock, {
+          key,
+          recorded,
+          recordedThreshold,
+        }).catch((e) =>
+          console.error(`[AutoVerifier] Task ${taskId}: could not queue its re-score:`, e instanceof Error ? e.message : e)
+        );
+        queued++;
       }
-
-      const previous = await readWithRetry(
-        () =>
-          this.publicClient.readContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "getVerdict",
-            args: [BigInt(taskId)],
-          }) as Promise<{ score: number; threshold: number }>
-      ).catch(() => null);
-      if (!previous) continue;
-      const recorded = Number(previous.score);
-      const recordedThreshold = Number(previous.threshold);
-
-      // The decision was the escrow's, not this service's: hasPassingVerdict false.
-      // The score, the bar it was judged against and the pass line are all printed,
-      // because they can disagree and a line naming the wrong one is a line that
-      // sends a reader looking at the wrong thing.
-      console.error(
-        `[AutoVerifier] Reconciliation: task ${taskId} is Submitted and hasPassingVerdict is false - ` +
-          `recorded ${recorded} at threshold ${recordedThreshold}, pass line ${this.threshold} - re-scoring the deliverable.`
-      );
-
-
-      // The attestation log lives in the block the submission was mined in, and a
-      // reconciliation job has no event to carry that block. Find it the same way
-      // the poll would have, inside the same lookback the service already trusts.
-      const submissionBlock = await this.submissionBlockFor(taskId);
-      await this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock, {
-        key,
-        recorded,
-        recordedThreshold,
-      });
-      queued++;
     }
-    return queued;
+    return { queued, examined };
+  }
+
+  /**
+   * One read, no swallowing.
+   *
+   * A pass that catches a failed read and carries on reports a window it did not
+   * read as complete, which is the same silent-consumption failure the record
+   * store had, one layer down. A failure here aborts the pass and the caller
+   * backs off.
+   */
+  private async readEscrow<T>(functionName: string, args: unknown[]): Promise<T> {
+    return (await this.publicClient.readContract({
+      address: COVENANT_ESCROW,
+      abi: ESCROW_ABI,
+      functionName,
+      args,
+    })) as T;
   }
 
   /**
