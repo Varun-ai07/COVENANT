@@ -253,7 +253,11 @@ look smaller than it was. The binary matched the engine deliberately rather than
 reporting a better number in a second place - two numbers for one fact is the
 drift that makes a verifier untrustworthy - so the undercount was written down
 here and the two moved together when it was fixed, which is what happened. The
-failed tests are still named separately.
+failed tests are still named separately. The number is events, not cases: `go test -v`
+prints one line for a subtest and another for its parent, so one test with two
+subtests reads as three. Both engines count it that way deliberately, so the
+metric says what it counts - `go_test_events` carries the same number under the
+name of what it is - and counting cases in both engines at once is known work.
 
 The binary also reports what the engine does not: the name of the failing test,
 the names of skipped tests, the tests that panicked, and the packages that did

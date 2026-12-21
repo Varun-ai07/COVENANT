@@ -1053,6 +1053,14 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         metrics.executed_tests = executed;
         metrics.failed_tests = failedTests;
         metrics.execution_evidence = "stdout";
+        // go's number is events, not cases: `go test -v` prints one --- PASS/FAIL
+        // line for a subtest and another for its parent, so a single test with two
+        // subtests reads as three. Both engines count it the same way on purpose -
+        // parity across the two implementations is worth more than a prettier
+        // number in one of them - so the field says what it counts instead of
+        // pretending to count cases. Known work: count cases in both engines in the
+        // same commit, which means changing the binary's event handling too.
+        if (plan.family === "go") metrics.go_test_events = executed;
         const ran = executed > 0;
         const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
         tests = {
