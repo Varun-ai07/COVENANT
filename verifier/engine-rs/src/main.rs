@@ -598,6 +598,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         weight: weight("build"),
         detail: "no build step and no compile step found".into(),
     };
+    let mut go_unbuilt: Option<String> = None;
     if let Some(build) = &plan.build {
         let before = snapshot(&tree);
         let run = run_step(build, &tree, 180_000);
@@ -605,7 +606,21 @@ fn score(job: &Job) -> Result<Result_, String> {
         if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
         } else if !run.ok {
-            build_gate.detail = format!("{} -> exit {}", build.label(), run.exit.unwrap_or(-1));
+            // A go build that fails is a package that did not compile, and the
+            // package and the diagnostic are in the output: attributing it to the
+            // build gate by name is the difference between "did not build" and
+            // "exited 1", and it does not depend on the suite running at all.
+            let named = if plan.ecosystem == "go" {
+                go_build_failure(&format!("{}{}", run.stdout, run.stderr))
+            } else {
+                None
+            };
+            if let Some((package, diagnostic)) = named {
+                go_unbuilt = Some(package.clone());
+                build_gate.detail = format!("{package} did not build: {diagnostic}");
+            } else {
+                build_gate.detail = format!("{} -> exit {}", build.label(), run.exit.unwrap_or(-1));
+            }
         } else {
             // An exit code proves a process ran, not that anything was built. A
             // build counts when it produced something a compiler makes, or when
@@ -709,7 +724,18 @@ fn score(job: &Job) -> Result<Result_, String> {
                 let run = run_step(test, &tree, 300_000);
                 records.push(record("test", &test.label(), &run));
                 if plan.family == Family::GoJson {
-                    let t = tally_go_json(&run.stdout);
+                    let mut t = tally_go_json(&run.stdout);
+                    // If the build gate already named a package that did not
+                    // compile, that is the failure, whether or not this run's
+                    // events carried it.
+                    if t.build_failed.is_empty() {
+                        if let Some(package) = &go_unbuilt {
+                            t.build_failed.push(package.clone());
+                            if t.first_error.is_none() {
+                                t.first_error = Some(format!("{package} did not compile"));
+                            }
+                        }
+                    }
                     // Passes only, which is the engine's count. A test that ran
                     // and failed did execute, so the engine undercounts here and
                     // the binary used to read higher; two numbers for one fact
@@ -1818,14 +1844,45 @@ fn tally_tap(out: &str) -> (usize, usize) {
     let mut pass = 0;
     let mut fail = 0;
     for line in out.lines() {
+        // Node prints one of two summary shapes and which one is not the tree's
+        // choice: the TAP reporter writes "# pass 2", the spec reporter writes
+        // "ℹ pass 2". Reading only the first counted a suite that ran as zero
+        // tests on any host whose node defaulted to spec - the same tree, same
+        // suite, scored 0/fail on a runner and pass here.
         let l = line.trim();
-        if let Some(n) = l.strip_prefix("# pass ") {
+        let l = l.strip_prefix('#').or_else(|| l.strip_prefix('\u{2139}')).unwrap_or(l).trim();
+        if let Some(n) = l.strip_prefix("pass ") {
             pass += n.trim().parse::<usize>().unwrap_or(0);
-        } else if let Some(n) = l.strip_prefix("# fail ") {
+        } else if let Some(n) = l.strip_prefix("fail ") {
             fail += n.trim().parse::<usize>().unwrap_or(0);
         }
     }
     (pass, fail)
+}
+
+/// The package a `go build` refused to compile, and the first diagnostic it gave.
+/// `go build` writes "# example.com/m/broken" and then the error, one per failed
+/// package; a build that fails without a named package is not a compile failure
+/// and says so by returning None.
+fn go_build_failure(output: &str) -> Option<(String, String)> {
+    let mut package: Option<String> = None;
+    for line in output.lines() {
+        let l = line.trim_end();
+        if let Some(rest) = l.strip_prefix("# ") {
+            package = Some(rest.trim().to_string());
+            continue;
+        }
+        if package.is_some() {
+            let t = l.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("./") || t.contains(".go:") || t.contains("undefined") || t.contains("cannot ") {
+                return package.map(|p| (p, t.to_string()));
+            }
+        }
+    }
+    package.map(|p| (p, "the compiler gave no diagnostic".to_string()))
 }
 
 /// pytest's own last line: "3 passed, 1 failed in 0.12s".
