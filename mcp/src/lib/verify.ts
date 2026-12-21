@@ -1888,6 +1888,33 @@ function pythonTestDeps(dir: string): { names: string[]; rejected: string | null
   return { names: [...found], rejected };
 }
 
+/**
+ * The prefix of the interpreter a virtualenv was built from, or null.
+ *
+ * Read from the venv itself, never guessed from PATH: pyvenv.cfg records the
+ * directory the interpreter lived in, and bin/python points at it. Either answer
+ * is exact, and an exact answer is the whole point - the caller mounts it.
+ */
+function pythonPrefixOf(venv: string): string | null {
+  const candidates: string[] = [];
+  try {
+    const cfg = readFileSync(join(venv, "pyvenv.cfg"), "utf8");
+    const home = /^home\s*=\s*(.+)$/m.exec(cfg)?.[1]?.trim();
+    if (home) candidates.push(dirname(home));
+  } catch {
+    /* no pyvenv.cfg: fall through to the symlink */
+  }
+  try {
+    candidates.push(dirname(dirname(realpathSync(join(venv, "bin", "python")))));
+  } catch {
+    /* nothing to resolve */
+  }
+  for (const candidate of candidates) {
+    if (candidate && candidate !== "/" && candidate !== "." && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   // The plan builds its venv with python3 and runs the suite with the venv's
   // interpreter. No python3 on the host is a host condition: nothing can be built
@@ -1930,6 +1957,25 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
     }
   }
   const python = join(venv, "bin", "python");
+  // The interpreter the venv was built from is not always under a path the sandbox
+  // binds: a CI runner keeps python in a tool cache under /opt, and a conda or
+  // pyenv install lives under /opt or /home. The venv is mounted and the
+  // interpreter it points at is not, so pip dies before it fetches a wheel and a
+  // deliverable is failed for where the verifier's host put its own python.
+  //
+  // This is the third appearance of one defect class in this file - the missing
+  // toolchain, the native build that needs the network, and now the interpreter
+  // prefix - so it is worth naming for whoever adds the next ecosystem: every
+  // toolchain a plan mounts has to have its real prefix mounted with it. The
+  // prefix is read from the venv and bound exactly. It is never widened to a
+  // parent: binding /opt would hand a scored tree read access to every other
+  // toolchain on the host, and binding /home would hand it a home directory.
+  const pythonPrefix = pythonPrefixOf(venv);
+  // A prefix the sandbox already mounts is not mounted again: two bind rules for
+  // one path is how a read-write venv silently becomes read-only.
+  const ALREADY_MOUNTED = new Set(["/usr", "/usr/local", "/bin", "/sbin", "/lib", "/lib64"]);
+  const pythonPrefixBinds =
+    pythonPrefix && !ALREADY_MOUNTED.has(pythonPrefix) ? [pythonPrefix] : [];
   // pytest, plus whatever the project declares as its own test dependencies.
   // Nothing of the deliverable's is installed: its build backend would run
   // outside the sandbox, so the tree is imported from src/ instead.
@@ -1945,7 +1991,7 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
           args: ["download", "-q", "-d", wheelhouse, ...new Set(deps)],
           cwd: dir,
           binds: [wheelhouse],
-          roBinds: [venv],
+          roBinds: [venv, ...pythonPrefixBinds],
           network: true,
         },
         {
@@ -1953,7 +1999,7 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
           args: ["install", "-q", "--no-index", "--find-links", wheelhouse, ...new Set(deps)],
           cwd: dir,
           binds: [venv],
-          roBinds: [wheelhouse],
+          roBinds: [wheelhouse, ...pythonPrefixBinds],
         },
       ]
     : [];
@@ -1968,12 +2014,14 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
       args: ["-m", "compileall", "-q", "-x", "(^|/)(\\.covenant|node_modules|\\.git)/", "."],
       cwd: dir,
       binds: [venv],
+      roBinds: pythonPrefixBinds,
     },
     test: {
       cmd: python,
       args: ["-c", PYTEST_BOOTSTRAP],
       cwd: dir,
       binds: [venv],
+      roBinds: pythonPrefixBinds,
     },
   };
 }
