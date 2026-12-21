@@ -57,6 +57,7 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     error ApplicantCannotVote();
     error DepositAfterFiling();
     error GrantVotingClosed();
+    error GrantFiledBeforeUpgrade();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -103,6 +104,10 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
         // whole treasury and then deposit half of it from a second address to
         // approve their own grant - the snapshot was only the denominator, so a
         // late deposit cleared the bar it was supposed to sit under.
+        // A grant filed before this version has no filedAt, so it has no voting
+        // window and no snapshot to judge it by. Refuse it by name rather than as a
+        // closed window: it has to be re-filed, and nothing else can fix that.
+        if (g.filedAt == 0) revert GrantFiledBeforeUpgrade();
         if (block.timestamp > uint256(g.filedAt) + votingPeriod) revert GrantVotingClosed();
         if (depositedAt[msg.sender] >= g.filedAt) revert DepositAfterFiling();
 

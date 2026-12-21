@@ -75,6 +75,14 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     uint256 public rulingDelay;
     uint256 public minArbiterBond;
     uint256 public arbiterBondBps;
+    /// @notice The unsettled dispute a task already has, if any.
+    /// @dev createDispute used to accept the same task twice, so a client that lost
+    ///      the receipt and retried created a second dispute while the first held the
+    ///      stakes. One open dispute per task makes the retry idempotent in effect:
+    ///      it reverts and names the dispute that already exists. Appended after
+    ///      every existing slot - an insert in the middle would have shifted
+    ///      appealResolved and the bond accounting on a live proxy.
+    mapping(uint256 => uint256) public openDisputeOfTask;
 
     uint96 public constant MIN_STAKE = 0.001 ether;
     uint256 public constant DEFAULT_VOID_WINDOW = 14 days;
@@ -137,6 +145,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     error AlreadyResolved();
     error ExcessiveBondWithdraw();
     error ArbiterIsParty();
+    error DisputeAlreadyFiled();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -169,8 +178,10 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
             revert NotDisputable();
         }
         if (msg.sender != client && msg.sender != worker) revert NotParty();
+        if (openDisputeOfTask[taskId] != 0) revert DisputeAlreadyFiled();
 
         uint256 disputeId = ++disputeCount;
+        openDisputeOfTask[taskId] = disputeId;
 
         // CEI: State update before external call
         _disputes[disputeId] = DisputeStorage({
@@ -286,6 +297,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
         // CEI: state update BEFORE external calls
         dispute.settled = true;
+        openDisputeOfTask[dispute.taskId] = 0;
         dispute.clientStake = 0;
         dispute.workerStake = 0;
         totalStaked -= uint256(clientStake) + uint256(workerStake);
@@ -355,6 +367,7 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         uint96 workerStake = dispute.workerStake;
 
         dispute.settled = true;
+        openDisputeOfTask[dispute.taskId] = 0;
         dispute.clientStake = 0;
         dispute.workerStake = 0;
         totalStaked -= uint256(clientStake) + uint256(workerStake);
@@ -671,8 +684,8 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    // totalStaked, disputeVoidWindow and the 14 arbiter-authority slots were
-    // carved out of the gap, which shrinks from 50 to 34 so the contract's
-    // footprint is unchanged. Nothing above them moved.
-    uint256[34] private __gap;
+    // totalStaked, disputeVoidWindow, the 14 arbiter-authority slots and
+    // openDisputeOfTask were carved out of the gap, which shrinks from 50 to 33 so
+    // the contract's footprint is unchanged. Nothing above them moved.
+    uint256[33] private __gap;
 }

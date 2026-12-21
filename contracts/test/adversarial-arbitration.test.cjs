@@ -245,24 +245,27 @@ describe("Adversarial — CovenantArbitration V5", function () {
         .to.be.revertedWithCustomError(arbitration, "NotRuled");
     });
 
-    it("a second dispute on the same task can be opened and is closed cleanly", async function () {
+    it("a second dispute on the same task is refused while the first is open", async function () {
+      // createDispute used to accept the same task twice. A client that lost the
+      // receipt and retried created a second dispute while the first held the
+      // stakes, and the retry instruction in corven_task told it to do exactly
+      // that. One open dispute per task makes the retry safe: it reverts and the
+      // marker names the dispute that already exists.
       const { taskId, disputeId } = await disputedTask();
-      await arbitration.connect(worker).createDispute(taskId, ethers.ZeroHash);
-      const second = await arbitration.disputeCount();
-      expect(second).to.equal(disputeId + 1n);
+      await expect(arbitration.connect(worker).createDispute(taskId, ethers.ZeroHash))
+        .to.be.revertedWithCustomError(arbitration, "DisputeAlreadyFiled");
+      expect(await arbitration.disputeCount()).to.equal(disputeId);
+      expect(await arbitration.openDisputeOfTask(taskId)).to.equal(disputeId);
 
       await arbitration.connect(client).stakeForDispute(disputeId, { value: MIN_STAKE });
-      await arbitration.connect(worker).stakeForDispute(second, { value: MIN_STAKE });
       await rule(disputeId, RULING.ClientWins, 0);
-    await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
-    await network.provider.send("evm_mine", []);
+      await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+      await network.provider.send("evm_mine", []);
       await arbitration.connect(stranger).settleDispute(disputeId);
 
-      // The second dispute's stakes are not stranded: the task is Settled, so the
-      // duplicate can be voided and its stake returns.
-      await arbitration.connect(arbiter).voidDispute(second);
-      // The stakes are back with their owners; the only money left here is the
-      // arbiter bond, which this contract holds on purpose.
+      // Settling clears the marker, so a genuinely new dispute can be filed after
+      // the first is closed.
+      expect(await arbitration.openDisputeOfTask(taskId)).to.equal(0n);
       expect(await ethers.provider.getBalance(await arbitration.getAddress())).to.equal(await arbitration.arbiterBond());
       expect(await arbitration.totalStaked()).to.equal(0);
       expect((await escrow.getTask(taskId)).status).to.equal(BigInt(STATUS.Settled));

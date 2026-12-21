@@ -74,21 +74,27 @@ contract InsurancePool is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUp
         emit MemberJoined(msg.sender, msg.value);
     }
 
+    /// @notice File a claim. The amount is capped at the pool balance, so one
+    ///         approved claim can never take the whole pool in one payment.
+    /// @dev The cap is mechanical, not a coverage policy: what a claim is actually
+    ///      worth - a multiple of premiums, a share of the pool, or the task's own
+    ///      amount - is a decision the pool has not made yet. What it does fix is
+    ///      that CLAIM_COVERAGE_PERCENT (50) reads as a coverage limit while the
+    ///      claimant chose the number it applies to, and an unbounded number let a
+    ///      single claim pay out everything.
     function fileClaim(uint256 taskId, uint256 amount) external {
         if (!members[msg.sender].isMember) revert NotMember();
+        if (amount == 0) revert InvalidAmount();
+        if (amount > poolBalance) revert InvalidAmount();
         claimCount++;
         claims[claimCount] = Claim({claimant: msg.sender, taskId: taskId, amountRequested: amount, approved: false, paid: false, votesFor: 0, votesAgainst: 0});
     }
 
-    /// @dev Voting was open to any address, so the vote count said nothing about
-    ///      the members it is supposed to represent.
-    function voteOnClaim(uint256 claimId, bool inFavor) external onlyMember {
-        Claim storage c = claims[claimId];
-        if (c.claimant == address(0)) revert InvalidAmount();
-        if (claimVoters[claimId][msg.sender]) revert AlreadyVoted();
-        claimVoters[claimId][msg.sender] = true;
-        if (inFavor) c.votesFor++; else c.votesAgainst++;
-    }
+    /// @notice Removed: voteOnClaim recorded votes that approveClaim never read, so
+    ///         it presented a governance step that decided nothing. Wiring it instead
+    ///         would mean inventing a quorum and a weight the pool has not chosen.
+    ///         The Claim struct keeps its vote counters for the records of claims
+    ///         filed before the removal; nothing increments them now.
 
     function approveClaim(uint256 claimId) external onlyOwner {
         Claim storage c = claims[claimId];
