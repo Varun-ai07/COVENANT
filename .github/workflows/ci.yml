@@ -344,3 +344,81 @@ jobs:
       # nothing about mcp/dist, which is the honest thing for it to say.
       - name: Every shipped manifest matches the compiled contracts
         run: npm run check:abi
+
+  calibration:
+    # The corpus in verifier/calibration is the only thing that asserts the
+    # verifier separates good code from bad. It was written, run by hand, and then
+    # nothing ran it - which is how a harness bug that deleted every cloned tree
+    # mid-score survived: the three real open-source cases sat at 45/45/0 and the
+    # twelve fixtures all scored 0, so the margin was zero and the corpus proved
+    # nothing while looking like a corpus. A threshold is only a specification if
+    # something fails when it is not met.
+    name: Verifier calibration — good >= 80, bad <= 39, margin >= 30
+    runs-on: ubuntu-latest
+    # The corpus clones, installs, builds and tests four real repositories and
+    # twelve fixtures. A cold run is a few minutes; the default six hours would let
+    # a hang sit on a runner, and a hung job is a job people ignore.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          # go-cmp is a real module with a real toolchain requirement. Without go
+          # the case is not skipped: the engine refuses with
+          # ecosystem_toolchain_missing, 45/inconclusive, and a good repository
+          # lands in the inconclusive band for the runner's sake.
+          go-version: "1.22"
+          # go-cmp at the pinned commit declares no dependencies, so the action's
+          # cache has nothing to key on.
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          # itsdangerous is built and tested in a virtualenv the engine creates
+          # from `python3` on PATH.
+          python-version: "3.11"
+      # Every sandboxed step runs under bubblewrap. Without it the engine refuses
+      # to score anything and all sixteen cases come back 45/inconclusive.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor, and
+      # bubblewrap needs them for the namespaces it unshares. This is the one host
+      # setting the corpus depends on, so it is set here rather than discovered
+      # later as a table full of 45s.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Bubblewrap actually works on this runner
+        run: |
+          if ! bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true; then
+            echo "::error::bubblewrap cannot unshare on this runner, so no case can be scored and calibration would report 45 for everything"
+            exit 1
+          fi
+      - run: npm ci
+      # The corpus imports mcp/dist/lib/verify.js, so the engine has to be built
+      # before run.mjs can score anything.
+      - name: Build every workspace package
+        run: npm run build
+      # The package caches the engine already keeps (npm, pip, go, wheels) are
+      # reused between runs. The scored trees are not: each run clones or copies
+      # its case fresh, because a tree left over from an earlier run is exactly the
+      # "the score depends on what someone else left in /tmp" bug the engine's own
+      # comments warn about. Cold cloning all three git cases costs about 1.3s in
+      # total, so there is nothing to win by caching them.
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/covenant-verify-cache
+          key: calibration-deps-${{ runner.os }}-${{ hashFiles('verifier/calibration/cases.json') }}
+          restore-keys: |
+            calibration-deps-${{ runner.os }}-
+      # The step that is the whole job. `npm run calibrate` exits non-zero on any
+      # violation - a good case under 80, a bad case over 39, a margin under 30, or
+      # an unstable score under --repeat - so a broken contract fails the build
+      # instead of printing a table nobody reads.
+      - name: Calibrate — score the corpus and enforce the contract
+        run: npm run calibrate

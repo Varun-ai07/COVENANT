@@ -28,7 +28,14 @@ const flag = (name, fallback) => {
 };
 const has = (name) => args.includes(`--${name}`);
 const repeat = Number(flag("repeat", "1"));
+// Comma-separated, so a subset can be scored without editing the manifest. The
+// corpus is slow on purpose (it clones, installs, builds and tests real trees), so
+// being able to score two cases while iterating is worth the three lines.
 const only = flag("only", null);
+const skip = flag("skip", null);
+const list = (v) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : null);
+const onlyIds = list(only);
+const skipIds = list(skip);
 const asJson = has("json");
 
 const enginePath = join(ROOT, "mcp", "dist", "lib", "verify.js");
@@ -40,7 +47,9 @@ if (!existsSync(enginePath)) {
 const { scoreRepository, cloneRepo, ENGINE_VERSION } = await import(enginePath);
 
 const manifest = JSON.parse(readFileSync(join(HERE, "cases.json"), "utf8"));
-const cases = manifest.cases.filter((c) => !only || c.id === only);
+const cases = manifest.cases.filter(
+  (c) => (!onlyIds || onlyIds.includes(c.id)) && (!skipIds || !skipIds.includes(c.id))
+);
 const contract = manifest.contract;
 
 /** A fresh copy of the case: a pinned clone, or a copy of the committed fixture. */
@@ -68,7 +77,15 @@ async function score(entry) {
   else delete process.env.COVENANT_VERIFIER_CORPUS;
   const ephemeral = entry.kind !== "local";
   try {
-    return scoreRepository(dir, {
+    // `await` is load-bearing, not decoration. Without it the `finally` below runs
+    // the moment the promise is created - at scoreRepository's first internal
+    // await, which is the git probe before the metrics - and deletes the tree the
+    // scoring is still reading. Every cloned case then scored an empty directory:
+    // bwrap failed to bind a path that no longer existed, the engine reported
+    // "dependency install failed", and a good repository landed in the fail band
+    // for the harness's bug. Only the local case survived, because it is scored in
+    // place and never removed.
+    return await scoreRepository(dir, {
       repoUrl: entry.url ?? `fixture:${entry.id}`,
       commit: entry.commit,
       requirements: entry.note ?? "",
