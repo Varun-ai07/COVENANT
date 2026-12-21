@@ -94,7 +94,12 @@ const report = {
 console.log(JSON.stringify(report, null, 2));
 
 if (assertFlat) {
-  const grew = Object.entries(delta).filter(([, v]) => v !== 0);
+  // Growth is the leak. A count that went down is the host's own processes coming
+  // and going between the two readings - this run failed on "processes +-1,
+  // namespaces +-1" with nothing of ours left behind, which is a measurement of
+  // the runner, not of the wrapper. Tolerating a negative delta cannot hide a
+  // leak, because a leak only ever adds.
+  const grew = Object.entries(delta).filter(([, v]) => v > 0);
   if (grew.length > 0) {
     console.error(`reaping-flat: counts moved under the wrapper: ${grew.map(([k, v]) => `${k} +${v}`).join(", ")}`);
     // A count that moved is only half a report. Name the processes that were not
