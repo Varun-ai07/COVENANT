@@ -53,13 +53,17 @@ describe("UUPS storage layout", function () {
       "verificationThreshold@359+20",
       "_verdicts@360+0",
       "verdictNonce@361+0",
-      "__gap@362+0",
+      // -- added with the verifier-rotation fix, appended after every slot above --
+      "verifierEpoch@362+0",
+      "verdictEpoch@363+0",
+      "__gap@364+0",
     ]);
 
-    // 4 slots were taken (totalEscrowed, verifier+threshold packed, _verdicts,
-    // verdictNonce), so the gap went from 49 to 45 and the footprint is unchanged.
-    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)45_storage");
-    expect(362 + 45).to.equal(353 + 54); // old footprint: 5 fields + a 49-slot gap
+    // 6 slots were taken (totalEscrowed, verifier+threshold packed, _verdicts,
+    // verdictNonce, verifierEpoch, verdictEpoch), so the gap went from 49 to 43 and
+    // the footprint is unchanged.
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)43_storage");
+    expect(364 + 43).to.equal(353 + 54); // old footprint: 5 fields + a 49-slot gap
   });
 
   it("CovenantIdentity keeps every pre-existing slot and fits the new fields in the gap", async function () {
@@ -109,13 +113,14 @@ describe("UUPS storage layout", function () {
       "rulingDelay@318+0",
       "minArbiterBond@319+0",
       "arbiterBondBps@320+0",
-      "__gap@321+0",
+      "openDisputeOfTask@321+0",
+      "__gap@322+0",
     ]);
-    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)34_storage");
+    expect(own[own.length - 1].type).to.equal("t_array(t_uint256)33_storage");
     // The footprint is the invariant, not the gap number: whatever a future change
     // appends must come out of the gap, so the last slot of the contract is where
     // it always was. Adding a field without shrinking the gap fails here.
-    const gapStart = 321;
+    const gapStart = 322;
     const gapSize = Number(/t_array\(t_uint256\)(\d+)_storage/.exec(own[own.length - 1].type)[1]);
     expect(gapStart + gapSize).to.equal(301 + 54); // old footprint: 4 fields + a 50-slot gap
     // 301..306 are the six slots that existed before the arbiter fields, and the

@@ -113,6 +113,8 @@ const schema = z.object({
   verifierSignature: z.string().optional(),
   // Dispute settlement (action: settle_dispute): the client's share in basis points.
   clientBps: z.number().optional(),
+  /** Dispute filing (action: dispute): the bytes32 evidence hash the arbiter rules on. */
+  evidenceHash: z.string().optional().describe("32-byte hex evidence hash for action 'dispute'; the arbiter's only input, so it is required rather than defaulted."),
   success: z.boolean().optional(),
   milestoneIndex: z.number().optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional().default("medium"),
@@ -170,6 +172,55 @@ async function computeTreeId(repoUrl: string, commit: string, path: string): Pro
   }
 }
 
+/**
+ * What to tell the caller after a two-transaction dispute.
+ *
+ * Two transactions cannot be atomic, so the only honest report is one that names
+ * exactly how far it got. The dangerous state is the half-done one - escrow
+ * frozen, arbiter unaware - and it must never read as success: the user would
+ * believe they had disputed and the money would sit frozen with no ruling coming.
+ */
+export function disputeOutcome(input: {
+  taskId: string;
+  freezeHash: string;
+  fileHash: string | null;
+  fileStatus: "success" | "failed" | "error" | "prepared" | null;
+  fileError: string | null;
+  disputeId: number | null;
+}) {
+  const { taskId, freezeHash, fileHash, fileStatus, fileError, disputeId } = input;
+  if (fileHash && fileStatus === "success" && disputeId !== null) {
+    return {
+      filed: true,
+      title: `Dispute filed on task #${taskId}`,
+      reason: "",
+      next: "",
+      result: {
+        taskId,
+        disputeId: String(disputeId),
+        evidenceHash: "recorded on the arbitration contract",
+        freezeTx: freezeHash,
+        fileTx: fileHash,
+        state: "The task is Disputed and the arbiter has the dispute. Each side may stake 0.001 ETH or more with corven_arbitration action 'stake'; a clear loss forfeits half the stake. Settlement needs a ruling, then corven_arbitration action 'settle'.",
+      },
+    };
+  }
+  return {
+    filed: false,
+    title: `Task #${taskId} is FROZEN but the dispute was NOT filed`,
+    reason:
+      `The escrow transaction succeeded (${freezeHash}), so the task is Disputed and release is frozen. ` +
+      `CovenantArbitration.createDispute did not succeed${fileError ? `: ${fileError}` : fileStatus ? ` (status ${fileStatus})` : ""}. ` +
+      "No dispute id exists, so no arbiter has this dispute and no ruling can come. " +
+      "The only exits from here are the escrow owner settling the task, or a 14-day void that leaves the escrow locked.",
+    next:
+      "Retry only the filing half. CovenantArbitration refuses a second dispute for the same task (DisputeAlreadyFiled) and names the one that exists, so the retry cannot double-file: " +
+      `corven_arbitration({ action: 'create', taskId: ${taskId}, evidenceHash: '<the same 0x... hash>', confirm: true }). ` +
+      "Do not run corven_task dispute again: the freeze already happened.",
+    result: null,
+  };
+}
+
 export function registerTaskTools(server: McpServer): void {
   server.registerTool(
     "corven_task",
@@ -179,7 +230,7 @@ export function registerTaskTools(server: McpServer): void {
         "Manage the full task lifecycle on COVENANT — create, fund, submit, verify, and dispute tasks.\n\n" +
         "ACTIONS:\n" +
         "  create — Post a new task. REQUIRES worker, payment, deadline and descriptionHash: there are no defaults, because a default would escrow money the caller never offered. Costs exactly the payment, locked in escrow.\n" +
-        "  fund — Add ETH to a created task's escrow. Requires payment; the amount sent is the amount you gave.\n" +
+        "  fund — Fund a created task's escrow. Requires payment, which must be at least the task's amount: the escrow takes exactly the task amount and refunds the rest to you in the same transaction.\n" +
         "  submit — Worker submits the deliverable (GitHub URL). REQUIRES deliverableHash: nothing is recorded that the caller did not supply. Gas only. One submission per task; a task past its deadline cannot be submitted.\n" +
         "  verify — Client releases the escrow to the worker. Needs a passing verdict on chain and the client's own signature; without a verdict the escrow reverts NoPassingVerdict.\n" +
         "  claim — Worker releases the escrow after the deadline has passed. Needs a passing verdict, the caller to be the worker, and status Submitted. Fails otherwise with NotWorker, NotSubmitted, DeadlineNotPassed or NoPassingVerdict.\n" +
@@ -187,7 +238,7 @@ export function registerTaskTools(server: McpServer): void {
         "  verdict — Read the verdict on record: score, the threshold it was judged against, the live threshold, its nonce, and whether it passes. Costs nothing.\n" +
         "  submit_verdict — Relay a verifier-signed verdict (score, nonce, issuedAt, verifierSignature). Gas only. The signature is the only authority, so any wallet may relay it; the nonce must exceed the stored one and issuedAt must be fresh, or the escrow reverts VerdictNonceUsed / VerdictNotFresh.\n" +
         "  settle_dispute — Escrow owner or the authorized arbitration contract closes a Disputed task, splitting the escrow by clientBps (0-10000). Pays both sides; the task ends as Settled. A party to the task can never call it.\n" +
-        "  dispute — File a dispute on a task. Moves the task to Disputed and freezes release until it is settled.\n" +
+        "  dispute — Freeze a task by moving it to Disputed. This is the escrow-side half only: it records the dispute on CovenantEscrow and stops any release, and it does NOT put the task in front of the arbiter. Nothing on the arbitration contract changes and no dispute id is created. To actually file, call corven_arbitration action 'create' with the same taskId and an evidenceHash (gas only, and each side may then stake 0.001 ETH or more); until you do, the only exits are the escrow owner settling it or a 14-day void that leaves the escrow locked.\n" +
         "  cancel — Cancel a task and refund escrowed funds to the client. Refused once a worker is assigned.\n" +
         "  get — Get task details by ID.\n" +
         "  list — List all tasks.\n" +
@@ -197,7 +248,7 @@ export function registerTaskTools(server: McpServer): void {
         "WORKFLOW: create -> fund -> submit -> (verdict recorded) -> verify (client) or claim (worker, after deadline)\n" +
         "STATUS VALUES: None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.\n" +
         "NO DEFAULT AMOUNTS: task.create will not invent a payment, a deadline, a description hash or a deliverable hash. Each is required and each is refused with the field name when missing, so nothing is spent or recorded that the caller did not give.\n" +
-        "FEE: The V5 escrow takes no cut. A completed task pays the worker the full escrowed amount; there is no protocol fee and no priority fee. The one fee that exists is the 2.5% charged by TrainingMarketplace on enrollment, not on escrow.\n\n" +
+        "FEE: CovenantEscrow takes no cut. A completed task pays the worker the full escrowed amount, and there is no priority fee. Two other contracts in this system do charge, and they are not escrow fees: MultiTokenEscrow keeps 1% of the escrowed amount on a successful multi-token task (PROTOCOL_FEE_BPS 100), and TrainingMarketplace charges a platform fee on enrolment - 2.5% by default, set by its owner up to a maximum of 10%. Neither applies to a task created, funded and released through this tool.\n\n" +
         "WORKER SUBMISSION WORKFLOW:\n" +
         "1. Create a GitHub repo for your deliverable\n" +
         "2. Commit your code with tests and documentation\n" +
@@ -287,7 +338,7 @@ export function registerTaskTools(server: McpServer): void {
           if (!args.payment) {
             return formatStructuredError(
               "fund needs payment.",
-              "The amount sent is the amount escrowed, so it has to be the amount you chose. There is no default.",
+              "The escrow takes the task's own amount and refunds anything above it, so the payment you send has to be at least that amount. There is no default.",
               "Call corven_task({ action: 'fund', taskId: N, payment: '0.01', confirm: true }).",
               false
             );
@@ -487,19 +538,90 @@ export function registerTaskTools(server: McpServer): void {
         }
 
         if (action === "dispute") {
+          // Disputing is two on-chain steps, and a user who says "dispute" means
+          // both: the escrow freezes the money, and the arbiter gets a dispute it
+          // can rule on. Doing only the first used to leave a Disputed task the
+          // arbiter had never heard of, with no exit but the owner settling it.
+          const taskIdBig = requireTaskId(args.taskId);
+          const evidence = (args.evidenceHash ?? "").trim();
+          if (!evidence) {
+            return formatStructuredError(
+              "dispute needs evidenceHash.",
+              "A dispute is only worth filing if the arbiter has something to rule on: CovenantArbitration.createDispute stores a bytes32 evidence hash and nothing else. This tool will not invent one.",
+              "Hash your evidence bundle (or an IPFS CID) to 32 bytes and pass it: corven_task({ action: 'dispute', taskId: N, evidenceHash: '0x...', confirm: true }).",
+              false
+            );
+          }
+          if (!/^0x[0-9a-fA-F]{64}$/.test(evidence)) {
+            return formatStructuredError(
+              "evidenceHash must be a 32-byte hex value.",
+              `Got ${evidence}, which is not 0x followed by 64 hex characters.`,
+              "Pass the bytes32 hash, not the raw text and not a bare CID.",
+              false
+            );
+          }
+          const arbitrationAddress = (CONTRACTS as unknown as Record<string, Address>).CovenantArbitration;
+          if (!arbitrationAddress) {
+            return formatStructuredError(
+              "No arbitration contract is configured.",
+              "Filing a dispute needs CovenantArbitration. Without it the escrow can be frozen but the arbiter cannot be told, and this tool will not do half the job.",
+              "Set the arbitration address in ~/.covenant/config.json (or COVENANT_ARBITRATION_ADDRESS) and retry.",
+              false
+            );
+          }
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
-              action: "File dispute for task #" + args.taskId,
-              cost: "Bond required (see corven_file_dispute)",
-              reason: "Dispute requires a bond that may be forfeited",
+              action: "File a dispute on task #" + args.taskId,
+              cost: "0 ETH (gas only), two transactions: CovenantEscrow.disputeTask, then CovenantArbitration.createDispute.",
+              reason: "The first freezes the escrow and stops any release. The second puts the dispute in front of the arbiter and is what makes it resolvable. Each side may then stake 0.001 ETH or more, and a clear loss forfeits half of that stake.",
+              evidenceHash: evidence,
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.disputeTask(
-            requireTaskId(args.taskId)
-          );
-          return formatTxResult(await waitAndFormat(hash));
+          const freezeHash = await sdk.disputeTask(taskIdBig);
+          const freeze = await waitAndFormat(freezeHash);
+          if (freeze.status !== "success") {
+            // The first transaction is the only one that ran, so nothing is frozen.
+            return formatTxResult(freeze);
+          }
+          let fileHash: `0x${string}` | null = null;
+          let fileError: string | null = null;
+          try {
+            const walletClient = (await import("../config.js")).getWalletClient();
+            if (!walletClient) throw new Error("Wallet required for dispute filing");
+            fileHash = await walletClient.writeContract({
+              address: arbitrationAddress,
+              abi: loadAbi("CovenantArbitration"),
+              functionName: "createDispute",
+              args: [taskIdBig, evidence as `0x${string}`],
+              chain: (await import("../config.js")).CHAIN,
+              account: (await import("../config.js")).getAccount(),
+            });
+          } catch (e) {
+            fileError = e instanceof Error ? e.message : String(e);
+          }
+          const filed = fileHash ? await waitAndFormat(fileHash) : null;
+          const disputeId = filed && filed.status === "success"
+            ? Number(await getPublicClient().readContract({
+                address: arbitrationAddress,
+                abi: loadAbi("CovenantArbitration"),
+                functionName: "disputeCount",
+                args: [],
+              }))
+            : null;
+          const outcome = disputeOutcome({
+            taskId: String(taskIdBig),
+            freezeHash,
+            fileHash,
+            fileStatus: filed?.status ?? null,
+            fileError,
+            disputeId,
+          });
+          if (!outcome.filed) {
+            return formatStructuredError(outcome.title, outcome.reason, outcome.next, false);
+          }
+          return formatReadResult(outcome.result, outcome.title);
         }
 
         if (action === "submit_milestone") {
@@ -583,7 +705,10 @@ export function registerTaskTools(server: McpServer): void {
             return formatStructuredError(
               verdict.nonce === 0n
                 ? `Task #${args.taskId} has no verdict on chain, so the escrow will not pay out.`
-                : `Task #${args.taskId} scored ${verdict.score}/100 against a threshold of ${verdict.threshold}, so it does not pass.`,
+                : `Task #${args.taskId} scored ${verdict.score}/100. The pass line is 80, so this verdict does not release the escrow` +
+                  (verdict.threshold < 80
+                    ? ` (it was recorded when the bar was ${verdict.threshold}, which is below the pass line the escrow now enforces).`
+                    : `.`),
               "claimVerifiedTask requires a passing verdict (escrow error NoPassingVerdict).",
               "Get a verdict recorded first (action 'submit_verdict'), or ask the client to release.",
               false
@@ -641,17 +766,69 @@ export function registerTaskTools(server: McpServer): void {
             sdk.hasPassingVerdict(taskIdBig),
             sdk.verificationThreshold(),
           ]);
+          // The signer and the live verifier are read straight from the escrow, not
+          // through the SDK's decoded struct: a verdict signed by a verifier that
+          // has since been rotated out is the thing an operator most needs to see,
+          // and the escrow is the only place that answer is authoritative. A record
+          // written before VerdictRecord carried a signer reads back null, which is
+          // not the same as the zero address: it means the record predates the field
+          // and cannot release money.
+          // Everything below is read tolerantly. The escrow's ABI grew fields
+          // (the signer word, verifierEpoch, PASS_SCORE) and the implementation
+          // behind the proxy may be older than this server: a six-field decode of a
+          // five-field return throws "Position 191 is out of bounds", and one
+          // missing selector must not cost the caller the whole answer. Each field
+          // that cannot be read is reported as unavailable, and the one that decides
+          // money - hasPassingVerdict - is asked directly rather than recomputed.
+          const escrowAbi = loadAbi("CovenantEscrow");
+          const publicClient = getPublicClient();
+          const readOrNull = async <T,>(fn: string, callArgs: unknown[] = []): Promise<T | null> => {
+            try {
+              return (await publicClient.readContract({
+                address: CONTRACTS.TaskEscrow,
+                abi: escrowAbi,
+                functionName: fn,
+                args: callArgs,
+              })) as T;
+            } catch {
+              return null;
+            }
+          };
+          const [rawVerdict, liveVerifier, liveEpoch, recordEpoch, passScore] = await Promise.all([
+            readOrNull<any>("getVerdict", [taskIdBig]),
+            readOrNull<string>("verifier"),
+            readOrNull<bigint>("verifierEpoch"),
+            readOrNull<bigint>("verdictEpoch", [taskIdBig]),
+            readOrNull<bigint>("PASS_SCORE"),
+          ]);
+          // The signer is the sixth word when the implementation records one. An
+          // older implementation returns five, so a missing word is "not recorded",
+          // not the zero address.
+          const rawSigner = Array.isArray(rawVerdict) ? rawVerdict[5] : rawVerdict?.signer;
+          const signer =
+            rawSigner === undefined || rawSigner === null || /^0x0{40}$/i.test(String(rawSigner))
+              ? null
+              : String(rawSigner);
+          const unavailable = "unavailable on this escrow implementation";
           return formatReadResult({
             taskId: String(taskIdBig),
             hasVerdict: verdict.nonce !== 0n,
             score: verdict.score,
             thresholdWhenAccepted: verdict.threshold,
             thresholdNow: liveThreshold,
+            passScore: passScore === null ? unavailable : String(passScore),
             passes: passing,
             nonce: verdict.nonce.toString(),
             issuedAt: verdict.issuedAt.toString(),
             deliverableHash: verdict.deliverableHash,
-            note: "thresholdWhenAccepted is the bar the verdict was judged against; thresholdNow only gates verdicts submitted from now on.",
+            signer: signer ?? "none recorded",
+            verifierNow: liveVerifier ?? unavailable,
+            signerIsVerifier: signer && liveVerifier ? signer.toLowerCase() === liveVerifier.toLowerCase() : unavailable,
+            epochWhenAccepted: recordEpoch === null ? unavailable : recordEpoch.toString(),
+            epochNow: liveEpoch === null ? unavailable : liveEpoch.toString(),
+            note: signer
+              ? "signer is the address that signed this verdict; verifierNow is the address whose verdicts the escrow honours now. When they differ, or when the epochs differ, this verdict releases nothing: the verifier was rotated after it was recorded and a fresh verdict from verifierNow is required. thresholdWhenAccepted is the bar it was judged against; the pass line itself is passScore."
+              : "signer is 'none recorded': this verdict predates the field that records its signer, so it cannot be audited and it releases nothing. Submit a fresh verdict.",
           }, `Verdict for task #${taskIdBig}`);
         }
 

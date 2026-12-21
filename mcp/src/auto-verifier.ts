@@ -340,7 +340,12 @@ export function assertAttestationMatches(
  * is never lowered; a below-bar one is replaced only by a higher score.
  */
 export function verdictDecision(recorded: number, threshold: number, next: number): "record" | "keep-passing" | "keep-higher" {
-  if (recorded >= threshold) return "keep-passing";
+  // `threshold` is the bar the recorded verdict was accepted against, which on an
+  // upgraded escrow can be the old 70. A 75 recorded at 70 is not a pass: the
+  // escrow refuses it and, if this returned keep-passing, the verifier would never
+  // record the score that would release the task. Judge the record against the pass
+  // line as well as its own bar.
+  if (recorded >= Math.max(threshold, VERDICT_THRESHOLD)) return "keep-passing";
   if (next <= recorded) return "keep-higher";
   return "record";
 }

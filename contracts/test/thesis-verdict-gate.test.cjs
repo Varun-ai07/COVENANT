@@ -79,11 +79,11 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     expect(await escrow.totalEscrowed()).to.equal(AMOUNT);
   });
 
-  it("releases exactly at the threshold and above it", async function () {
+  it("releases exactly at the pass line and above it", async function () {
     const { taskId, deliverableHash } = await submittedTask();
-    expect(await escrow.verificationThreshold()).to.equal(70n);
+    expect(await escrow.verificationThreshold()).to.equal(80n);
 
-    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash, score: 70 });
+    await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash, score: 80 });
     expect(await escrow.hasPassingVerdict(taskId)).to.equal(true);
 
     const sig = await clientApproval(escrow, client, taskId);
@@ -206,18 +206,17 @@ describe("Thesis fix 2 — escrow releases only on a passing verdict", function 
     ).to.be.revertedWithCustomError(escrow, "InvalidScore");
   });
 
-  it("judges a verdict against the threshold captured when it was accepted", async function () {
-    // Snapshot semantics: a policy change cannot strand a task that already passed.
+  it("refuses a 75: above the old default of 70, still not a pass in the verifier's book", async function () {
+    // F2's remaining hole, closed. The verifier's pass floor is 80, so a score in
+    // the 70-79 gap is not a pass there and must not release here either, whoever
+    // relays it. The verdict is still recorded as evidence.
     const { taskId, deliverableHash } = await submittedTask();
     await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash, score: 75 });
-    expect((await escrow.getVerdict(taskId)).threshold).to.equal(70n);
-    expect(await escrow.hasPassingVerdict(taskId)).to.equal(true);
-
-    await escrow.connect(owner).setVerificationThreshold(80);
-    // Still releasable: it passed under the bar in force when the verdict landed.
-    expect(await escrow.hasPassingVerdict(taskId)).to.equal(true);
+    expect((await escrow.getVerdict(taskId)).score).to.equal(75n);
+    expect(await escrow.hasPassingVerdict(taskId)).to.equal(false);
     const sig = await clientApproval(escrow, client, taskId);
-    await expect(escrow.connect(client).completeTask(taskId, sig)).to.emit(escrow, "TaskCompleted");
+    await expect(escrow.connect(client).completeTask(taskId, sig))
+      .to.be.revertedWithCustomError(escrow, "NoPassingVerdict");
   });
 
   it("applies the new threshold to verdicts submitted after the change", async function () {

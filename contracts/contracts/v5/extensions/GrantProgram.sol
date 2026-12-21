@@ -18,6 +18,10 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
         ///      late deposit cannot be used to pass an old grant.
         uint256 votingPowerSnapshot;
         uint256 treasurySnapshot;
+        /// @dev Appended: when the grant was filed, and how many distinct addresses
+        ///      have voted for it. Both are needed for the rules below.
+        uint64 filedAt;
+        uint32 approvals;
     }
 
     mapping(uint256 => Grant) public grants;
@@ -31,6 +35,9 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     ///      treasury for the price of gas, and the applicant could be one of them.
     mapping(address => uint256) public deposited;
     uint256 public totalDeposited;
+    /// @notice When an address last deposited. A voter's deposit has to predate the
+    ///         grant it votes on, or the deposit is a vote bought after the fact.
+    mapping(address => uint64) public depositedAt;
 
     event GrantApplied(uint256 indexed grantId, address indexed applicant, uint256 amount);
     event GrantVoted(uint256 indexed grantId, address indexed voter, bool inFavor);
@@ -48,6 +55,9 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     error ExcessiveWithdraw();
     error NotEligibleVoter();
     error ApplicantCannotVote();
+    error DepositAfterFiling();
+    error GrantVotingClosed();
+    error GrantFiledBeforeUpgrade();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -61,6 +71,7 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
     function deposit() external payable {
         treasury += msg.value;
         deposited[msg.sender] += msg.value;
+        depositedAt[msg.sender] = uint64(block.timestamp);
         totalDeposited += msg.value;
     }
 
@@ -75,7 +86,9 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
             votesFor: 0,
             votesAgainst: 0,
             votingPowerSnapshot: totalDeposited,
-            treasurySnapshot: treasury
+            treasurySnapshot: treasury,
+            filedAt: uint64(block.timestamp),
+            approvals: 0
         });
         emit GrantApplied(grantCount, msg.sender, amount);
         return grantCount;
@@ -86,18 +99,30 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
         if (g.applicant == address(0) || g.approved) revert GrantNotActive();
         if (g.applicant == msg.sender) revert ApplicantCannotVote();
         if (grantVoters[grantId][msg.sender]) revert AlreadyVoted();
+        // A vote is only worth what the voter had at stake when the grant was
+        // filed. Without the filing check, an applicant could file a grant for the
+        // whole treasury and then deposit half of it from a second address to
+        // approve their own grant - the snapshot was only the denominator, so a
+        // late deposit cleared the bar it was supposed to sit under.
+        // A grant filed before this version has no filedAt, so it has no voting
+        // window and no snapshot to judge it by. Refuse it by name rather than as a
+        // closed window: it has to be re-filed, and nothing else can fix that.
+        if (g.filedAt == 0) revert GrantFiledBeforeUpgrade();
+        if (block.timestamp > uint256(g.filedAt) + votingPeriod) revert GrantVotingClosed();
+        if (depositedAt[msg.sender] >= g.filedAt) revert DepositAfterFiling();
 
         // One wei deposited, one vote. Approval needs a majority of the voting
-        // power that existed when the grant was filed, so three fresh addresses
-        // with a minimum deposit can no longer approve a whole-treasury grant.
+        // power that existed when the grant was filed.
         uint256 weight = deposited[msg.sender];
         if (weight == 0) revert NotEligibleVoter();
         grantVoters[grantId][msg.sender] = true;
         if (inFavor) g.votesFor += weight; else g.votesAgainst += weight;
+        if (inFavor) g.approvals += 1;
         emit GrantVoted(grantId, msg.sender, inFavor);
 
         if (!g.approved && g.votingPowerSnapshot > 0 &&
-            g.votesFor * 2 >= g.votingPowerSnapshot && g.votesFor > g.votesAgainst) {
+            g.votesFor * 2 >= g.votingPowerSnapshot && g.votesFor > g.votesAgainst &&
+            g.approvals >= MIN_APPROVAL_VOTES) {
             g.approved = true;
             emit GrantApproved(grantId, g.votesFor, g.votesAgainst);
         }
@@ -139,6 +164,7 @@ contract GrantProgram is OwnableUpgradeable, ReentrancyGuardUpgradeable, UUPSUpg
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
 
-    // One slot was taken above (totalDeposited), so the gap shrinks from 50 to 49.
-    uint256[49] private __gap;
+    // Two slots were taken above (totalDeposited, depositedAt), so the gap shrinks
+    // from 50 to 48.
+    uint256[48] private __gap;
 }
