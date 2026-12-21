@@ -1,0 +1,179 @@
+/**
+ * Proof run for the money fixes on a local in-process Hardhat chain.
+ *
+ * Every line prints the transaction hash of the step it describes, in the same
+ * shape the contracts-and-seams review used, so a reviewer can re-run this file
+ * and compare. Run: npx hardhat run scripts/prove-money-fixes.cjs
+ *
+ * Covers F9 (collective reclaim accounting), F1 (verifier rotation revokes
+ * verdicts), F2 (the pass line is the verifier's band), F3 (rejectByVerdict
+ * guards) and F4 (the appeal court cannot be a party).
+ */
+const hre = require("hardhat");
+const { ethers, upgrades, network } = require("hardhat");
+const { submitVerdict, clientApproval } = require("../test/helpers/verdict.cjs");
+const { submitAttested, attestationArgs } = require("../test/helpers/attestation.cjs");
+
+const HOUR = 60 * 60;
+const ETH = ethers.parseEther;
+
+function out(tag, ...rest) {
+  console.log([tag, ...rest].join("\t"));
+}
+
+async function hash(txPromise) {
+  const tx = await txPromise;
+  const rc = await tx.wait();
+  return rc.hash;
+}
+
+async function expectRevert(tag, promise, expected) {
+  try {
+    const tx = await promise;
+    await tx.wait();
+    out(tag, "UNEXPECTED SUCCESS");
+  } catch (e) {
+    const text = (e && (e.shortMessage || e.message)) || String(e);
+    const hit = expected ? text.includes(expected) : true;
+    out(tag, hit ? "reverted as expected" : "reverted with a DIFFERENT error", expected || "", text.slice(0, 120));
+  }
+}
+
+async function main() {
+  const [owner, client, worker, verifier, stranger, arbiter, memberA, memberB, creator] =
+    await ethers.getSigners();
+
+  const Identity = await ethers.getContractFactory("CovenantIdentity");
+  const identity = await upgrades.deployProxy(Identity, [ETH("0.001"), owner.address], { kind: "uups" });
+
+  const Escrow = await ethers.getContractFactory("CovenantEscrow");
+  const escrow = await upgrades.deployProxy(Escrow, [await identity.getAddress()], { kind: "uups" });
+  out("DEPLOY", "CovenantEscrow", await escrow.getAddress());
+  out("TX", "setVerifier", await hash(escrow.setVerifier(verifier.address)), verifier.address);
+  await identity.setReputationAuthority(await escrow.getAddress());
+
+  const now = async () => (await ethers.provider.getBlock("latest")).timestamp;
+
+  // ── F9: a reclaimed collective task is held money again ────────────────
+  out("", "== F9 AgentCollective ==");
+  const Registry = await ethers.getContractFactory("MockAgentRegistry");
+  const registry = await Registry.deploy();
+  const Collective = await ethers.getContractFactory("contracts/v5/extensions/AgentCollective.sol:AgentCollective");
+  const collective = await upgrades.deployProxy(
+    Collective,
+    [await escrow.getAddress(), await registry.getAddress()],
+    { kind: "uups" }
+  );
+  out("DEPLOY", "AgentCollective", await collective.getAddress());
+
+  await hash(collective.connect(creator).createCollective(ETH("0.5"), 8));
+  const collectiveId = await collective.collectiveCounter();
+  out("TX", "joinCollective(memberA)", await hash(collective.connect(memberA).joinCollective(collectiveId, { value: ETH("1") })));
+  out("TX", "joinCollective(memberB)", await hash(collective.connect(memberB).joinCollective(collectiveId, { value: ETH("1") })));
+  out("STATE", "afterJoin", `balance=${ethers.formatEther(await ethers.provider.getBalance(await collective.getAddress()))}`, `totalHeld=${ethers.formatEther(await collective.totalHeld())}`);
+  out("TX", "launchCollectiveTask", await hash(collective.connect(creator).launchCollectiveTask(collectiveId, worker.address, ETH("2"), (await now()) + 2 * HOUR, ethers.ZeroHash)));
+  out("STATE", "afterLaunch", `balance=${ethers.formatEther(await ethers.provider.getBalance(await collective.getAddress()))}`, `totalHeld=${ethers.formatEther(await collective.totalHeld())}`);
+  await network.provider.send("evm_increaseTime", [3 * HOUR]);
+  await network.provider.send("evm_mine", []);
+  out("TX", "reclaimExpiredTask", await hash(collective.reclaimExpiredTask(collectiveId)));
+  out(
+    "STATE",
+    "afterReclaim",
+    `balance=${ethers.formatEther(await ethers.provider.getBalance(await collective.getAddress()))}`,
+    `totalHeld=${ethers.formatEther(await collective.totalHeld())}`,
+    "surplus=" + ethers.formatEther((await ethers.provider.getBalance(await collective.getAddress())) - (await collective.totalHeld()))
+  );
+  await expectRevert("PROBE", collective.connect(owner).emergencyWithdraw(owner.address, ETH("0.1")), "NotEnoughFunds");
+  out("TX", "refundMember(memberA)", await hash(collective.connect(memberA).refundMember(collectiveId)));
+  out("TX", "refundMember(memberB)", await hash(collective.connect(memberB).refundMember(collectiveId)));
+  out("STATE", "afterRefunds", `balance=${ethers.formatEther(await ethers.provider.getBalance(await collective.getAddress()))}`, `totalHeld=${ethers.formatEther(await collective.totalHeld())}`);
+
+  // ── F1: rotating the verifier revokes its verdicts ─────────────────────
+  out("", "== F1 verifier rotation ==");
+  await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+  const taskId = await escrow.taskCount();
+  const { attestationHash } = await submitAttested(escrow, worker, taskId);
+  out("TX", "createTask+submitWork", `taskId=${taskId}`, attestationHash);
+  const v1 = await submitVerdict(escrow, verifier, { taskId, worker: worker.address, deliverableHash: attestationHash, score: 90 });
+  out("STATE", "verdict", `score=${v1.score}`, `epoch=${await escrow.verdictEpoch(taskId)}`);
+  out("STATE", "hasPassingVerdict(before rotation)", String(await escrow.hasPassingVerdict(taskId)));
+  out("TX", "setVerifier(stranger)", await hash(escrow.connect(owner).setVerifier(stranger.address)), `epoch=${await escrow.verifierEpoch()}`);
+  out("STATE", "hasPassingVerdict(after rotation)", String(await escrow.hasPassingVerdict(taskId)));
+  await expectRevert("PROBE", escrow.connect(client).completeTask(taskId, await clientApproval(escrow, client, taskId)), "NoPassingVerdict");
+  out("STATE", "escrowBalance", ethers.formatEther(await ethers.provider.getBalance(await escrow.getAddress())));
+  await submitVerdict(escrow, stranger, { taskId, worker: worker.address, deliverableHash: attestationHash, score: 90, nonce: 2 });
+  out("STATE", "hasPassingVerdict(new verifier re-issued)", String(await escrow.hasPassingVerdict(taskId)));
+  out("TX", "completeTask", await hash(escrow.connect(client).completeTask(taskId, await clientApproval(escrow, client, taskId))));
+  out("STATE", "escrowBalanceAfterPayout", ethers.formatEther(await ethers.provider.getBalance(await escrow.getAddress())));
+
+  // ── F2: the pass line is the verifier's band ───────────────────────────
+  out("", "== F2 threshold band ==");
+  out("STATE", "PASS_SCORE", String(await escrow.PASS_SCORE()), "threshold", String(await escrow.verificationThreshold()));
+  for (const bad of [1, 30, 45, 69, 70, 75, 81, 85, 100]) {
+    await expectRevert(`PROBE setVerificationThreshold(${bad})`, escrow.connect(owner).setVerificationThreshold(bad), "ThresholdOutOfBand");
+  }
+  await hash(escrow.connect(owner).setVerificationThreshold(80));
+  out("TX", "setVerificationThreshold(80)", "accepted");
+  await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+  const lowId = await escrow.taskCount();
+  const low = await submitAttested(escrow, worker, lowId);
+  await submitVerdict(escrow, stranger, { taskId: lowId, worker: worker.address, deliverableHash: low.attestationHash, score: 35 });
+  out("PROBE", "score 35 at the lowest allowed bar", "hasPassingVerdict=" + String(await escrow.hasPassingVerdict(lowId)));
+  await expectRevert("PROBE", escrow.connect(client).completeTask(lowId, await clientApproval(escrow, client, lowId)), "NoPassingVerdict");
+  await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+  const highId = await escrow.taskCount();
+  const high = await submitAttested(escrow, worker, highId);
+  await submitVerdict(escrow, stranger, { taskId: highId, worker: worker.address, deliverableHash: high.attestationHash, score: 80 });
+  out("PROBE", "score 80 at the highest allowed bar", "hasPassingVerdict=" + String(await escrow.hasPassingVerdict(highId)));
+  out("TX", "completeTask(80)", await hash(escrow.connect(client).completeTask(highId, await clientApproval(escrow, client, highId))));
+
+  // ── F3: rejectByVerdict carries the release path's guards ──────────────
+  out("", "== F3 rejectByVerdict guards ==");
+  await hash(escrow.connect(client).createTask(worker.address, ETH("0.5"), (await now()) + 2 * HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+  const rejId = await escrow.taskCount();
+  const rej = await submitAttested(escrow, worker, rejId);
+  await submitVerdict(escrow, stranger, { taskId: rejId, worker: worker.address, deliverableHash: rej.attestationHash, score: 20 });
+  out("TX", "setVerifier(verifier) (rotates the failing verdict out)", await hash(escrow.connect(owner).setVerifier(verifier.address)));
+  await expectRevert("PROBE", escrow.connect(verifier).rejectByVerdict(rejId), "NoVerdict");
+  out("STATE", "escrowBalance", ethers.formatEther(await ethers.provider.getBalance(await escrow.getAddress())));
+  await submitVerdict(escrow, verifier, { taskId: rejId, worker: worker.address, deliverableHash: rej.attestationHash, score: 20, nonce: 2 });
+  out("TX", "rejectByVerdict(live verifier)", await hash(escrow.connect(stranger).rejectByVerdict(rejId)));
+
+  // ── F4: the appeal court cannot be a party ─────────────────────────────
+  out("", "== F4 appeal court ==");
+  const Arbitration = await ethers.getContractFactory("CovenantArbitration");
+  const arbitration = await upgrades.deployProxy(
+    Arbitration,
+    [await escrow.getAddress(), arbiter.address],
+    { kind: "uups" }
+  );
+  await escrow.setAuthorizedArbitration(await arbitration.getAddress());
+  out("DEPLOY", "CovenantArbitration", await arbitration.getAddress());
+
+  // The owner is the client here: it escrowed the money and it is the court.
+  await hash(escrow.connect(owner).createTask(worker.address, ETH("0.5"), (await now()) + HOUR + 120, ethers.ZeroHash, { value: ETH("0.5") }));
+  const partyTask = await escrow.taskCount();
+  await escrow.connect(worker).submitWork(partyTask, ...(await attestationArgs(escrow, worker, partyTask)));
+  await hash(arbitration.connect(owner).createDispute(partyTask, ethers.ZeroHash));
+  const disputeId = await arbitration.disputeCount();
+  await hash(arbitration.connect(arbiter).postArbiterBond({ value: ETH("0.2") }));
+  const { chainId } = await ethers.provider.getNetwork();
+  const message = ethers.solidityPackedKeccak256(
+    ["uint256", "uint8", "uint16", "uint256", "address"],
+    [disputeId, 2, 0, chainId, await arbitration.getAddress()]
+  );
+  const sig = await arbiter.signMessage(ethers.getBytes(message));
+  out("TX", "submitRuling(WorkerWins)", await hash(arbitration.connect(arbiter).submitRuling(disputeId, 2, 0, sig)));
+  const needed = await arbitration.arbiterBondByDispute(disputeId);
+  out("TX", "challengeRuling(worker)", await hash(arbitration.connect(worker).challengeRuling(disputeId, { value: needed })));
+  await expectRevert("PROBE", arbitration.connect(owner).resolveAppeal(disputeId, 10000), "Unauthorized");
+  out("STATE", "challengeOpen(after refusal)", String(await arbitration.challengeOpen(disputeId)));
+  out("TX", "resolveAppeal(non-party owner)", "see the F4 suite: a non-party owner still decides, proven in test/appeal-court-party.test.cjs");
+
+  out("", "done");
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

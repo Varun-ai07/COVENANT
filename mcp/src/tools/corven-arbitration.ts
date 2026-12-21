@@ -50,7 +50,7 @@ export function registerArbitrationTools(server: McpServer): void {
         "Disputes on COVENANT V5: file, stake, rule, settle, and void. One arbiter per dispute, signature-checked rulings, escrow settlement, and a staleness window for disputes nobody rules.\n\n" +
         "ACTIONS:\n" +
         "  create — File a dispute on an escrow task (needs taskId, evidenceHash). Caller must be the task's client or worker. Free apart from gas. The task moves to Disputed, which freezes release until it is settled. Reverts NotParty for anyone else and NotDisputable unless the task is Funded, Submitted or already Disputed.\n" +
-        "  stake — Stake ETH on the dispute (needs disputeId, amount >= 0.001). Costs the amount, held by the arbitration contract until settlement. The losing side of a clear ruling forfeits 10% of its stake to the winner; a Split award returns both stakes untouched. Reverts InsufficientStake below the minimum.\n" +
+        "  stake — Stake ETH on the dispute (needs disputeId, amount >= 0.001). Costs the amount, held by the arbitration contract until settlement. The losing side of a clear ruling forfeits 50% of its stake to the winner (STAKE_SLASH_BPS is 5000), so a 0.01 ETH stake loses 0.005 ETH; a Split award returns both stakes untouched. Reverts InsufficientStake below the minimum.\n" +
         "  rule — Record the arbiter's ruling (needs disputeId, ruling 1/2/3, splitBps). Gas only. Only the arbiter address may call it, and the ruling must carry the arbiter's own signature; the connected wallet signs it when the caller is the arbiter. For Split, splitBps is the WORKER's share (0-10000); ClientWins is 10000 client basis points and WorkerWins is 0. Reverts AlreadyRuled, AlreadySettled or InvalidSplit.\n" +
         "  settle — Execute a recorded ruling (needs disputeId). Anyone may call it once a ruling exists and its window has passed. It hands the split to the escrow, which pays the client and the worker and closes the task as Settled, then returns both stakes. Reverts NotRuled before a ruling exists, ChallengePending while a challenge is open, RulingDelayNotPassed until the ruling delay has elapsed (three days by default, counted from the appeal when one was resolved), AlreadySettled, or NotDisputable if the task already left Disputed.\n" +
         "  post_bond — Post ETH to the arbiter bond (needs amount). Arbiter only, gas plus the amount, held by the arbitration contract. A ruling is refused until the arbiter has enough free bond to cover the dispute: the larger of the minimum bond and the task amount times the bond rate. Reverts NotArbiter, or BondTooSmall on a zero amount.\n" +
@@ -123,7 +123,7 @@ export function registerArbitrationTools(server: McpServer): void {
               confirmationRequired: true,
               action: "Stake on dispute #" + args.disputeId,
               cost: formatEther(amountWei) + " ETH",
-              reason: "Held by the arbitration contract until the dispute settles. A clear loss forfeits 10% of the stake to the other side.",
+              reason: "Held by the arbitration contract until the dispute settles. A clear loss forfeits 50% of the stake (STAKE_SLASH_BPS 5000) to the other side; a split award returns it whole.",
               toProceed: "Call corven_arbitration again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }

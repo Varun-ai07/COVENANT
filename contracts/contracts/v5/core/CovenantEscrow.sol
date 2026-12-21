@@ -133,21 +133,18 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     uint256 public constant VERDICT_FUTURE_SKEW = 5 minutes;
     /// @notice Highest score a verifier may report.
     uint16 public constant MAX_SCORE = 100;
-    /// @notice Default quality bar. Mirrors the client-side convention of 70/100.
-    uint8 public constant DEFAULT_VERIFICATION_THRESHOLD = 70;
-
-    /// @notice Lowest threshold the owner may set: one above the highest score the
-    ///         verifier's non-pass bands can produce.
+    /// @notice The one score that means "the verifier passed this".
     /// @dev The verifier bands are 0-39 fail, 40-69 inconclusive, 80-100 pass
     ///      (mcp/src/lib/verify.ts: FAIL_BAND_MAX 39, INCONCLUSIVE_BAND_MAX 69,
-    ///      PASS_BAND_MIN 80). A threshold at or below 69 would pay for a score the
-    ///      verifier refuses to call a pass, and a document is capped in the
-    ///      inconclusive band precisely so it can never release money on its own.
-    uint8 public constant MIN_VERIFICATION_THRESHOLD = 70;
+    ///      PASS_BAND_MIN 80). This is PASS_BAND_MIN: the lowest score the verifier
+    ///      can ever call a pass, and therefore the only pass line that agrees with
+    ///      it in both directions. A line below it pays for a score the verifier
+    ///      calls an inconclusive or a failure - a 75 is above 70 and is not a pass
+    ///      in its book - and a line above it refuses every legitimate pass.
+    uint8 public constant PASS_SCORE = 80;
 
-    /// @notice Highest threshold the owner may set: the lowest score the verifier
-    ///         can ever call a pass. Above it the escrow would refuse a pass.
-    uint8 public constant MAX_VERIFICATION_THRESHOLD = 80;
+    /// @notice The bar. It is PASS_SCORE and cannot be moved off it.
+    uint8 public constant DEFAULT_VERIFICATION_THRESHOLD = PASS_SCORE;
 
     // ── Reputation deltas (see README "Reputation") ────────────────
     int16 public constant WORKER_COMPLETION_BONUS = 50;
@@ -677,6 +674,9 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         VerdictRecord storage verdict = _verdicts[taskId];
         if (verdictNonce[taskId] == 0) revert NoVerdict();
         if (verdict.deliverableHash != task.metaHash) revert NoVerdict();
+        // A failing verdict is the mirror of a passing one, so it is held to the
+        // same pass line: only a score the verifier would refuse to call a pass can
+        // refund the client.
         // The same three checks the release path makes. A failing verdict moves the
         // client's money, so it is worth exactly as much as a passing one: it has
         // to name a signer, that signer cannot be a party to the task, and it has
@@ -686,6 +686,7 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         if (verdict.signer != verifier) revert NoVerdict();
         if (verdictEpoch[taskId] != verifierEpoch) revert NoVerdict();
         if (verdict.signer == task.worker || verdict.signer == task.client) revert NoVerdict();
+        if (verdict.score >= PASS_SCORE) revert VerdictPassed();
         if (verdict.score >= verdict.threshold) revert VerdictPassed();
 
         refunded = task.amount;
@@ -934,7 +935,13 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         // Belt and braces for verdicts recorded before submitVerdict refused a
         // self-judging signer: they stay on record, and they must not pay out.
         if (verdict.signer == task.worker || verdict.signer == task.client) revert NoPassingVerdict();
+        // The pass line. This is the verifier's own PASS_BAND_MIN, not a number the
+        // owner can move: a 75 is above the old default of 70 and is not a pass in
+        // the verifier's book, so it must not release money here either.
+        if (verdict.score < PASS_SCORE) revert NoPassingVerdict();
         // Judged against the bar that was in force when this verdict was accepted.
+        // The bar is PASS_SCORE today, so this only bites on a verdict recorded
+        // under an older, stricter policy.
         if (verdict.score < verdict.threshold) revert NoPassingVerdict();
     }
 
@@ -1001,18 +1008,17 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         emit VerifierUpdated(addr);
     }
 
-    /// @notice Move the quality bar, inside the band the verifier's own scoring
-    ///         defines.
+    /// @notice Kept for ABI compatibility, and it accepts only the one value that is
+    ///         the policy.
     /// @dev The bar is not free policy: it is the line between "the verifier called
-    ///      this a pass" and "it did not". Outside MIN/MAX_VERIFICATION_THRESHOLD
-    ///      the escrow would either pay for a score the verifier calls a failure or
-    ///      an inconclusive, or refuse the lowest score it calls a pass.
+    ///      this a pass" and "it did not", and there is exactly one such line. The
+    ///      call remains so an operator script that sets 80 succeeds and one that
+    ///      tries to move it fails loudly here instead of paying for a score the
+    ///      verifier never called a pass.
     function setVerificationThreshold(uint8 threshold) external onlyOwner {
-        if (threshold < MIN_VERIFICATION_THRESHOLD || threshold > MAX_VERIFICATION_THRESHOLD) {
-            revert ThresholdOutOfBand();
-        }
-        verificationThreshold = threshold;
-        emit VerificationThresholdUpdated(threshold);
+        if (threshold != PASS_SCORE) revert ThresholdOutOfBand();
+        verificationThreshold = PASS_SCORE;
+        emit VerificationThresholdUpdated(PASS_SCORE);
     }
 
     function pause() external onlyOwner { _pause(); }
