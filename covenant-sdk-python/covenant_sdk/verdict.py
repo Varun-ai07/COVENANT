@@ -77,12 +77,32 @@ def decode_verdict_record(raw: Union[str, bytes]) -> Dict[str, Any]:
             )
         signer = "0x" + sixth[24:]
 
+    # Widths are checked here because Python integers have none. A garbage-high score
+    # matters beyond tidiness: the auto-verifier keeps a recorded verdict when it is at
+    # or above the bar, so an impossible score would stop it scoring rather than lower a
+    # passing verdict.
+    score = word(0)
+    threshold = word(4)
+    issued_at = word(1)
+    if score > 100:
+        raise NotAVerdictRecord(
+            "getVerdict returned a score of %d, which is not a score out of 100" % score
+        )
+    if threshold > 100:
+        raise NotAVerdictRecord(
+            "getVerdict returned a threshold of %d, which is not a bar out of 100" % threshold
+        )
+    if issued_at >= 1 << 64:
+        raise NotAVerdictRecord(
+            "getVerdict returned issuedAt %d, which does not fit a uint64" % issued_at
+        )
+
     return {
-        "score": word(0),
-        "issued_at": word(1),
+        "score": score,
+        "issued_at": issued_at,
         "nonce": word(2),
         "deliverable_hash": "0x" + body[3 * 64 : 4 * 64],
-        "threshold": word(4),
+        "threshold": threshold,
         "signer": signer,
     }
 

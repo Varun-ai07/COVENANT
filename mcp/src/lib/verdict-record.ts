@@ -99,6 +99,21 @@ export function decodeVerdictRecord(raw: Hex): OnChainVerdictRecord {
     `0x${body.slice(0, 64 * WORDS)}` as Hex,
   );
 
+  // Widths are checked because a decoder will not do it for us: viem reads a uint8 as
+  // whatever the word holds, and Python's int has no width at all. A garbage-high score
+  // matters beyond tidiness: the auto-verifier keeps a recorded verdict when it is at or
+  // above the bar, so an impossible score would make it stop scoring rather than lower a
+  // passing verdict.
+  if (Number(score) > 100) {
+    throw new Error(`getVerdict returned a score of ${Number(score)}, which is not a score out of 100`);
+  }
+  if (Number(threshold) > 100) {
+    throw new Error(`getVerdict returned a threshold of ${Number(threshold)}, which is not a bar out of 100`);
+  }
+  if (issuedAt >= 1n << 64n) {
+    throw new Error(`getVerdict returned issuedAt ${issuedAt}, which does not fit a uint64`);
+  }
+
   // The signer is the low 20 bytes of the sixth word. An address word carries zeros
   // in its high 12 bytes; anything else there is not an address, and reading the low
   // 20 bytes anyway would invent a signer out of a corrupted word.
