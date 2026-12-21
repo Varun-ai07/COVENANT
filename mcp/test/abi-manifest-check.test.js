@@ -35,7 +35,8 @@ function buildTree() {
   symlinkSync(ARTIFACTS, join(root, "contracts", "artifacts", "contracts"), "dir");
   cpSync(join(ROOT, "contracts", "scripts", "abi-copies.json"), join(root, "contracts", "scripts", "abi-copies.json"));
   // Only the manifest dirs that hold a copy of the contract under test.
-  const contract = "ParallelTaskBatch";
+  const entry = MANIFEST.contracts.find((e) => e.copy === "ParallelTaskBatch");
+  const contract = entry.copy;
   for (const dir of MANIFEST.copies) {
     const from = join(ROOT, dir, `${contract}.json`);
     if (!existsSync(from)) continue;
@@ -50,11 +51,23 @@ function buildTree() {
   // A manifest for a contract whose artifact is not in the temp tree would fail
   // the run for the wrong reason, so narrow the manifest to what is copied.
   const manifest = JSON.parse(readFileSync(join(root, "contracts", "scripts", "abi-copies.json"), "utf8"));
-  manifest.contracts = { [contract]: manifest.contracts[contract] };
+  manifest.contracts = [entry];
   manifest.generated = [];
   manifest.unavailable = {};
   writeFileSync(join(root, "contracts", "scripts", "abi-copies.json"), JSON.stringify(manifest, null, 2));
   return { root, contract };
+}
+
+function runSync(root) {
+  try {
+    const out = execFileSync(process.execPath, [join(ROOT, "contracts", "scripts", "sync-abis.cjs"), "--root", root], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { code: 0, out };
+  } catch (e) {
+    return { code: e.status, out: `${e.stdout || ""}${e.stderr || ""}` };
+  }
 }
 
 function runCheck(root) {
@@ -99,6 +112,43 @@ test("the check fails and names the function when a shipped manifest loses one",
     assert.equal(code, 1, `expected drift to fail the check, got exit ${code}:\n${out}`);
     assert.match(out, /reclaimExpiredTask/, "the failure must name the missing function");
     assert.match(out, /missing from the copy/, "the failure must say what kind of drift it is");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sync repairs a bare-array copy that was emptied", () => {
+  if (!existsSync(ARTIFACTS)) {
+    console.log("skip: no compiled artifacts (cd contracts && npx hardhat compile)");
+    return;
+  }
+  // Groth16VerifierReputation.json ships as a bare ABI array, not an
+  // artifact-shaped object. The writer used to compare next.abi in that case,
+  // which is undefined on both sides, so an emptied copy was reported "in sync"
+  // and never repaired.
+  const root = mkdtempSync(join(tmpdir(), "abi-sync-"));
+  try {
+    mkdirSync(join(root, "contracts", "artifacts"), { recursive: true });
+    mkdirSync(join(root, "contracts", "scripts"), { recursive: true });
+    mkdirSync(join(root, "mcp", "src", "abis"), { recursive: true });
+    symlinkSync(ARTIFACTS, join(root, "contracts", "artifacts", "contracts"), "dir");
+    const manifest = JSON.parse(readFileSync(join(ROOT, "contracts", "scripts", "abi-copies.json"), "utf8"));
+    const entry = manifest.contracts.find((e) => e.copy === "Groth16VerifierReputation");
+    manifest.contracts = [entry];
+    manifest.copies = ["mcp/src/abis"];
+    manifest.buildOutput = [];
+    manifest.generated = [];
+    manifest.unavailable = {};
+    writeFileSync(join(root, "contracts", "scripts", "abi-copies.json"), JSON.stringify(manifest, null, 2));
+    const copyPath = join(root, "mcp", "src", "abis", `${entry.copy}.json`);
+    writeFileSync(copyPath, "[]\n");
+
+    const sync = runSync(root);
+    assert.equal(sync.code, 0, `sync should succeed, got:\n${sync.out}`);
+    const repaired = JSON.parse(readFileSync(copyPath, "utf8"));
+    assert.ok(Array.isArray(repaired) && repaired.length > 0, "sync must restore the bare-array copy");
+    const after = runCheck(root);
+    assert.equal(after.code, 0, `the repaired copy must pass the check, got:\n${after.out}`);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

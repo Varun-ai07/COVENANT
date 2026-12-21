@@ -1,31 +1,108 @@
 {
-  "_comment": "Every committed copy of a contract ABI, and where its compiled artifact lives. contracts/scripts/sync-abis.cjs writes these copies; scripts/check-abis.mjs fails when one drifts from the compiled artifact. Add a contract here when a package starts shipping its ABI.",
+  "_comment": "Every committed copy of a contract ABI, keyed by the artifact it must match rather than by contract name: contracts/contracts/CapabilityVerifier.sol and ReputationVerifier.sol both declare a contract called Groth16Verifier, so a name-keyed map silently compares only one of them. contracts/scripts/sync-abis.cjs writes these copies; scripts/check-abis.mjs fails when one drifts.",
   "artifactRoot": "contracts/artifacts/contracts",
-  "contracts": {
-    "CovenantIdentity": "v5/core/CovenantIdentity.sol/CovenantIdentity.json",
-    "CovenantEscrow": "v5/core/CovenantEscrow.sol/CovenantEscrow.json",
-    "CovenantArbitration": "v5/core/CovenantArbitration.sol/CovenantArbitration.json",
-    "CovenantAttestation": "v5/core/CovenantAttestation.sol/CovenantAttestation.json",
-    "CovenantSettlement": "v5/core/CovenantSettlement.sol/CovenantSettlement.json",
-    "CovenantGovernance": "v5/core/CovenantGovernance.sol/CovenantGovernance.json",
-    "AgentCollective": "v5/extensions/AgentCollective.sol/AgentCollective.json",
-    "COVENANTRouter": "v5/extensions/COVENANTRouter.sol/COVENANTRouter.json",
-    "GrantProgram": "v5/extensions/GrantProgram.sol/GrantProgram.json",
-    "InsurancePool": "v5/extensions/InsurancePool.sol/InsurancePool.json",
-    "MultiTokenEscrow": "v5/extensions/MultiTokenEscrow.sol/MultiTokenEscrow.json",
-    "ParallelTaskBatch": "v5/extensions/ParallelTaskBatch.sol/ParallelTaskBatch.json",
-    "RevisionManager": "v5/extensions/RevisionManager.sol/RevisionManager.json",
-    "TrainingMarketplace": "v5/extensions/TrainingMarketplace.sol/TrainingMarketplace.json",
-    "AgentRegistry": "AgentRegistry.sol/AgentRegistry.json",
-    "AgentInsurance": "AgentInsurance.sol/AgentInsurance.json",
-    "AgentWallet": "AgentWallet.sol/AgentWallet.json",
-    "DisputeArbitration": "DisputeArbitration.sol/DisputeArbitration.json",
-    "LitProtocolIntegration": "LitProtocolIntegration.sol/LitProtocolIntegration.json",
-    "OpenTaskMarket": "OpenTaskMarket.sol/OpenTaskMarket.json",
-    "ReceiptVerifier": "ReceiptVerifier.sol/ReceiptVerifier.json",
-    "TaskEscrow": "TaskEscrow.sol/TaskEscrow.json",
-    "Groth16Verifier": "CapabilityVerifier.sol/Groth16Verifier.json"
-  },
+  "contracts": [
+    {
+      "artifact": "v5/core/CovenantIdentity.sol/CovenantIdentity.json",
+      "copy": "CovenantIdentity"
+    },
+    {
+      "artifact": "v5/core/CovenantEscrow.sol/CovenantEscrow.json",
+      "copy": "CovenantEscrow"
+    },
+    {
+      "artifact": "v5/core/CovenantArbitration.sol/CovenantArbitration.json",
+      "copy": "CovenantArbitration"
+    },
+    {
+      "artifact": "v5/core/CovenantAttestation.sol/CovenantAttestation.json",
+      "copy": "CovenantAttestation"
+    },
+    {
+      "artifact": "v5/core/CovenantSettlement.sol/CovenantSettlement.json",
+      "copy": "CovenantSettlement"
+    },
+    {
+      "artifact": "v5/core/CovenantGovernance.sol/CovenantGovernance.json",
+      "copy": "CovenantGovernance"
+    },
+    {
+      "artifact": "v5/extensions/AgentCollective.sol/AgentCollective.json",
+      "copy": "AgentCollective"
+    },
+    {
+      "artifact": "v5/extensions/COVENANTRouter.sol/COVENANTRouter.json",
+      "copy": "COVENANTRouter"
+    },
+    {
+      "artifact": "v5/extensions/GrantProgram.sol/GrantProgram.json",
+      "copy": "GrantProgram"
+    },
+    {
+      "artifact": "v5/extensions/InsurancePool.sol/InsurancePool.json",
+      "copy": "InsurancePool"
+    },
+    {
+      "artifact": "v5/extensions/MultiTokenEscrow.sol/MultiTokenEscrow.json",
+      "copy": "MultiTokenEscrow"
+    },
+    {
+      "artifact": "v5/extensions/ParallelTaskBatch.sol/ParallelTaskBatch.json",
+      "copy": "ParallelTaskBatch"
+    },
+    {
+      "artifact": "v5/extensions/RevisionManager.sol/RevisionManager.json",
+      "copy": "RevisionManager"
+    },
+    {
+      "artifact": "v5/extensions/TrainingMarketplace.sol/TrainingMarketplace.json",
+      "copy": "TrainingMarketplace"
+    },
+    {
+      "artifact": "AgentRegistry.sol/AgentRegistry.json",
+      "copy": "AgentRegistry"
+    },
+    {
+      "artifact": "AgentInsurance.sol/AgentInsurance.json",
+      "copy": "AgentInsurance"
+    },
+    {
+      "artifact": "AgentWallet.sol/AgentWallet.json",
+      "copy": "AgentWallet"
+    },
+    {
+      "artifact": "DisputeArbitration.sol/DisputeArbitration.json",
+      "copy": "DisputeArbitration"
+    },
+    {
+      "artifact": "LitProtocolIntegration.sol/LitProtocolIntegration.json",
+      "copy": "LitProtocolIntegration"
+    },
+    {
+      "artifact": "OpenTaskMarket.sol/OpenTaskMarket.json",
+      "copy": "OpenTaskMarket"
+    },
+    {
+      "artifact": "ReceiptVerifier.sol/ReceiptVerifier.json",
+      "copy": "ReceiptVerifier"
+    },
+    {
+      "artifact": "TaskEscrow.sol/TaskEscrow.json",
+      "copy": "TaskEscrow"
+    },
+    {
+      "artifact": "CapabilityVerifier.sol/Groth16Verifier.json",
+      "copy": "Groth16Verifier"
+    },
+    {
+      "artifact": "CapabilityVerifier.sol/Groth16Verifier.json",
+      "copy": "Groth16VerifierCapability"
+    },
+    {
+      "artifact": "ReputationVerifier.sol/Groth16Verifier.json",
+      "copy": "Groth16VerifierReputation"
+    }
+  ],
   "copies": [
     "mcp/src/abis",
     "covenant-sdk/src/contracts",
@@ -43,9 +120,7 @@
     }
   ],
   "unavailable": {
-    "CapabilityVerifier": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile",
-    "Groth16VerifierCapability": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile",
-    "Groth16VerifierReputation": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile",
-    "ReputationVerifier": "generated with the circom/snarkjs circuit build (contracts/circuits), not by npx hardhat compile"
+    "CapabilityVerifier": "the CapabilityVerifier wrapper contract's Solidity source is not in this tree, so hardhat compiles no artifact for it; only its Groth16Verifier is compiled and checked",
+    "ReputationVerifier": "the ReputationVerifier wrapper contract's Solidity source is not in this tree, so hardhat compiles no artifact for it; only its Groth16Verifier is compiled and checked"
   }
 }
