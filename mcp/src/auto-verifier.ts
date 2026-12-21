@@ -724,6 +724,15 @@ export class AutoVerifier {
     const scanBudget = Number(process.env.COVENANT_RECONCILE_SCAN ?? 50);
     const batchSize = Math.max(1, Number(process.env.COVENANT_RECONCILE_BATCH ?? 10));
     const maxJobs = Number(process.env.COVENANT_RECONCILE_MAX ?? 10);
+    // The event poll reads the newest COVENANT_LOOKBACK_BLOCKS of TaskSubmitted
+    // logs, so a submission still inside that window is one the poll is about to
+    // hand this service itself. A task with no verdict is left alone until it is
+    // well past the window: the grace is twice the lookback by default, and
+    // COVENANT_RECONCILE_GRACE_BLOCKS overrides it. The gate below says why a
+    // verdictless task is ever scored at all.
+    const graceBlocks = BigInt(
+      process.env.COVENANT_RECONCILE_GRACE_BLOCKS ?? Number(process.env.COVENANT_LOOKBACK_BLOCKS ?? 6000) * 2
+    );
     const named = (process.env.COVENANT_RECONCILE_TASKS ?? "")
       .split(",")
       .map((v) => Number(v.trim()))
@@ -766,11 +775,11 @@ export class AutoVerifier {
         if (passing) continue;
 
         const nonce = Number(await this.readEscrow<bigint>("verdictNonce", [BigInt(taskId)]));
-        // A task with no verdict at all is not this pass's work. It is a submission
-        // waiting for a verifier somebody chose, and writing one here would be the
-        // service starting a job nobody asked for rather than finishing one that is
-        // stranded by a verdict the escrow will not release.
-        if (nonce === 0) continue;
+
+        // Found once per task: the verdictless path needs the submission's block to
+        // date it, and the job needs the same block to read its attestation.
+        let submissionBlock: bigint | undefined;
+        let submissionBlockKnown = false;
 
         // One job per verdict record. A record whose job finished is not scored
         // again because the pass runs every few minutes; a record whose job failed
@@ -792,6 +801,35 @@ export class AutoVerifier {
           }
         }
 
+        // A Submitted task with no verdict is stranded, not routed to somebody else.
+        // The escrow has one verifier address for the whole contract (`setVerifier`)
+        // and no per-task routing anywhere: TaskStorage carries no verifier field and
+        // createTask takes only worker, amount, deadline and metaHash. So a
+        // verdictless submission is never waiting for "a verifier somebody chose" -
+        // it is work the one verifier never picked up, and nothing else can move it:
+        // claimVerifiedTask and completeTask both require a verdict that is present
+        // and passing (CovenantEscrow._requirePassingVerdict), and the escrow has no
+        // timeout path for a Submitted task with neither. Left alone it is stuck for
+        // the client and the worker permanently.
+        //
+        // It is still not scored on sight. The poll reads the newest
+        // COVENANT_LOOKBACK_BLOCKS of TaskSubmitted logs, and a submission inside
+        // that window is one the poll is about to pick up itself: scoring it here
+        // would run the same deliverable twice and write two verdicts for one
+        // submission. So the pass waits until the submission is
+        // COVENANT_RECONCILE_GRACE_BLOCKS old - comfortably past the poll's window -
+        // and only then finishes what the poll can no longer see. A task whose
+        // submission log is not found within COVENANT_RECONCILE_BLOCK_WINDOW is past
+        // any grace period and is dated as old.
+        if (nonce === 0) {
+          submissionBlock = await this.submissionBlockFor(taskId);
+          submissionBlockKnown = true;
+          if (submissionBlock !== undefined) {
+            const tip = await this.publicClient.getBlockNumber();
+            if (tip - submissionBlock < graceBlocks) continue;
+          }
+        }
+
         const previous = await this.readEscrow<{ score: number; threshold: number }>("getVerdict", [BigInt(taskId)]);
         const recorded = Number(previous.score);
         const recordedThreshold = Number(previous.threshold);
@@ -807,8 +845,9 @@ export class AutoVerifier {
 
         // The attestation log lives in the block the submission was mined in, and a
         // reconciliation job has no event to carry that block. Find it the same way
-        // the poll would have, inside the budget the search is allowed.
-        const submissionBlock = await this.submissionBlockFor(taskId);
+        // the poll would have, inside the budget the search is allowed - unless the
+        // verdictless path above already looked it up to date the task.
+        if (!submissionBlockKnown) submissionBlock = await this.submissionBlockFor(taskId);
         // Not awaited: the pass must not hold itself open for a clone and a build.
         void this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock, {
           key,

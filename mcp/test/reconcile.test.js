@@ -12,11 +12,35 @@ import { AutoVerifier } from "../src/auto-verifier.js";
 const WORKER = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 const CLIENT = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 const HASH = "0x" + "11".repeat(32);
+/** The tip the stub chain reports. Age is counted from here. */
+const TIP = 100;
+/**
+ * The grace period these checks run under, in blocks.
+ *
+ * Set explicitly rather than left to the default, which is twice the poll's
+ * lookback: a test that names the line it is testing against reads better than one
+ * that depends on 12000.
+ */
+const GRACE_BLOCKS = "50";
+function withGrace(body) {
+    const previous = process.env.COVENANT_RECONCILE_GRACE_BLOCKS;
+    process.env.COVENANT_RECONCILE_GRACE_BLOCKS = GRACE_BLOCKS;
+    return body().finally(() => {
+        if (previous === undefined)
+            delete process.env.COVENANT_RECONCILE_GRACE_BLOCKS;
+        else
+            process.env.COVENANT_RECONCILE_GRACE_BLOCKS = previous;
+    });
+}
+/** The submission block the pass reads for a task, from the table. */
+function submissionBlockFor(tasks) {
+    return async (taskId) => BigInt(tasks[Number(taskId)]?.submittedAtBlock ?? TIP);
+}
 /** A chain that answers from a table, and can fail one read the way a provider does. */
 function stubClient(tasks, failOn) {
     return {
         getChainId: async () => 31337,
-        getBlockNumber: async () => 100n,
+        getBlockNumber: async () => BigInt(TIP),
         getLogs: async () => [],
         readContract: async ({ functionName, args }) => {
             if (failOn && functionName === failOn)
@@ -56,7 +80,7 @@ async function runPass(tasks, failOn) {
     verifier.queueVerification = async (taskId) => {
         queued.push(Number(taskId));
     };
-    verifier.submissionBlockFor = async () => 1n;
+    verifier.submissionBlockFor = submissionBlockFor(tasks);
     const result = await verifier.findStrandedTasks();
     return { result, queued, verifier };
 }
@@ -65,14 +89,36 @@ test("a Submitted task whose recorded verdict is below the pass line is re-score
     assert.deepEqual(queued, [1]);
     assert.equal(result.queued, 1);
 });
-test("a Submitted task with no verdict is left for a verifier somebody chose", async () => {
-    const { queued } = await runPass({ 1: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false } });
-    assert.deepEqual(queued, []);
-});
-test("a task that already passes, or is no longer Submitted, is left alone", async () => {
+test("a verdictless task younger than the grace period is left to the event poll", () => withGrace(async () => {
+    // Ten blocks old, against a fifty block grace: still inside the window the
+    // poll reads, so the poll is the one that should score it.
     const { queued } = await runPass({
-        1: { status: 3, nonce: 1, score: 90, threshold: 80, passing: true },
-        2: { status: 5, nonce: 1, score: 75, threshold: 70, passing: false },
+        1: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false, submittedAtBlock: TIP - 10 },
+    });
+    assert.deepEqual(queued, [], "a fresh submission is not this pass's work");
+}));
+test("a verdictless task older than the grace period is queued and re-scored", () => withGrace(async () => {
+    // The common stranded case: Submitted, no verdict at all, and past the poll's
+    // window. Nothing else in the escrow can move it, so the pass must.
+    const { scored, verdicts } = await runPipeline({
+        1: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false, submittedAtBlock: 1 },
+    });
+    assert.equal(scored.length, 1, "the deliverable is scored");
+    assert.deepEqual(verdicts, [{ taskId: 1, score: 62 }], "and a verdict is what the service would sign");
+}));
+test("a below-line verdict is re-scored whatever the age of the submission", () => withGrace(async () => {
+    // The grace period exists for the verdictless path only. A recorded verdict is
+    // proof the poll already ran, so gating this one would break what works.
+    const { queued } = await runPass({
+        1: { status: 3, nonce: 1, score: 75, threshold: 70, passing: false, submittedAtBlock: TIP - 1 },
+    });
+    assert.deepEqual(queued, [1], "a fresh submission with a recorded verdict is still stranded work");
+}));
+test("a task that already passes, or is no longer Submitted, is left alone", async () => {
+    // Both old enough that the grace period is not the reason they are skipped.
+    const { queued } = await runPass({
+        1: { status: 3, nonce: 1, score: 90, threshold: 80, passing: true, submittedAtBlock: 1 },
+        2: { status: 5, nonce: 1, score: 75, threshold: 70, passing: false, submittedAtBlock: 1 },
     });
     assert.deepEqual(queued, []);
 });
@@ -177,7 +223,7 @@ async function runPipeline(tasks) {
         rpcUrl: "http://127.0.0.1:8545",
         publicClient: stubClient(tasks),
     });
-    verifier.submissionBlockFor = async () => 1n;
+    verifier.submissionBlockFor = submissionBlockFor(tasks);
     // The pipeline's two ends: what the verifier would score, and the verdict it
     // would sign. Everything between them is the real code.
     verifier.resolveAttestation = async () => ({
@@ -208,10 +254,11 @@ test("a stranded task with a below-pass verdict is re-scored and a verdict is su
     assert.equal(scored.length, 1, "the deliverable is scored again");
     assert.deepEqual(verdicts, [{ taskId: 1, score: 62 }], "the new score is what the service would sign");
 });
-test("a task the escrow already passes, has no verdict for, or is not Submitted is never scored", async () => {
+test("a task the escrow already passes, has no verdict for yet, or is not Submitted is never scored", async () => {
     const { scored, verdicts } = await runPipeline({
         1: { status: 3, nonce: 1, score: 90, threshold: 80, passing: true },
-        2: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false },
+        // 2 is verdictless but young: the event poll's to pick up, not the pass's.
+        2: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false, submittedAtBlock: TIP - 1 },
         3: { status: 5, nonce: 1, score: 75, threshold: 70, passing: false },
     });
     assert.equal(scored.length, 0, "nothing is cloned or run");

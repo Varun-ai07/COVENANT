@@ -70,9 +70,12 @@ every `COVENANT_RECONCILE_INTERVAL_MS` (default five minutes), reads the escrow'
 state rather than its log, and queues a verification job for any task in `Submitted`
 with no passing verdict - `COVENANT_RECONCILE_WINDOW` newest tasks (default 200), at
 most `COVENANT_RECONCILE_MAX` jobs per pass (default 10), one job per (task, verdict
-nonce). What it has handled is written to the `verifier_reconciled` store, so a
-restart does not re-score a record it already acted on and the in-memory job table is
-a cache rather than the only record. A task older than the window is named explicitly
+nonce). A task with no verdict at all is held until its submission is
+`COVENANT_RECONCILE_GRACE_BLOCKS` old (default twice `COVENANT_LOOKBACK_BLOCKS`), so a
+fresh submission is left to the event poll instead of being scored twice. What it has
+handled is written to the `verifier_reconciled` store, so a restart does not re-score a
+record it already acted on and the in-memory job table is a cache rather than the only
+record. A task older than the window is named explicitly
 in `COVENANT_RECONCILE_TASKS=<id,...>`, which the pass examines regardless of age;
 `verifier-bot.ts pending` lists everything in `Submitted` for an operator who would
 rather look before naming it.
