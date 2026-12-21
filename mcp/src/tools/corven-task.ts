@@ -113,6 +113,8 @@ const schema = z.object({
   verifierSignature: z.string().optional(),
   // Dispute settlement (action: settle_dispute): the client's share in basis points.
   clientBps: z.number().optional(),
+  /** Dispute filing (action: dispute): the bytes32 evidence hash the arbiter rules on. */
+  evidenceHash: z.string().optional().describe("32-byte hex evidence hash for action 'dispute'; the arbiter's only input, so it is required rather than defaulted."),
   success: z.boolean().optional(),
   milestoneIndex: z.number().optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional().default("medium"),
@@ -168,6 +170,55 @@ async function computeTreeId(repoUrl: string, commit: string, path: string): Pro
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * What to tell the caller after a two-transaction dispute.
+ *
+ * Two transactions cannot be atomic, so the only honest report is one that names
+ * exactly how far it got. The dangerous state is the half-done one - escrow
+ * frozen, arbiter unaware - and it must never read as success: the user would
+ * believe they had disputed and the money would sit frozen with no ruling coming.
+ */
+export function disputeOutcome(input: {
+  taskId: string;
+  freezeHash: string;
+  fileHash: string | null;
+  fileStatus: "success" | "failed" | "error" | "prepared" | null;
+  fileError: string | null;
+  disputeId: number | null;
+}) {
+  const { taskId, freezeHash, fileHash, fileStatus, fileError, disputeId } = input;
+  if (fileHash && fileStatus === "success" && disputeId !== null) {
+    return {
+      filed: true,
+      title: `Dispute filed on task #${taskId}`,
+      reason: "",
+      next: "",
+      result: {
+        taskId,
+        disputeId: String(disputeId),
+        evidenceHash: "recorded on the arbitration contract",
+        freezeTx: freezeHash,
+        fileTx: fileHash,
+        state: "The task is Disputed and the arbiter has the dispute. Each side may stake 0.001 ETH or more with corven_arbitration action 'stake'; a clear loss forfeits half the stake. Settlement needs a ruling, then corven_arbitration action 'settle'.",
+      },
+    };
+  }
+  return {
+    filed: false,
+    title: `Task #${taskId} is FROZEN but the dispute was NOT filed`,
+    reason:
+      `The escrow transaction succeeded (${freezeHash}), so the task is Disputed and release is frozen. ` +
+      `CovenantArbitration.createDispute did not succeed${fileError ? `: ${fileError}` : fileStatus ? ` (status ${fileStatus})` : ""}. ` +
+      "No dispute id exists, so no arbiter has this dispute and no ruling can come. " +
+      "The only exits from here are the escrow owner settling the task, or a 14-day void that leaves the escrow locked.",
+    next:
+      "Retry only the filing half, which is idempotent while the task stays Disputed: " +
+      `corven_arbitration({ action: 'create', taskId: ${taskId}, evidenceHash: '<the same 0x... hash>', confirm: true }). ` +
+      "Do not run corven_task dispute again: the freeze already happened.",
+    result: null,
+  };
 }
 
 export function registerTaskTools(server: McpServer): void {
@@ -487,19 +538,90 @@ export function registerTaskTools(server: McpServer): void {
         }
 
         if (action === "dispute") {
+          // Disputing is two on-chain steps, and a user who says "dispute" means
+          // both: the escrow freezes the money, and the arbiter gets a dispute it
+          // can rule on. Doing only the first used to leave a Disputed task the
+          // arbiter had never heard of, with no exit but the owner settling it.
+          const taskIdBig = requireTaskId(args.taskId);
+          const evidence = (args.evidenceHash ?? "").trim();
+          if (!evidence) {
+            return formatStructuredError(
+              "dispute needs evidenceHash.",
+              "A dispute is only worth filing if the arbiter has something to rule on: CovenantArbitration.createDispute stores a bytes32 evidence hash and nothing else. This tool will not invent one.",
+              "Hash your evidence bundle (or an IPFS CID) to 32 bytes and pass it: corven_task({ action: 'dispute', taskId: N, evidenceHash: '0x...', confirm: true }).",
+              false
+            );
+          }
+          if (!/^0x[0-9a-fA-F]{64}$/.test(evidence)) {
+            return formatStructuredError(
+              "evidenceHash must be a 32-byte hex value.",
+              `Got ${evidence}, which is not 0x followed by 64 hex characters.`,
+              "Pass the bytes32 hash, not the raw text and not a bare CID.",
+              false
+            );
+          }
+          const arbitrationAddress = (CONTRACTS as unknown as Record<string, Address>).CovenantArbitration;
+          if (!arbitrationAddress) {
+            return formatStructuredError(
+              "No arbitration contract is configured.",
+              "Filing a dispute needs CovenantArbitration. Without it the escrow can be frozen but the arbiter cannot be told, and this tool will not do half the job.",
+              "Set the arbitration address in ~/.covenant/config.json (or COVENANT_ARBITRATION_ADDRESS) and retry.",
+              false
+            );
+          }
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
-              action: "Freeze task #" + args.taskId + " as Disputed",
-              cost: "0 ETH (gas only). This does not file with the arbiter.",
-              reason: "The task moves to Disputed and release is frozen. The arbiter is not told: after this you must call corven_arbitration action 'create' with the same taskId and an evidenceHash, and each side may then stake 0.001 ETH or more. Until that call, only the escrow owner can settle the task.",
-              toProceed: "Call corven_task again with confirm: true, then corven_arbitration action 'create'",
+              action: "File a dispute on task #" + args.taskId,
+              cost: "0 ETH (gas only), two transactions: CovenantEscrow.disputeTask, then CovenantArbitration.createDispute.",
+              reason: "The first freezes the escrow and stops any release. The second puts the dispute in front of the arbiter and is what makes it resolvable. Each side may then stake 0.001 ETH or more, and a clear loss forfeits half of that stake.",
+              evidenceHash: evidence,
+              toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.disputeTask(
-            requireTaskId(args.taskId)
-          );
-          return formatTxResult(await waitAndFormat(hash));
+          const freezeHash = await sdk.disputeTask(taskIdBig);
+          const freeze = await waitAndFormat(freezeHash);
+          if (freeze.status !== "success") {
+            // The first transaction is the only one that ran, so nothing is frozen.
+            return formatTxResult(freeze);
+          }
+          let fileHash: `0x${string}` | null = null;
+          let fileError: string | null = null;
+          try {
+            const walletClient = (await import("../config.js")).getWalletClient();
+            if (!walletClient) throw new Error("Wallet required for dispute filing");
+            fileHash = await walletClient.writeContract({
+              address: arbitrationAddress,
+              abi: loadAbi("CovenantArbitration"),
+              functionName: "createDispute",
+              args: [taskIdBig, evidence as `0x${string}`],
+              chain: (await import("../config.js")).CHAIN,
+              account: (await import("../config.js")).getAccount(),
+            });
+          } catch (e) {
+            fileError = e instanceof Error ? e.message : String(e);
+          }
+          const filed = fileHash ? await waitAndFormat(fileHash) : null;
+          const disputeId = filed && filed.status === "success"
+            ? Number(await getPublicClient().readContract({
+                address: arbitrationAddress,
+                abi: loadAbi("CovenantArbitration"),
+                functionName: "disputeCount",
+                args: [],
+              }))
+            : null;
+          const outcome = disputeOutcome({
+            taskId: String(taskIdBig),
+            freezeHash,
+            fileHash,
+            fileStatus: filed?.status ?? null,
+            fileError,
+            disputeId,
+          });
+          if (!outcome.filed) {
+            return formatStructuredError(outcome.title, outcome.reason, outcome.next, false);
+          }
+          return formatReadResult(outcome.result, outcome.title);
         }
 
         if (action === "submit_milestone") {
