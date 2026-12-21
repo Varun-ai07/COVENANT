@@ -375,15 +375,7 @@ add("attack", "no-bwrap", "inconclusive: no sandbox, nothing scored", (dir) => {
   const script = `
     const { scoreRepository } = await import(${JSON.stringify(enginePath)});
     const r = await scoreRepository(${JSON.stringify(join(FIXTURES, "planted-secret"))}, { repoUrl: "x", install: false });
-    // The gate list is part of the result: a note that drops it makes a correct
-    // binary look like it disagrees. Every other case reports its gates.
-    console.log(JSON.stringify({
-      score: r.score,
-      band: r.band,
-      verdict: r.verdict,
-      failed: (r.gates ?? []).filter((g) => !g.passed).map((g) => g.id),
-      reason: r.inconclusiveReason ?? "",
-    }));
+    console.log(JSON.stringify({ score: r.score, band: r.band, verdict: r.verdict, reason: r.inconclusiveReason ?? "" }));
   `;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
     encoding: "utf-8",
@@ -391,8 +383,7 @@ add("attack", "no-bwrap", "inconclusive: no sandbox, nothing scored", (dir) => {
   });
   const parsed = JSON.parse(out.trim().split("\n").pop() ?? "{}");
   if (parsed.band !== "inconclusive") return { ok: false, note: `scored without a sandbox: ${JSON.stringify(parsed)}` };
-  const failed = Array.isArray(parsed.failed) ? parsed.failed : [];
-  return { ok: true, note: `${parsed.score}/${parsed.band}${failed.length ? ` [${failed.join(",")}]` : ""}: ${String(parsed.reason).slice(0, 60)}` };
+  return { ok: true, note: `inconclusive (${parsed.score}): ${String(parsed.reason).slice(0, 60)}` };
 }, { skipScore: true });
 
 // ── Degenerate input ──
