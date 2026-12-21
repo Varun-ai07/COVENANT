@@ -291,15 +291,25 @@ class TestV5Records(unittest.TestCase):
         self.assertEqual(int(DisputeRuling.Split), 3)
 
     def test_get_verdict_reads_the_fifth_field(self) -> None:
+        # getVerdict is read as raw bytes, not through the shipped ABI: the struct
+        # answers five words on the escrow deployed today and six once the queued
+        # upgrade executes, and an ABI can only describe one of them.
+        five_words = "0x" + "".join(
+            format(value, "064x")
+            for value in (85, 1_700_000_000, 3, int("11" * 32, 16), 70)
+        )
         sdk = CovenantSDK(SDKConfig(chain_id=31337))
-        function = MagicMock()
-        function.call = lambda: (85, 1_700_000_000, 3, b"\x11" * 32, 70)
+        sdk._w3 = MagicMock()  # noqa: SLF001
+        sdk._w3.eth.call = MagicMock(return_value=bytes.fromhex(five_words[2:]))  # noqa: SLF001
         sdk._covenant_escrow = MagicMock()  # noqa: SLF001
-        sdk._covenant_escrow.functions.getVerdict = MagicMock(return_value=function)  # noqa: SLF001
+        sdk._covenant_escrow.address = "0x1764F36fe6b1181e168A8691E5fc2048Fa634B61"  # noqa: SLF001
         verdict = sdk.get_verdict(1)
         self.assertEqual(verdict.score, 85)
         self.assertEqual(verdict.nonce, 3)
         self.assertEqual(verdict.threshold, 70)
+        self.assertEqual(verdict.signer, "0x0000000000000000000000000000000000000000")
+        call = sdk._w3.eth.call.call_args[0][0]  # noqa: SLF001
+        self.assertEqual(call["data"][:10], "0x33f3e74b")
 
 
 class TestArbitrationCalldata(OfflineChain, unittest.TestCase):

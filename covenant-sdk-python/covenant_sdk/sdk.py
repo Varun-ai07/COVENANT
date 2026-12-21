@@ -31,6 +31,7 @@ from .types import (
     TaskData,
     TaskStatus,
 )
+from .verdict import get_verdict_record, signer_or_zero
 
 _ABI_DIR = Path(__file__).parent / "abis"
 
@@ -482,15 +483,20 @@ class CovenantSDK:
         return self._send_transaction(tx)
 
     def get_verdict(self, task_id: int) -> VerdictRecord:
-        """The verdict on record, including the threshold it was judged against."""
-        r = self._covenant_escrow.functions.getVerdict(task_id).call()
+        """The verdict on record, including the threshold it was judged against.
+
+        Read as raw bytes rather than through the shipped ABI: the struct answers
+        five words on the escrow deployed today and six once the upgrade queued in
+        the Safe executes, and an ABI can only describe one of them. See verdict.py.
+        """
+        record = get_verdict_record(self._w3, self._covenant_escrow.address, task_id)
         return VerdictRecord(
-            score=int(r[0]),
-            issued_at=int(r[1]),
-            nonce=int(r[2]),
-            deliverable_hash=_hex(r[3]),
-            threshold=int(r[4]),
-            signer=_hex(r[5]) if len(r) > 5 else "0x0000000000000000000000000000000000000000",
+            score=int(record["score"]),
+            issued_at=int(record["issued_at"]),
+            nonce=int(record["nonce"]),
+            deliverable_hash=_hex(record["deliverable_hash"]),
+            threshold=int(record["threshold"]),
+            signer=signer_or_zero(record),
         )
 
     def has_passing_verdict(self, task_id: int) -> bool:
