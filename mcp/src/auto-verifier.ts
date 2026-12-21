@@ -79,10 +79,14 @@ const TASK_STATUS_SUBMITTED = 3;
  */
 const RECONCILE_STORE = "verifier_reconciled";
 
-/** What the reconciliation pass did with one verdict record. */
+/** What the reconciliation pass did with one submission. */
 interface ReconciledRecord {
-  /** The verdict nonce that was on chain when the pass picked the task up. */
-  nonce: number;
+  /**
+   * The submission this record is about: the task's metaHash, which is the
+   * attestation hash a verdict binds. The key is taskId + this, so a later verdict
+   * on the same submission lands on the record already written for it.
+   */
+  submission: string;
   /** The score that record carried. */
   recorded: number;
   /** The bar that record was accepted against, which the pass line may have passed. */
@@ -483,9 +487,12 @@ export class AutoVerifier {
   private passBackoffMs = 0;
   private nextPassAt = 0;
   /**
-   * `${taskId}:${nonce}` -> what the pass did with that record. The pass writes an
-   * entry only when a job finishes, never when it is queued: a task it can see and
-   * cannot score has to stay visible rather than being consumed silently.
+   * `${taskId}:${submission}` -> what the pass did with that submission, where the
+   * second part is the task's metaHash, the attestation hash a verdict binds. One
+   * entry per submission, so a later verdict on the same deliverable - the service's
+   * own re-score included - finds the record instead of starting again. The pass
+   * writes an entry only when a job finishes, never when it is queued: a task it can
+   * see and cannot score has to stay visible rather than being consumed silently.
    */
   private reconciledRecords: Map<string, ReconciledRecord> = new Map();
 
@@ -781,10 +788,20 @@ export class AutoVerifier {
         let submissionBlock: bigint | undefined;
         let submissionBlockKnown = false;
 
-        // One job per verdict record. A record whose job finished is not scored
-        // again because the pass runs every few minutes; a record whose job failed
-        // is said out loud every cycle and tried again when it is due.
-        const key = `${taskId}:${nonce}`;
+        // One attempt per submission, keyed by what a verdict binds: the task's
+        // metaHash is the submission's attestation hash, so taskId + metaHash names
+        // this submission and nothing else. The key used to carry the verdict nonce,
+        // and a re-score writes the next nonce - so the pass saw a new key on every
+        // cycle, scored the same deliverable again and again, and wrote a verdict
+        // transaction each time for a score that had already been decided. One
+        // submission gets one attempt: the case this pass exists for is a recorded
+        // verdict below a bar that has since moved, and one re-score settles it. A
+        // deliverable that comes back below the line twice is a fail, and scoring it
+        // a third time is not diligence. A record whose job finished is not scored
+        // again; a record whose job failed is said out loud every cycle and tried
+        // again when it is due.
+        const submission = String(live[6]);
+        const key = `${taskId}:${submission}`;
         const prior = this.reconciledRecords.get(key);
         if (prior?.status === "handled") continue;
         if (prior?.status === "failed") {
@@ -958,7 +975,7 @@ export class AutoVerifier {
     const attempts = (previous?.attempts ?? 0) + 1;
     const delays = [5 * 60_000, 30 * 60_000, 2 * 3600_000, 6 * 3600_000];
     const record: ReconciledRecord = {
-      nonce: Number(key.slice(key.lastIndexOf(":") + 1)),
+      submission: key.slice(key.lastIndexOf(":") + 1),
       recorded: job.reconcileRecorded ?? previous?.recorded ?? 0,
       recordedThreshold: job.reconcileRecordedThreshold ?? previous?.recordedThreshold,
       status,

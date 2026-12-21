@@ -12,35 +12,11 @@ import { AutoVerifier } from "../src/auto-verifier.js";
 const WORKER = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 const CLIENT = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 const HASH = "0x" + "11".repeat(32);
-/** The tip the stub chain reports. Age is counted from here. */
-const TIP = 100;
-/**
- * The grace period these checks run under, in blocks.
- *
- * Set explicitly rather than left to the default, which is twice the poll's
- * lookback: a test that names the line it is testing against reads better than one
- * that depends on 12000.
- */
-const GRACE_BLOCKS = "50";
-function withGrace(body) {
-    const previous = process.env.COVENANT_RECONCILE_GRACE_BLOCKS;
-    process.env.COVENANT_RECONCILE_GRACE_BLOCKS = GRACE_BLOCKS;
-    return body().finally(() => {
-        if (previous === undefined)
-            delete process.env.COVENANT_RECONCILE_GRACE_BLOCKS;
-        else
-            process.env.COVENANT_RECONCILE_GRACE_BLOCKS = previous;
-    });
-}
-/** The submission block the pass reads for a task, from the table. */
-function submissionBlockFor(tasks) {
-    return async (taskId) => BigInt(tasks[Number(taskId)]?.submittedAtBlock ?? TIP);
-}
 /** A chain that answers from a table, and can fail one read the way a provider does. */
 function stubClient(tasks, failOn) {
     return {
         getChainId: async () => 31337,
-        getBlockNumber: async () => BigInt(TIP),
+        getBlockNumber: async () => 100n,
         getLogs: async () => [],
         readContract: async ({ functionName, args }) => {
             if (failOn && functionName === failOn)
@@ -80,7 +56,7 @@ async function runPass(tasks, failOn) {
     verifier.queueVerification = async (taskId) => {
         queued.push(Number(taskId));
     };
-    verifier.submissionBlockFor = submissionBlockFor(tasks);
+    verifier.submissionBlockFor = async () => 1n;
     const result = await verifier.findStrandedTasks();
     return { result, queued, verifier };
 }
@@ -89,51 +65,29 @@ test("a Submitted task whose recorded verdict is below the pass line is re-score
     assert.deepEqual(queued, [1]);
     assert.equal(result.queued, 1);
 });
-test("a verdictless task younger than the grace period is left to the event poll", () => withGrace(async () => {
-    // Ten blocks old, against a fifty block grace: still inside the window the
-    // poll reads, so the poll is the one that should score it.
-    const { queued } = await runPass({
-        1: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false, submittedAtBlock: TIP - 10 },
-    });
-    assert.deepEqual(queued, [], "a fresh submission is not this pass's work");
-}));
-test("a verdictless task older than the grace period is queued and re-scored", () => withGrace(async () => {
-    // The common stranded case: Submitted, no verdict at all, and past the poll's
-    // window. Nothing else in the escrow can move it, so the pass must.
-    const { scored, verdicts } = await runPipeline({
-        1: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false, submittedAtBlock: 1 },
-    });
-    assert.equal(scored.length, 1, "the deliverable is scored");
-    assert.deepEqual(verdicts, [{ taskId: 1, score: 62 }], "and a verdict is what the service would sign");
-}));
-test("a below-line verdict is re-scored whatever the age of the submission", () => withGrace(async () => {
-    // The grace period exists for the verdictless path only. A recorded verdict is
-    // proof the poll already ran, so gating this one would break what works.
-    const { queued } = await runPass({
-        1: { status: 3, nonce: 1, score: 75, threshold: 70, passing: false, submittedAtBlock: TIP - 1 },
-    });
-    assert.deepEqual(queued, [1], "a fresh submission with a recorded verdict is still stranded work");
-}));
+test("a Submitted task with no verdict is left for a verifier somebody chose", async () => {
+    const { queued } = await runPass({ 1: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false } });
+    assert.deepEqual(queued, []);
+});
 test("a task that already passes, or is no longer Submitted, is left alone", async () => {
-    // Both old enough that the grace period is not the reason they are skipped.
     const { queued } = await runPass({
-        1: { status: 3, nonce: 1, score: 90, threshold: 80, passing: true, submittedAtBlock: 1 },
-        2: { status: 5, nonce: 1, score: 75, threshold: 70, passing: false, submittedAtBlock: 1 },
+        1: { status: 3, nonce: 1, score: 90, threshold: 80, passing: true },
+        2: { status: 5, nonce: 1, score: 75, threshold: 70, passing: false },
     });
     assert.deepEqual(queued, []);
 });
-test("a verdict record already handled is not scored a second time", async () => {
+test("a submission already handled is not scored a second time", async () => {
     const { queued, verifier } = await runPass({ 1: { status: 3, nonce: 1, score: 75, threshold: 70, passing: false } });
     assert.deepEqual(queued, [1]);
-    verifier.reconciledRecords.set("1:1", { nonce: 1, recorded: 75, status: "handled", at: Date.now() });
+    verifier.reconciledRecords.set(`1:${HASH}`, { submission: HASH, recorded: 75, status: "handled", at: Date.now() });
     const second = await verifier.findStrandedTasks();
     assert.equal(second.queued, 0);
 });
 test("a record that failed is retried once its next attempt is due", async () => {
     const { queued, verifier } = await runPass({ 1: { status: 3, nonce: 1, score: 75, threshold: 70, passing: false } });
     assert.deepEqual(queued, [1]);
-    verifier.reconciledRecords.set("1:1", {
-        nonce: 1,
+    verifier.reconciledRecords.set(`1:${HASH}`, {
+        submission: HASH,
         recorded: 75,
         status: "failed",
         reason: "Cannot resolve a repository",
@@ -144,7 +98,7 @@ test("a record that failed is retried once its next attempt is due", async () =>
     });
     const held = await verifier.findStrandedTasks();
     assert.equal(held.queued, 0, "a failed record inside its backoff is not retried");
-    verifier.reconciledRecords.get("1:1").nextAt = Date.now() - 1;
+    verifier.reconciledRecords.get(`1:${HASH}`).nextAt = Date.now() - 1;
     const retried = await verifier.findStrandedTasks();
     assert.equal(retried.queued, 1, "a failed record whose attempt is due is retried");
 });
@@ -154,8 +108,8 @@ test("a raised block budget retries a failed record immediately", async () => {
     try {
         const { queued, verifier } = await runPass({ 1: { status: 3, nonce: 1, score: 75, threshold: 70, passing: false } });
         assert.deepEqual(queued, [1]);
-        verifier.reconciledRecords.set("1:1", {
-            nonce: 1,
+        verifier.reconciledRecords.set(`1:${HASH}`, {
+            submission: HASH,
             recorded: 75,
             status: "failed",
             reason: "no submission log within 1 blocks of the tip",
@@ -223,7 +177,7 @@ async function runPipeline(tasks) {
         rpcUrl: "http://127.0.0.1:8545",
         publicClient: stubClient(tasks),
     });
-    verifier.submissionBlockFor = submissionBlockFor(tasks);
+    verifier.submissionBlockFor = async () => 1n;
     // The pipeline's two ends: what the verifier would score, and the verdict it
     // would sign. Everything between them is the real code.
     verifier.resolveAttestation = async () => ({
@@ -254,11 +208,23 @@ test("a stranded task with a below-pass verdict is re-scored and a verdict is su
     assert.equal(scored.length, 1, "the deliverable is scored again");
     assert.deepEqual(verdicts, [{ taskId: 1, score: 62 }], "the new score is what the service would sign");
 });
-test("a task the escrow already passes, has no verdict for yet, or is not Submitted is never scored", async () => {
+test("a deliverable that scores below the pass line twice is not queued a third time", async () => {
+    const tasks = { 1: { status: 3, nonce: 1, score: 75, threshold: 70, passing: false } };
+    const { scored, verdicts, verifier } = await runPipeline(tasks);
+    assert.equal(scored.length, 1, "the submission is scored once by the pass");
+    assert.deepEqual(verdicts, [{ taskId: 1, score: 62 }], "and the service signs that score");
+    // The verdict landed: the escrow now holds nonce 2, still below the pass line, and
+    // the submission is unchanged. The pass has already spent its one attempt on it.
+    tasks[1].nonce = 2;
+    tasks[1].score = 62;
+    const again = await verifier.findStrandedTasks();
+    assert.equal(again.queued, 0, "a submission is reconciled once, not once per verdict");
+    assert.equal(scored.length, 1, "the deliverable is not cloned or run again");
+});
+test("a task the escrow already passes, has no verdict for, or is not Submitted is never scored", async () => {
     const { scored, verdicts } = await runPipeline({
         1: { status: 3, nonce: 1, score: 90, threshold: 80, passing: true },
-        // 2 is verdictless but young: the event poll's to pick up, not the pass's.
-        2: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false, submittedAtBlock: TIP - 1 },
+        2: { status: 3, nonce: 0, score: 0, threshold: 0, passing: false },
         3: { status: 5, nonce: 1, score: 75, threshold: 70, passing: false },
     });
     assert.equal(scored.length, 0, "nothing is cloned or run");
