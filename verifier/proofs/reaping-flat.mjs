@@ -93,12 +93,32 @@ const report = {
 };
 console.log(JSON.stringify(report, null, 2));
 
+// Printed on every run, not only on failure: with a delta of any sign the reader
+// needs to see what appeared to know whether the count is describing the tree or
+// the host. See the note on the assertion below.
+{
+  const beforePids = new Set(beforeList.map((p) => p.pid));
+  const appeared = processList().filter((p) => !beforePids.has(p.pid));
+  if (appeared.length) {
+    console.log(`processes that appeared (${appeared.length}):`);
+    for (const p of appeared.slice(0, 12)) console.log(`  pid ${p.pid} ppid ${p.ppid} age ${p.etimes}s ${p.args}`);
+  } else {
+    console.log("no process appeared during the run");
+  }
+}
+
 if (assertFlat) {
   // Growth is the leak. A count that went down is the host's own processes coming
   // and going between the two readings - this run failed on "processes +-1,
-  // namespaces +-1" with nothing of ours left behind, which is a measurement of
-  // the runner, not of the wrapper. Tolerating a negative delta cannot hide a
-  // leak, because a leak only ever adds.
+  // namespaces +-1" with nothing of ours left behind, which is a measurement of the
+  // runner, not of the wrapper.
+  //
+  // Known blind spot, named rather than papered over: a raw delta conflates two
+  // populations. If the tree leaves two processes behind and the host loses three
+  // in the same window the delta is negative and this passes. The fix is
+  // attribution - count only processes descended from this harness, or run it in
+  // its own cgroup - and until then every run prints the processes that appeared,
+  // so a negative delta is visible to a reader instead of silently green.
   const grew = Object.entries(delta).filter(([, v]) => v > 0);
   if (grew.length > 0) {
     console.error(`reaping-flat: counts moved under the wrapper: ${grew.map(([k, v]) => `${k} +${v}`).join(", ")}`);
