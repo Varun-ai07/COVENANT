@@ -9,7 +9,7 @@ import "./TaskEscrow.sol";
  * @notice Enables one-to-many task posting where client splits a large task
  *         into subtasks and assigns each to different workers in parallel.
  */
-contract LegacyParallelTaskBatch is Ownable {
+contract ParallelTaskBatch is Ownable {
     constructor(address _taskEscrow, address _agentRegistry) Ownable(msg.sender) {
         taskEscrow = TaskEscrow(_taskEscrow);
         agentRegistry = AgentRegistry(_agentRegistry);
