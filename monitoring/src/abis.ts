@@ -1505,52 +1505,6 @@ export const taskEscrowAbi = [
         "type": "uint256"
       }
     ],
-    "name": "getVerdict",
-    "outputs": [
-      {
-        "components": [
-          {
-            "internalType": "uint8",
-            "name": "score",
-            "type": "uint8"
-          },
-          {
-            "internalType": "uint64",
-            "name": "issuedAt",
-            "type": "uint64"
-          },
-          {
-            "internalType": "uint256",
-            "name": "nonce",
-            "type": "uint256"
-          },
-          {
-            "internalType": "bytes32",
-            "name": "deliverableHash",
-            "type": "bytes32"
-          },
-          {
-            "internalType": "uint8",
-            "name": "threshold",
-            "type": "uint8"
-          }
-        ],
-        "internalType": "struct CovenantEscrow.VerdictRecord",
-        "name": "",
-        "type": "tuple"
-      }
-    ],
-    "stateMutability": "view",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "taskId",
-        "type": "uint256"
-      }
-    ],
     "name": "hasPassingVerdict",
     "outputs": [
       {

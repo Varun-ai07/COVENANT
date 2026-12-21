@@ -43,7 +43,7 @@ describe("decodeVerdictRecord", () => {
   for (const fixture of fixtures.cases) {
     it(`fixture ${fixture.name}: ${fixture.note}`, () => {
       if (fixture.refused) {
-        expect(() => decodeVerdictRecord(fixture.raw as Hex)).toThrow(/not a verdict record/);
+        expect(() => decodeVerdictRecord(fixture.raw as Hex)).toThrow(/getVerdict returned/);
         return;
       }
       const record = decodeVerdictRecord(fixture.raw as Hex);

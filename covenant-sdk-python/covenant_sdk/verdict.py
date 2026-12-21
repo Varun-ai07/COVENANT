@@ -45,6 +45,16 @@ def decode_verdict_record(raw: Union[str, bytes]) -> Dict[str, Any]:
     else:
         body = raw[2:] if raw.startswith("0x") else raw
 
+    # A body that is not a whole number of words is truncated or corrupted, and
+    # rounding it down would read a six-word return missing half a word as the
+    # five-word shape with no signer - the one case that cannot be told from a
+    # healthy pre-upgrade proxy.
+    if len(body) % 64 != 0:
+        raise NotAVerdictRecord(
+            "getVerdict returned a body of %d hex characters, which is not a whole number of words"
+            % len(body)
+        )
+
     words = len(body) // 64
     if words < _BASE_WORDS:
         raise NotAVerdictRecord(
@@ -57,7 +67,15 @@ def decode_verdict_record(raw: Union[str, bytes]) -> Dict[str, Any]:
 
     signer: Optional[str] = None
     if words > _BASE_WORDS:
-        signer = "0x" + body[_BASE_WORDS * 64 + 24 : (_BASE_WORDS + 1) * 64]
+        sixth = body[_BASE_WORDS * 64 : (_BASE_WORDS + 1) * 64]
+        # An address word carries zeros in its high 12 bytes. Anything else there is
+        # not an address, and reading the low 20 bytes anyway would invent a signer.
+        if sixth[:24] != "0" * 24:
+            raise NotAVerdictRecord(
+                "getVerdict returned a sixth word whose high 12 bytes are not zero: "
+                "that is not a signer address"
+            )
+        signer = "0x" + sixth[24:]
 
     return {
         "score": word(0),

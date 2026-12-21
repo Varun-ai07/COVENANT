@@ -101,7 +101,9 @@ export function buildSubscriptions(): EventSubscription[] {
     escrow("TaskCreated"),
     escrow("TaskSubmitted"),
     escrow("SubmissionAttested"),
+    escrow("VerdictSubmitted"),
     escrow("TaskCompleted"),
+    escrow("TaskSettled"),
     {
       name: "AgentRegistered",
       contractKey: "CovenantIdentity",

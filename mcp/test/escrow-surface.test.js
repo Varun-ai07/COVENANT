@@ -51,6 +51,57 @@ test("every watcher subscription is an event entry of the shipped artifact", () 
         assert.deepEqual(subscription.eventAbiItem, item, `${subscription.name}: the watched ABI entry is not the artifact's entry`);
     }
 });
+/**
+ * The escrow events the watcher does not subscribe to, named one by one.
+ *
+ * A subscription whose event does not exist is caught by the test above. This is the
+ * other class: an event that exists and is watched by nobody, which stays silent -
+ * including for an event the contract grows later. Anything new in the artifact that
+ * is neither watched nor named here fails this check, so the decision has to be made
+ * rather than defaulted into silence.
+ */
+const DELIBERATELY_UNWATCHED = new Set([
+    // money and lifecycle, all reachable through the task itself or through events that
+    // are watched: TaskFunded/TaskFailed/TaskCancelled/TaskClaimedByWorker all land on a
+    // task whose TaskCreated and TaskCompleted/VerdictSubmitted/TaskSettled the watcher
+    // already sees.
+    "TaskFunded",
+    "TaskFailed",
+    "TaskCancelled",
+    "TaskClaimedByWorker",
+    "TaskDisputed",
+    "BatchSettled",
+    "RefundIssued",
+    "EmergencyWithdraw",
+    "ReputationUpdateSkipped",
+    // configuration and administration, not activity an agent acts on.
+    "VerifierUpdated",
+    "VerificationThresholdUpdated",
+    // proxy and inherited plumbing.
+    "AdminChanged",
+    "BeaconUpgraded",
+    "Upgraded",
+    "OwnershipTransferred",
+    "Initialized",
+    "Paused",
+    "Unpaused",
+    "EIP712DomainChanged",
+]);
+test("the watcher covers every escrow event except the ones named above", () => {
+    const watched = new Set(buildSubscriptions()
+        .filter((subscription) => subscription.contractKey === "CovenantEscrow")
+        .map((subscription) => subscription.name));
+    const declared = escrowAbi
+        .filter((entry) => entry.type === "event")
+        .map((entry) => entry.name);
+    const unwatched = declared.filter((name) => !watched.has(name)).sort();
+    assert.deepEqual(unwatched, [...DELIBERATELY_UNWATCHED].sort(), "an escrow event is neither watched nor named as deliberately unwatched");
+});
+test("the two events that say money can move are watched", () => {
+    const watched = new Set(buildSubscriptions().map((s) => s.name));
+    assert.ok(watched.has("VerdictSubmitted"), "VerdictSubmitted is what makes a release possible");
+    assert.ok(watched.has("TaskSettled"), "TaskSettled is the split a dispute actually paid out");
+});
 test("the watcher subscribes to SubmissionAttested with the indexed fields the contract emits", () => {
     const attestation = buildSubscriptions().find((s) => s.name === "SubmissionAttested");
     assert.ok(attestation, "the watcher does not subscribe to SubmissionAttested");
@@ -128,7 +179,7 @@ const fixtures = JSON.parse(readFileSync(join(HERE, "..", "..", "fixtures", "ver
 for (const fixture of fixtures.cases) {
     test(`fixture ${fixture.name}: ${fixture.note}`, () => {
         if (fixture.refused) {
-            assert.throws(() => decodeVerdictRecord(fixture.raw), /not a verdict record/);
+            assert.throws(() => decodeVerdictRecord(fixture.raw), /getVerdict returned/);
             return;
         }
         const record = decodeVerdictRecord(fixture.raw);

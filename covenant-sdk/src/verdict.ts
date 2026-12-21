@@ -52,6 +52,16 @@ const WORDS = 5;
 /** Decode a raw `getVerdict` return value in either arity. */
 export function decodeVerdictRecord(raw: Hex): VerdictRecord {
   const body = raw.startsWith("0x") ? raw.slice(2) : raw;
+
+  // A body that is not a whole number of words is a truncated or corrupted answer,
+  // and rounding it down would read a six-word return missing half a word as the
+  // five-word shape with no signer - the one case the reader cannot tell from a
+  // healthy pre-upgrade proxy.
+  if (body.length % 64 !== 0) {
+    throw new Error(
+      `getVerdict returned a body of ${body.length} hex characters, which is not a whole number of words`,
+    );
+  }
   const words = body.length / 64;
 
   if (words < WORDS) {
@@ -65,16 +75,27 @@ export function decodeVerdictRecord(raw: Hex): VerdictRecord {
     `0x${body.slice(0, 64 * WORDS)}` as Hex,
   );
 
+  // The signer is the low 20 bytes of the sixth word. An address word carries zeros
+  // in its high 12 bytes; anything else there is not an address, and reading the low
+  // 20 bytes anyway would invent a signer out of a corrupted word.
+  let signer: Address | null = null;
+  if (words > WORDS) {
+    const word = body.slice(64 * WORDS, 64 * (WORDS + 1));
+    if (!/^0{24}$/.test(word.slice(0, 24))) {
+      throw new Error(
+        "getVerdict returned a sixth word whose high 12 bytes are not zero: that is not a signer address",
+      );
+    }
+    signer = `0x${word.slice(24)}` as Address;
+  }
+
   return {
     score: Number(score),
     issuedAt,
     nonce,
     deliverableHash,
     threshold: Number(threshold),
-    signer:
-      words > WORDS
-        ? (`0x${body.slice(64 * WORDS + 24, 64 * (WORDS + 1))}` as Address)
-        : null,
+    signer,
   };
 }
 
