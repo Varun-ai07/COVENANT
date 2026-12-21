@@ -59,8 +59,6 @@ import {
 // ─── Configuration ───────────────────────────────────────────
 
 const COVENANT_ESCROW = CONTRACTS.TaskEscrow as Address;
-/** Completions that could not be written, keyed by task id. */
-const PENDING_STORE = "pending_completions";
 const TASK_STATUS_SUBMITTED = 3;
 
 /**
@@ -80,21 +78,14 @@ const TASK_STATUS_SUBMITTED = 3;
  */
 const RECONCILE_STORE = "verifier_reconciled";
 
-interface PendingCompletion {
-  taskId: number;
-  worker: string;
-  score: number;
-  verdictTx?: string;
-  reason: string;
-  kind: string;
-  at: number;
-}
 /** What the reconciliation pass did with one verdict record. */
 interface ReconciledRecord {
   /** The verdict nonce that was on chain when the pass picked the task up. */
   nonce: number;
-  /** The score that record carried, 0 when the task had no verdict at all. */
+  /** The score that record carried. */
   recorded: number;
+  /** The bar that record was accepted against, which the pass line may have passed. */
+  recordedThreshold?: number;
   /**
    * `handled` means the job reached a terminal state and there is nothing left to
    * do; `failed` means it did not, and the task stays visible and is retried.
@@ -417,6 +408,7 @@ interface VerificationJob {
   /** Set when the reconciliation pass queued this job, so its outcome is recorded. */
   reconcileKey?: string;
   reconcileRecorded?: number;
+  reconcileRecordedThreshold?: number;
 }
 
 /**
@@ -638,11 +630,6 @@ export class AutoVerifier {
         `${process.env.COVENANT_RECONCILE_TASKS ? ` plus ${process.env.COVENANT_RECONCILE_TASKS}` : ""}.`
     );
 
-    // A previous run may have signed a verdict and then failed to complete the
-    // task. That money is still in escrow; finish it before taking new work.
-    void this.resumePendingCompletions().catch((e) =>
-      console.error("[AutoVerifier] Could not resume pending completions:", e instanceof Error ? e.message : e)
-    );
   }
 
   stop(): void {
@@ -786,6 +773,11 @@ export class AutoVerifier {
         ).catch(() => -1)
       );
       if (nonce < 0) continue;
+      // A task with no verdict at all is not this pass's work. It is a submission
+      // waiting for a verifier somebody chose, and writing one here would be the
+      // service starting a job nobody asked for rather than finishing one that is
+      // stranded by a verdict the escrow will not release.
+      if (nonce === 0) continue;
 
       // One job per verdict record. A record whose job finished is not scored again
       // because the pass runs every five minutes; a record whose job failed is said
@@ -799,7 +791,7 @@ export class AutoVerifier {
         if (!budgetChanged && !due) {
           console.error(
             `[AutoVerifier] Reconciliation: task ${taskId} is still stranded - ` +
-              `${nonce === 0 ? "no verdict" : `verdict ${prior.recorded} below the pass line of ${this.threshold}`} - ` +
+              `recorded ${prior.recorded} at threshold ${prior.recordedThreshold ?? "?"}, pass line ${this.threshold}, hasPassingVerdict false - ` +
               `and attempt ${prior.attempts ?? 1} at ${new Date(prior.at).toISOString()} failed: ${prior.reason}. ` +
               `Next attempt ${prior.nextAt ? `after ${new Date(prior.nextAt).toISOString()}` : "on the next pass"}.`
           );
@@ -807,27 +799,26 @@ export class AutoVerifier {
         }
       }
 
-      let recorded = 0;
-      if (nonce > 0) {
-        const previous = await readWithRetry(
-          () =>
-            this.publicClient.readContract({
-              address: COVENANT_ESCROW,
-              abi: ESCROW_ABI,
-              functionName: "getVerdict",
-              args: [BigInt(taskId)],
-            }) as Promise<{ score: number; threshold: number }>
-        ).catch(() => null);
-        if (!previous) continue;
-        recorded = Number(previous.score);
-      }
+      const previous = await readWithRetry(
+        () =>
+          this.publicClient.readContract({
+            address: COVENANT_ESCROW,
+            abi: ESCROW_ABI,
+            functionName: "getVerdict",
+            args: [BigInt(taskId)],
+          }) as Promise<{ score: number; threshold: number }>
+      ).catch(() => null);
+      if (!previous) continue;
+      const recorded = Number(previous.score);
+      const recordedThreshold = Number(previous.threshold);
 
+      // The decision was the escrow's, not this service's: hasPassingVerdict false.
+      // The score, the bar it was judged against and the pass line are all printed,
+      // because they can disagree and a line naming the wrong one is a line that
+      // sends a reader looking at the wrong thing.
       console.error(
-        `[AutoVerifier] Reconciliation: task ${taskId} is Submitted with ` +
-          (nonce === 0
-            ? "no verdict on record"
-            : `a verdict of ${recorded} below the pass line of ${this.threshold}`) +
-          "; re-scoring the deliverable."
+        `[AutoVerifier] Reconciliation: task ${taskId} is Submitted and hasPassingVerdict is false - ` +
+          `recorded ${recorded} at threshold ${recordedThreshold}, pass line ${this.threshold} - re-scoring the deliverable.`
       );
 
 
@@ -838,6 +829,7 @@ export class AutoVerifier {
       await this.queueVerification(BigInt(taskId), live[1] as Address, `0x${live[6].slice(2)}`, submissionBlock, {
         key,
         recorded,
+        recordedThreshold,
       });
       queued++;
     }
@@ -925,6 +917,7 @@ export class AutoVerifier {
     const record: ReconciledRecord = {
       nonce: Number(key.slice(key.lastIndexOf(":") + 1)),
       recorded: job.reconcileRecorded ?? previous?.recorded ?? 0,
+      recordedThreshold: job.reconcileRecordedThreshold ?? previous?.recordedThreshold,
       status,
       reason,
       attempts,
@@ -956,7 +949,7 @@ export class AutoVerifier {
     worker: Address,
     deliverableHash: string,
     blockNumber?: bigint,
-    reconcile?: { key: string; recorded: number }
+    reconcile?: { key: string; recorded: number; recordedThreshold: number }
   ): Promise<void> {
     const job: VerificationJob = {
       taskId,
@@ -968,6 +961,7 @@ export class AutoVerifier {
       submissionBlock: blockNumber,
       reconcileKey: reconcile?.key,
       reconcileRecorded: reconcile?.recorded,
+      reconcileRecordedThreshold: reconcile?.recordedThreshold,
     };
 
     this.jobs.set(Number(taskId), job);
@@ -1451,58 +1445,6 @@ export class AutoVerifier {
       );
       notifyAgent(job.worker, "verification_pending", `Task #${job.taskId} was scored but the verdict could not be recorded on chain, so payment cannot release. The verifier is retrying.`, Number(job.taskId));
       return false;
-    }
-  }
-
-  /**
-   * Finish a completion an older build could not write.
-   *
-   * Nothing writes this store any more: the only writer was the auto-complete path,
-   * which could never run because the escrow refuses a verdict from a verifier that
-   * is a party to the task (VerifierIsParty). The reader stays because builds that
-   * shipped with that path may have left records behind, and a record there means a
-   * verdict is on chain with the money still in escrow - exactly the state a human
-   * can finish with completeTask. It is a legacy reader, not a safety net for this
-   * code, and it can be deleted once no such build is running.
-   */
-  private async resumePendingCompletions(): Promise<void> {
-    const store = loadStore<Record<string, PendingCompletion>>(PENDING_STORE, {});
-    const pending = Object.values(store);
-    if (!pending.length) return;
-    console.error(`[AutoVerifier] Resuming ${pending.length} unfinished completion(s).`);
-    for (const entry of pending) {
-      const job: VerificationJob = {
-        taskId: BigInt(entry.taskId),
-        worker: entry.worker as Address,
-        deliverableHash: "",
-        repoUrl: "",
-        status: "retrying",
-        attempts: 0,
-        verdictTx: entry.verdictTx,
-      };
-      try {
-        const task = (await this.publicClient.readContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "getTask",
-          args: [job.taskId],
-        })) as readonly [Address, Address, bigint, number, number, number, `0x${string}`];
-        const status = Number(task[4]);
-        if (status !== TASK_STATUS_SUBMITTED) {
-          console.error(`[AutoVerifier] Pending completion for task ${entry.taskId} is no longer needed (status ${status}); dropping it.`);
-          delete store[String(entry.taskId)];
-          saveStore(PENDING_STORE, store);
-          continue;
-        }
-        await this.completeSigned(job);
-        delete store[String(entry.taskId)];
-        saveStore(PENDING_STORE, store);
-        console.error(`[AutoVerifier] Pending completion for task ${entry.taskId} finished on resume.`);
-      } catch (e) {
-        console.error(
-          `[AutoVerifier] Pending completion for task ${entry.taskId} still not finished: ${e instanceof Error ? e.message : e}. It stays recorded.`
-        );
-      }
     }
   }
 
