@@ -1535,43 +1535,16 @@ export class AutoVerifier {
       }
 
       if (decision === "release") {
-        // Generate proper ECDSA signature matching contract's expected format:
-        // keccak256(abi.encodePacked(taskId, chainid, address(this)))
-        const pad32 = (val: bigint | number) => BigInt(val).toString(16).padStart(64, "0");
-        const chainId = await readWithRetry<number>(() => this.publicClient.getChainId());
-        const rawMessage = `0x${pad32(job.taskId)}${pad32(chainId)}${COVENANT_ESCROW.toLowerCase().slice(2)}`;
-        const messageHash = keccak256(rawMessage as `0x${string}`);
-        const signature = await this.walletClient.signMessage({
-          account: walletAddr,
-          message: { raw: messageHash },
-        });
-
-        const walletClient = this.walletClient;
-        const write = await writeWithRetry(
-          () =>
-            sendSerialised(this.writes, () =>
-              walletClient.writeContract({
-                address: COVENANT_ESCROW,
-                abi: ESCROW_ABI,
-                functionName: "completeTask",
-                args: [job.taskId, signature],
-                chain: this.chain,
-                account: walletClient.account,
-              })
-            ),
-          { onAttempt: (n, kind, err) => console.error(`[AutoVerifier] Task ${job.taskId}: completion attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`) }
+        // This branch cannot run for a task this service judged, and the escrow is
+        // why: submitVerdict refuses a verifier that is a party to the task
+        // (VerifierIsParty), so the wallet that signed the verdict can never also
+        // be the task's client. Calling completeTask from here would revert and the
+        // client would never learn why, so the outcome is the same as "await-client"
+        // and it says so. The release is one client signature, by design.
+        console.error(
+          `[AutoVerifier] Task ${job.taskId}: score ${result.score}/100 PASS and the verdict is on chain, but this wallet cannot complete its own verdict's task (VerifierIsParty). The client's signature is required.`
         );
-        if (!write.ok) {
-          // The verdict is on chain and the money is still in escrow. Say so, keep
-          // the task resumable, and do not report it as handled.
-          this.recordPendingCompletion(job, result, write.kind, write.error);
-          return;
-        }
-        const hash = write.value;
-
-        console.error(`[AutoVerifier] Task ${job.taskId} APPROVED (${result.score}/100). TX: ${hash}`);
-        notifyAgent(taskClient, "task_approved", `Task #${job.taskId} auto-approved (${result.score}/100). Payment released to worker. TX: ${hash}`, Number(job.taskId));
-        notifyAgent(job.worker, "task_completed", `Task #${job.taskId} approved (${result.score}/100). Payment released. TX: ${hash}`, Number(job.taskId));
+        notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (PASS) and the verdict is on chain. Release needs your signature: the escrow refuses a verdict from a verifier that is a party to the task, so the verifier can record the pass but not move the money. Call corven_task({ action: 'verify', taskId: ${job.taskId}, confirm: true })`, Number(job.taskId));
       } else if (decision === "reject") {
         // rejectByVerdict, not failTask. failTask is restricted to the owner,
         // arbitration and settlement, so the verifier calling it could only ever
