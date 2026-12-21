@@ -36,8 +36,6 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     event TaskCreated(uint256 indexed taskId, address indexed client, address token);
     event TaskCompleted(uint256 indexed taskId, uint256 amount);
     event TokenAccepted(address token, bool accepted);
-    /// @notice The client reclaimed an expired task's tokens.
-    event TaskRefunded(uint256 indexed taskId, address indexed client, uint256 amount);
     event EmergencyWithdraw(address indexed to, uint256 amount);
 
     error TokenNotAccepted();
@@ -48,7 +46,6 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
     error InvalidTask();
     error ExcessiveWithdraw();
     error DeadlinePast();
-    error DeadlineNotPassed();
     error NotSubmitted();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -126,32 +123,6 @@ contract MultiTokenEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pau
             totalHeld[task.token] -= task.amount;
             IERC20(task.token).safeTransfer(task.client, task.amount);
         }
-    }
-
-    /// @notice Client reclaims the escrowed tokens when the assigned worker never
-    ///         submitted and the deadline has passed.
-    /// @dev Without this the tokens were locked for good. verifyTask needs status 3
-    ///      and only submitWork sets it, so a worker who walks away leaves the money
-    ///      with no exit at all: the client cannot refund it, and the owner cannot
-    ///      emergencyWithdraw it because it sits inside totalHeld and is not surplus.
-    ///      The deadline window is disjoint from submitWork, which is allowed up to
-    ///      and including the deadline, so a worker is never raced out of a
-    ///      submission. A submitted task is not refundable here: its money is
-    ///      decided by verifyTask, in one direction or the other.
-    function refundExpiredTask(uint256 taskId) external nonReentrant returns (uint256 refunded) {
-        TokenTask storage task = _tasks[taskId];
-        if (task.client != msg.sender) revert NotClient();
-        if (task.status != 2) revert InvalidTask();
-        if (block.timestamp <= task.deadline) revert DeadlineNotPassed();
-
-        refunded = task.amount;
-
-        // CEI: state and accounting before the token transfer
-        task.status = 5; // Failed
-        totalHeld[task.token] -= refunded;
-        emit TaskRefunded(taskId, task.client, refunded);
-
-        IERC20(task.token).safeTransfer(task.client, refunded);
     }
 
     function setAcceptedToken(address token, bool accepted) external onlyOwner {

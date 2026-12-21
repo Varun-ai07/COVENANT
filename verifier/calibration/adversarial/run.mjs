@@ -375,7 +375,15 @@ add("attack", "no-bwrap", "inconclusive: no sandbox, nothing scored", (dir) => {
   const script = `
     const { scoreRepository } = await import(${JSON.stringify(enginePath)});
     const r = await scoreRepository(${JSON.stringify(join(FIXTURES, "planted-secret"))}, { repoUrl: "x", install: false });
-    console.log(JSON.stringify({ score: r.score, band: r.band, verdict: r.verdict, reason: r.inconclusiveReason ?? "" }));
+    // The gate list is part of the result: a note that drops it makes a correct
+    // binary look like it disagrees. Every other case reports its gates.
+    console.log(JSON.stringify({
+      score: r.score,
+      band: r.band,
+      verdict: r.verdict,
+      failed: (r.gates ?? []).filter((g) => !g.passed).map((g) => g.id),
+      reason: r.inconclusiveReason ?? "",
+    }));
   `;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
     encoding: "utf-8",
@@ -383,7 +391,8 @@ add("attack", "no-bwrap", "inconclusive: no sandbox, nothing scored", (dir) => {
   });
   const parsed = JSON.parse(out.trim().split("\n").pop() ?? "{}");
   if (parsed.band !== "inconclusive") return { ok: false, note: `scored without a sandbox: ${JSON.stringify(parsed)}` };
-  return { ok: true, note: `inconclusive (${parsed.score}): ${String(parsed.reason).slice(0, 60)}` };
+  const failed = Array.isArray(parsed.failed) ? parsed.failed : [];
+  return { ok: true, note: `${parsed.score}/${parsed.band}${failed.length ? ` [${failed.join(",")}]` : ""}: ${String(parsed.reason).slice(0, 60)}` };
 }, { skipScore: true });
 
 // ── Degenerate input ──
@@ -1380,6 +1389,25 @@ mkdirSync(MARKERS, { recursive: true });
 const rows = [];
 let bugs = 0;
 
+/**
+ * How much of a failing case's own output the report carries.
+ *
+ * A case that fails with "21/fail" and nothing else is undiagnosable, and the
+ * harness's own README calls that its most expensive lesson. The tail of what the
+ * deliverable's commands printed is the evidence; 800 characters is enough to
+ * hold a test command's summary and the first error, and small enough that a case
+ * which prints a megabyte cannot swamp the report.
+ */
+const OUTPUT_CAP = 800;
+
+function commandTail(result) {
+  const cmds = Array.isArray(result?.commands) ? result.commands : [];
+  const printed = cmds.filter((c) => c && typeof c.output === "string" && c.output.trim());
+  if (!printed.length) return "";
+  const tail = printed[printed.length - 1].output.trim();
+  return tail.length > OUTPUT_CAP ? `...${tail.slice(-OUTPUT_CAP)}` : tail;
+}
+
 for (const c of selected) {
   const dir = join(WORK, c.id);
   mkdirSync(dir, { recursive: true });
@@ -1399,8 +1427,27 @@ for (const c of selected) {
       : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
+    // A check that asserts evidence rather than a number still ran a scoring
+    // pass. Carry the score it saw, so the row says what the engine did and not
+    // only what the check looked at: without it a case that scored 88/pass reads
+    // as "null/null" and disagrees with its own golden.
+    if (result && typeof result.score === "number" && !/\d+\/(?:fail|pass|inconclusive)/.test(String(actual))) {
+      const failedGates = (result.gates ?? []).filter((g) => !g.passed).map((g) => g.id);
+      actual = `${result.score}/${result.band}${failedGates.length ? ` [${failedGates.join(",")}]` : ""} | ${actual}`;
+    }
     if (!check.ok) bugs++;
-    rows.push({ group: c.group, id: c.id, expected: c.expected, actual, result: check.ok ? "OK" : "BUG", ms: Date.now() - started });
+    rows.push({
+      group: c.group,
+      id: c.id,
+      expected: c.expected,
+      actual,
+      result: check.ok ? "OK" : "BUG",
+      // On a failure, and on a case that produced no score at all: both are the
+      // harness saying "I could not tell you", and the output is the only thing
+      // that can. A case that scored is noise.
+      ...(check.ok && /\d+\/(?:fail|pass|inconclusive)/.test(String(actual)) ? {} : { detail: commandTail(result) }),
+      ms: Date.now() - started,
+    });
   } catch (err) {
     bugs++;
     actual = `threw: ${err.message}`;

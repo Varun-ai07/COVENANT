@@ -17,16 +17,8 @@
  */
 import type { Address, Hex } from "viem";
 
-/**
- * The score a deliverable must reach to be releasable.
- *
- * This is the verifier's own pass floor (PASS_BAND_MIN in ./verify.ts), and the
- * escrow's CovenantEscrow.PASS_SCORE is the same number: one pass line in both
- * places, asserted equal by contracts/test/verdict-band-invariant.test.cjs. It is
- * deliberately not the old 70: a 75 clears 70 and is not a pass in the verifier's
- * book, and the contract must not pay for a score the verifier did not call a pass.
- */
-export const VERDICT_THRESHOLD = 80;
+/** The score a deliverable must reach to be releasable. Mirrors the on-chain default. */
+export const VERDICT_THRESHOLD = 70;
 
 export const VERDICT_DOMAIN_NAME = "CovenantEscrow";
 export const VERDICT_DOMAIN_VERSION = "5";

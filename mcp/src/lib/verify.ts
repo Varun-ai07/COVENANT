@@ -1310,13 +1310,33 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // build. The build cache is not: go must write it, and a read-only GOCACHE
     // fails the build before it compiles anything, so it stays in the sandbox's
     // own ephemeral HOME.
-    const env = { GOPATH: gopath, GOMODCACHE: join(gopath, "pkg", "mod"), GOFLAGS: "-mod=mod" };
+    //
+    // The toolchain itself is resolved on the host and mounted read-only, as the
+    // cargo plan does. A go install is not always under a path the sandbox
+    // binds: a CI runner keeps it in a tool cache under /opt, and a symlink into
+    // /usr/local resolves back out of the namespace, so the command dies with
+    // ENOENT before it reads the module and the build gate blames the worker for
+    // the verifier's host. GOROOT is set for the same reason: go finds its
+    // standard library relative to the binary, and inside the sandbox the binary
+    // is at the host's path, not at a path go can derive.
+    const goRoot = goRootOf(go);
+    const goDirs = [...(existsSync(go) ? [dirname(go)] : []), ...(goRoot ? [goRoot] : [])];
+    const goPath = existsSync(go) ? `${dirname(go)}:${SANDBOX_PATH}` : undefined;
+    const env = {
+      GOPATH: gopath,
+      GOMODCACHE: join(gopath, "pkg", "mod"),
+      GOFLAGS: "-mod=mod",
+      ...(goRoot ? { GOROOT: goRoot } : {}),
+      ...(goPath ? { PATH: goPath } : {}),
+    };
     return {
       ecosystem: "go",
       family: "go",
-      install: allowInstall ? [{ cmd: go ?? "go", args: ["mod", "download"], cwd: dir, binds: [gopath], env, network: true }] : [],
-      build: { cmd: go ?? "go", args: ["build", "./..."], cwd: dir, roBinds: [gopath], env },
-      test: { cmd: go ?? "go", args: ["test", "./...", "-count=1", "-v"], cwd: dir, roBinds: [gopath], env },
+      install: allowInstall
+        ? [{ cmd: go, args: ["mod", "download"], cwd: dir, binds: [gopath], roBinds: goDirs, env, network: true }]
+        : [],
+      build: { cmd: go, args: ["build", "./..."], cwd: dir, roBinds: [...goDirs, gopath], env },
+      test: { cmd: go, args: ["test", "./...", "-count=1", "-v"], cwd: dir, roBinds: [...goDirs, gopath], env },
     };
   }
 
@@ -1686,6 +1706,24 @@ function whichBinary(name: string): string {
     } catch { /* keep looking */ }
   }
   return name;
+}
+
+/**
+ * The GOROOT of a go binary found on the host, or null when it will not say.
+ *
+ * `go env GOROOT` is asked rather than guessed from the binary's path: a
+ * distribution install, a tool-cache install and a wrapper all answer correctly,
+ * and dirname(dirname(bin)) does not.
+ */
+function goRootOf(bin: string): string | null {
+  if (!existsSync(bin)) return null;
+  try {
+    const r = spawnSync(bin, ["env", "GOROOT"], { encoding: "utf-8", timeout: 15000 });
+    const root = (r.stdout ?? "").trim();
+    return r.status === 0 && root ? root : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2499,8 +2537,13 @@ function tallyTests(output: string, family: TestFamily): { executed: number; fai
   };
 
   if (family === "node-tap") {
-    sumAll(/# pass (\d+)/, 1, 0);
-    sumAll(/# fail (\d+)/, 0, 1);
+    // Node prints one of two summary shapes and which one is not the tree's
+    // choice: the TAP reporter writes "# pass 2", the spec reporter writes
+    // "ℹ pass 2". Reading only the first counted a suite that ran as zero tests
+    // on any host whose node defaulted to spec - the same tree, same suite,
+    // scored 0/fail on a CI runner and pass here.
+    sumAll(/(?:#|ℹ)\s*pass (\d+)/, 1, 0);
+    sumAll(/(?:#|ℹ)\s*fail (\d+)/, 0, 1);
   } else if (family === "vitest" || family === "jest") {
     // vitest: "Tests  63 passed (63)" / "Tests  1 failed | 7 passed (8)"
     // jest:   "Tests:       1 failed, 7 passed, 8 total"
@@ -2565,8 +2608,10 @@ function tallyFamily(text: string, family: TestFamily): { executed: number; fail
     }
   };
   if (family === "node-tap") {
-    sumAll(/# pass (\d+)/, 1, 0);
-    sumAll(/# fail (\d+)/, 0, 1);
+    // Both of node's own summary shapes: "# pass 2" from the TAP reporter,
+    // "ℹ pass 2" from the spec reporter. Reading one counted the other as zero.
+    sumAll(/(?:#|ℹ)\s*pass (\d+)/, 1, 0);
+    sumAll(/(?:#|ℹ)\s*fail (\d+)/, 0, 1);
   } else if (family === "vitest" || family === "jest") {
     sumAll(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed/, 2, 1);
     sumAll(/Tests:\s+(?:(\d+) failed,\s*)?(\d+) passed/, 2, 1);
