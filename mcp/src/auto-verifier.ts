@@ -794,20 +794,43 @@ export class AutoVerifier {
     return queued;
   }
 
-  /** The block a task's submission was mined in, if it is inside the lookback. */
+  /**
+   * The block a task's submission was mined in.
+   *
+   * The attestation is event-only: the escrow stores the submission hash, not the
+   * repository, the path or the key, so the log is the one record of them and a
+   * job without its block cannot read it. The poll has the block because the event
+   * it acted on carried it; a reconciliation job does not, and the task it is
+   * looking at is by definition one whose submission may be older than the poll's
+   * lookback. Using that same window here would leave exactly the oldest tasks
+   * unresolvable - the ones this pass exists for - so the search has its own,
+   * wider budget and walks backwards in chunks until it finds the submission.
+   */
   private async submissionBlockFor(taskId: number): Promise<bigint | undefined> {
+    const CHUNK = 50_000n;
+    const budget = BigInt(process.env.COVENANT_RECONCILE_BLOCK_WINDOW ?? 200_000);
     try {
       const tip = await this.publicClient.getBlockNumber();
-      const lookback = BigInt(process.env.COVENANT_LOOKBACK_BLOCKS ?? 6000);
-      const from = tip > lookback ? tip - lookback : 0n;
-      const logs = await this.publicClient.getLogs({
-        address: COVENANT_ESCROW,
-        event: SUBMISSION_ATTESTED_EVENT,
-        args: { taskId: BigInt(taskId) },
-        fromBlock: from,
-        toBlock: tip,
-      });
-      return logs.length > 0 ? logs[0].blockNumber : undefined;
+      let to = tip;
+      const floor = tip > budget ? tip - budget : 0n;
+      while (to >= floor) {
+        const from = to > CHUNK && to - CHUNK > floor ? to - CHUNK : floor;
+        const logs = await this.publicClient.getLogs({
+          address: COVENANT_ESCROW,
+          event: SUBMISSION_ATTESTED_EVENT,
+          args: { taskId: BigInt(taskId) },
+          fromBlock: from,
+          toBlock: to,
+        });
+        if (logs.length > 0) return logs[0].blockNumber;
+        if (from === floor) break;
+        to = from;
+      }
+      console.error(
+        `[AutoVerifier] Task ${taskId}: no submission log within ${budget} blocks of the tip; ` +
+          `raise COVENANT_RECONCILE_BLOCK_WINDOW or name the task and resubmit from this server.`
+      );
+      return undefined;
     } catch (e) {
       console.error(
         `[AutoVerifier] Task ${taskId}: could not find its submission block:`,
