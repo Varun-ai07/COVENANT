@@ -4,10 +4,10 @@
  * Falls back to HTTP polling if WebSocket transport is unavailable.
  */
 import {
+  type AbiEvent,
   type Address,
   type PublicClient,
   formatEther,
-  parseAbiItem,
   decodeEventLog,
 } from "viem";
 import { CONTRACTS, CHAIN, RPC_URL, loadAbi, getPublicClient } from "../config.js";
@@ -53,52 +53,113 @@ interface EventSubscription {
   name: string;
   contractKey: string;
   contractAddress: Address;
-  abi: any[];
-  eventAbi: string;
+  /**
+   * The event entry itself, taken from the compiled artifact the package ships.
+   *
+   * These used to be five hand-written `event Name(...)` strings beside a sixth
+   * copy of the ABI, and nothing tied either copy to the contract: the watcher
+   * was subscribing to a V1 escrow's vocabulary while the V5 escrow was the one
+   * deployed, and the attestation event that carries a submission was not in the
+   * list at all. The topic and the indexed flags now come from the same artifact
+   * the SDK encodes with, and mcp/test-src/escrow-surface.ts fails the build if a
+   * name here stops existing in it.
+   */
+  eventAbiItem: AbiEvent;
 }
 
-function buildSubscriptions(): EventSubscription[] {
+function eventFrom(abi: any[], eventName: string): AbiEvent {
+  const item = abi.find((entry) => entry?.type === "event" && entry?.name === eventName);
+  if (!item) {
+    throw new Error(
+      `the compiled escrow artifact has no ${eventName} event: the watcher is watching a contract the package cannot describe`,
+    );
+  }
+  return item as AbiEvent;
+}
+
+/**
+ * The events this watcher subscribes to, resolved from the shipped ABIs.
+ *
+ * `SubmissionAttested` is here because it is the portable record of a submission:
+ * the repository, the path and the worker's signature over the commit all travel
+ * in that log. Without it a watcher sees that something was submitted and never
+ * what, which is the one thing a verifier on another host cannot look up locally.
+ */
+export function buildSubscriptions(): EventSubscription[] {
   const escrowAbi = loadAbi("TaskEscrow");
   const identityAbi = loadAbi("AgentRegistry");
   const disputeAbi = loadAbi("DisputeArbitration");
 
+  const escrow = (name: string): EventSubscription => ({
+    name,
+    contractKey: "CovenantEscrow",
+    contractAddress: CONTRACTS.TaskEscrow,
+    eventAbiItem: eventFrom(escrowAbi, name),
+  });
+
   return [
-    {
-      name: "TaskCreated",
-      contractKey: "CovenantEscrow",
-      contractAddress: CONTRACTS.TaskEscrow,
-      abi: escrowAbi,
-      eventAbi: "event TaskCreated(uint256 indexed taskId, address indexed client, bytes32 metaHash)",
-    },
-    {
-      name: "TaskSubmitted",
-      contractKey: "CovenantEscrow",
-      contractAddress: CONTRACTS.TaskEscrow,
-      abi: escrowAbi,
-      eventAbi: "event TaskSubmitted(uint256 indexed taskId, address indexed worker, bytes32 deliverableHash)",
-    },
-    {
-      name: "TaskCompleted",
-      contractKey: "CovenantEscrow",
-      contractAddress: CONTRACTS.TaskEscrow,
-      abi: escrowAbi,
-      eventAbi: "event TaskCompleted(uint256 indexed taskId, uint128 payout)",
-    },
+    escrow("TaskCreated"),
+    escrow("TaskSubmitted"),
+    escrow("SubmissionAttested"),
+    escrow("TaskCompleted"),
     {
       name: "AgentRegistered",
       contractKey: "CovenantIdentity",
       contractAddress: CONTRACTS.AgentRegistry,
-      abi: identityAbi,
-      eventAbi: "event AgentRegistered(address indexed agent, uint96 stake)",
+      eventAbiItem: eventFrom(identityAbi, "AgentRegistered"),
     },
     {
       name: "DisputeCreated",
       contractKey: "CovenantArbitration",
       contractAddress: CONTRACTS.DisputeArbitration,
-      abi: disputeAbi,
-      eventAbi: "event DisputeCreated(uint256 indexed disputeId, uint256 indexed taskId, address indexed disputant)",
+      eventAbiItem: eventFrom(disputeAbi, "DisputeCreated"),
     },
   ];
+}
+
+// ============================================================
+// Decoding
+// ============================================================
+
+/**
+ * Decode one raw log against one subscription, or null when it is not that event.
+ *
+ * Exported so the same decode can be run against a known log without starting the
+ * watcher, which is how the attestation path is proven on the live chain.
+ */
+export function decodeLogForSubscription(
+  log: {
+    address: string;
+    topics: `0x${string}`[];
+    data: `0x${string}`;
+    blockNumber: bigint | null;
+    transactionHash: string;
+    logIndex: number | null;
+  },
+  subscription: EventSubscription,
+): WatcherEvent | null {
+  try {
+    const decoded = decodeEventLog({
+      abi: [subscription.eventAbiItem],
+      data: log.data,
+      topics: log.topics as [signature: `0x${string}`, ...args: `0x${string}`[]],
+    });
+
+    return {
+      eventName: subscription.name,
+      contract: subscription.contractKey,
+      address: log.address as Address,
+      blockNumber: log.blockNumber ?? 0n,
+      transactionHash: log.transactionHash,
+      logIndex: log.logIndex ?? 0,
+      args: decoded.args as Record<string, unknown>,
+      timestamp: Date.now(),
+      id: `${log.transactionHash}-${log.logIndex}`,
+    };
+  } catch {
+    // Event signature doesn't match, skip
+    return null;
+  }
 }
 
 // ============================================================
@@ -412,30 +473,7 @@ class EventWatcher {
     log: { address: string; topics: `0x${string}`[]; data: `0x${string}`; blockNumber: bigint | null; transactionHash: string; logIndex: number | null; },
     subscription: EventSubscription
   ): WatcherEvent | null {
-    // Use viem's decodeEventLog for proper decoding
-    try {
-      const eventAbiItem = parseAbiItem(subscription.eventAbi);
-      const decoded = decodeEventLog({
-        abi: [eventAbiItem],
-        data: log.data,
-        topics: log.topics as [signature: `0x${string}`, ...args: `0x${string}`[]],
-      });
-
-      return {
-        eventName: subscription.name,
-        contract: subscription.contractKey,
-        address: log.address as Address,
-        blockNumber: log.blockNumber ?? 0n,
-        transactionHash: log.transactionHash,
-        logIndex: log.logIndex ?? 0,
-        args: decoded.args as Record<string, unknown>,
-        timestamp: Date.now(),
-        id: `${log.transactionHash}-${log.logIndex}`,
-      };
-    } catch {
-      // Event signature doesn't match, skip
-      return null;
-    }
+    return decodeLogForSubscription(log, subscription);
   }
 
   /**
@@ -489,11 +527,10 @@ class EventWatcher {
 
     for (const def of eventDefs) {
       try {
-        const eventAbiItem = parseAbiItem(def.eventAbi);
         const unwatch = this.client.watchContractEvent(
           {
             address: def.contractAddress,
-            abi: [eventAbiItem],
+            abi: [def.eventAbiItem],
             eventName: def.name as any,
             onLogs: (logs) => {
               this.reconnectAttempts = 0;

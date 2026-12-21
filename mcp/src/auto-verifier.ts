@@ -32,6 +32,7 @@ import { existsSync, mkdirSync, rmSync } from "fs";
 import { runCommand, runForOutput } from "./lib/exec.js";
 import { CHAIN, CONTRACTS, getConnectedChain } from "./config.js";
 import { lookupDeliverable } from "./lib/deliverables.js";
+import { readVerdictRecord } from "./lib/verdict-record.js";
 import { loadStore, saveStore } from "./lib/store.js";
 import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
 import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
@@ -91,25 +92,10 @@ export const ESCROW_ABI = [
   { "name": "submitVerdict", "type": "function", "stateMutability": "nonpayable", "inputs": [{ "name": "taskId", "type": "uint256" }, { "name": "score", "type": "uint16" }, { "name": "nonce", "type": "uint256" }, { "name": "issuedAt", "type": "uint64" }, { "name": "verifierSignature", "type": "bytes" }], "outputs": [{ "name": "passed", "type": "bool" }] },
   { "name": "hasPassingVerdict", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "bool" }] },
   { "name": "verdictNonce", "type": "function", "stateMutability": "view", "inputs": [{ "name": "taskId", "type": "uint256" }], "outputs": [{ "name": "", "type": "uint256" }] },
-  {
-    "name": "getVerdict",
-    "type": "function",
-    "stateMutability": "view",
-    "inputs": [{ "name": "taskId", "type": "uint256" }],
-    "outputs": [
-      {
-        "name": "",
-        "type": "tuple",
-        "components": [
-          { "name": "score", "type": "uint8" },
-          { "name": "issuedAt", "type": "uint64" },
-          { "name": "nonce", "type": "uint256" },
-          { "name": "deliverableHash", "type": "bytes32" },
-          { "name": "threshold", "type": "uint8" }
-        ]
-      }
-    ]
-  },
+  // getVerdict is deliberately not here. Its return shape depends on which escrow
+  // implementation is behind the proxy (five words today, six once the queued
+  // upgrade executes), and a fixed entry in this list can only describe one of
+  // them. lib/verdict-record.ts reads it in either shape.
   { "name": "verifier", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "address" }] },
   { "name": "verificationThreshold", "type": "function", "stateMutability": "view", "inputs": [], "outputs": [{ "name": "", "type": "uint8" }] },
   { "type": "event", "name": "VerdictSubmitted", "inputs": [{ "name": "taskId", "type": "uint256", "indexed": true }, { "name": "score", "type": "uint8", "indexed": false }, { "name": "nonce", "type": "uint256", "indexed": false }, { "name": "passed", "type": "bool", "indexed": false }, { "name": "deliverableHash", "type": "bytes32", "indexed": false }] },
@@ -1050,12 +1036,11 @@ export class AutoVerifier {
       // and a passing verdict must never be lowered.
       let nonce = previousNonce;
       if (previousNonce > 0n) {
-        const previous = (await this.publicClient.readContract({
-          address: COVENANT_ESCROW,
-          abi: ESCROW_ABI,
-          functionName: "getVerdict",
-          args: [job.taskId],
-        })) as { score: number; threshold: number };
+        const previous = await readVerdictRecord(
+          this.publicClient as never,
+          COVENANT_ESCROW,
+          job.taskId,
+        );
         const decision = verdictDecision(Number(previous.score), Number(previous.threshold), result.score);
         if (decision !== "record") {
           console.error(

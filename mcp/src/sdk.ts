@@ -10,6 +10,7 @@ import { defineChain } from "viem";
 import CovenantIdentityABI from "./abis/CovenantIdentity.json" with { type: "json" };
 import CovenantEscrowABI from "./abis/CovenantEscrow.json" with { type: "json" };
 import { attestationArgs } from "./lib/deliverable.js";
+import { readVerdictRecord } from "./lib/verdict-record.js";
 
 import type { ContractAddresses, AgentData, TaskData, CovenantConfig } from "./shared-types.js";
 
@@ -237,20 +238,18 @@ export class CovenantSDK {
     nonce: bigint;
     deliverableHash: `0x${string}`;
     threshold: number;
+    /** Null while the escrow is the pre-a521864 implementation, which records no signer. */
+    signer: `0x${string}` | null;
   }> {
-    const r = (await this.publicClient.readContract({
-      address: this.addresses.CovenantEscrow,
-      abi: CovenantEscrowABI.abi,
-      functionName: "getVerdict",
-      args: [taskId],
-    })) as any;
+    const r = await readVerdictRecord(this.publicClient, this.addresses.CovenantEscrow, taskId);
     return {
-      score: Number(r.score ?? r[0] ?? 0),
-      issuedAt: BigInt(r.issuedAt ?? r[1] ?? 0),
-      nonce: BigInt(r.nonce ?? r[2] ?? 0),
-      deliverableHash: (r.deliverableHash ?? r[3]) as `0x${string}`,
+      score: r.score,
+      issuedAt: r.issuedAt,
+      nonce: r.nonce,
+      deliverableHash: r.deliverableHash,
       // The bar that was in force when the verdict was accepted, not the live one.
-      threshold: Number(r.threshold ?? r[4] ?? 0),
+      threshold: r.threshold,
+      signer: r.signer,
     };
   }
 
