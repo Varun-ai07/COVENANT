@@ -1498,7 +1498,10 @@ export class AutoVerifier {
                 chain: this.chain,
                 account: walletClient.account,
               }),
-            { onRetry: (n, err) => console.error(`[AutoVerifier] Task ${job.taskId}: verdict write lost a nonce race (attempt ${n}), resending: ${err instanceof Error ? err.message : err}`) }
+            // One attempt inside the queue: the loop below already retries the
+            // nonce races this would have retried, so nesting the two would
+            // multiply broadcasts per verdict. Six attempts is the bound.
+            { attempts: 1 }
           ),
         {
           attempts: 6,
@@ -1517,6 +1520,22 @@ export class AutoVerifier {
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
+      // A write can land and still throw: the node broadcast it and the response
+      // was lost, so the retry reverts VerdictNonceUsed. That is the same bug in
+      // the other direction - a verdict reported as lost while it sits on chain.
+      // Read the record before saying anything.
+      try {
+        const recorded = await readVerdictRecord(this.publicClient as never, COVENANT_ESCROW, job.taskId);
+        if (recorded && BigInt(recorded.nonce ?? 0) > 0n && Number(recorded.score) === result.score) {
+          console.error(
+            `[AutoVerifier] Task ${job.taskId}: the verdict ${result.score}/100 is already on chain (nonce ${recorded.nonce}); the write landed and only its response was lost.`
+          );
+          job.verdictTx = job.verdictTx ?? "recorded, hash lost";
+          return true;
+        }
+      } catch {
+        /* the read is a courtesy: if it fails, the error below still stands */
+      }
       // A verdict that did not reach the chain is a task that can never be paid.
       console.error(
         `[AutoVerifier] Task ${job.taskId}: VERDICT NOT ON CHAIN. The score is real and the money cannot move without it: ${e instanceof Error ? e.message : e}`
