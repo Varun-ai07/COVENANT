@@ -843,6 +843,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 attempted: 0,
                 killed: 0,
                 survivors: Vec::new(),
+                groups: Vec::new(),
                 baseline_ms: 0,
                 too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
                 exhausted: false,
@@ -871,7 +872,34 @@ fn score(job: &Job) -> Result<Result_, String> {
             };
             match &m.too_slow {
                 Some(why) => format!("; mutation: not scored ({why})"),
-                None => format!("; mutation: {}/{} mutants killed{}", m.killed, m.attempted, survivors),
+                None => format!(
+                    "; mutation: {}/{} mutants killed{}{}",
+                    m.killed,
+                    m.attempted,
+                    if m.groups.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " [{}]",
+                            m.groups
+                                .iter()
+                                .map(|g| format!(
+                                    "{}, {}/{}, budget {}s{}",
+                                    g.label,
+                                    g.killed,
+                                    g.attempted,
+                                    g.budget_ms / 1000,
+                                    match &g.refused {
+                                        Some(why) => format!(", refused: {why}"),
+                                        None => String::new(),
+                                    }
+                                ))
+                                .collect::<Vec<String>>()
+                                .join("; ")
+                        )
+                    },
+                    survivors
+                ),
             }
         }
     };
@@ -1691,6 +1719,15 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     build.binds = vec![venv.clone()];
     let mut test = step(&python, vec!["-c".into(), PYTEST_BOOTSTRAP.into()]);
     test.binds = vec![venv.clone()];
+    // The same command the engine runs, including the plugin the verifier ships:
+    // the engine's mutation baseline and its suite gate both carry PYTHONPATH and
+    // the evidence directory, and without them the binary's pytest run started
+    // where the engine's did not, so the two disagreed on whether the suite could
+    // be used at all.
+    if let Ok(evidence) = evidence_dir() {
+        test.ro_binds.push(evidence.clone());
+        test.env.push(("PYTHONPATH".into(), evidence.to_string_lossy().to_string()));
+    }
     Plan {
         ecosystem: "python",
         family: Family::Pytest,
@@ -2787,12 +2824,15 @@ fn logic_lines(root: &Path, files: &[String], tests: bool) -> usize {
 /// body that computes nothing, lets every mutant live.
 const MUTATION_ATTEMPTS: usize = 6;
 const MUTATION_REQUIRED: usize = 2;
-/// Wall clock the whole sample may take, baseline included.
-const MUTATION_BUDGET_MS: u64 = 300_000;
-/// A mutant's clock is three times the suite's own, so the sample needs about six
-/// baselines to reach its two kills. A suite that cannot fit that inside the
-/// budget is refused by name: its timeouts would say nothing about the mutant.
-const SLOW_SUITE_MS: u64 = MUTATION_BUDGET_MS / (MUTATION_REQUIRED as u64 * 3);
+/// Wall clock the whole sample may take, baseline runs included.
+const MUTATION_BUDGET_MS: u64 = 600_000;
+/// How many packages a sample may visit before it stops looking.
+const MUTATION_PACKAGES: usize = 2;
+const PER_PACKAGE_BUDGET_MS: u64 = MUTATION_BUDGET_MS / MUTATION_PACKAGES as u64;
+/// A package's suite is refused by name when its own run leaves no room for the
+/// two kills inside the package's budget. The mutant clock is three times the
+/// baseline, so a timeout still means "much slower than this suite normally is".
+const SLOW_SUITE_MS: u64 = PER_PACKAGE_BUDGET_MS / MUTATION_REQUIRED as u64;
 const MUTANT_TIMEOUT_MIN_MS: u64 = 10_000;
 
 struct Mutant {
@@ -2801,16 +2841,38 @@ struct Mutant {
     after: String,
 }
 
+struct MutationGroupEvidence {
+    /// Tree-relative package directory, "." for the root.
+    key: String,
+    /// Which command ran that package's suite.
+    label: String,
+    attempted: usize,
+    killed: usize,
+    /// Milliseconds this package was allowed to spend.
+    budget_ms: u64,
+    /// Set when this package's suite could not be used, and why.
+    refused: Option<String>,
+}
+
 struct MutationEvidence {
     attempted: usize,
     killed: usize,
     survivors: Vec<String>,
-    /// The unmutated suite's own wall clock, in milliseconds.
+    /// One entry per package the sample visited, in the order it visited them.
+    groups: Vec<MutationGroupEvidence>,
+    /// The slowest unmutated suite the sample ran, in milliseconds.
     baseline_ms: u64,
-    /// Set when the suite is too slow for a mutant to be distinguished from it.
+    /// Set when no package's suite could be used at all.
     too_slow: Option<String>,
     /// Set when the sample stopped on the budget before it had enough mutants.
     exhausted: bool,
+}
+
+struct MutationGroup {
+    key: String,
+    label: String,
+    step: Step,
+    mutants: Vec<Mutant>,
 }
 
 fn mutate_line(line: &str) -> Option<String> {
@@ -2916,35 +2978,167 @@ fn owner_of(lines: &[&str], index: usize) -> Option<String> {
 /// order. A callable a test file names is preferred, and the whole tree is used
 /// only when no callable is named at all - a package of forty one-line exports
 /// has thirty-seven no test asserts, and every mutant there survives.
-fn mutant_sites(root: &Path, files: &[String], test_files: &[String]) -> Vec<Mutant> {
-    let test_text = test_files
-        .iter()
-        .filter_map(|f| read_text(&root.join(f)))
-        .collect::<Vec<String>>()
-        .join("\n");
-    let named = |name: &Option<String>| -> bool {
-        match name {
-            None => false,
-            Some(n) => {
-                let mut at = 0;
-                while let Some(pos) = test_text[at..].find(n.as_str()) {
-                    let before = test_text[..at + pos].chars().next_back();
-                    let after = test_text[at + pos + n.len()..].chars().next();
-                    let boundary = |c: Option<char>| match c {
-                        None => true,
-                        Some(ch) => !(ch.is_alphanumeric() || ch == '_' || ch == '$'),
-                    };
-                    if boundary(before) && boundary(after) {
-                        return true;
+/// Relative import specifiers written in a test file.
+fn import_specifiers(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let markers = [
+        "from \"", "from '", "require(\"", "require('", "import(\"", "import('", "import \"", "import '",
+    ];
+    for line in text.lines() {
+        for m in markers {
+            let mut at = 0usize;
+            while let Some(pos) = line[at..].find(m) {
+                let start = at + pos + m.len();
+                let quote = if m.ends_with('"') { '"' } else { '\'' };
+                if let Some(end) = line[start..].find(quote) {
+                    let spec = &line[start..start + end];
+                    if !spec.is_empty() && !out.iter().any(|s| s == spec) {
+                        out.push(spec.to_string());
                     }
-                    at += pos + n.len();
                 }
-                false
+                at = start;
             }
         }
+    }
+    out
+}
+
+/// A relative path with `.` and `..` resolved, as a tree-relative path.
+fn normalize_rel(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// A relative import resolved to a tree-relative file, or None.
+fn resolve_import(from_file: &str, spec: &str, known: &[String]) -> Option<String> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let dir = match from_file.rfind('/') {
+        Some(i) => &from_file[..i],
+        None => "",
     };
-    let mut preferred: Vec<Vec<Mutant>> = Vec::new();
-    let mut fallback: Vec<Vec<Mutant>> = Vec::new();
+    let base = normalize_rel(&format!("{dir}/{spec}"));
+    let mut candidates: Vec<String> = vec![base.clone()];
+    for (from, to) in [(".js", ".ts"), (".js", ".tsx"), (".js", ".mts"), (".mjs", ".mts")] {
+        if let Some(stripped) = base.strip_suffix(from) {
+            candidates.push(format!("{stripped}{to}"));
+        }
+    }
+    candidates.push(format!("{base}.ts"));
+    candidates.push(format!("{base}.tsx"));
+    candidates.push(format!("{base}.js"));
+    candidates.push(format!("{base}/index.ts"));
+    candidates.push(format!("{base}/index.js"));
+    candidates.into_iter().find(|c| known.iter().any(|k| k == c))
+}
+
+/// The tree-relative directory of the nearest package.json above a file.
+fn nearest_package(root: &Path, file: &str) -> String {
+    let mut dir = match file.rfind('/') {
+        Some(i) => file[..i].to_string(),
+        None => return ".".into(),
+    };
+    loop {
+        if dir.is_empty() {
+            return ".".into();
+        }
+        if root.join(&dir).join("package.json").exists() {
+            return dir;
+        }
+        match dir.rfind('/') {
+            Some(i) => dir.truncate(i),
+            None => return ".".into(),
+        }
+    }
+}
+
+fn command_path(name: &str) -> Option<String> {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {name}"))
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+/// A package's suite command: its own `npm test`, with the node that runs the
+/// scripts on PATH and the whole tree bound - a workspace hoists node_modules to
+/// the repository root, so binding the package alone hides its dependencies.
+fn package_step(root: &Path, pkg: &str, fallback: &Step) -> (Step, String) {
+    let name = if pkg == "." { "root".to_string() } else { pkg.to_string() };
+    if pkg == "." {
+        return (fallback.clone(), format!("{name}: the declared test command"));
+    }
+    let manifest = fs::read_to_string(root.join(pkg).join("package.json")).unwrap_or_default();
+    if !manifest.contains("\"test\"") {
+        return (fallback.clone(), format!("{name}: the declared test command"));
+    }
+    let mut step_out = step(&command_path("npm").unwrap_or_else(|| "npm".into()), vec!["test".into()]);
+    step_out.binds = vec![root.to_path_buf()];
+    let mut path = String::new();
+    if let Some(nd) = node_binary_dir() {
+        path.push_str(&nd.to_string_lossy());
+        path.push(':');
+    }
+    path.push_str("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut env: Vec<(String, String)> = fallback.env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
+    env.push(("PATH".into(), path));
+    step_out.env = env;
+    (step_out, format!("{name}: npm test"))
+}
+
+/// A package's own build command, or None when it declares none.
+fn package_build(root: &Path, pkg: &str, fallback: &Step) -> Option<Step> {
+    let manifest = fs::read_to_string(root.join(pkg).join("package.json")).ok()?;
+    if !manifest.contains("\"build\"") {
+        return None;
+    }
+    let mut build = step(&command_path("npm").unwrap_or_else(|| "npm".into()), vec!["run".into(), "build".into()]);
+    build.binds = vec![root.to_path_buf()];
+    let mut path = String::new();
+    if let Some(nd) = node_binary_dir() {
+        path.push_str(&nd.to_string_lossy());
+        path.push(':');
+    }
+    path.push_str("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut env: Vec<(String, String)> = fallback.env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
+    env.push(("PATH".into(), path));
+    build.env = env;
+    Some(build)
+}
+
+/// Candidate mutants, grouped by the package whose suite would prove them.
+///
+/// A candidate file is one a test file imports by resolved path - not one whose
+/// callable names happen to appear in a test, which found demo scripts nothing
+/// runs - and the suite that runs is the package's own, because a root script
+/// covering two of three workspaces says nothing about the third. A tree with no
+/// relative imports at all has no import graph to read and keeps the declared
+/// command over the whole tree.
+fn mutation_groups(root: &Path, files: &[String], test_files: &[String], fallback: &Step) -> Vec<MutationGroup> {
+    let mut imported: Vec<String> = Vec::new();
+    for test in test_files {
+        let Some(text) = read_text(&root.join(test)) else { continue };
+        for spec in import_specifiers(&text) {
+            if let Some(target) = resolve_import(test, &spec, files) {
+                if !test_files.contains(&target) && !imported.contains(&target) {
+                    imported.push(target);
+                }
+            }
+        }
+    }
+    let mut groups: Vec<MutationGroup> = Vec::new();
     for file in files {
         let Some(text) = read_text(&root.join(file)) else { continue };
         let lines: Vec<&str> = text.lines().collect();
@@ -2952,8 +3146,7 @@ fn mutant_sites(root: &Path, files: &[String], test_files: &[String]) -> Vec<Mut
         let mut candidates: Vec<usize> = starts.into_iter().chain(bodies).collect();
         candidates.sort_unstable();
         candidates.dedup();
-        let mut found: Vec<Mutant> = Vec::new();
-        let mut others: Vec<Mutant> = Vec::new();
+        let mut sites: Vec<Mutant> = Vec::new();
         for index in candidates {
             let Some(line) = lines.get(index) else { continue };
             if !is_code_line(line) {
@@ -2961,126 +3154,151 @@ fn mutant_sites(root: &Path, files: &[String], test_files: &[String]) -> Vec<Mut
             }
             if let Some(after) = mutate_line(line) {
                 if after != *line {
-                    let mutant = Mutant { file: file.clone(), line: index, after };
-                    if named(&owner_of(&lines, index)) {
-                        found.push(mutant);
-                    } else {
-                        others.push(mutant);
-                    }
+                    sites.push(Mutant { file: file.clone(), line: index, after });
                 }
             }
         }
-        if !found.is_empty() {
-            preferred.push(found);
-        }
-        if !others.is_empty() {
-            fallback.push(others);
-        }
-    }
-    let by_file = if preferred.is_empty() { fallback } else { preferred };
-    let mut out: Vec<Mutant> = Vec::new();
-    let mut round = 0;
-    while out.len() < MUTATION_ATTEMPTS {
-        let mut added = false;
-        for found in &by_file {
-            if let Some(m) = found.get(round) {
-                out.push(Mutant { file: m.file.clone(), line: m.line, after: m.after.clone() });
-                added = true;
-                if out.len() >= MUTATION_ATTEMPTS {
-                    break;
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-        round += 1;
-    }
-    out
-}
-
-fn copy_tree(src: &Path, dst: &Path) {
-    let _ = fs::create_dir_all(dst);
-    let Ok(entries) = fs::read_dir(src) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == ".git" {
+        if sites.is_empty() {
             continue;
         }
-        let from = entry.path();
-        let to = dst.join(&name);
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => copy_tree(&from, &to),
-            Ok(t) if t.is_file() => {
-                let _ = fs::copy(&from, &to);
-            }
-            _ => {}
+        if !imported.is_empty() && !imported.contains(file) {
+            continue;
+        }
+        let pkg = if imported.is_empty() { ".".to_string() } else { nearest_package(root, file) };
+        if let Some(group) = groups.iter_mut().find(|g| g.key == pkg) {
+            group.mutants.extend(sites);
+        } else {
+            let (step_out, label) = package_step(root, &pkg, fallback);
+            groups.push(MutationGroup { key: pkg, label, step: step_out, mutants: sites });
         }
     }
+    groups.sort_by(|a, b| b.mutants.len().cmp(&a.mutants.len()).then(a.key.cmp(&b.key)));
+    groups.truncate(MUTATION_PACKAGES);
+    groups
 }
 
-fn mutation_evidence(root: &Path, step: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+/// How much of the small-tree claim rests on execution rather than on text.
+///
+/// A line count inside a function body is still text. The only cheap evidence that
+/// the suite proves the logic is to break the logic and see the suite notice, so
+/// callable bodies are mutated and the package's own suite is run against the
+/// mutated tree. The baseline comes first, per package: without it a timeout says
+/// nothing about the mutant, only about the suite.
+fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+    let groups = mutation_groups(root, files, test_files, fallback);
     let mut evidence = MutationEvidence {
         attempted: 0,
         killed: 0,
         survivors: Vec::new(),
+        groups: Vec::new(),
         baseline_ms: 0,
         too_slow: None,
         exhausted: false,
     };
-    // The baseline first: without it a timeout says nothing about the mutant, only
-    // about the suite. A suite that sleeps eleven seconds made every mutant look
-    // killed and handed the hollow tree its strongest evidence.
-    let baseline_start = std::time::Instant::now();
-    let baseline = run_step(step, root, SLOW_SUITE_MS);
-    evidence.baseline_ms = baseline_start.elapsed().as_millis() as u64;
-    // A run killed on the wall clock comes back with no exit status at all.
-    let baseline_timed_out = baseline.exit.is_none() && !baseline.ok;
-    if baseline_timed_out || evidence.baseline_ms > SLOW_SUITE_MS {
-        evidence.too_slow = Some(format!(
-            "the suite is too slow to mutate: a mutant needs a clock of three times the suite's own run, which is more than the {}s a mutable suite may take",
-            SLOW_SUITE_MS / 1000
-        ));
-        return evidence;
-    }
-    if !baseline.ok {
-        evidence.too_slow = Some("the unmutated suite does not pass, so a mutant's failure would prove nothing".into());
-        return evidence;
-    }
-    let mutant_timeout = MUTANT_TIMEOUT_MIN_MS.max(evidence.baseline_ms * 3);
-    let sites = mutant_sites(root, files, test_files);
-    let sample_goal = MUTATION_REQUIRED.min(sites.len());
     let started = std::time::Instant::now();
-    // The mutant is written into the tree itself and put back afterwards. A copy
-    // was the first shape of this and it lied on real repositories: a copied venv,
-    // a copied workspace link or a copied lockfile is not the tree the suite passed
-    // on, so the copy's suite failed for reasons that had nothing to do with the
-    // mutant and every mutant read as killed.
-    for mutant in sites {
-        if evidence.killed >= sample_goal {
+    for group in &groups {
+        if evidence.killed >= MUTATION_REQUIRED {
             break;
         }
         if started.elapsed().as_millis() as u64 > MUTATION_BUDGET_MS {
             evidence.exhausted = true;
             break;
         }
-        let path = root.join(&mutant.file);
-        let Some(original) = read_text(&path) else { continue };
-        let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
-        if mutant.line >= lines.len() {
+        let cwd = if group.key == "." { root.to_path_buf() } else { root.join(&group.key) };
+        let mut record = MutationGroupEvidence {
+            key: group.key.clone(),
+            label: group.label.clone(),
+            attempted: 0,
+            killed: 0,
+            budget_ms: PER_PACKAGE_BUDGET_MS,
+            refused: None,
+        };
+        let baseline_start = std::time::Instant::now();
+        let baseline = run_step(&group.step, &cwd, SLOW_SUITE_MS);
+        let baseline_ms = baseline_start.elapsed().as_millis() as u64;
+        evidence.baseline_ms = evidence.baseline_ms.max(baseline_ms);
+        let timed_out = baseline.exit.is_none() && !baseline.ok;
+        if timed_out || baseline_ms > SLOW_SUITE_MS {
+            record.refused = Some(format!(
+                "its suite did not finish inside the {}s a mutable suite may take",
+                SLOW_SUITE_MS / 1000
+            ));
+            evidence.groups.push(record);
             continue;
         }
-        lines[mutant.line] = mutant.after.clone();
-        let _ = fs::write(&path, lines.join("\n"));
-        let remaining = MUTATION_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64).max(1_000);
-        let run = run_step(step, root, mutant_timeout.min(remaining));
-        let _ = fs::write(&path, &original);
-        evidence.attempted += 1;
-        if run.ok {
-            evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
-        } else {
-            evidence.killed += 1;
+        if !baseline.ok {
+            let said = baseline
+                .stderr
+                .lines()
+                .chain(baseline.stdout.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("it printed no failure");
+            record.refused = Some(format!(
+                "its suite does not pass on the unmutated tree: {}",
+                said.trim().chars().take(160).collect::<String>()
+            ));
+            evidence.groups.push(record);
+            continue;
         }
+        let mutant_timeout = MUTANT_TIMEOUT_MIN_MS.max(baseline_ms * 3);
+        let group_start = std::time::Instant::now();
+        // The mutant is written into the tree itself and put back afterwards: a
+        // copy is not the tree the suite passed on.
+        for mutant in &group.mutants {
+            if evidence.killed >= MUTATION_REQUIRED {
+                break;
+            }
+            if group_start.elapsed().as_millis() as u64 > PER_PACKAGE_BUDGET_MS {
+                evidence.exhausted = true;
+                break;
+            }
+            if evidence.attempted >= MUTATION_ATTEMPTS {
+                break;
+            }
+            let path = root.join(&mutant.file);
+            let Some(original) = read_text(&path) else { continue };
+            let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
+            if mutant.line >= lines.len() {
+                continue;
+            }
+            lines[mutant.line] = mutant.after.clone();
+            let _ = fs::write(&path, lines.join("\n"));
+            let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
+            let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
+            let _ = fs::write(&path, &original);
+            evidence.attempted += 1;
+            record.attempted += 1;
+            if run.ok {
+                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
+            } else {
+                evidence.killed += 1;
+                record.killed += 1;
+            }
+        }
+        evidence.groups.push(record);
+    }
+    // Put the artefacts back: a suite usually builds first, so a mutant run leaves
+    // dist/ compiled from mutated source, and restoring the source does not rebuild
+    // it. The tree would be left with a binary that does not match its own code.
+    for record in &evidence.groups {
+        if record.refused.is_some() {
+            continue;
+        }
+        if let Some(build) = package_build(root, &record.key, fallback) {
+            let cwd = if record.key == "." { root.to_path_buf() } else { root.join(&record.key) };
+            let _ = run_step(&build, &cwd, 300_000);
+        }
+    }
+    if !evidence.groups.is_empty() && evidence.groups.iter().all(|g| g.refused.is_some()) {
+        evidence.too_slow = Some(format!(
+            "no package's suite could be used: {}",
+            evidence
+                .groups
+                .iter()
+                .map(|g| format!("{} {}", g.key, g.refused.clone().unwrap_or_default()))
+                .collect::<Vec<String>>()
+                .join("; ")
+        ));
     }
     evidence
 }
