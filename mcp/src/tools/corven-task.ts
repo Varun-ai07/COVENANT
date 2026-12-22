@@ -537,6 +537,12 @@ export function registerTaskTools(server: McpServer): void {
             artifactHash: artifactHashOf(treeId),
             keyMaterial,
             keyScheme,
+            // structOf leaves issuedAt at 0 when it is not passed, and the escrow
+            // refuses an attestation whose issuedAt is older than
+            // ATTESTATION_MAX_AGE, so a zero here reverted AttestationNotFresh on
+            // every submission. Both the hash and the worker's signature cover
+            // this field, so it has to be set before either is produced.
+            issuedAt: Math.floor(Date.now() / 1000),
           });
           const workerSignature = await wallet.signTypedData({
             account,
@@ -627,8 +633,12 @@ export function registerTaskTools(server: McpServer): void {
           };
           const rawMessage = `0x${pad32(taskIdBig)}${pad32(chainId)}${escrowAddr.toLowerCase().slice(2)}`;
           const messageHash = keccak256(rawMessage as `0x${string}`);
+          // The account object, not its address: a bare address makes viem fall
+          // back to the node's personal_sign, which the public Base Sepolia
+          // endpoints do not serve (MethodNotFound), so release failed there
+          // every time. The object signs locally.
           const signature = await walletClient.signMessage({
-            account: account.address as `0x${string}`,
+            account,
             message: { raw: messageHash },
           });
 

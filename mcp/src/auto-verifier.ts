@@ -1530,24 +1530,62 @@ export class AutoVerifier {
       });
 
       const walletClient = this.walletClient;
-      const hash = await sendSerialised<Hash>(
-        this.writes,
+      // A throttled endpoint is a transport failure, not a lost verdict: the
+      // transaction never reached the chain, so it is resent with backoff. The
+      // free Base Sepolia endpoint answered "Too Many Requests" once and the
+      // verdict was dropped, leaving a scored task nobody could pay; the nonce
+      // retry alone never covered a 429 because it only looks for nonce races.
+      const write = await writeWithRetry(
         () =>
-          walletClient.writeContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "submitVerdict",
-            args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
-            chain: this.chain,
-            account: walletClient.account,
-          }),
-        { onRetry: (n, err) => console.error(`[AutoVerifier] Task ${job.taskId}: verdict write lost a nonce race (attempt ${n}), resending: ${err instanceof Error ? err.message : err}`) }
+          sendSerialised<Hash>(
+            this.writes,
+            () =>
+              walletClient.writeContract({
+                address: COVENANT_ESCROW,
+                abi: ESCROW_ABI,
+                functionName: "submitVerdict",
+                args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
+                chain: this.chain,
+                account: walletClient.account,
+              }),
+            // One attempt inside the queue: the loop below already retries the
+            // nonce races this would have retried, so nesting the two would
+            // multiply broadcasts per verdict. Six attempts is the bound.
+            { attempts: 1 }
+          ),
+        {
+          attempts: 6,
+          baseDelayMs: 1000,
+          maxDelayMs: 20_000,
+          onAttempt: (n, kind, err) =>
+            console.error(
+              `[AutoVerifier] Task ${job.taskId}: verdict write attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`
+            ),
+        }
       );
+      if (!write.ok) throw write.error;
+      const hash = write.value;
 
       job.verdictTx = hash;
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
       return true;
     } catch (e) {
+      // A write can land and still throw: the node broadcast it and the response
+      // was lost, so the retry reverts VerdictNonceUsed. That is the same bug in
+      // the other direction - a verdict reported as lost while it sits on chain.
+      // Read the record before saying anything.
+      try {
+        const recorded = await readVerdictRecord(this.publicClient as never, COVENANT_ESCROW, job.taskId);
+        if (recorded && BigInt(recorded.nonce ?? 0) > 0n && Number(recorded.score) === result.score) {
+          console.error(
+            `[AutoVerifier] Task ${job.taskId}: the verdict ${result.score}/100 is already on chain (nonce ${recorded.nonce}); the write landed and only its response was lost.`
+          );
+          job.verdictTx = job.verdictTx ?? "recorded, hash lost";
+          return true;
+        }
+      } catch {
+        /* the read is a courtesy: if it fails, the error below still stands */
+      }
       // A verdict that did not reach the chain is a task that can never be paid.
       console.error(
         `[AutoVerifier] Task ${job.taskId}: VERDICT NOT ON CHAIN. The score is real and the money cannot move without it: ${e instanceof Error ? e.message : e}`
