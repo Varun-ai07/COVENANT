@@ -91,7 +91,7 @@ async function main() {
     functionName: "createTask",
     args: [workerAccount.address, payment, deadline, metaHash],
     value: payment,
-    account: clientAccount.address,
+    account: clientAccount,
   });
   const createHash = await clientWallet.writeContract(createReq);
   await publicClient.waitForTransactionReceipt({ hash: createHash });
@@ -148,7 +148,7 @@ async function main() {
     address: ESCROW_ADDRESS, abi: ESCROW_ABI,
     functionName: "submitWork",
     args: [1n, struct, repoUrl, "", keyMaterial, workerSignature],
-    account: workerAccount.address,
+    account: workerAccount,
   });
   const submitHash = await workerWallet.writeContract(submitReq);
   await publicClient.waitForTransactionReceipt({ hash: submitHash });
@@ -174,7 +174,7 @@ async function main() {
     address: ESCROW_ADDRESS, abi: ESCROW_ABI,
     functionName: "completeTask",
     args: [1n, signature],
-    account: clientAccount.address,
+    account: clientAccount,
   });
   const completeHash = await clientWallet.writeContract(completeReq);
   const receipt = await publicClient.waitForTransactionReceipt({ hash: completeHash });
