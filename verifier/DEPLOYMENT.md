@@ -83,10 +83,42 @@ their own (`node --test verifier/proofs/lib/process-attribution.test.mjs`), whic
 CI runs before the proof, so a change that would stop the proof catching a leak
 fails in seconds instead of passing a green proof.
 
-CI runs the same proof on every push when a C compiler is present, and says so
-loudly when it is not, so the wrapper cannot rot silently. Where bubblewrap is
-unavailable the steps run unnamespaced, and the proof says that too: such a run
-can show that host churn does not fail it, not that a namespace was reaped.
+### Where the proof means something
+
+A flat run only says something about the wrapper where a leak is visible. On a
+host whose own PID 1 reaps - systemd on the CI runner - nothing is left behind
+whether `covenant-init` reaps or not, so a wrapper that does nothing at all also
+comes out flat. The proof therefore runs inside a pid namespace whose PID 1 never
+waits (`verifier/proofs/leaky-namespace.mjs`, built on `leaky-init.c`), and CI
+runs it twice: bare, asserting that the environment does leak, and under
+`covenant-init`, asserting that it leaves nothing behind.
+
+```
+node verifier/proofs/build-leaky-init.mjs
+node verifier/proofs/leaky-namespace.mjs \
+  node verifier/proofs/reaping-flat.mjs --steps 100 --assert-leaks
+node verifier/proofs/leaky-namespace.mjs \
+  mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
+```
+
+The first of those is what keeps the proof from turning back into a ritual: if
+the environment ever starts reaping on its own, the bare run fails with "nothing
+leaked in an environment built to leak" instead of passing a green that means
+nothing. `leaky-init` is a test fixture and is not for deployment.
+
+CI runs all of this on every push when a C compiler is present, and says so
+loudly when it is not, so the wrapper cannot rot silently.
+
+Two limits are deliberate, and neither is fixed by running in a leaky namespace:
+
+- A process the harness's own init starts during the window looks exactly like an
+  escaped child that reparented to it. Both are attributed, and the printed line
+  names the command, so a reader sees `systemd-resolve` where they expected a
+  sandbox child. Trusting init instead would lose the escape detection with it.
+- Where bubblewrap is unavailable the steps run unnamespaced. The proof prints
+  that and marks its success line `(unnamespaced)`, and it refuses
+  `--assert-leaks`: such a run can show that host churn does not fail it, not
+  that a namespace was reaped.
 
 See also `docs/sandbox-namespace-requirement.md` for the measurement that first
 found the leak.

@@ -40,6 +40,16 @@ with "No space left on device", the verifier's sandbox probe reports the sandbox
 unavailable, and every case falls over on the sandbox gate. A verifier in that
 state reports a refusal that looks like the deliverable's fault and is not.
 
+## How it is proved
+
+`verifier/proofs/reaping-flat.mjs` counts the zombies and pid namespaces this
+harness could have left behind, and CI runs it inside a pid namespace whose PID 1
+never waits (`verifier/proofs/leaky-namespace.mjs`, built on `leaky-init.c`). The
+bare run asserts that the environment leaks - one zombie and one namespace per
+step - and the run under `covenant-init` asserts that it does not. On a host
+whose own PID 1 reaps, the bare run comes out flat and fails on purpose: a green
+there would say nothing about the wrapper.
+
 ## What to do
 
 1. Run the verifier under a reaping init: `tini -g --`, `s6-svscan`, or systemd's
