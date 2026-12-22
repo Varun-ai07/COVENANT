@@ -787,11 +787,25 @@ fn score(job: &Job) -> Result<Result_, String> {
                     executed = ex;
                     failed_tests = fa;
                     let passed = run.ok && fa == 0 && ex > 0;
+                    // When nothing ran, the exit code alone says nothing: an
+                    // interpreter that could not import the runner and a suite that
+                    // collected nothing look identical. Quote the last lines the
+                    // command printed, so the report names the difference instead of
+                    // leaving the next reader to infer it.
+                    let tail = if ex == 0 && !passed {
+                        let said = format!("{}\n{}", run.stdout, run.stderr);
+                        let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
+                        let from = lines.len().saturating_sub(6);
+                        let quoted = lines[from..].join("\n");
+                        if quoted.is_empty() { String::new() } else { format!(": {}", quoted.chars().take(600).collect::<String>()) }
+                    } else {
+                        String::new()
+                    };
                     Gate {
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
-                        detail: format!("{} -> exit {}, {} executed, {} failed", test.label(), run.exit.unwrap_or(-1), ex, fa),
+                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.label(), run.exit.unwrap_or(-1), ex, fa, tail),
                     }
                 }
             }
@@ -1364,6 +1378,11 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         })
         .unwrap_or(false);
     let lock = ["package-lock.json", "npm-shrinkwrap.json"].iter().any(|f| root.join(f).is_file());
+    // A bind whose source does not exist makes bwrap refuse the whole run:
+    // "Can't find source path /tmp/covenant-venv-..." and exit 1, with nothing
+    // executed. An install the engine refuses never creates the venv, so the
+    // bind list has to follow what is actually there rather than what the plan
+    // intended to make.
     let mut install = Vec::new();
     if allow_install && has_deps {
         // Fetch with lifecycle scripts off, then rebuild offline: a postinstall
@@ -1725,6 +1744,11 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         // see it.
         let _ = fs::create_dir_all(&wheelhouse);
     }
+    // A bind whose source does not exist makes bwrap refuse the whole run:
+    // "Can't find source path /tmp/covenant-venv-..." and exit 1 with nothing
+    // executed. An install the engine refuses never creates the venv, so the bind
+    // list follows what is actually there rather than what the plan intended.
+    let venv_bind: Vec<PathBuf> = if venv.exists() { vec![venv.clone()] } else { Vec::new() };
     let mut install = Vec::new();
     if allow_install {
         let pip = venv.join("bin/pip").to_string_lossy().to_string();
@@ -1735,7 +1759,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         // The virtualenv is the interpreter this step runs, so it has to be in the
         // namespace; the wheelhouse is where the next step finds the wheels.
         dl.binds = vec![wheelhouse.clone()];
-        dl.ro_binds = vec![venv.clone()];
+        dl.ro_binds = venv_bind.clone();
         install.push(dl);
         let mut local = vec![
             "install".to_string(),
@@ -1746,14 +1770,14 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         ];
         local.extend(deps.clone());
         let mut local_step = step(&pip, local);
-        local_step.binds = vec![venv.clone()];
+        local_step.binds = venv_bind.clone();
         local_step.ro_binds = vec![wheelhouse.clone()];
         install.push(local_step);
     }
     let mut build = step(&python, vec!["-m".into(), "compileall".into(), "-q".into(), ".".into()]);
-    build.binds = vec![venv.clone()];
+    build.binds = venv_bind.clone();
     let mut test = step(&python, vec!["-c".into(), PYTEST_BOOTSTRAP.into()]);
-    test.binds = vec![venv.clone()];
+    test.binds = venv_bind.clone();
     // The same command the engine runs, including the plugin the verifier ships:
     // the engine's mutation baseline and its suite gate both carry PYTHONPATH and
     // the evidence directory, and without them the binary's pytest run started
