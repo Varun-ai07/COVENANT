@@ -38,6 +38,7 @@ import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
 import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, committedPathsAt, scoreRepository } from "./lib/verify.js";
+import { bindBrief, readBriefCommitment, readBriefFromTree, describeCommitment } from "./lib/brief-binding.js";
 import {
   attestationFromEvent,
   hashStruct,
@@ -1120,7 +1121,7 @@ export class AutoVerifier {
       }
 
       // Step 4: Run verification pipeline
-      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation ?? undefined);
+      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation ?? undefined, job.submissionBlock);
 
       // Step 5: Auto-approve or reject based on score
       if (this.walletClient) {
@@ -1305,7 +1306,8 @@ export class AutoVerifier {
     repoUrl: string,
     taskId: bigint,
     commit?: string,
-    attestation?: Attestation
+    attestation?: Attestation,
+    submissionBlock?: bigint
   ): Promise<VerificationResult> {
     // Validate URL (anchored; the clone below is shell-free)
     assertSafeRepoUrl(repoUrl);
@@ -1390,16 +1392,47 @@ export class AutoVerifier {
         }
       }
 
+      // ── the brief: is this the document the task was created with ──
+      // Two halves, neither trusted on its own. The chain says what the client
+      // committed to - TaskBriefBound in this submission's own block, or the
+      // TaskCreated log for a task from before that event existed. The tree is
+      // only the channel the bytes arrive by. The comparison is the point: a
+      // brief edited after creation hashes to something else and the run is
+      // refused as brief_unbound instead of scored against the edited text.
+      const commitment = await readBriefCommitment(this.publicClient as never, {
+        escrow: COVENANT_ESCROW as `0x${string}`,
+        taskId,
+        submissionBlock,
+      });
+      const delivered = readBriefFromTree(scoringDir, process.env.COVENANT_BRIEF_PATH);
+      const briefText = delivered ? delivered.bytes.toString("utf8") : undefined;
+      if (commitment.status === "found") {
+        const binding = bindBrief(delivered?.bytes, commitment.commitment);
+        console.error(
+          `[AutoVerifier] Task ${taskId}: brief ${commitment.commitment.hash} from ${describeCommitment(commitment.commitment)}; ` +
+            (binding.status === "bound"
+              ? `the tree's ${delivered?.path} hashes to it`
+              : `${binding.reason}: ${binding.detail}`)
+        );
+      } else {
+        // No commitment reached. That is not the same as a task with no brief:
+        // an old task can be outside the block window, and a reader that cannot
+        // tell the two apart reports a pass it never checked. This run says
+        // which one it is and does not claim to have bound anything.
+        console.error(`[AutoVerifier] Task ${taskId}: no brief commitment reached - ${commitment.detail}`);
+      }
+
       let report;
       try {
         report = await scoreRepository(scoringDir, {
           repoUrl,
           commit,
-          // No brief. The escrow stores keccak256 of the pointer the client gave,
-          // not the document, so this verifier cannot recover the text, and
-          // handing the engine a fabricated `task <id>` made it report that the
-          // brief named nothing. It now reports that it had no brief, which is
-          // true and actionable.
+          // The brief's own bytes when the tree carries them, so the criterion
+          // review reads the document the commitment is over. Without one the
+          // engine is told nothing, and reports that it had no brief rather than
+          // that a fabricated `task <id>` named nothing.
+          ...(briefText !== undefined ? { requirements: briefText, brief: delivered!.bytes } : {}),
+          ...(commitment.status === "found" ? { briefCommitment: commitment.commitment } : {}),
           committedFiles,
         });
       } finally {
