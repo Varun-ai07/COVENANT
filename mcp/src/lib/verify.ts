@@ -66,6 +66,7 @@ import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
 import { runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
 import { reviewBrief, type BriefReview } from "./brief-criteria.js";
+import { bindBrief, type BriefCommitment } from "./brief-binding.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -358,6 +359,33 @@ export interface ScoreOptions {
    * which is only sound for a tree nothing has built in.
    */
   committedFiles?: string[];
+  /**
+   * Refuse to judge the deliverable when the brief was not available to the
+   * verifier. Off by default: scoring a tree with no brief is how the
+   * calibration corpus and a bare `verify <repo>` work, and those runs are not
+   * claiming to have checked the task. A caller that knows a task has a brief
+   * (the auto-verifier does: the escrow holds its hash) turns this on, and a run
+   * that could not read the brief then comes back inconclusive with
+   * `brief_unbound` instead of a pass that reads as a pass on the task.
+   */
+  requireBrief?: boolean;
+  /**
+   * The brief's own bytes, as the client wrote them. This is what gets judged
+   * against: `requirements` is the text the criterion review reads, and a caller
+   * that has the document hands it here so the same bytes are both hashed and
+   * read.
+   */
+  brief?: string | Uint8Array;
+  /**
+   * The commitment the task was created with, read from the chain by the caller.
+   *
+   * When this is present the run is bound to a task, and a brief that does not
+   * hash to it is refused (`brief_unbound`) instead of scored: a pass that was
+   * never compared to the task reads exactly like one that was. Absent means the
+   * caller is scoring a tree with no task behind it - the calibration corpus, a
+   * bare `verify <repo>` - and nothing about a brief is claimed.
+   */
+  briefCommitment?: BriefCommitment;
 }
 
 // ─── Policy ──────────────────────────────────────────────────
@@ -529,8 +557,48 @@ export async function verifyProject(
  */
 export async function scoreRepository(dir: string, options: ScoreOptions = {}): Promise<VerificationResult> {
   const depth = options.depth ?? "standard";
-  const requirements = options.requirements ?? "";
+  // The brief's bytes are what the commitment is over, so when the caller has
+  // them they are also the text the criterion review reads. One document, not
+  // two copies that can drift.
+  const requirements =
+    options.brief === undefined
+      ? options.requirements ?? ""
+      : typeof options.brief === "string"
+        ? options.brief
+        : Buffer.from(options.brief).toString("utf8");
   const repoUrl = options.repoUrl ?? dir;
+
+  // ── the brief, bound to the task ───────────────────────────
+  // This runs before anything about the tree is read, and before the sandbox and
+  // toolchain refusals below: an unbound brief is a fact about the task, not
+  // about this host or this tree, and a run that cannot say which document it is
+  // judging must not come back with a number that reads as a judgement. The
+  // design's rule (docs/verifier-v4-design.md §9) is a refusal, not a verdict.
+  let briefBinding: ReturnType<typeof bindBrief> | null = null;
+  if (options.briefCommitment) {
+    briefBinding = bindBrief(options.brief ?? options.requirements, options.briefCommitment);
+    if (briefBinding.status === "unbound") {
+      return refusalResult({
+        code: "brief_unbound",
+        detail: briefBinding.detail,
+        recommendation:
+          briefBinding.reason === "no_brief"
+            ? `Hand the verifier the brief the task was created with; it must hash to ${options.briefCommitment.hash}`
+            : "Score the deliverable against the brief the task was created with, or create a new task whose commitment matches the work",
+        repoUrl,
+        commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+        deliverableHash: hashTree(dir),
+        metrics: {
+          brief_commitment: options.briefCommitment.hash,
+          brief_source: options.briefCommitment.source,
+          brief_block: Number(options.briefCommitment.blockNumber),
+          ...(briefBinding.actual ? { brief_actual: briefBinding.actual } : {}),
+        },
+        commands: [],
+        secretFindings: [],
+      });
+    }
+  }
 
   const files = walk(dir);
   // A Rust crate keeps its tests inline, under #[cfg(test)], so a file is test
@@ -708,9 +776,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // file list the score uses. A finding here is reported, never scored: v0 adds
   // no gate and no points, so a run that passed before this ran still passes.
   const briefReview = reviewBrief(dir, requirements, files, testFiles);
-  if (briefReview.status === "unresolved" && requirements.trim() !== "") {
-    // A criterion the verifier cannot resolve is never silently skipped, so it
-    // says so where a human reading the verifier's output will see it.
+  if (briefReview.reason === "not_a_brief" || briefReview.reason === "names_nothing") {
+    // A criterion the verifier could not resolve is never silently skipped, so it
+    // says so where a human reading the verifier's output will see it. `no_brief`
+    // is quiet here because a caller that supplied nothing has already said so;
+    // the auto-verifier reports its own missing brief per task.
     console.warn(`[verifier] brief criterion not checked: ${briefReview.note}`);
   }
 
@@ -1234,9 +1304,22 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   metrics.signal_points = signalTotal;
 
   // ── band and score ────────────────────────────────────────
+  // A caller that needs the brief checked says so. Without a brief there is
+  // nothing to check the deliverable against, and a pass that was never compared
+  // to the task reads exactly like one that was: the design's rule for a brief
+  // the verifier cannot bind is a refusal, not a verdict (§9, brief_unbound).
+  const briefUnbound =
+    options.requireBrief === true && (briefReview.reason === "no_brief" || briefReview.reason === "not_a_brief");
+  const briefUnboundReason = briefUnbound
+    ? `the brief was not available to this verifier (${briefReview.note}), and this run requires one, so the deliverable was not judged against the task`
+    : null;
+
   let band: ScoreBand;
   let score: number;
   if (environmentError) {
+    band = "inconclusive";
+    score = INCONCLUSIVE_SCORE;
+  } else if (briefUnboundReason) {
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
   } else if (gatesPassed) {
@@ -1262,7 +1345,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   }
 
   const checks = toChecks(gates, signals);
-  const summary = buildSummary({ score, band, gates, signals, requirements, executed, assertions });
+  const summary = buildSummary({ score, band, gates, signals, requirements, executed, assertions, brief: briefReview });
   const recommendations = buildRecommendations(gates, signals, staticIssues);
 
   // Deterministic: no timestamp, no clock, no absolute temp path. The same tree
@@ -1303,6 +1386,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     secretFindings,
     briefReview,
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
+    ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: "brief_unbound" } : {}),
     timestamp: Date.now(),
   };
 }
@@ -1335,8 +1419,9 @@ function buildSummary(input: {
   requirements: string;
   executed: number;
   assertions: number;
+  brief: BriefReview;
 }): string {
-  const { score, band, gates, signals, requirements, executed, assertions } = input;
+  const { score, band, gates, signals, requirements, executed, assertions, brief } = input;
   const failed = gates.filter((g) => !g.passed);
   const head = `Score: ${score}/100 (${band}). ${executed} tests executed, ${assertions} real assertions.`;
   const gateLine =
@@ -1347,7 +1432,15 @@ function buildSummary(input: {
     band === "pass"
       ? `Ranked ${signals.reduce((s, x) => s + x.points, 0).toFixed(1)}/20 on quality signals.`
       : "";
-  return [head, gateLine, signalLine, `Requirements: ${requirements}.`].filter(Boolean).join(" ");
+  // Every report says what happened to the brief, because a clean score is read
+  // as a pass on the task. "Not checked" is a sentence a reader can act on;
+  // silence reads as "checked and fine".
+  const briefLine =
+    brief.reason === "checked"
+      ? `Brief: ${brief.note}.`
+      : `Brief: not checked, ${brief.note}.`;
+  const requirementsLine = requirements.trim() ? `Requirements: ${requirements.trim()}.` : "";
+  return [head, gateLine, signalLine, briefLine, requirementsLine].filter(Boolean).join(" ");
 }
 
 function buildRecommendations(gates: GateReport[], signals: SignalReport[], issues: string[]): string[] {

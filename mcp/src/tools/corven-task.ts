@@ -13,6 +13,7 @@ import { formatStructuredError, parseContractError } from "../lib/formatResponse
 import { requireTaskId } from "../lib/clientErrors.js";
 import { notifyAgent } from "./corven-message.js";
 import { recordDeliverable } from "../lib/deliverables.js";
+import { hashBrief, readBriefCommitment } from "../lib/brief-binding.js";
 import {
   KEY_SCHEME,
   SUBMISSION_TYPES,
@@ -94,6 +95,19 @@ const schema = z.object({
   payment: z.string().optional(),
   deadline: z.union([z.number().int(), z.string().regex(/^\d+$/, "deadline must be unix seconds")]).optional()
     .describe("Unix timestamp in seconds (a number or a decimal string). No default: it is recorded on chain."),
+  /**
+   * The brief itself: the document the client is asking for, in full. Its bytes
+   * are what the escrow commits to, so this is the value a verifier can later
+   * compare against.
+   */
+  brief: z.string().optional(),
+  /** A file whose bytes are the brief, for a document too long to inline. */
+  briefPath: z.string().optional(),
+  /**
+   * Where the brief is published (an IPFS CID or a URL). Recorded beside the
+   * commitment; when no `brief` or `briefPath` is given the tool fetches it and
+   * hashes the bytes it received, never the pointer string.
+   */
   descriptionHash: z.string().optional(),
   deliverableHash: z.string().optional(),
   /** The commit the worker delivered. The verdict covers this tree, not the tip. */
@@ -244,6 +258,56 @@ export function belowPassLineMessage(taskId: string, verdict: { score: number; t
   );
 }
 
+/**
+ * The bytes the escrow will commit to, from whichever channel the caller has.
+ *
+ * Three ways in, one rule: what gets hashed is a document. `brief` is the text
+ * itself, `briefPath` is a file on this machine, and `descriptionHash` is a
+ * pointer that is fetched first - a CID or a URL is an address, not a brief, and
+ * keccak of an address is a value no verifier can compare to anything. A fetch
+ * that fails is a refusal here, because the alternative is a task whose
+ * commitment is to a string nobody can produce a document for.
+ */
+async function resolveBriefBytes(args: {
+  brief?: string;
+  briefPath?: string;
+  descriptionHash?: string;
+}): Promise<{ bytes: Uint8Array; source: string } | { error: string; cause: string; fix: string }> {
+  if (args.briefPath) {
+    try {
+      return { bytes: readFileSync(args.briefPath), source: `file ${args.briefPath}` };
+    } catch (e) {
+      return {
+        error: `Could not read the brief at ${args.briefPath}.`,
+        cause: e instanceof Error ? e.message : String(e),
+        fix: "Pass a path this machine can read, or inline the brief with brief: '<document>'.",
+      };
+    }
+  }
+  if (args.brief) {
+    return { bytes: Buffer.from(args.brief, "utf8"), source: "inline brief" };
+  }
+  const pointer = args.descriptionHash ?? "";
+  if (!isCid(pointer) && !isUrl(pointer)) {
+    return {
+      error: "descriptionHash is not a CID or a URL.",
+      cause: "A brief is either the document itself or a pointer to one; this string is neither.",
+      fix: "Pass brief: '<the document>', briefPath: '/path/to/brief.json', or a real ipfs:// CID or https:// URL.",
+    };
+  }
+  const fetched = await fetchIpfsContent(pointer);
+  if (fetched === null) {
+    return {
+      error: `Could not fetch the brief at ${pointer}.`,
+      cause:
+        "The commitment is over the brief's bytes, and the bytes could not be read, so there is nothing to commit to. " +
+        "Recording keccak of the pointer would put a value on chain that no verifier can compare to a document.",
+      fix: "Publish the brief where this machine can read it, or pass it inline with brief: '<document>'.",
+    };
+  }
+  return { bytes: Buffer.from(fetched, "utf8"), source: `fetched from ${pointer}` };
+}
+
 export function registerTaskTools(server: McpServer): void {
   server.registerTool(
     "corven_task",
@@ -252,7 +316,7 @@ export function registerTaskTools(server: McpServer): void {
       description:
         "Manage the full task lifecycle on COVENANT — create, fund, submit, verify, and dispute tasks.\n\n" +
         "ACTIONS:\n" +
-        "  create — Post a new task. REQUIRES worker, payment, deadline and descriptionHash: there are no defaults, because a default would escrow money the caller never offered. Costs exactly the payment, locked in escrow.\n" +
+        "  create — Post a new task. REQUIRES worker, payment, deadline and the brief (brief, briefPath, or a descriptionHash that can be fetched): there are no defaults, because a default would escrow money the caller never offered. Costs exactly the payment, locked in escrow. The escrow commits to keccak256 of the brief's bytes, and TaskBriefBound carries that commitment at submission.\n" +
         "  fund — Fund a created task's escrow. Requires payment, which must be at least the task's amount: the escrow takes exactly the task amount and refunds the rest to you in the same transaction.\n" +
         "  submit — Worker submits the deliverable (GitHub URL). REQUIRES deliverableHash: nothing is recorded that the caller did not supply. Gas only. One submission per task; a task past its deadline cannot be submitted.\n" +
         "  verify — Client releases the escrow to the worker. Needs a passing verdict on chain and the client's own signature; without a verdict the escrow reverts NoPassingVerdict.\n" +
@@ -298,14 +362,22 @@ export function registerTaskTools(server: McpServer): void {
           // No default payment, deadline or description hash: each of those is
           // recorded on chain and the payment is escrowed, so inventing one
           // spends or records a value the caller never gave.
-          const missing = (["worker", "payment", "deadline", "descriptionHash"] as const).filter(
+          const missing = (["worker", "payment", "deadline"] as const).filter(
             (field) => args[field] === undefined || args[field] === ""
           );
           if (missing.length > 0) {
             return formatStructuredError(
               `create needs ${missing.join(", ")}.`,
-              "task.create does not default the payment, the deadline or the description hash: a default here would escrow money and record terms the caller never set.",
-              `Call corven_task({ action: 'create', worker: '0x...', payment: '0.01', deadline: <unix seconds>, descriptionHash: '<ipfs cid or url>', confirm: true }). Missing now: ${missing.join(", ")}.`,
+              "task.create does not default the payment or the deadline: a default here would escrow money and record terms the caller never set.",
+              `Call corven_task({ action: 'create', worker: '0x...', payment: '0.01', deadline: <unix seconds>, brief: '<the brief document>', confirm: true }). Missing now: ${missing.join(", ")}.`,
+              false
+            );
+          }
+          if (!args.brief && !args.briefPath && !args.descriptionHash) {
+            return formatStructuredError(
+              "create needs the brief.",
+              "The escrow stores one bytes32, and it is the commitment the work is judged against. Hashing nothing, or hashing a pointer string, leaves a verifier with a value it cannot compare to any document.",
+              "Pass brief: '<the brief document>', or briefPath: '/path/to/brief.json', or descriptionHash: '<ipfs cid or url>' to have the tool fetch and hash the published copy.",
               false
             );
           }
@@ -336,21 +408,37 @@ export function registerTaskTools(server: McpServer): void {
             );
           }
           const paymentWei = parseEther(args.payment!);
+          // What the escrow commits to is the brief's own bytes. A CID or a URL
+          // is a pointer: keccak of the pointer is a value no verifier can ever
+          // compare to a document, so a pointer is only ever used to fetch the
+          // bytes it points at, and a fetch that fails refuses rather than
+          // recording a commitment nothing can be checked against.
+          const resolvedBrief = await resolveBriefBytes(args);
+          if ("error" in resolvedBrief) {
+            return formatStructuredError(
+              resolvedBrief.error,
+              resolvedBrief.cause,
+              resolvedBrief.fix,
+              false
+            );
+          }
+          const briefBytes = resolvedBrief.bytes;
+          const metaHash = hashBrief(briefBytes);
           if (!args.confirm) {
             return formatReadResult({
               confirmationRequired: true,
               action: "Create task and fund escrow",
               cost: formatEther(paymentWei) + " ETH",
-              reason: "Payment locked in TaskEscrow until worker completes",
+              briefHash: metaHash,
+              briefBytes: briefBytes.length,
+              briefSource: resolvedBrief.source,
+              ...(args.descriptionHash ? { briefPointer: args.descriptionHash } : {}),
+              reason:
+                "Payment locked in TaskEscrow until worker completes. The escrow commits to briefHash, which is keccak256 of the brief's bytes: keep those bytes, because a verifier compares them to this value before it judges the work.",
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.createTask(
-            args.worker as Address,
-            paymentWei,
-            deadline,
-            keccak256(toBytes(args.descriptionHash!))
-          );
+          const hash = await sdk.createTask(args.worker as Address, paymentWei, deadline, metaHash);
           const result = await waitAndFormat(hash);
           if (result.status === "success") {
             notifyAgent(args.worker!, "task_created", `New task assigned to you: ${formatEther(paymentWei)} ETH`, 0);
@@ -925,14 +1013,27 @@ export function registerTaskTools(server: McpServer): void {
             status: TASK_STATUS[Number(task.status)] || "Unknown",
           };
 
-          // Resolve descriptionHash from IPFS
-          const descHash = (task as any).descriptionHash || "";
-          if (descHash && (isCid(descHash) || isUrl(descHash))) {
-            const resolved = await fetchIpfsContent(descHash);
-            if (resolved) {
-              result.descriptionHash = descHash;
-              result.description = resolved;
-            }
+          // The brief's commitment, read from the chain. `getTask` has no
+          // description field (the v5 ABI has no such member, and the SDK fills
+          // one with an empty string), so this tool used to advertise a brief it
+          // could never resolve. The commitment is real: TaskBriefBound in the
+          // submission block, or TaskCreated for a task created before that
+          // event existed, and the answer says which.
+          const commitment = await readBriefCommitment(getPublicClient() as never, {
+            escrow: CONTRACTS.TaskEscrow as `0x${string}`,
+            taskId: requireTaskId(args.taskId),
+          });
+          if (commitment.status === "found") {
+            result.briefHash = commitment.commitment.hash;
+            result.briefCommitmentFrom =
+              commitment.commitment.source === "task_brief_bound"
+                ? `TaskBriefBound at block ${commitment.commitment.blockNumber}`
+                : `TaskCreated at block ${commitment.commitment.blockNumber} (created before the brief-commitment event)`;
+            result.briefNote =
+              "This is keccak256 of the brief's bytes. Hand the brief to a verifier with this task: it hashes what it was given and refuses with brief_unbound unless the two match.";
+          } else {
+            result.briefHash = null;
+            result.briefNote = commitment.detail;
           }
 
           // Resolve deliverableHash from IPFS

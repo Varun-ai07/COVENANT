@@ -38,6 +38,7 @@ import { writeWithRetry, readWithRetry } from "./lib/retry-write.js";
 import { SignerQueue, sendSerialised } from "./lib/write-queue.js";
 import { notifyAgent } from "./tools/corven-message.js";
 import { assertSafeRepoUrl, committedPathsAt, scoreRepository } from "./lib/verify.js";
+import { bindBrief, readBriefCommitment, readBriefFromTree, describeCommitment } from "./lib/brief-binding.js";
 import {
   attestationFromEvent,
   hashStruct,
@@ -426,6 +427,12 @@ interface VerificationResult {
   band?: string;
   /** The gate that failed, when the deliverable did not clear the bar. */
   failedGates?: string[];
+  /**
+   * What the criterion check was able to do with the brief. `checked` means the
+   * deliverable was compared to what the task asked for; anything else means it
+   * was not, and the record says which.
+   */
+  brief?: { status: string; reason: string; note: string };
 }
 
 // ─── Rate Limiter ────────────────────────────────────────────
@@ -1114,7 +1121,7 @@ export class AutoVerifier {
       }
 
       // Step 4: Run verification pipeline
-      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation ?? undefined);
+      const result = await this.verifyRepo(job.repoUrl, job.taskId, job.commit, attestation ?? undefined, job.submissionBlock);
 
       // Step 5: Auto-approve or reject based on score
       if (this.walletClient) {
@@ -1299,7 +1306,8 @@ export class AutoVerifier {
     repoUrl: string,
     taskId: bigint,
     commit?: string,
-    attestation?: Attestation
+    attestation?: Attestation,
+    submissionBlock?: bigint
   ): Promise<VerificationResult> {
     // Validate URL (anchored; the clone below is shell-free)
     assertSafeRepoUrl(repoUrl);
@@ -1384,16 +1392,55 @@ export class AutoVerifier {
         }
       }
 
+      // ── the brief: is this the document the task was created with ──
+      // Two halves, neither trusted on its own. The chain says what the client
+      // committed to - TaskBriefBound in this submission's own block, or the
+      // TaskCreated log for a task from before that event existed. The tree is
+      // only the channel the bytes arrive by. The comparison is the point: a
+      // brief edited after creation hashes to something else and the run is
+      // refused as brief_unbound instead of scored against the edited text.
+      const commitment = await readBriefCommitment(this.publicClient as never, {
+        escrow: COVENANT_ESCROW as `0x${string}`,
+        taskId,
+        submissionBlock,
+      });
+      const delivered = readBriefFromTree(scoringDir, process.env.COVENANT_BRIEF_PATH);
+      const briefText = delivered ? delivered.bytes.toString("utf8") : undefined;
+      if (commitment.status === "found") {
+        const binding = bindBrief(delivered?.bytes, commitment.commitment);
+        console.error(
+          `[AutoVerifier] Task ${taskId}: brief ${commitment.commitment.hash} from ${describeCommitment(commitment.commitment)}; ` +
+            (binding.status === "bound"
+              ? `the tree's ${delivered?.path} hashes to it`
+              : `${binding.reason}: ${binding.detail}`)
+        );
+      } else {
+        // No commitment reached. That is not the same as a task with no brief:
+        // an old task can be outside the block window, and a reader that cannot
+        // tell the two apart reports a pass it never checked. This run says
+        // which one it is and does not claim to have bound anything.
+        console.error(`[AutoVerifier] Task ${taskId}: no brief commitment reached - ${commitment.detail}`);
+      }
+
       let report;
       try {
         report = await scoreRepository(scoringDir, {
           repoUrl,
           commit,
-          requirements: `task ${taskId}`,
+          // The brief's own bytes when the tree carries them, so the criterion
+          // review reads the document the commitment is over. Without one the
+          // engine is told nothing, and reports that it had no brief rather than
+          // that a fabricated `task <id>` named nothing.
+          ...(briefText !== undefined ? { requirements: briefText, brief: delivered!.bytes } : {}),
+          ...(commitment.status === "found" ? { briefCommitment: commitment.commitment } : {}),
           committedFiles,
         });
       } finally {
         scoringCleanup?.();
+      }
+
+      if (report.briefReview && report.briefReview.status !== "checked") {
+        console.warn(`[AutoVerifier] Task ${taskId}: brief not checked (${report.briefReview.reason}): ${report.briefReview.note}`);
       }
 
       return {
@@ -1403,6 +1450,9 @@ export class AutoVerifier {
         evidenceHash: report.evidenceHash,
         band: report.band,
         failedGates: report.gates.filter((g) => !g.passed).map((g) => g.id),
+        ...(report.briefReview
+          ? { brief: { status: report.briefReview.status, reason: report.briefReview.reason, note: report.briefReview.note } }
+          : {}),
       };
     } finally {
       cleanup();
