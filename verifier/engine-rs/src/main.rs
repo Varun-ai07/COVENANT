@@ -1679,6 +1679,22 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         let _ = fs::create_dir_all(&venv);
         let _ = std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv).output();
     }
+    // The venv's python is a link to the base interpreter, and pyvenv.cfg records
+    // where that lives. The sandbox binds only system paths, so a venv built from a
+    // toolcache python cannot import anything inside the namespace: `import pytest`
+    // exits 1, the suite reads as zero executed tests, and a tree whose suite runs
+    // outside the sandbox is failed inside it. Bind the prefix the venv names.
+    let python_prefix: Vec<PathBuf> = fs::read_to_string(venv.join("pyvenv.cfg"))
+        .ok()
+        .and_then(|cfg| {
+            cfg.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "home").then(|| PathBuf::from(value.trim()))
+            })
+        })
+        .map(|home| home.parent().map(|p| p.to_path_buf()).unwrap_or(home))
+        .into_iter()
+        .collect();
     let mut python = venv.join("bin/python").to_string_lossy().to_string();
     // A venv is made before the install is attempted, and an install the engine
     // refuses leaves it empty: `import pytest` then fails and the suite reads as
@@ -1746,6 +1762,13 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     if let Ok(evidence) = evidence_dir() {
         test.ro_binds.push(evidence.clone());
         test.env.push(("PYTHONPATH".into(), evidence.to_string_lossy().to_string()));
+    }
+    for python_step in install.iter_mut().chain([&mut build, &mut test]) {
+        for prefix in &python_prefix {
+            if prefix.exists() {
+                python_step.ro_binds.push(prefix.clone());
+            }
+        }
     }
     Plan {
         ecosystem: "python",
