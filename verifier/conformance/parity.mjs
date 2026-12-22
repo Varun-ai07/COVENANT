@@ -244,6 +244,15 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
   for (const g of moved) {
     detailLines.push(`${caseId}  ${g.id}\n    ${String(g.detail ?? "").replace(/\n/g, "\n    ")}${g.reason ? `\n    reason: ${String(g.reason).replace(/\n/g, " ")}\n` : ""}`);
   }
+  // The commands the binary ran, when the case disagrees. A gate that says a
+  // suite did not run is the symptom; the install step that failed is the cause,
+  // and it is invisible unless it is printed.
+  if (!same && Array.isArray(got.commands)) {
+    for (const c of got.commands) {
+      const out = String(c.output ?? "").trim().split("\n").slice(-6).join("\n    ");
+      detailLines.push(`${caseId}  ran ${c.kind}: ${String(c.cmd).split("\n")[0].slice(0, 90)} -> exit ${c.exit ?? "?"}${out ? `\n    ${out}` : ""}`);
+    }
+  }
   const evidenceNote = evidence
     ? " | " +
       evidence.fields
