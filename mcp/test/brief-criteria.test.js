@@ -247,3 +247,129 @@ test("the review reads the same test-file list the score does", () => {
     assert.equal(isTestFile("fee_test.go"), true);
     assert.equal(isTestFile("src/fee.js"), false);
 });
+// ─── a brief that looks like a real one ─────────────────────
+//
+// The fixtures above are shaped to one extractor rule at a time. These are the
+// shape a client actually writes: prose, a heading, and the names it cares about
+// in code spans, in a document that is longer than the sentence the rule was
+// tested on.
+const REAL_BRIEF = `# Duration parsing
+
+Add a \`parse_duration\` function that turns "1h30m" into an \`Interval\`.
+Expose \`format_duration\` for the inverse, \`merge\` to combine overlapping
+\`Interval\`s, and \`coverage\` for the fraction of a window that is covered.
+`;
+test("a realistic brief's code-spanned names are all extracted, in the order the brief wrote them", () => {
+    const marked = extractCapabilities(REAL_BRIEF).filter((c) => c.rank === 1).map((c) => c.name);
+    assert.deepEqual(marked, ["parse_duration", "Interval", "format_duration", "merge", "Interval", "coverage"]);
+    assert.equal(extractCapability(REAL_BRIEF)?.name, "parse_duration");
+    assert.equal(extractCapability(REAL_BRIEF)?.kind, "symbol");
+});
+test("a span written as a call or a scoped path names the identifier a tree defines", () => {
+    const call = extractCapability("Add `parse_duration(&str)` as the entry point.");
+    assert.equal(call?.name, "parse_duration");
+    assert.equal(call?.rank, 1);
+    const scoped = extractCapability("Call `Interval::merge` to combine two windows.");
+    assert.equal(scoped?.name, "merge");
+    assert.equal(scoped?.rank, 1);
+});
+// ─── what the report says when the brief never arrived ──────
+test("a task reference is not a brief, and the report says the brief was never read", async () => {
+    const files = { "fee.go": GO_SOURCE, "fee_test.go": GO_TEST_CALLS };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "task 3", filesOf(files), ["fee_test.go"]);
+        assert.equal(review.status, "unresolved");
+        assert.equal(review.reason, "not_a_brief");
+        assert.equal(review.capability, null);
+        assert.deepEqual(review.findings, []);
+        assert.match(review.note, /not the brief/);
+        // The distinction this test exists for: it must not claim the brief was read
+        // and found empty when it was never given one.
+        assert.doesNotMatch(review.note, /names no resolvable capability/);
+    });
+});
+test("no brief and a brief that names nothing are different outcomes", async () => {
+    const files = { "fee.go": GO_SOURCE, "fee_test.go": GO_TEST_CALLS };
+    await withTree(files, (dir) => {
+        const none = reviewBrief(dir, "", filesOf(files), ["fee_test.go"]);
+        const nothing = reviewBrief(dir, "Make the module good.", filesOf(files), ["fee_test.go"]);
+        assert.equal(none.reason, "no_brief");
+        assert.equal(nothing.reason, "names_nothing");
+        assert.notEqual(none.note, nothing.note);
+        assert.match(nothing.note, /the brief was read/);
+    });
+});
+test("a run that requires a brief refuses when it never read one, and still judges one that named nothing", async () => {
+    const files = nodeTree();
+    await withTree(files, async (dir) => {
+        const unbound = await scoreRepository(dir, { requirements: "task 3", requireBrief: true });
+        assert.equal(unbound.band, "inconclusive");
+        assert.equal(unbound.refusalCode, "brief_unbound");
+        assert.equal(unbound.verdict, "partial");
+        assert.match(unbound.inconclusiveReason ?? "", /not the brief/);
+        // The same tree with a real brief that names nothing resolvable is still
+        // scored on its own gates: there was nothing to check against.
+        const named = await scoreRepository(dir, { requirements: "Make it good and ship it.", requireBrief: true });
+        assert.notEqual(named.refusalCode, "brief_unbound");
+        assert.equal(named.briefReview?.reason, "names_nothing");
+    });
+});
+test("every report says what happened to the brief, so a clean score cannot read as a checked one", async () => {
+    const files = nodeTree();
+    await withTree(files, async (dir) => {
+        const withoutBrief = await scoreRepository(dir, { requirements: "" });
+        assert.match(withoutBrief.summary, /Brief: not checked/);
+        const withBrief = await scoreRepository(dir, { requirements: "A function `computeFee` returns the fee." });
+        assert.match(withBrief.summary, /Brief: computeFee is defined at/);
+    });
+});
+// ─── Rust: the tests live in the file they test ─────────────
+const RUST_CRATE = `pub struct Interval {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl Interval {
+    pub fn merge(&self, other: &Interval) -> Interval {
+        Interval { start: self.start.min(other.start), end: self.end.max(other.end) }
+    }
+}
+
+pub fn parse_duration(text: &str) -> Option<Interval> {
+    let _ = text;
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_an_hour() {
+        assert!(parse_duration("1h").is_some());
+    }
+}
+`;
+test("a Rust crate's function resolves against the file its own tests live in", async () => {
+    const files = { "src/lib.rs": RUST_CRATE };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "Add `parse_duration` returning an `Interval`.", filesOf(files), ["src/lib.rs"]);
+        assert.equal(review.reason, "checked");
+        assert.equal(review.capability?.name, "parse_duration");
+        assert.deepEqual(review.findings, []);
+        const line = RUST_CRATE.split("\n").findIndex((l) => l.includes("pub fn parse_duration")) + 1;
+        assert.equal(review.note, `parse_duration is defined at src/lib.rs:${line} and called from src/lib.rs:${RUST_CRATE.split("\n").findIndex((l) => l.includes('parse_duration("1h")')) + 1}`);
+    });
+});
+test("a type the brief names resolves to its struct, and a test that calls an associated function exercises it", async () => {
+    const files = {
+        "src/lib.rs": RUST_CRATE,
+        "tests/interval.rs": `use durationkit::Interval;\n\n#[test]\nfn merges() {\n    let a = Interval::new(0, 1);\n    let b = Interval::new(1, 2);\n    assert_eq!(a.merge(&b).end, 2);\n}\n`,
+    };
+    await withTree(files, (dir) => {
+        const review = reviewBrief(dir, "Return an `Interval` from the parser.", filesOf(files), ["src/lib.rs", "tests/interval.rs"]);
+        assert.equal(review.reason, "checked");
+        assert.equal(review.capability?.name, "Interval");
+        assert.deepEqual(review.findings, []);
+    });
+});
