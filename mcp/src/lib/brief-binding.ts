@@ -258,8 +258,13 @@ export async function readBriefCommitment(
  * the least surprising way to hand it to a verifier. The path is fixed so a
  * verifier on another machine looks in the same place, and `COVENANT_BRIEF_PATH`
  * overrides it for a caller who keeps the brief elsewhere.
+ *
+ * Not `.covenant/`: that directory is on the verifier's list of paths a
+ * deliverable may not ship (it is where the worker's own keys live), so a tree
+ * that carried its brief there would be refused for shipping it before the brief
+ * was ever hashed.
  */
-export const BRIEF_TREE_PATHS = [".covenant/brief.json", "covenant-brief.json"] as const;
+export const BRIEF_TREE_PATHS = ["covenant-brief.json"] as const;
 
 export interface BriefFromTree {
   bytes: Buffer;

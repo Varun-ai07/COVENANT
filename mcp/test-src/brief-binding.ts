@@ -167,14 +167,14 @@ test("a chain that fails to answer is missing with a reason, never a fabricated 
 });
 
 test("the tree channel reads the documented path, byte for byte", async () => {
-  await withTree({ ".covenant/brief.json": BRIEF }, (dir) => {
+  await withTree({ "covenant-brief.json": BRIEF }, (dir) => {
     const read = readBriefFromTree(dir);
     assert.ok(read);
-    assert.equal(read!.path, ".covenant/brief.json");
+    assert.equal(read!.path, "covenant-brief.json");
     assert.equal(hashBrief(read!.bytes), hashBrief(BRIEF));
   });
-  await withTree({ "covenant-brief.json": BRIEF }, (dir) => {
-    assert.equal(hashBrief(readBriefFromTree(dir)!.bytes), hashBrief(BRIEF));
+  await withTree({ "src/brief.json": BRIEF }, (dir) => {
+    assert.equal(hashBrief(readBriefFromTree(dir, "src/brief.json")!.bytes), hashBrief(BRIEF));
   });
   await withTree({ "README.md": "nothing here" }, (dir) => {
     assert.equal(readBriefFromTree(dir), null);
@@ -206,14 +206,14 @@ test("a brief edited in the tree after creation is refused, not scored", async (
       "src/fee.js": "export function compute_fee(amount) {\n  return Math.floor(amount / 100);\n}\n",
       "test/fee.test.js": "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport { compute_fee } from '../src/fee.js';\ntest('fee', () => assert.equal(compute_fee(1000), 10));\n",
       // The brief the client committed to, delivered in the tree as written.
-      ".covenant/brief.json": committed,
+      "covenant-brief.json": committed,
     },
     async (dir) => {
       const honest = await scoreRepository(dir, { brief: readBriefFromTree(dir)!.bytes, briefCommitment: commitment });
       assert.notEqual(honest.refusalCode, "brief_unbound");
 
       // One word added to the brief, nothing else touched.
-      writeFileSync(join(dir, ".covenant", "brief.json"), edited);
+      writeFileSync(join(dir, "covenant-brief.json"), edited);
       const tampered = await scoreRepository(dir, { brief: readBriefFromTree(dir)!.bytes, briefCommitment: commitment });
       assert.equal(tampered.refusalCode, "brief_unbound");
       assert.equal(tampered.band, "inconclusive");
