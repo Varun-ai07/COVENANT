@@ -814,11 +814,13 @@ fn score(job: &Job) -> Result<Result_, String> {
     let source_files_v: Vec<String> = files.iter().filter(|f| is_source(f) && !is_test(f)).cloned().collect();
     let test_files_v: Vec<String> = files.iter().filter(|f| is_test(f)).cloned().collect();
     let source_files = source_files_v.len();
+    let reviewable_loc = callable_logic_lines(&tree, &source_files_v);
     metrics.insert("executed_tests".into(), executed.into());
     metrics.insert("failed_tests".into(), failed_tests.into());
     metrics.insert("assertions".into(), real_assertions.into());
     metrics.insert("test_cases".into(), test_cases.into());
     metrics.insert("source_loc".into(), source_loc.into());
+    metrics.insert("reviewable_loc".into(), reviewable_loc.into());
 
     gates.push(Gate {
         id: "assertions",
@@ -828,9 +830,14 @@ fn score(job: &Job) -> Result<Result_, String> {
     });
     gates.push(Gate {
         id: "code_substance",
-        passed: source_loc >= SOURCE_LOC_FLOOR && source_files >= 1,
+        // Substance is the logic inside functions and methods, and only when the
+        // suite touches the tree's own code: a line count measured size, which
+        // passed padding and refused a small complete module.
+        passed: reviewable_loc >= REVIEWABLE_LOGIC_FLOOR && source_files >= 1 && coupled_files > 0,
         weight: weight("code_substance"),
-        detail: format!("{source_loc} logic lines across {source_files} source files"),
+        detail: format!(
+            "{reviewable_loc} logic lines inside functions and methods ({source_loc} source lines across {source_files} files), {coupled_files} of {test_files} test files touch the repo's own code"
+        ),
     });
     let empty_ratio = if test_files == 0 { 1.0 } else { empty_files as f64 / test_files as f64 };
     let coupling = if test_files == 0 { 0.0 } else { coupled_files as f64 / test_files as f64 };
@@ -1116,7 +1123,11 @@ fn clone_repo(url: &str, commit: Option<&str>) -> Result<CloneGuard, String> {
 
 const ASSERTION_FLOOR: usize = 12;
 const EXECUTED_TEST_FLOOR: usize = 3;
-const SOURCE_LOC_FLOOR: usize = 60;
+/// Logic lines inside function and method bodies, not every source line. A size
+/// floor passed a file of exported constants and refused a small complete
+/// module; the measure has to be the logic, and it has to be logic the suite
+/// touches. Same floor as the TypeScript engine's REVIEWABLE_LOGIC_FLOOR.
+const REVIEWABLE_LOGIC_FLOOR: usize = 20;
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// pytest is launched by us, from the verifier's own bootstrap, so the tree
 /// cannot replace the plugin that reports what ran.
@@ -2713,6 +2724,172 @@ fn logic_lines(root: &Path, files: &[String], tests: bool) -> usize {
         .filter(|f| is_source(f) && is_test(f) == tests)
         .map(|f| read_text(&root.join(f)).map(|t| code_lines(&t)).unwrap_or(0))
         .sum()
+}
+
+/// Logic lines inside function and method bodies.
+///
+/// Same measure as the TypeScript engine's `callableLogicLines`, and it has to
+/// agree with it: parity compares the two on the same tree. Python blocks are
+/// read by indentation, everything else by brace depth, and a definition line
+/// counts on its own so a file of one-line arrows is not invisible.
+fn callable_logic_lines(root: &Path, files: &[String]) -> usize {
+    files
+        .iter()
+        .map(|f| read_text(&root.join(f)).map(|t| callable_lines(&t, f)).unwrap_or(0))
+        .sum()
+}
+
+fn callable_lines(text: &str, file: &str) -> usize {
+    if file.to_lowercase().ends_with(".py") {
+        let mut count = 0usize;
+        let mut def_indent: Option<usize> = None;
+        for raw in text.lines() {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let indent = raw.len() - raw.trim_start().len();
+            let line = raw.trim();
+            if let Some(d) = def_indent {
+                if indent <= d {
+                    def_indent = None;
+                }
+            }
+            if is_callable_start(line) {
+                def_indent = Some(indent);
+                count += 1;
+                continue;
+            }
+            if def_indent.map(|d| indent > d).unwrap_or(false) && is_code_line(line) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    let mut count = 0usize;
+    let mut depth: i32 = 0;
+    let mut bodies: Vec<i32> = Vec::new();
+    let mut pending = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let callable = is_callable_start(line);
+        if callable {
+            count += 1;
+        } else if !bodies.is_empty() && is_code_line(line) {
+            count += 1;
+        }
+        let stripped = strip_literals(line);
+        let opens = stripped.matches('{').count() as i32;
+        let closes = stripped.matches('}').count() as i32;
+        if opens > 0 && (callable || pending) {
+            bodies.push(depth + 1);
+            pending = false;
+        } else if callable {
+            pending = !stripped.trim_end().ends_with(';');
+        } else if pending {
+            pending = false;
+        }
+        depth = (depth + opens - closes).max(0);
+        while let Some(&d) = bodies.last() {
+            if depth < d {
+                bodies.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    count
+}
+
+/// A line that carries code: not blank, not a comment, not punctuation alone.
+fn is_code_line(line: &str) -> bool {
+    let l = line.trim();
+    if l.is_empty() {
+        return false;
+    }
+    for p in ["//", "#", "/*", "*", "--", "<!--"] {
+        if l.starts_with(p) {
+            return false;
+        }
+    }
+    l.chars().any(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Drop quoted strings and trailing line comments so braces inside them do not
+/// count toward the block depth.
+fn strip_literals(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' || c == '`' {
+                    quote = Some(c);
+                } else if c == '/' && chars.peek() == Some(&'/') {
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Control-flow keywords that open a block but are not callables.
+const NOT_CALLABLE: &[&str] = &[
+    "if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "until",
+    "when", "match", "loop", "foreach",
+];
+
+fn is_control_word(word: &str) -> bool {
+    NOT_CALLABLE.contains(&word)
+}
+
+/// The shapes a function or method definition takes in the languages this engine
+/// reads. Recognition is by shape because there is no parser per language here.
+fn is_callable_start(line: &str) -> bool {
+    let l = line.trim();
+    if l.is_empty() {
+        return false;
+    }
+    let first: String = l
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if !first.is_empty() && is_control_word(&first) {
+        return false;
+    }
+    for kw in ["function ", "function*", "fn ", "func ", "def "] {
+        if l.contains(kw) {
+            return true;
+        }
+    }
+    if l.contains("=>") && (l.contains("const ") || l.contains("let ") || l.contains("var ")) {
+        return true;
+    }
+    if l.contains("= function") {
+        return true;
+    }
+    if l.ends_with('{') {
+        if let Some(paren) = l.find('(') {
+            let head = l[..paren].trim();
+            if let Some(name) = head.split_whitespace().last() {
+                if !name.is_empty() && !is_control_word(name) && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn code_lines(text: &str) -> usize {
