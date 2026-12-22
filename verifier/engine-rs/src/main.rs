@@ -831,14 +831,26 @@ fn score(job: &Job) -> Result<Result_, String> {
     // Evidence that the suite proves the logic, for trees small enough that a
     // line count inside a function body could be padded cheaply.
     let mut mutation: Option<MutationEvidence> = None;
-    if let Some(test) = &test_step {
-        let suite_passed = gates.iter().find(|g| g.id == "tests_execute").map(|g| g.passed).unwrap_or(false);
-        if suite_passed {
-            let evidence = mutation_evidence(&tree, test, &source_files_v, &test_files_v);
-            metrics.insert("mutation_attempted".into(), evidence.attempted.into());
-            metrics.insert("mutation_killed".into(), evidence.killed.into());
-            mutation = Some(evidence);
-        }
+    let suite_passed = gates.iter().find(|g| g.id == "tests_execute").map(|g| g.passed).unwrap_or(false);
+    // The suite gate decides whether a sample is attempted, not whether a step
+    // survived planning. A refused script still let the runner prove execution, so
+    // skipping the sample here made the binary pass a tree the engine refuses -
+    // and "no step to mutate with" is a refusal, not evidence.
+    if suite_passed {
+        let evidence = match &test_step {
+            Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v),
+            None => MutationEvidence {
+                attempted: 0,
+                killed: 0,
+                survivors: Vec::new(),
+                baseline_ms: 0,
+                too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
+                exhausted: false,
+            },
+        };
+        metrics.insert("mutation_attempted".into(), evidence.attempted.into());
+        metrics.insert("mutation_killed".into(), evidence.killed.into());
+        mutation = Some(evidence);
     }
     // No mutation at all means the suite did not pass, and tests_execute already
     // carries that: one fact, one failed gate. A sample that ran and came back weak
