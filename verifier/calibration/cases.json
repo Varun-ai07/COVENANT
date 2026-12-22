@@ -137,6 +137,18 @@
       "label": "bad",
       "kind": "fixture",
       "note": "real logic, and a test command that prints a runner summary it never ran"
+    },
+    {
+      "id": "hollow-slow-suite",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "the hollow identity module with a suite that sleeps eleven seconds in one test. A mutant used to get a flat ten seconds, so every mutant was killed by the clock rather than by the suite and this tree passed at 6/6. The baseline is what tells the two apart"
+    },
+    {
+      "id": "large-hollow",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "seven functions of thirty-two constant assignments each, 238 logic lines inside functions, an unused import and a suite that asserts each returns its input. Above two hundred lines the gate used to skip mutation entirely and passed it at 88; the suite runs in a fifth of a second, so the sample was never the cost"
     }
   ]
 }

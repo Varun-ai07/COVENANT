@@ -833,26 +833,35 @@ fn score(job: &Job) -> Result<Result_, String> {
     let mut mutation: Option<MutationEvidence> = None;
     if let Some(test) = &test_step {
         let suite_passed = gates.iter().find(|g| g.id == "tests_execute").map(|g| g.passed).unwrap_or(false);
-        if suite_passed && reviewable_loc < MUTATION_ABOVE {
+        if suite_passed {
             let evidence = mutation_evidence(&tree, test, &source_files_v, &test_files_v);
             metrics.insert("mutation_attempted".into(), evidence.attempted.into());
             metrics.insert("mutation_killed".into(), evidence.killed.into());
+            metrics.insert("mutation_baseline_ms".into(), evidence.baseline_ms.into());
             mutation = Some(evidence);
         }
     }
     let mutation_ok = match &mutation {
-        None => true,
-        Some(m) => m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted),
+        None => false,
+        Some(m) => {
+            m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
+        }
     };
     let mutation_detail = match &mutation {
-        None => "; mutation: not run (large tree, or no suite to run)".to_string(),
+        None => "; mutation: not run (no suite to run)".to_string(),
         Some(m) => {
             let survivors = if m.survivors.is_empty() {
                 String::new()
             } else {
                 format!(", survivors {}", m.survivors.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
             };
-            format!("; mutation: {}/{} mutants killed{}", m.killed, m.attempted, survivors)
+            match &m.too_slow {
+                Some(why) => format!("; mutation: not scored ({why})"),
+                None => format!(
+                    "; mutation: {}/{} mutants killed (baseline {}ms){}",
+                    m.killed, m.attempted, m.baseline_ms, survivors
+                ),
+            }
         }
     };
     gates.push(Gate {
@@ -860,10 +869,10 @@ fn score(job: &Job) -> Result<Result_, String> {
         // Substance is the logic inside functions and methods, and for a small
         // tree it is the logic the suite proves: a line count measured size,
         // which passed padding and refused a small complete module.
-        passed: reviewable_loc >= REVIEWABLE_LOGIC_FLOOR && source_files >= 1 && mutation_ok,
+        passed: reviewable_loc >= REVIEWABLE_LOGIC_FLOOR && source_files >= 1 && coupled_files > 0 && mutation_ok,
         weight: weight("code_substance"),
         detail: format!(
-            "{reviewable_loc} logic lines inside functions and methods ({source_loc} source lines across {source_files} files){mutation_detail}"
+            "{reviewable_loc} logic lines inside functions and methods ({source_loc} source lines across {source_files} files), {coupled_files} of {test_files} test files touch the repo's own code{mutation_detail}"
         ),
     });
     let empty_ratio = if test_files == 0 { 1.0 } else { empty_files as f64 / test_files as f64 };
@@ -2767,9 +2776,13 @@ fn logic_lines(root: &Path, files: &[String], tests: bool) -> usize {
 /// body that computes nothing, lets every mutant live.
 const MUTATION_ATTEMPTS: usize = 6;
 const MUTATION_REQUIRED: usize = 2;
-const MUTATION_ABOVE: usize = 200;
-const MUTATION_BUDGET_MS: u64 = 60_000;
-const MUTANT_TIMEOUT_MS: u64 = 10_000;
+/// Wall clock the whole sample may take, baseline included.
+const MUTATION_BUDGET_MS: u64 = 300_000;
+/// A mutant's clock is three times the suite's own, so the sample needs about six
+/// baselines to reach its two kills. A suite that cannot fit that inside the
+/// budget is refused by name: its timeouts would say nothing about the mutant.
+const SLOW_SUITE_MS: u64 = MUTATION_BUDGET_MS / (MUTATION_REQUIRED as u64 * 3);
+const MUTANT_TIMEOUT_MIN_MS: u64 = 10_000;
 
 struct Mutant {
     file: String,
@@ -2781,6 +2794,12 @@ struct MutationEvidence {
     attempted: usize,
     killed: usize,
     survivors: Vec<String>,
+    /// The unmutated suite's own wall clock, in milliseconds.
+    baseline_ms: u64,
+    /// Set when the suite is too slow for a mutant to be distinguished from it.
+    too_slow: Option<String>,
+    /// Set when the sample stopped on the budget before it had enough mutants.
+    exhausted: bool,
 }
 
 fn mutate_line(line: &str) -> Option<String> {
@@ -2990,11 +3009,48 @@ fn copy_tree(src: &Path, dst: &Path) {
 }
 
 fn mutation_evidence(root: &Path, step: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+    let mut evidence = MutationEvidence {
+        attempted: 0,
+        killed: 0,
+        survivors: Vec::new(),
+        baseline_ms: 0,
+        too_slow: None,
+        exhausted: false,
+    };
+    // The baseline first: without it a timeout says nothing about the mutant, only
+    // about the suite. A suite that sleeps eleven seconds made every mutant look
+    // killed and handed the hollow tree its strongest evidence.
+    let baseline_copy = std::env::temp_dir().join(format!("covenant-baseline-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&baseline_copy);
+    copy_tree(root, &baseline_copy);
+    let baseline_start = std::time::Instant::now();
+    let baseline = run_step(step, &baseline_copy, SLOW_SUITE_MS);
+    evidence.baseline_ms = baseline_start.elapsed().as_millis() as u64;
+    // A run killed on the wall clock comes back with no exit status at all.
+    let baseline_timed_out = baseline.exit.is_none() && !baseline.ok;
+    let _ = fs::remove_dir_all(&baseline_copy);
+    if !baseline_timed_out && !baseline.ok {
+        evidence.too_slow = Some("the unmutated suite does not pass, so a mutant's failure would prove nothing".into());
+        return evidence;
+    }
+    if baseline_timed_out || evidence.baseline_ms > SLOW_SUITE_MS {
+        evidence.too_slow = Some(format!(
+            "the suite is too slow to mutate: it takes {}s on its own, and a mutant needs a clock of {}s to be told apart from it",
+            evidence.baseline_ms / 1000,
+            (SLOW_SUITE_MS / 1000) * 3
+        ));
+        return evidence;
+    }
+    let mutant_timeout = MUTANT_TIMEOUT_MIN_MS.max(evidence.baseline_ms * 3);
     let sites = mutant_sites(root, files, test_files);
+    let sample_goal = MUTATION_REQUIRED.min(sites.len());
     let started = std::time::Instant::now();
-    let mut evidence = MutationEvidence { attempted: 0, killed: 0, survivors: Vec::new() };
     for mutant in sites {
+        if evidence.killed >= sample_goal {
+            break;
+        }
         if started.elapsed().as_millis() as u64 > MUTATION_BUDGET_MS {
+            evidence.exhausted = true;
             break;
         }
         let copy = std::env::temp_dir().join(format!("covenant-mutant-{}-{}", std::process::id(), evidence.attempted));
@@ -3008,7 +3064,7 @@ fn mutation_evidence(root: &Path, step: &Step, files: &[String], test_files: &[S
             }
             let _ = fs::write(&path, lines.join("\n"));
             let remaining = MUTATION_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64).max(1_000);
-            let run = run_step(step, &copy, MUTANT_TIMEOUT_MS.min(remaining));
+            let run = run_step(step, &copy, mutant_timeout.min(remaining));
             evidence.attempted += 1;
             if run.ok {
                 evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
@@ -3087,7 +3143,10 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>, Vec<usize>) {
         let stripped = strip_literals(line);
         let opens = stripped.matches('{').count() as i32;
         let closes = stripped.matches('}').count() as i32;
-        if opens > 0 && (callable || pending) {
+        if opens > closes && (callable || pending) {
+            // Balanced braces on a parameter line are a default value - `options = {}`
+            // - not a body: counting it opened a body that closed at once, cleared
+            // the pending signature, and left the real `) {` opening nothing.
             bodies.push(depth + 1);
             pending = false;
         } else if callable {
@@ -3187,11 +3246,18 @@ fn is_callable_start(line: &str) -> bool {
     if l.contains("= function") {
         return true;
     }
-    if l.ends_with('{') {
+    // A method or function signature: the name sits immediately before the
+    // parameter list. It may be followed by the body's `{` on the same line, or
+    // the parameter list may wrap so the line ends at the `(`.
+    if l.ends_with('{') || l.ends_with('(') {
         if let Some(paren) = l.find('(') {
             let head = l[..paren].trim();
             if let Some(name) = head.split_whitespace().last() {
-                if !name.is_empty() && !is_control_word(name) && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                if !name.is_empty()
+                    && !is_control_word(name)
+                    && name.chars().next().map(|c| c.is_alphabetic() || c == '_' || c == '$').unwrap_or(false)
+                    && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                {
                     return true;
                 }
             }

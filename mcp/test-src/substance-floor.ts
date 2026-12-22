@@ -289,3 +289,152 @@ test("literals", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a suite too slow for the mutant clock is not evidence of a kill", async () => {
+  // The mutant clock used to be a flat ten seconds, so a suite that takes eleven
+  // was "killed" by the clock on every mutant: 6/6 kills and a pass for a tree
+  // that computes nothing. The baseline is what separates the two, so the mutant
+  // here gets three times eleven seconds, finishes, and survives.
+  const constants = Array.from({ length: 21 }, (_, i) => `  const v${i} = ${i};`).join("\n");
+  const hollow = `export function identity(input) {\n${constants}\n  return input;\n}\n`;
+  const suite = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { identity } from "../src/identity.js";
+
+test("returns its input, slowly", async () => {
+  assert.equal(identity(5), 5);
+  assert.equal(identity("x"), "x");
+  assert.equal(identity(0), 0);
+  assert.equal(identity(true), true);
+  await new Promise((resolve) => setTimeout(resolve, 11_000));
+});
+test("returns objects unchanged", () => {
+  const o = { a: 1 };
+  assert.equal(identity(o), o);
+  assert.equal(identity(-1), -1);
+  assert.equal(identity(3.5), 3.5);
+  assert.equal(identity(null), null);
+});
+test("returns arrays unchanged", () => {
+  assert.deepEqual(identity([1, 2]), [1, 2]);
+  assert.deepEqual(identity([]), []);
+  assert.equal(identity(""), "");
+});
+`;
+  const dir = tree({ "src/identity.js": hollow, "test/identity.test.js": suite });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(gate.passed, false, `a slow hollow suite passed code_substance: ${gate.detail}`);
+    assert.ok(Number(result.metrics.mutation_baseline_ms) >= 10_000, `the suite's own time was not measured: ${result.metrics.mutation_baseline_ms}`);
+    assert.equal(Number(result.metrics.mutation_killed), 0, `the clock was counted as a kill: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hollow tree above the old line cutoff is still sampled", async () => {
+  // Two hundred and thirty-eight logic lines inside functions, seven of them
+  // real definitions and the rest assignments to constants that reach no
+  // assertion. Above two hundred the gate used to skip mutation entirely and
+  // pass this tree; the suite runs in a fifth of a second, so there was never a
+  // cost to skip.
+  const names = ["text", "number", "flag", "list", "record", "bytes", "time"];
+  const constants = Array.from({ length: 32 }, (_, i) => `  const c${i} = ${i};`).join("\n");
+  const hollow = names.map((n) => `export function identity${n}(input) {\n${constants}\n  return input;\n}`).join("\n\n") + "\n";
+  const asserts = names
+    .map((n) => `test("${n} passes through", () => {\n  assert.equal(identity${n}(1), 1);\n  assert.equal(identity${n}("a"), "a");\n});`)
+    .join("\n");
+  const suite = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { ${names.map((n) => "identity" + n).join(", ")} } from "../src/identity.js";
+
+${asserts}
+`;
+  const dir = tree({ "src/identity.js": hollow, "test/identity.test.js": suite });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(gate.passed, false, `a large hollow tree passed code_substance: ${gate.detail}`);
+    assert.ok(Number(result.metrics.mutation_attempted) >= 2, `no mutant was attempted above the cutoff: ${gate.detail}`);
+    assert.equal(Number(result.metrics.mutation_killed), 0, `a hollow body was killed: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a wrapped signature is a callable, and its body counts", async () => {
+  // Both the constructor and the method wrap their parameter list, so neither
+  // line ends in `{`: a signature was invisible unless it fitted on one line, and
+  // the class measured zero.
+  const ledger = `export class Ledger {
+  private readonly rows: number[];
+
+  constructor(
+    seed: number,
+    private readonly label: string
+  ) {
+    this.rows = [seed];
+  }
+
+  add(
+    value: number
+  ): number {
+    this.rows.push(value);
+    return this.rows.length;
+  }
+}
+`;
+  const dir = tree({ "src/ledger.ts": ledger });
+  try {
+    const { gate } = await substance(dir);
+    assert.match(gate?.detail ?? "", /^5 logic lines/, `a wrapped signature was not counted: ${gate?.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a default parameter that is an object literal does not swallow the body", async () => {
+  // `options = {}` on a wrapped parameter line is balanced braces, not a body.
+  // Counting it opened a body that closed at once, cleared the pending signature,
+  // and left the real `) {` opening nothing: three lines measured as one.
+  const configure = `export function configure(
+  options = {},
+  name = "x"
+) {
+  const merged = { ...options };
+  return merged[name] ?? null;
+}
+`;
+  const dir = tree({ "src/configure.js": configure });
+  try {
+    const { gate } = await substance(dir);
+    assert.match(gate?.detail ?? "", /^3 logic lines/, `the body after a default parameter was lost: ${gate?.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a generic return type does not hide a method", async () => {
+  const util = `public class Util {
+  public <T> T identity(T value) {
+    return value;
+  }
+}
+`;
+  const dir = tree({ "src/Util.java": util });
+  try {
+    const { gate } = await substance(dir);
+    assert.match(gate?.detail ?? "", /^2 logic lines/, `a generic return type hid the method: ${gate?.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

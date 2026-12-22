@@ -1143,11 +1143,18 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // only when the suite passed: a suite that already failed proves nothing about
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
-  if (plan.test && tests.passed && reviewableLoc < MUTATION_ABOVE) {
+  if (plan.test && tests.passed) {
     mutation = await mutationEvidence(dir, plan.test, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
+    metrics.mutation_baseline_ms = mutation.baselineMs;
   }
+
+  const mutationOk =
+    mutation !== undefined &&
+    mutation.tooSlow === undefined &&
+    mutation.attempted > 0 &&
+    mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted);
 
   // ── gates ─────────────────────────────────────────────────
   const gates: GateReport[] = [build, tests];
@@ -1175,30 +1182,30 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // and methods rather than every source line, and it reads none of them when
     // no test file touches the repository's own code: a deliverable's substance
     // is the logic its suite proves, not the bytes that happen to be in the tree.
-    passed:
-      reviewableLoc >= REVIEWABLE_LOGIC_FLOOR &&
-      sourceFiles.length >= 1 &&
-      (mutation === undefined ||
-        (mutation.attempted > 0 && mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted))),
+    passed: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk,
     weight: GATE_WEIGHTS.code_substance,
-    detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files)${
+    detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
-        ? `; mutation: ${mutation.killed}/${mutation.attempted} mutants killed${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
-        : "; mutation: not run (large tree, or no suite to run)"
+        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed (baseline ${Math.round(mutation.baselineMs / 100) / 10}s)`}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        : "; mutation: not run (no suite to run)"
     }`,
-    reason:
-      reviewableLoc >= REVIEWABLE_LOGIC_FLOOR &&
-      sourceFiles.length >= 1 &&
-      (mutation === undefined ||
-        (mutation.attempted > 0 && mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted)))
-        ? undefined
-        : sourceFiles.length === 0
-          ? "no source files at all, so there is nothing to review"
-          : reviewableLoc < REVIEWABLE_LOGIC_FLOOR
-            ? `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`
-            : mutation === undefined || mutation.attempted === 0
-              ? "no mutation could be attempted, so nothing shows the suite proves this logic"
-              : `only ${mutation.killed} of ${mutation.attempted} mutants were killed: the suite passes while the logic is broken (survivors ${mutation.survivors.slice(0, 3).join(", ")}), so it does not exercise it`,
+    reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
+      ? undefined
+      : sourceFiles.length === 0
+        ? "no source files at all, so there is nothing to review"
+        : reviewableLoc < REVIEWABLE_LOGIC_FLOOR
+          ? `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`
+          : coupledTestFiles === 0
+            ? "no test file touches the repository's own code, so nothing shows the suite exercises it"
+            : mutation === undefined
+              ? "the suite did not pass, so no mutation could be attempted"
+              : mutation.tooSlow
+                ? mutation.tooSlow
+                : mutation.attempted === 0
+                  ? "no mutant could be attempted, so nothing shows the suite proves this logic"
+                  : mutation.exhausted && mutation.killed < MUTATION_REQUIRED
+                    ? `the mutation budget ran out after ${mutation.attempted} mutants with only ${mutation.killed} killed, so the suite is not shown to prove this logic`
+                  : `only ${mutation.killed} of ${mutation.attempted} mutants were killed: the suite passes while the logic is broken (survivors ${mutation.survivors.slice(0, 3).join(", ")}), so it does not exercise it`,
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -3299,7 +3306,10 @@ const CALLABLE_START = [
   /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?function\b/,
   // A method signature, with any modifiers and an optional return type in front
   // of the name: `public long cents() {`, `static Money of(...) {`, `get x() {`.
-  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?[A-Za-z_$][\w$]*\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{\s*$/,
+  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:<[^>]*>\s*)?(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?[A-Za-z_$][\w$]*\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{\s*$/,
+  // A signature whose parameter list wraps: the name and `(` are the whole line,
+  // and the body's `{` arrives only after the parameters.
+  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:<[^>]*>\s*)?(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?[A-Za-z_$][\w$]*\s*\($/,
   // A class field holding a function: `handle = (e) => {` or `handle: Handler = () => {`.
   /^(?:(?:public|private|protected|static|readonly)\s+)*[A-Za-z_$][\w$]*\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
 ];
@@ -3403,9 +3413,12 @@ function callableScan(content: string, file: string): { count: number; bodies: n
     const stripped = stripLiterals(line);
     const opens = (stripped.match(/\{/g) ?? []).length;
     const closes = (stripped.match(/\}/g) ?? []).length;
-    if (opens > 0 && (callable || pendingBody)) {
-      // The body opens on this line (a signature ending in `{`, or the `{` on
-      // the line after a signature that wrapped).
+    if (opens > closes && (callable || pendingBody)) {
+      // The body opens on this line (a signature ending in `{`, or the `{` on the
+      // line after a signature that wrapped). Balanced braces on a parameter line
+      // are a default value - `options = {}` - not a body: counting it opened a
+      // body that closed immediately, cleared the pending signature, and left the
+      // real `) {` opening nothing.
       bodyDepths.push(depth + 1);
       pendingBody = false;
     } else if (callable) {
@@ -3435,22 +3448,26 @@ function callableScan(content: string, file: string): { count: number; bodies: n
  * only mentions the module - an import that is never used - lets every mutant
  * live, which is exactly the shape an import-string coupling check passed.
  *
- * Cost is bounded: at most MUTATION_ATTEMPTS copies of the tree and suite runs,
- * inside MUTATION_BUDGET_MS, and only for trees under MUTATION_ABOVE callable
- * lines. Above that the static measure stands, because four extra suite runs on
- * a mature repository cost more than the verification is worth.
+ * Cost is bounded, and the bound is the suite's own speed rather than the size
+ * of the tree. The unmutated suite is timed first: a suite that takes longer than
+ * SLOW_SUITE_MS is refused by name instead of being scored, and a mutant's wall
+ * clock is three times its baseline, so a timeout means "much slower than this
+ * suite normally is" rather than "this suite is slow". Skipping the sample above
+ * a line count was a bypass, not a cost decision: a 224-line body of constants
+ * runs its suite in under a second and passed the gate untouched.
  */
 const MUTATION_ATTEMPTS = 6;
 const MUTATION_REQUIRED = 2;
-const MUTATION_ABOVE = 200;
-const MUTATION_BUDGET_MS = 60_000;
+/** Wall clock the whole sample may take, baseline included. */
+const MUTATION_BUDGET_MS = 300_000;
 /**
- * A mutant can turn a loop that terminates into one that does not, so each run
- * has its own short wall clock. A mutant that hangs the suite is a mutant the
- * suite did not pass, which is a kill: the point is whether the suite notices,
- * and a suite that never finishes noticed.
+ * A mutant's clock is three times the suite's own, so the sample needs about six
+ * baselines to reach its two kills. A suite that cannot fit that inside the
+ * budget is refused by name: mutating it would produce timeouts, and a timeout
+ * from a suite this slow says nothing about the mutant.
  */
-const MUTANT_TIMEOUT_MS = 10_000;
+const SLOW_SUITE_MS = MUTATION_BUDGET_MS / (MUTATION_REQUIRED * 3);
+const MUTANT_TIMEOUT_MIN_MS = 10_000;
 
 interface Mutant {
   file: string;
@@ -3462,6 +3479,12 @@ interface MutationEvidence {
   attempted: number;
   killed: number;
   survivors: string[];
+  /** The unmutated suite's own wall clock, in milliseconds. */
+  baselineMs: number;
+  /** Set when the suite is too slow for a mutant to be distinguished from it. */
+  tooSlow?: string;
+  /** Set when the sample stopped on the budget before it had enough mutants. */
+  exhausted?: boolean;
 }
 
 /** One deterministic mutation of a line of code, or null when it holds nothing mutable. */
@@ -3572,11 +3595,44 @@ async function mutationEvidence(
   files: string[],
   testFiles: string[]
 ): Promise<MutationEvidence> {
+  // The baseline first: without it a timeout says nothing about the mutant, only
+  // about the suite. A suite that sleeps eleven seconds made every mutant look
+  // killed and handed the hollow tree its strongest evidence.
+  const baselineCopy = mkdtempSync(join(tmpdir(), "covenant-baseline-"));
+  let baselineMs = 0;
+  let baselineTimedOut = false;
+  try {
+    cpSync(dir, baselineCopy, { recursive: true, filter: (src) => !src.split(sep).includes(".git") });
+    const baselineStart = Date.now();
+    const baseline = await runInSandbox({ ...command, cwd: baselineCopy, binds: undefined }, SLOW_SUITE_MS);
+    baselineMs = Date.now() - baselineStart;
+    baselineTimedOut = baseline.timedOut;
+    if (!baseline.timedOut && !baseline.ok) {
+      return { attempted: 0, killed: 0, survivors: [], baselineMs, tooSlow: "the unmutated suite does not pass, so a mutant's failure would prove nothing" };
+    }
+  } finally {
+    rmSync(baselineCopy, { recursive: true, force: true });
+  }
+  if (baselineTimedOut || baselineMs > SLOW_SUITE_MS) {
+    return {
+      attempted: 0,
+      killed: 0,
+      survivors: [],
+      baselineMs,
+      tooSlow: `the suite is too slow to mutate: it takes ${Math.round(baselineMs / 1000)}s on its own, and a mutant needs a clock of ${Math.round(SLOW_SUITE_MS / 1000) * 3}s to be told apart from it`,
+    };
+  }
+  const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, baselineMs * 3);
   const sites = mutantSites(dir, files, testFiles);
   const started = Date.now();
-  const evidence: MutationEvidence = { attempted: 0, killed: 0, survivors: [] };
+  const evidence: MutationEvidence = { attempted: 0, killed: 0, survivors: [], baselineMs };
   for (const mutant of sites) {
-    if (Date.now() - started > MUTATION_BUDGET_MS) break;
+    // Two kills is the bar; there is nothing to gain from the rest.
+    if (evidence.killed >= Math.min(MUTATION_REQUIRED, sites.length)) break;
+    if (Date.now() - started > MUTATION_BUDGET_MS) {
+      evidence.exhausted = true;
+      break;
+    }
     const copy = mkdtempSync(join(tmpdir(), "covenant-mutant-"));
     try {
       cpSync(dir, copy, {
@@ -3588,7 +3644,7 @@ async function mutationEvidence(
       lines[mutant.line] = mutant.after;
       writeFileSync(join(copy, mutant.file), lines.join("\n"));
       const remaining = Math.max(1_000, MUTATION_BUDGET_MS - (Date.now() - started));
-      const run = await runInSandbox({ ...command, cwd: copy, binds: undefined }, Math.min(MUTANT_TIMEOUT_MS, remaining));
+      const run = await runInSandbox({ ...command, cwd: copy, binds: undefined }, Math.min(mutantTimeout, remaining));
       evidence.attempted += 1;
       if (!run.ok) evidence.killed += 1;
       else evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
