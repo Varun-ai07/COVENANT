@@ -393,6 +393,21 @@
           }
         ]
       }
+    },
+    {
+      "id": "G30",
+      "code": "substance_fraction",
+      "name": "code substance states what the sample drew from, not only that it scored",
+      "stops": "a gate that says the logic is proven when its suite exercises two callables of forty",
+      "observable": true,
+      "cases": [
+        "adv:degenerate/forty-functions-two-tested"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "drawn from ${mutation.exercisedCallables ?? \"?\"} of ${mutation.treeCallables ?? \"?\"} callables the suite exercises",
+        "replace": ""
+      }
     }
   ]
 }
