@@ -3637,7 +3637,19 @@ function packageCommand(dir: string, pkg: string, fallback: Command): { command:
     const declared = JSON.parse(readFileSync(join(dir, pkg, "package.json"), "utf-8"));
     const script = declared?.scripts?.test;
     if (typeof script === "string" && script.trim() !== "") {
-      return { command: { cmd: "npm", args: ["test"], cwd: join(dir, pkg) }, label: `${name}: npm test` };
+      // The sandbox starts from an empty environment, so `npm` has to be an
+      // absolute path and the plan's environment has to come along: without it
+      // the run failed in two seconds with ENOENT and read as a suite that does
+      // not pass, which is the same shape of lie as a copied tree.
+      return {
+        command: {
+          cmd: whichBinary("npm") ?? "npm",
+          args: ["test"],
+          cwd: join(dir, pkg),
+          ...(fallback.env ? { env: fallback.env } : {}),
+        },
+        label: `${name}: npm test`,
+      };
     }
   } catch {
     // No package.json here, or not JSON: the declared command stands.
