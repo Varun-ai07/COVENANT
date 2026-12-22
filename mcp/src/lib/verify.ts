@@ -3649,6 +3649,10 @@ function packageCommand(dir: string, pkg: string, fallback: Command): { command:
           cmd: whichBinary("npm") ?? "npm",
           args: ["test"],
           cwd: join(dir, pkg),
+          // The whole tree is bound, not just the package: a workspace hoists
+          // node_modules to the repository root, so binding mcp/ alone hid viem
+          // from mcp's build and hid tsc from cli's.
+          binds: [dir],
           env: { ...(fallback.env ?? {}), PATH: `${nodeDir}:${basePath}` },
         },
         label: `${name}: npm test`,
