@@ -33,7 +33,7 @@ jobs:
   rate:
     name: Repeat one case
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -59,42 +59,66 @@ jobs:
           # measured nothing is worse than a red one.
           CASE_ID: ${{ inputs.case || 'adv:attack/python-install-escape' }}
           TIMES: ${{ inputs.times || '20' }}
+          # Two batches in one job. The first runs on a cold runner and the second
+          # on whatever state the first left behind: if only the first batch flips,
+          # the cause is that state, not the gate.
+          BATCHES: "2"
         run: |
           set -u
           : > /tmp/rows.txt
-          # Two batches in one job. The first runs on a cold runner and the second
-          # on whatever state the first left behind; if only the first batch flips,
-          # the cause is that state rather than the gate.
-          BATCHES="${BATCHES:-2}"
           for batch in $(seq 1 "$BATCHES"); do
-          : > /tmp/batch.txt
-          for i in $(seq 1 "$TIMES"); do
-            node verifier/conformance/run.mjs --only "$CASE_ID" --json > /tmp/run.json 2>/tmp/run.err || true
-            node -e '
-              const fs = require("fs");
-              let parsed = {};
-              try { parsed = JSON.parse(fs.readFileSync("/tmp/run.json", "utf-8")); } catch {}
-              const row = (parsed.cases ?? []).find((c) => c.case === process.env.CASE_ID) ?? {};
-              const gates = (row.failedGates ?? []).join(",");
-              console.log(`${row.score ?? "?"} ${row.band ?? "?"} [${gates}]`);
-            ' >> /tmp/batch.txt
-          done
-          echo "== batch $batch"
-          sort /tmp/batch.txt | uniq -c | sort -rn
-          sed "s/^/batch$batch /" /tmp/batch.txt >> /tmp/rows.txt
+            : > "/tmp/batch$batch.txt"
+            for i in $(seq 1 "$TIMES"); do
+              node verifier/conformance/run.mjs --only "$CASE_ID" --json > /tmp/run.json 2>/tmp/run.err || true
+              node -e '
+                const fs = require("fs");
+                let parsed = {};
+                try { parsed = JSON.parse(fs.readFileSync("/tmp/run.json", "utf-8")); } catch {}
+                const row = (parsed.cases ?? []).find((c) => c.case === process.env.CASE_ID) ?? {};
+                const gates = (row.failedGates ?? []).join(",");
+                // The note carries the harness tail on a case that failed to
+                // behave; it is empty on a clean row, so a clean row stays short.
+                const note = String(row.note ?? "").includes(" | ") ? ` | ${String(row.note).split(" | ").slice(1).join(" | ")}` : "";
+                console.log(`${row.score ?? "?"} ${row.band ?? "?"} [${gates}]${note}`);
+              ' >> "/tmp/batch$batch.txt"
+            done
+            echo "== batch $batch (${i:-0} runs, sample $batch of $BATCHES)"
+            sort "/tmp/batch$batch.txt" | uniq -c | sort -rn
+            sed "s/^/batch$batch /" "/tmp/batch$batch.txt" >> /tmp/rows.txt
           done
           echo "== every run"
           cat /tmp/rows.txt
           echo "== counts"
           sort /tmp/rows.txt | uniq -c | sort -rn
+
           runs=$(wc -l < /tmp/rows.txt)
-          distinct=$(sort -u /tmp/rows.txt | wc -l)
-          echo "runs recorded: $runs, distinct answers: $distinct"
-          if [ "$runs" -ne "$TIMES" ]; then
-            echo "::error::recorded $runs runs, expected $TIMES - the loop did not measure what it claims"
+          expected=$((TIMES * BATCHES))
+          echo "runs recorded: $runs, expected: $expected"
+          if [ "$runs" -ne "$expected" ]; then
+            echo "::error::recorded $runs runs, expected $expected - the loop did not measure what it claims"
             exit 1
           fi
-          if [ "$distinct" -gt 1 ]; then
-            echo "::error::$CASE_ID answered $distinct different ways across $TIMES runs"
+
+          unstable=0
+          for batch in $(seq 1 "$BATCHES"); do
+            answers=$(sort -u "/tmp/batch$batch.txt")
+            distinct=$(printf '%s\n' "$answers" | wc -l)
+            echo "batch $batch: $distinct distinct answer(s) over $TIMES runs"
+            if [ "$distinct" -gt 1 ]; then
+              unstable=1
+              echo "::error::batch $batch of $CASE_ID answered $distinct different ways in $TIMES runs"
+              printf '%s\n' "$answers"
+            fi
+          done
+
+          # The comparison the batches exist for. Printed either way, so a job
+          # that passed says whether the two batches agreed.
+          first=$(sort -u /tmp/batch1.txt | head -1)
+          second=$(sort -u "/tmp/batch$BATCHES.txt" | head -1)
+          echo "cold batch first answer: $first"
+          echo "warm batch first answer: $second"
+          if [ "$first" != "$second" ]; then
+            echo "::error::the cold and warm batches answered differently, so the state a batch leaves behind is the difference"
             exit 1
           fi
+          exit "$unstable"
