@@ -223,11 +223,27 @@ test("the escrow the harness uses is the one in the deployment record", () => {
 // ── no default escrow ───────────────────────────────────────
 // A default that points at an older deployment is a green proof of the wrong
 // contract. The bot refuses to run without an explicit address.
-const escrowConfigPath = sibling("agents", "lib", "escrow-config.js");
+// The sibling is agents/lib/escrow-config.ts: TypeScript, with no compiled .js
+// and no package.json in agents/ to build one. Pointing this guard at a .js that
+// does not exist made it always true, so the three checks below skipped on every
+// branch and in CI while the run read green - the one place "no default escrow"
+// is executed was never executed. The path is the real file, and the module is
+// loaded through tsx (already a devDependency) rather than a plain import.
+const escrowConfigPath = sibling("agents", "lib", "escrow-config.ts");
 const noEscrowConfig = present(escrowConfigPath) ? undefined : "agents/ is not beside this package";
 // Loaded inside the check body, not at module level: the sibling is optional, and
-// a top-level await here would delay the rest of the registrations.
-const loadEscrowResolver = async () => (await import(pathToFileURL(escrowConfigPath).href)).resolveEscrowAddress;
+// a top-level await here would delay the rest of the registrations. tsx is
+// imported here for the same reason - a package tested alone must still load.
+const loadEscrowResolver = async () => {
+    const { tsImport } = await import("tsx/esm/api");
+    const mod = (await tsImport(pathToFileURL(escrowConfigPath).href, import.meta.url));
+    // agents/ has no package.json, so the file compiles as CommonJS and the export
+    // arrives under default. Accept either shape, and fail rather than skip if
+    // neither is there: a guard that cannot find its subject is not a pass.
+    const resolve = mod.resolveEscrowAddress ?? mod.default?.resolveEscrowAddress;
+    assert.equal(typeof resolve, "function", "agents/lib/escrow-config.ts does not export resolveEscrowAddress");
+    return resolve;
+};
 test("an unset escrow is refused", async () => {
     const resolveEscrowAddress = await loadEscrowResolver();
     assert.throws(() => resolveEscrowAddress({}), /COVENANT_ESCROW is not set/);
