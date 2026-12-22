@@ -12,6 +12,12 @@ name: Rate
 # not answer the same way every time.
 
 on:
+  # A manual run only exists once this file is on the default branch, and the
+  # measurement is wanted before then. A push that touches this file runs it, which
+  # is also how it gets re-run when the case or the loop changes.
+  push:
+    paths:
+      - .github/workflows/rate.yml
   workflow_dispatch:
     inputs:
       case:
