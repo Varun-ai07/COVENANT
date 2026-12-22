@@ -1720,14 +1720,10 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // "zero executed tests", which fails a tree whose suite runs perfectly well
     // under the interpreter the plan already used. The engine's own answer for
     // this case is that the suite runs, so the interpreter follows the install.
-    let imports_pytest = |bin: &str| {
-        std::process::Command::new(bin)
-            .args(["-c", "import pytest"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    };
-    if !imports_pytest(&python) && imports_pytest("python3") {
+    // The venv is the interpreter whenever it exists: the install puts pytest in
+    // it, and a probe taken here would run before that install and always say no.
+    // Without a venv (an install the engine refused), the system python3 is used.
+    if !venv.join("bin/python").exists() {
         python = "python3".to_string();
     }
     let (declared, rejected) = python_test_deps(root);
@@ -3394,6 +3390,18 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
             }
             lines[mutant.line] = mutant.after.clone();
             let _ = fs::write(&path, lines.join("\n"));
+            // A mutant must not be able to load code compiled from the unmutated
+            // file. Python keys its cache on the source's size and whole-second
+            // mtime, and a line mutation keeps the length: without this the
+            // interpreter runs the cached copy, the suite passes, and a suite that
+            // would have caught the change is recorded as one that did not.
+            if let Some(dir) = path.parent() {
+                let _ = fs::remove_dir_all(dir.join("__pycache__"));
+            }
+            let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+            if let Ok(file) = fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(ahead);
+            }
             let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
             let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
             let _ = fs::write(&path, &original);
