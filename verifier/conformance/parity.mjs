@@ -55,7 +55,7 @@ const golden = JSON.parse(readFileSync(join(HERE, "golden.json"), "utf-8"));
 
 // Cases whose recorded result was produced with dependency installation on. The
 // binary has the same switch, so parity has to give it the same setting.
-const INSTALL = new Set(["adv:attack/python-install-escape"]);
+const INSTALL = new Set(["adv:attack/python-install-escape", "adv:degenerate/forty-functions-two-tested"]);
 
 /** The trees the harness leaves on disk, by case id. */
 const TREES = {
@@ -128,6 +128,7 @@ const only = (() => {
 })();
 
 const rows = [];
+const detailLines = [];
 for (const [caseId, want] of Object.entries(golden.cases)) {
   if (only && !only.includes(caseId)) continue;
   let tree = TREES[caseId];
@@ -231,14 +232,34 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
     ? refusalNote
     : want.score === null
       ? "no score recorded"
-      : `${got.verdict.score}/${got.band}${scoreSame ? "" : ` (golden ${want.score}/${want.band} [${want.failedGates}])`}`;
+      : `${got.verdict.score}/${got.band}${scoreSame ? "" : ` (golden ${want.score}/${want.band} [${want.failedGates}], got [${failedGates}])`}`;
+  // The gate that moved is the whole finding, and its detail is what says why:
+  // a bare list of gate ids made a coupling divergence look like a scoring one
+  // for a whole round. Only the gates the golden does not have are quoted.
+  const moved = got.gates.filter((g) => !g.passed && !want.failedGates.includes(g.id));
+  const movedGates = moved.map((g) => `${g.id}: ${String(g.detail ?? "").slice(0, 200)}`).join(" | ");
+  // The table has one line per case, and the part that says why is the end of a
+  // long detail: the survivor list, the refusal text, the budget it ran out of.
+  // Cutting it at 200 columns kept that evidence out of the report twice.
+  for (const g of moved) {
+    detailLines.push(`${caseId}  ${g.id}\n    ${String(g.detail ?? "").replace(/\n/g, "\n    ")}${g.reason ? `\n    reason: ${String(g.reason).replace(/\n/g, " ")}\n` : ""}`);
+  }
+  // The commands the binary ran, when the case disagrees. A gate that says a
+  // suite did not run is the symptom; the install step that failed is the cause,
+  // and it is invisible unless it is printed.
+  if (!same && Array.isArray(got.commands)) {
+    for (const c of got.commands) {
+      const out = String(c.output ?? "").trim().split("\n").slice(-6).join("\n    ");
+      detailLines.push(`${caseId}  ran ${c.kind}: ${String(c.cmd).split("\n")[0].slice(0, 90)} -> exit ${c.exit ?? "?"}${out ? `\n    ${out}` : ""}`);
+    }
+  }
   const evidenceNote = evidence
     ? " | " +
       evidence.fields
         .map((f) => `${f.name}: want ${JSON.stringify(f.expected)}, got ${f.actual === undefined ? "MISSING" : JSON.stringify(f.actual)}${f.status === "MATCH" ? "" : ` [${f.status}]`}`)
         .join("; ")
     : "";
-  const extraNote = extra.length ? ` | ${extra.join("; ")}` : "";
+  const extraNote = `${extra.length ? ` | ${extra.join("; ")}` : ""}${movedGates ? ` | ${movedGates}` : ""}`;
   rows.push({
     case: caseId,
     status: same ? (evidence ? "EV-MATCH" : "MATCH") : "DIFF",
@@ -258,6 +279,12 @@ if (asJson) {
   for (const r of rows) console.log(`${pad(r.case, 34)} ${pad(r.status, 9)} ${r.note}`);
   console.log("");
   console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "));
+  if (detailLines.length) {
+    console.log("");
+    console.log("what moved, in the gate's own words");
+    console.log("-".repeat(120));
+    for (const line of detailLines) console.log(line);
+  }
 }
 
 // Parity is green when every case matched or is accounted for as not comparable.

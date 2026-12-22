@@ -1,0 +1,45 @@
+name: Record
+
+# Print the golden the reference engine produces, so it can be committed from a
+# named run rather than from whatever a laptop happened to compute.
+#
+# A golden recorded from a lucky sample is worse than no golden: it turns a coin
+# flip into a regression test. This job exists so the file's values come from a CI
+# run whose ID can be quoted in the commit that adds them.
+
+on:
+  push:
+    paths:
+      - .github/workflows/record.yml
+  workflow_dispatch:
+
+jobs:
+  record:
+    name: Record the golden
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
+      - run: npm ci
+      - name: Build every workspace package
+        run: npm run build
+      - name: Record
+        run: |
+          set -u
+          node verifier/conformance/run.mjs --record --slow > /tmp/record.log 2>&1 || true
+          tail -20 /tmp/record.log
+          echo "== golden.json"
+          cat verifier/conformance/golden.json

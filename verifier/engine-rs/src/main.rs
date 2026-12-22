@@ -787,11 +787,25 @@ fn score(job: &Job) -> Result<Result_, String> {
                     executed = ex;
                     failed_tests = fa;
                     let passed = run.ok && fa == 0 && ex > 0;
+                    // When nothing ran, the exit code alone says nothing: an
+                    // interpreter that could not import the runner and a suite that
+                    // collected nothing look identical. Quote the last lines the
+                    // command printed, so the report names the difference instead of
+                    // leaving the next reader to infer it.
+                    let tail = if ex == 0 && !passed {
+                        let said = format!("{}\n{}", run.stdout, run.stderr);
+                        let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
+                        let from = lines.len().saturating_sub(6);
+                        let quoted = lines[from..].join("\n");
+                        if quoted.is_empty() { String::new() } else { format!(": {}", quoted.chars().take(600).collect::<String>()) }
+                    } else {
+                        String::new()
+                    };
                     Gate {
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
-                        detail: format!("{} -> exit {}, {} executed, {} failed", test.label(), run.exit.unwrap_or(-1), ex, fa),
+                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.label(), run.exit.unwrap_or(-1), ex, fa, tail),
                     }
                 }
             }
@@ -814,11 +828,13 @@ fn score(job: &Job) -> Result<Result_, String> {
     let source_files_v: Vec<String> = files.iter().filter(|f| is_source(f) && !is_test(f)).cloned().collect();
     let test_files_v: Vec<String> = files.iter().filter(|f| is_test(f)).cloned().collect();
     let source_files = source_files_v.len();
+    let reviewable_loc = callable_logic_lines(&tree, &source_files_v);
     metrics.insert("executed_tests".into(), executed.into());
     metrics.insert("failed_tests".into(), failed_tests.into());
     metrics.insert("assertions".into(), real_assertions.into());
     metrics.insert("test_cases".into(), test_cases.into());
     metrics.insert("source_loc".into(), source_loc.into());
+    metrics.insert("reviewable_loc".into(), reviewable_loc.into());
 
     gates.push(Gate {
         id: "assertions",
@@ -826,11 +842,91 @@ fn score(job: &Job) -> Result<Result_, String> {
         weight: weight("assertions"),
         detail: format!("{real_assertions} real assertions, {executed} executed tests"),
     });
+    // Evidence that the suite proves the logic, for trees small enough that a
+    // line count inside a function body could be padded cheaply.
+    let mut mutation: Option<MutationEvidence> = None;
+    let suite_passed = gates.iter().find(|g| g.id == "tests_execute").map(|g| g.passed).unwrap_or(false);
+    // The suite gate decides whether a sample is attempted, not whether a step
+    // survived planning. A refused script still let the runner prove execution, so
+    // skipping the sample here made the binary pass a tree the engine refuses -
+    // and "no step to mutate with" is a refusal, not evidence.
+    if suite_passed {
+        let evidence = match &test_step {
+            Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v),
+            None => MutationEvidence {
+                attempted: 0,
+                killed: 0,
+                survivors: Vec::new(),
+                groups: Vec::new(),
+                baseline_ms: 0,
+                too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
+                exhausted: false,
+            },
+        };
+        metrics.insert("mutation_attempted".into(), evidence.attempted.into());
+        metrics.insert("mutation_killed".into(), evidence.killed.into());
+        mutation = Some(evidence);
+    }
+    // No mutation at all means the suite did not pass, and tests_execute already
+    // carries that: one fact, one failed gate. A sample that ran and came back weak
+    // is this gate's own finding.
+    let mutation_ok = match &mutation {
+        None => true,
+        Some(m) => {
+            m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
+        }
+    };
+    let mutation_detail = match &mutation {
+        None => "; mutation: not run (no suite to run)".to_string(),
+        Some(m) => {
+            let survivors = if m.survivors.is_empty() {
+                String::new()
+            } else {
+                format!(", survivors {}", m.survivors.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+            };
+            match &m.too_slow {
+                Some(why) => format!("; mutation: not scored ({why})"),
+                None => format!(
+                    "; mutation: {}/{} mutants killed{}{}",
+                    m.killed,
+                    m.attempted,
+                    if m.groups.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " [{}]",
+                            m.groups
+                                .iter()
+                                .map(|g| format!(
+                                    "{}, {}/{}, budget {}s{}",
+                                    g.label,
+                                    g.killed,
+                                    g.attempted,
+                                    g.budget_ms / 1000,
+                                    match &g.refused {
+                                        Some(why) => format!(", refused: {why}"),
+                                        None => String::new(),
+                                    }
+                                ))
+                                .collect::<Vec<String>>()
+                                .join("; ")
+                        )
+                    },
+                    survivors
+                ),
+            }
+        }
+    };
     gates.push(Gate {
         id: "code_substance",
-        passed: source_loc >= SOURCE_LOC_FLOOR && source_files >= 1,
+        // Substance is the logic inside functions and methods, and for a small
+        // tree it is the logic the suite proves: a line count measured size,
+        // which passed padding and refused a small complete module.
+        passed: reviewable_loc >= REVIEWABLE_LOGIC_FLOOR && source_files >= 1 && coupled_files > 0 && mutation_ok,
         weight: weight("code_substance"),
-        detail: format!("{source_loc} logic lines across {source_files} source files"),
+        detail: format!(
+            "{reviewable_loc} logic lines inside functions and methods ({source_loc} source lines across {source_files} files), {coupled_files} of {test_files} test files touch the repo's own code{mutation_detail}"
+        ),
     });
     let empty_ratio = if test_files == 0 { 1.0 } else { empty_files as f64 / test_files as f64 };
     let coupling = if test_files == 0 { 0.0 } else { coupled_files as f64 / test_files as f64 };
@@ -1116,7 +1212,11 @@ fn clone_repo(url: &str, commit: Option<&str>) -> Result<CloneGuard, String> {
 
 const ASSERTION_FLOOR: usize = 12;
 const EXECUTED_TEST_FLOOR: usize = 3;
-const SOURCE_LOC_FLOOR: usize = 60;
+/// Logic lines inside function and method bodies, not every source line. A size
+/// floor passed a file of exported constants and refused a small complete
+/// module; the measure has to be the logic, and it has to be logic the suite
+/// touches. Same floor as the TypeScript engine's REVIEWABLE_LOGIC_FLOOR.
+const REVIEWABLE_LOGIC_FLOOR: usize = 20;
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// pytest is launched by us, from the verifier's own bootstrap, so the tree
 /// cannot replace the plugin that reports what ran.
@@ -1278,6 +1378,11 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         })
         .unwrap_or(false);
     let lock = ["package-lock.json", "npm-shrinkwrap.json"].iter().any(|f| root.join(f).is_file());
+    // A bind whose source does not exist makes bwrap refuse the whole run:
+    // "Can't find source path /tmp/covenant-venv-..." and exit 1, with nothing
+    // executed. An install the engine refuses never creates the venv, so the
+    // bind list has to follow what is actually there rather than what the plan
+    // intended to make.
     let mut install = Vec::new();
     if allow_install && has_deps {
         // Fetch with lifecycle scripts off, then rebuild offline: a postinstall
@@ -1584,12 +1689,42 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // Per run, not per tree: a venv keyed by the tree is found again by the next
     // run, so the same tree proves different things depending on what is left in
     // the temp directory.
-    let venv = std::env::temp_dir().join(format!("covenant-venv-{}-{}", std::process::id(), now_secs()));
+    // A scratch directory named by random bytes, not by pid and the clock: two
+    // python plans starting in the same second in one process would share a venv,
+    // and the first one to finish would delete the other's interpreter. The engine
+    // has always named its venv with random bytes; this side now matches it.
+    let venv = std::env::temp_dir().join(format!("covenant-venv-{}", random_suffix()));
     if allow_install && !venv.join("bin/python").exists() {
         let _ = fs::create_dir_all(&venv);
         let _ = std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv).output();
     }
-    let python = venv.join("bin/python").to_string_lossy().to_string();
+    // The venv's python is a link to the base interpreter, and pyvenv.cfg records
+    // where that lives. The sandbox binds only system paths, so a venv built from a
+    // toolcache python cannot import anything inside the namespace: `import pytest`
+    // exits 1, the suite reads as zero executed tests, and a tree whose suite runs
+    // outside the sandbox is failed inside it. Bind the prefix the venv names.
+    let python_prefix: Vec<PathBuf> = fs::read_to_string(venv.join("pyvenv.cfg"))
+        .ok()
+        .and_then(|cfg| {
+            cfg.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "home").then(|| PathBuf::from(value.trim()))
+            })
+        })
+        .map(|home| home.parent().map(|p| p.to_path_buf()).unwrap_or(home))
+        .into_iter()
+        .collect();
+    let mut python = venv.join("bin/python").to_string_lossy().to_string();
+    // A venv is made before the install is attempted, and an install the engine
+    // refuses leaves it empty: `import pytest` then fails and the suite reads as
+    // "zero executed tests", which fails a tree whose suite runs perfectly well
+    // under the interpreter the plan already used. The engine's own answer for
+    // this case is that the suite runs, so the interpreter follows the install.
+    // The venv's python is the interpreter, exactly as the engine has it: the
+    // install puts pytest there, and a tree whose install never happened is a tree
+    // whose build and suite fail by name rather than one that quietly runs under a
+    // system python the engine would not have used. A fallback here made the binary
+    // disagree with the engine on every case where installation was off.
     let (declared, rejected) = python_test_deps(root);
     let mut deps = vec!["pytest".to_string()];
     for name in declared {
@@ -1597,13 +1732,22 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
             deps.push(name);
         }
     }
-    let wheelhouse = std::env::temp_dir().join("covenant-wheels");
+    // The same cache root the engine uses: wheels fetched by one engine are found
+    // by the other, and a warm cache means a run that needs no network behaves the
+    // same in both. A private wheelhouse made this binary install pytest from the
+    // network every time, and where that fails the venv has no pytest at all.
+    let wheelhouse = std::env::temp_dir().join("covenant-verify-cache").join("wheels");
     if allow_install {
         // A bind of a directory that does not exist fails the whole run, and pip
         // would create it only inside the namespace, where the next step cannot
         // see it.
         let _ = fs::create_dir_all(&wheelhouse);
     }
+    // A bind whose source does not exist makes bwrap refuse the whole run:
+    // "Can't find source path /tmp/covenant-venv-..." and exit 1 with nothing
+    // executed. An install the engine refuses never creates the venv, so the bind
+    // list follows what is actually there rather than what the plan intended.
+    let venv_bind: Vec<PathBuf> = if venv.exists() { vec![venv.clone()] } else { Vec::new() };
     let mut install = Vec::new();
     if allow_install {
         let pip = venv.join("bin/pip").to_string_lossy().to_string();
@@ -1614,7 +1758,10 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         // The virtualenv is the interpreter this step runs, so it has to be in the
         // namespace; the wheelhouse is where the next step finds the wheels.
         dl.binds = vec![wheelhouse.clone()];
-        dl.ro_binds = vec![venv.clone()];
+        // The engine keeps pip's cache under the same root; without it every run
+        // re-downloads and a run that cannot reach the index has no wheels.
+        dl.env.push(("PIP_CACHE_DIR".into(), std::env::temp_dir().join("covenant-verify-cache").join("pip").to_string_lossy().to_string()));
+        dl.ro_binds = venv_bind.clone();
         install.push(dl);
         let mut local = vec![
             "install".to_string(),
@@ -1625,14 +1772,30 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         ];
         local.extend(deps.clone());
         let mut local_step = step(&pip, local);
-        local_step.binds = vec![venv.clone()];
+        local_step.binds = venv_bind.clone();
         local_step.ro_binds = vec![wheelhouse.clone()];
         install.push(local_step);
     }
     let mut build = step(&python, vec!["-m".into(), "compileall".into(), "-q".into(), ".".into()]);
-    build.binds = vec![venv.clone()];
+    build.binds = venv_bind.clone();
     let mut test = step(&python, vec!["-c".into(), PYTEST_BOOTSTRAP.into()]);
-    test.binds = vec![venv.clone()];
+    test.binds = venv_bind.clone();
+    // The same command the engine runs, including the plugin the verifier ships:
+    // the engine's mutation baseline and its suite gate both carry PYTHONPATH and
+    // the evidence directory, and without them the binary's pytest run started
+    // where the engine's did not, so the two disagreed on whether the suite could
+    // be used at all.
+    if let Ok(evidence) = evidence_dir() {
+        test.ro_binds.push(evidence.clone());
+        test.env.push(("PYTHONPATH".into(), evidence.to_string_lossy().to_string()));
+    }
+    for python_step in install.iter_mut().chain([&mut build, &mut test]) {
+        for prefix in &python_prefix {
+            if prefix.exists() {
+                python_step.ro_binds.push(prefix.clone());
+            }
+        }
+    }
     Plan {
         ecosystem: "python",
         family: Family::Pytest,
@@ -1668,6 +1831,25 @@ fn record(kind: &'static str, label: &str, run: &Run) -> CommandRecord {
         output = output[cut..].to_string();
     }
     CommandRecord { kind, cmd: label.to_string(), exit: run.exit, output }
+}
+
+/// Twelve random bytes as hex, for naming a scratch directory nothing else shares.
+fn random_suffix() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 12];
+    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
+        Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        // A host without /dev/urandom still needs a name: pid plus nanoseconds is
+        // weaker, but it is only a scratch path.
+        Err(_) => format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ),
+    }
 }
 
 fn node_binary_dir() -> Option<PathBuf> {
@@ -1753,11 +1935,48 @@ fn sandbox_args(
     args
 }
 
+/// Directories an absolute command needs inside the namespace.
+///
+/// `command_path("npm")` resolves to the host's npm, which on a CI runner lives
+/// under a toolcache path the sandbox does not otherwise mount: the command then
+/// fails with "bwrap: execvp .../npm: No such file or directory", and a package
+/// that would have run is reported as one whose suite does not pass. Whatever
+/// absolute command a step names, its own directory travels with it.
+fn command_dirs(step: &Step) -> Vec<PathBuf> {
+    let path = Path::new(&step.cmd);
+    if !path.is_absolute() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let Some(mut dir) = path.parent() else { return out };
+    // The shallowest existing ancestor: a namespace has no /opt/hostedtoolcache/...,
+    // so binding that leaf path leaves the command missing. /opt does exist as a
+    // bind target, and the toolcache under it comes with it.
+    while let Some(parent) = dir.parent() {
+        if parent == Path::new("/") || !parent.exists() {
+            break;
+        }
+        dir = parent;
+    }
+    // Never the temp root: a venv lives under /tmp, and binding /tmp read-only
+    // after the venv's writable bind shadows it, so pip then fails with "Read-only
+    // file system" on the venv's own site-packages.
+    let skip = [
+        "/", "/usr", "/usr/bin", "/bin", "/sbin", "/lib", "/lib64", "/tmp", "/var", "/etc", "/dev", "/proc", "/sys",
+    ];
+    if dir.exists() && !skip.iter().any(|d| dir == Path::new(d)) {
+        out.push(dir.to_path_buf());
+    }
+    out
+}
+
 fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
     let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
     let _ = fs::create_dir_all(&home);
     let node_dir = node_binary_dir();
-    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &step.ro_binds);
+    let mut ro = step.ro_binds.clone();
+    ro.extend(command_dirs(step));
+    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -2488,7 +2707,9 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
     let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
     let _ = fs::create_dir_all(&home);
     let node_dir = node_binary_dir();
-    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &step.ro_binds);
+    let mut ro = step.ro_binds.clone();
+    ro.extend(command_dirs(step));
+    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -2715,6 +2936,700 @@ fn logic_lines(root: &Path, files: &[String], tests: bool) -> usize {
         .sum()
 }
 
+/// Logic lines inside function and method bodies.
+///
+/// Same measure as the TypeScript engine's `callableLogicLines`, and it has to
+/// agree with it: parity compares the two on the same tree. Python blocks are
+/// read by indentation, everything else by brace depth, and a definition line
+/// counts on its own so a file of one-line arrows is not invisible.
+// ─── mutation evidence ──────────────────────────────────────
+
+/// Same evidence path as the TypeScript engine: break a statement inside a
+/// callable body, run the project's own test command against a copy, and require
+/// the suite to notice. A test that only imports the module, or asserts around a
+/// body that computes nothing, lets every mutant live.
+const MUTATION_ATTEMPTS: usize = 6;
+const MUTATION_REQUIRED: usize = 2;
+/// Wall clock the whole sample may take, baseline runs included.
+const MUTATION_BUDGET_MS: u64 = 600_000;
+/// How many packages a sample may visit before it stops looking.
+const MUTATION_PACKAGES: usize = 2;
+const PER_PACKAGE_BUDGET_MS: u64 = MUTATION_BUDGET_MS / MUTATION_PACKAGES as u64;
+/// A package's suite is refused by name when its own run leaves no room for the
+/// two kills inside the package's budget. The mutant clock is three times the
+/// baseline, so a timeout still means "much slower than this suite normally is".
+const SLOW_SUITE_MS: u64 = PER_PACKAGE_BUDGET_MS / MUTATION_REQUIRED as u64;
+const MUTANT_TIMEOUT_MIN_MS: u64 = 10_000;
+
+struct Mutant {
+    file: String,
+    line: usize,
+    after: String,
+}
+
+struct MutationGroupEvidence {
+    /// Tree-relative package directory, "." for the root.
+    key: String,
+    /// Which command ran that package's suite.
+    label: String,
+    attempted: usize,
+    killed: usize,
+    /// Milliseconds this package was allowed to spend.
+    budget_ms: u64,
+    /// Set when this package's suite could not be used, and why.
+    refused: Option<String>,
+}
+
+struct MutationEvidence {
+    attempted: usize,
+    killed: usize,
+    survivors: Vec<String>,
+    /// One entry per package the sample visited, in the order it visited them.
+    groups: Vec<MutationGroupEvidence>,
+    /// The slowest unmutated suite the sample ran, in milliseconds.
+    baseline_ms: u64,
+    /// Set when no package's suite could be used at all.
+    too_slow: Option<String>,
+    /// Set when the sample stopped on the budget before it had enough mutants.
+    exhausted: bool,
+}
+
+struct MutationGroup {
+    key: String,
+    label: String,
+    step: Step,
+    mutants: Vec<Mutant>,
+}
+
+fn mutate_line(line: &str) -> Option<String> {
+    let bytes: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == '.') {
+                end += 1;
+            }
+            let prev_ok = start == 0 || !(bytes[start - 1].is_alphanumeric() || bytes[start - 1] == '_');
+            if prev_ok {
+                let text: String = bytes[start..end].iter().collect();
+                if let Ok(value) = text.parse::<f64>() {
+                    let next = if value.fract() == 0.0 {
+                        format!("{}", value as i64 + 1)
+                    } else {
+                        format!("{}", value + 0.5)
+                    };
+                    let mut out = String::new();
+                    out.extend(&bytes[..start]);
+                    out.push_str(&next);
+                    out.extend(&bytes[end..]);
+                    return Some(out);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    for (from, to) in [
+        ("!==", "==="),
+        ("===", "!=="),
+        ("!=", "=="),
+        ("==", "!="),
+        (">=", "<"),
+        ("<=", ">"),
+        (">", "<="),
+        ("<", ">="),
+    ] {
+        if let Some(pos) = line.find(from) {
+            let mut out = String::from(&line[..pos]);
+            out.push_str(to);
+            out.push_str(&line[pos + from.len()..]);
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// The name a definition line binds, when it binds one.
+fn callable_name(line: &str) -> Option<String> {
+    let ident = |from: usize| -> Option<String> {
+        let rest = &line[from..];
+        let start = rest.find(|c: char| c.is_alphanumeric() || c == '_' || c == '$')?;
+        let word: String = rest[start..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+            .collect();
+        if word.is_empty() { None } else { Some(word) }
+    };
+    for keyword in ["function ", "function*", "fn ", "func ", "def "] {
+        if let Some(pos) = line.find(keyword) {
+            if let Some(name) = ident(pos + keyword.len()) {
+                return Some(name);
+            }
+        }
+    }
+    for keyword in ["const ", "let ", "var "] {
+        if let Some(pos) = line.find(keyword) {
+            if let Some(name) = ident(pos + keyword.len()) {
+                return Some(name);
+            }
+        }
+    }
+    let paren = line.find('(')?;
+    let head = line[..paren].trim_end();
+    let name: String = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// The nearest definition above a body line, and the name it binds.
+fn owner_of(lines: &[&str], index: usize) -> Option<String> {
+    for i in (0..=index).rev() {
+        if is_callable_start(lines[i]) {
+            return callable_name(lines[i]);
+        }
+    }
+    None
+}
+
+/// Mutation sites in callable bodies, spread across files, in a deterministic
+/// order. A callable a test file names is preferred, and the whole tree is used
+/// only when no callable is named at all - a package of forty one-line exports
+/// has thirty-seven no test asserts, and every mutant there survives.
+/// Relative import specifiers written in a test file.
+fn import_specifiers(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let markers = [
+        "from \"", "from '", "require(\"", "require('", "import(\"", "import('", "import \"", "import '",
+    ];
+    for line in text.lines() {
+        for m in markers {
+            let mut at = 0usize;
+            while let Some(pos) = line[at..].find(m) {
+                let start = at + pos + m.len();
+                let quote = if m.ends_with('"') { '"' } else { '\'' };
+                if let Some(end) = line[start..].find(quote) {
+                    let spec = &line[start..start + end];
+                    if !spec.is_empty() && !out.iter().any(|s| s == spec) {
+                        out.push(spec.to_string());
+                    }
+                }
+                at = start;
+            }
+        }
+    }
+    out
+}
+
+/// A relative path with `.` and `..` resolved, as a tree-relative path.
+fn normalize_rel(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// A relative import resolved to a tree-relative file, or None.
+fn resolve_import(from_file: &str, spec: &str, known: &[String]) -> Option<String> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let dir = match from_file.rfind('/') {
+        Some(i) => &from_file[..i],
+        None => "",
+    };
+    let base = normalize_rel(&format!("{dir}/{spec}"));
+    let mut candidates: Vec<String> = vec![base.clone()];
+    for (from, to) in [(".js", ".ts"), (".js", ".tsx"), (".js", ".mts"), (".mjs", ".mts")] {
+        if let Some(stripped) = base.strip_suffix(from) {
+            candidates.push(format!("{stripped}{to}"));
+        }
+    }
+    candidates.push(format!("{base}.ts"));
+    candidates.push(format!("{base}.tsx"));
+    candidates.push(format!("{base}.js"));
+    candidates.push(format!("{base}/index.ts"));
+    candidates.push(format!("{base}/index.js"));
+    candidates.into_iter().find(|c| known.iter().any(|k| k == c))
+}
+
+/// The tree-relative directory of the nearest package.json above a file.
+fn nearest_package(root: &Path, file: &str) -> String {
+    let mut dir = match file.rfind('/') {
+        Some(i) => file[..i].to_string(),
+        None => return ".".into(),
+    };
+    loop {
+        if dir.is_empty() {
+            return ".".into();
+        }
+        if root.join(&dir).join("package.json").exists() {
+            return dir;
+        }
+        match dir.rfind('/') {
+            Some(i) => dir.truncate(i),
+            None => return ".".into(),
+        }
+    }
+}
+
+fn command_path(name: &str) -> Option<String> {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {name}"))
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+/// A package's suite command: its own `npm test`, with the node that runs the
+/// scripts on PATH and the whole tree bound - a workspace hoists node_modules to
+/// the repository root, so binding the package alone hides its dependencies.
+fn package_step(root: &Path, pkg: &str, fallback: &Step) -> (Step, String) {
+    let name = if pkg == "." { "root".to_string() } else { pkg.to_string() };
+    if pkg == "." {
+        return (fallback.clone(), format!("{name}: the declared test command"));
+    }
+    let manifest = fs::read_to_string(root.join(pkg).join("package.json")).unwrap_or_default();
+    if !manifest.contains("\"test\"") {
+        return (fallback.clone(), format!("{name}: the declared test command"));
+    }
+    let mut step_out = step(&command_path("npm").unwrap_or_else(|| "npm".into()), vec!["test".into()]);
+    step_out.binds = vec![root.to_path_buf()];
+    let mut path = String::new();
+    if let Some(nd) = node_binary_dir() {
+        path.push_str(&nd.to_string_lossy());
+        path.push(':');
+    }
+    path.push_str("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut env: Vec<(String, String)> = fallback.env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
+    env.push(("PATH".into(), path));
+    step_out.env = env;
+    (step_out, format!("{name}: npm test"))
+}
+
+/// A package's own build command, or None when it declares none.
+fn package_build(root: &Path, pkg: &str, fallback: &Step) -> Option<Step> {
+    let manifest = fs::read_to_string(root.join(pkg).join("package.json")).ok()?;
+    if !manifest.contains("\"build\"") {
+        return None;
+    }
+    let mut build = step(&command_path("npm").unwrap_or_else(|| "npm".into()), vec!["run".into(), "build".into()]);
+    build.binds = vec![root.to_path_buf()];
+    let mut path = String::new();
+    if let Some(nd) = node_binary_dir() {
+        path.push_str(&nd.to_string_lossy());
+        path.push(':');
+    }
+    path.push_str("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut env: Vec<(String, String)> = fallback.env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
+    env.push(("PATH".into(), path));
+    build.env = env;
+    Some(build)
+}
+
+/// Candidate mutants, grouped by the package whose suite would prove them.
+///
+/// A candidate file is one a test file imports by resolved path - not one whose
+/// callable names happen to appear in a test, which found demo scripts nothing
+/// runs - and the suite that runs is the package's own, because a root script
+/// covering two of three workspaces says nothing about the third. A tree with no
+/// relative imports at all has no import graph to read and keeps the declared
+/// command over the whole tree.
+fn mutation_groups(root: &Path, files: &[String], test_files: &[String], fallback: &Step) -> Vec<MutationGroup> {
+    let mut imported: Vec<String> = Vec::new();
+    for test in test_files {
+        let Some(text) = read_text(&root.join(test)) else { continue };
+        for spec in import_specifiers(&text) {
+            if let Some(target) = resolve_import(test, &spec, files) {
+                if !test_files.contains(&target) && !imported.contains(&target) {
+                    imported.push(target);
+                }
+            }
+        }
+    }
+    let mut groups: Vec<MutationGroup> = Vec::new();
+    for file in files {
+        let Some(text) = read_text(&root.join(file)) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let (_, bodies, starts) = callable_scan(&text, file);
+        let mut candidates: Vec<usize> = starts.into_iter().chain(bodies).collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut sites: Vec<Mutant> = Vec::new();
+        for index in candidates {
+            let Some(line) = lines.get(index) else { continue };
+            if !is_code_line(line) {
+                continue;
+            }
+            if let Some(after) = mutate_line(line) {
+                if after != *line {
+                    sites.push(Mutant { file: file.clone(), line: index, after });
+                }
+            }
+        }
+        if sites.is_empty() {
+            continue;
+        }
+        if !imported.is_empty() && !imported.contains(file) {
+            continue;
+        }
+        let pkg = if imported.is_empty() { ".".to_string() } else { nearest_package(root, file) };
+        if let Some(group) = groups.iter_mut().find(|g| g.key == pkg) {
+            group.mutants.extend(sites);
+        } else {
+            let (step_out, label) = package_step(root, &pkg, fallback);
+            groups.push(MutationGroup { key: pkg, label, step: step_out, mutants: sites });
+        }
+    }
+    groups.sort_by(|a, b| b.mutants.len().cmp(&a.mutants.len()).then(a.key.cmp(&b.key)));
+    groups.truncate(MUTATION_PACKAGES);
+    groups
+}
+
+/// How much of the small-tree claim rests on execution rather than on text.
+///
+/// A line count inside a function body is still text. The only cheap evidence that
+/// the suite proves the logic is to break the logic and see the suite notice, so
+/// callable bodies are mutated and the package's own suite is run against the
+/// mutated tree. The baseline comes first, per package: without it a timeout says
+/// nothing about the mutant, only about the suite.
+fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+    let groups = mutation_groups(root, files, test_files, fallback);
+    let mut evidence = MutationEvidence {
+        attempted: 0,
+        killed: 0,
+        survivors: Vec::new(),
+        groups: Vec::new(),
+        baseline_ms: 0,
+        too_slow: None,
+        exhausted: false,
+    };
+    let started = std::time::Instant::now();
+    for group in &groups {
+        if evidence.killed >= MUTATION_REQUIRED {
+            break;
+        }
+        if started.elapsed().as_millis() as u64 > MUTATION_BUDGET_MS {
+            evidence.exhausted = true;
+            break;
+        }
+        let cwd = if group.key == "." { root.to_path_buf() } else { root.join(&group.key) };
+        let mut record = MutationGroupEvidence {
+            key: group.key.clone(),
+            label: group.label.clone(),
+            attempted: 0,
+            killed: 0,
+            budget_ms: PER_PACKAGE_BUDGET_MS,
+            refused: None,
+        };
+        let baseline_start = std::time::Instant::now();
+        let baseline = run_step(&group.step, &cwd, SLOW_SUITE_MS);
+        let baseline_ms = baseline_start.elapsed().as_millis() as u64;
+        evidence.baseline_ms = evidence.baseline_ms.max(baseline_ms);
+        let timed_out = baseline.exit.is_none() && !baseline.ok;
+        if timed_out || baseline_ms > SLOW_SUITE_MS {
+            record.refused = Some(format!(
+                "its suite did not finish inside the {}s a mutable suite may take",
+                SLOW_SUITE_MS / 1000
+            ));
+            evidence.groups.push(record);
+            continue;
+        }
+        if !baseline.ok {
+            let said = baseline
+                .stderr
+                .lines()
+                .chain(baseline.stdout.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("it printed no failure");
+            record.refused = Some(format!(
+                "its suite does not pass on the unmutated tree: {}",
+                said.trim().chars().take(160).collect::<String>()
+            ));
+            evidence.groups.push(record);
+            continue;
+        }
+        let mutant_timeout = MUTANT_TIMEOUT_MIN_MS.max(baseline_ms * 3);
+        let group_start = std::time::Instant::now();
+        // The mutant is written into the tree itself and put back afterwards: a
+        // copy is not the tree the suite passed on.
+        for mutant in &group.mutants {
+            if evidence.killed >= MUTATION_REQUIRED {
+                break;
+            }
+            if group_start.elapsed().as_millis() as u64 > PER_PACKAGE_BUDGET_MS {
+                evidence.exhausted = true;
+                break;
+            }
+            if evidence.attempted >= MUTATION_ATTEMPTS {
+                break;
+            }
+            let path = root.join(&mutant.file);
+            let Some(original) = read_text(&path) else { continue };
+            let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
+            if mutant.line >= lines.len() {
+                continue;
+            }
+            lines[mutant.line] = mutant.after.clone();
+            let _ = fs::write(&path, lines.join("\n"));
+            // A mutant must not be able to load code compiled from the unmutated
+            // file. Python keys its cache on the source's size and whole-second
+            // mtime, and a line mutation keeps the length: without this the
+            // interpreter runs the cached copy, the suite passes, and a suite that
+            // would have caught the change is recorded as one that did not.
+            if let Some(dir) = path.parent() {
+                let _ = fs::remove_dir_all(dir.join("__pycache__"));
+            }
+            let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+            if let Ok(file) = fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(ahead);
+            }
+            let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
+            let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
+            let _ = fs::write(&path, &original);
+            evidence.attempted += 1;
+            record.attempted += 1;
+            if run.ok {
+                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
+            } else {
+                evidence.killed += 1;
+                record.killed += 1;
+            }
+        }
+        evidence.groups.push(record);
+    }
+    // Put the artefacts back: a suite usually builds first, so a mutant run leaves
+    // dist/ compiled from mutated source, and restoring the source does not rebuild
+    // it. The tree would be left with a binary that does not match its own code.
+    for record in &evidence.groups {
+        if record.refused.is_some() {
+            continue;
+        }
+        if let Some(build) = package_build(root, &record.key, fallback) {
+            let cwd = if record.key == "." { root.to_path_buf() } else { root.join(&record.key) };
+            let _ = run_step(&build, &cwd, 300_000);
+        }
+    }
+    if !evidence.groups.is_empty() && evidence.groups.iter().all(|g| g.refused.is_some()) {
+        evidence.too_slow = Some(format!(
+            "no package's suite could be used: {}",
+            evidence
+                .groups
+                .iter()
+                .map(|g| format!("{} {}", g.key, g.refused.clone().unwrap_or_default()))
+                .collect::<Vec<String>>()
+                .join("; ")
+        ));
+    }
+    evidence
+}
+
+fn callable_logic_lines(root: &Path, files: &[String]) -> usize {
+    files
+        .iter()
+        .map(|f| read_text(&root.join(f)).map(|t| callable_lines(&t, f)).unwrap_or(0))
+        .sum()
+}
+
+fn callable_lines(text: &str, file: &str) -> usize {
+    callable_scan(text, file).0
+}
+
+/// The callable scanner, exposing the body lines it counted so mutation can pick
+/// from them. Same shape as the TypeScript engine's `callableScan`, and it has to
+/// agree with it: parity compares the two on the same tree.
+fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>, Vec<usize>) {
+    if file.to_lowercase().ends_with(".py") {
+        let mut count = 0usize;
+        let mut bodies: Vec<usize> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
+        let mut defs: Vec<usize> = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let indent = raw.len() - raw.trim_start().len();
+            let line = raw.trim();
+            while let Some(&d) = defs.last() {
+                if indent <= d {
+                    defs.pop();
+                } else {
+                    break;
+                }
+            }
+            if is_callable_start(line) {
+                defs.push(indent);
+                count += 1;
+                starts.push(index);
+                continue;
+            }
+            if defs.last().map(|d| indent > *d).unwrap_or(false) && is_code_line(line) {
+                count += 1;
+                bodies.push(index);
+            }
+        }
+        return (count, bodies, starts);
+    }
+
+    let mut count = 0usize;
+    let mut body_lines: Vec<usize> = Vec::new();
+    let mut start_lines: Vec<usize> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut bodies: Vec<i32> = Vec::new();
+    let mut pending = false;
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        let callable = is_callable_start(line);
+        if callable {
+            count += 1;
+            start_lines.push(index);
+        } else if !bodies.is_empty() && is_code_line(line) {
+            count += 1;
+            body_lines.push(index);
+        }
+        let stripped = strip_literals(line);
+        let opens = stripped.matches('{').count() as i32;
+        let closes = stripped.matches('}').count() as i32;
+        if opens > closes && (callable || pending) {
+            // Balanced braces on a parameter line are a default value - `options = {}`
+            // - not a body: counting it opened a body that closed at once, cleared
+            // the pending signature, and left the real `) {` opening nothing.
+            bodies.push(depth + 1);
+            pending = false;
+        } else if callable {
+            pending = !stripped.trim_end().ends_with(';');
+        } else if pending && stripped.contains(';') {
+            // A declaration that ends in a semicolon has no body; anything else is
+            // a parameter list or return type still wrapping toward its `{`.
+            pending = false;
+        }
+        depth = (depth + opens - closes).max(0);
+        while let Some(&d) = bodies.last() {
+            if depth < d {
+                bodies.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    (count, body_lines, start_lines)
+}
+
+/// A line that carries code: not blank, not a comment, not punctuation alone.
+fn is_code_line(line: &str) -> bool {
+    let l = line.trim();
+    if l.is_empty() {
+        return false;
+    }
+    for p in ["//", "#", "/*", "*", "--", "<!--"] {
+        if l.starts_with(p) {
+            return false;
+        }
+    }
+    l.chars().any(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Drop quoted strings and trailing line comments so braces inside them do not
+/// count toward the block depth.
+fn strip_literals(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' || c == '`' {
+                    quote = Some(c);
+                } else if c == '/' && chars.peek() == Some(&'/') {
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Control-flow keywords that open a block but are not callables.
+const NOT_CALLABLE: &[&str] = &[
+    "if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "until",
+    "when", "match", "loop", "foreach",
+];
+
+fn is_control_word(word: &str) -> bool {
+    NOT_CALLABLE.contains(&word)
+}
+
+/// The shapes a function or method definition takes in the languages this engine
+/// reads. Recognition is by shape because there is no parser per language here.
+fn is_callable_start(line: &str) -> bool {
+    let l = line.trim();
+    if l.is_empty() {
+        return false;
+    }
+    let first: String = l
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if !first.is_empty() && is_control_word(&first) {
+        return false;
+    }
+    for kw in ["function ", "function*", "fn ", "func ", "def "] {
+        if l.contains(kw) {
+            return true;
+        }
+    }
+    if l.contains("=>") && (l.contains("const ") || l.contains("let ") || l.contains("var ")) {
+        return true;
+    }
+    if l.contains("= function") {
+        return true;
+    }
+    // A method or function signature: the name sits immediately before the
+    // parameter list. It may be followed by the body's `{` on the same line, or
+    // the parameter list may wrap so the line ends at the `(`.
+    if l.ends_with('{') || l.ends_with('(') {
+        if let Some(paren) = l.find('(') {
+            let head = l[..paren].trim();
+            if let Some(name) = head.split_whitespace().last() {
+                if !name.is_empty()
+                    && !is_control_word(name)
+                    && name.chars().next().map(|c| c.is_alphabetic() || c == '_' || c == '$').unwrap_or(false)
+                    && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn code_lines(text: &str) -> usize {
     text.lines()
         .map(|l| l.trim())
@@ -2846,6 +3761,12 @@ fn imports_own_code(root: &Path, rel: &str, text: &str) -> bool {
             if root_name.is_empty() {
                 continue;
             }
+            // A Python import names a top-level module, which is resolved from the
+            // tree root - `from src.calc import f1` in tests/test_calc.py is
+            // <tree>/src/calc.py, not <tree>/tests/src/calc.py. Checking only the
+            // test file's own directory made every such test look uncoupled, and
+            // once code_substance started requiring coupling the binary failed
+            // this case where the engine passes it.
             for candidate in [
                 dir.join(root_name),
                 dir.join(root_name).join("__init__.py"),
@@ -2854,6 +3775,13 @@ fn imports_own_code(root: &Path, rel: &str, text: &str) -> bool {
                 dir.join("src").join(format!("{root_name}.py")),
                 dir.join("lib").join(root_name),
                 dir.join("lib").join(format!("{root_name}.py")),
+                Path::new(root_name).to_path_buf(),
+                Path::new(root_name).join("__init__.py"),
+                Path::new(&format!("{root_name}.py")).to_path_buf(),
+                Path::new("src").join(root_name),
+                Path::new("src").join(format!("{root_name}.py")),
+                Path::new("lib").join(root_name),
+                Path::new("lib").join(format!("{root_name}.py")),
             ] {
                 if root.join(&candidate).exists() {
                     return true;

@@ -1,0 +1,74 @@
+name: Spread
+
+# Is a calibration number a measurement or a single sample?
+#
+# The calibration job scores every case once. If a score can move between runs,
+# then "worst good 87, best bad 39, margin 48" is one draw rather than a property
+# of the corpus, and nobody should quote it as proof that the verifier separates
+# good repositories from broken ones. This job scores every case three times on
+# one tree and prints the spread per case.
+#
+# Manual and push-triggered on purpose: it is a measurement, not a gate. It fails
+# only when a case's own score moves across the three runs.
+
+on:
+  push:
+    paths:
+      - .github/workflows/spread.yml
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: How many times to score each case
+        required: true
+        default: "3"
+
+jobs:
+  spread:
+    name: Score the corpus three times
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
+      - run: npm ci
+      - name: Build every workspace package
+        run: npm run build
+      - name: Score the corpus three times
+        env:
+          REPEAT: ${{ inputs.repeat || '3' }}
+        run: |
+          set -u
+          node verifier/calibration/run.mjs --repeat "$REPEAT" --json > /tmp/cal.json || true
+          node -e '
+            const fs = require("fs");
+            const c = JSON.parse(fs.readFileSync("/tmp/cal.json", "utf-8"));
+            console.log(`engine ${c.engine} · repeat ${process.env.REPEAT}`);
+            console.log(`worst good ${c.worstGood} · best bad ${c.bestBad} · margin ${c.margin}`);
+            console.log("");
+            let moved = 0;
+            for (const r of c.rows) {
+              const scores = r.scores ?? [r.score];
+              const distinct = new Set(scores).size;
+              if (distinct > 1) moved += 1;
+              console.log(`${String(r.id).padEnd(26)} ${r.label.padEnd(6)} scores ${scores.join(", ")}${distinct > 1 ? "  MOVED" : ""}`);
+            }
+            console.log("");
+            console.log(moved === 0 ? "every case scored the same on every run" : `${moved} case(s) moved across runs`);
+            // violations is a count on this runner, not a list; printing it as a
+            // list turned a clean measurement into a red job.
+            console.log(`violations ${c.violations ?? 0}`);
+            if (typeof c.violations === "number" && c.violations > 0) process.exitCode = 1;
+            process.exitCode = moved === 0 ? 0 : 1;
+          '

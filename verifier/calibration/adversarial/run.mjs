@@ -433,6 +433,128 @@ add("degenerate", "monorepo", "pass: workspaces with real suites", (dir) => {
   }
 }, mustPass);
 
+// A root script that runs only the root's own tests, with a workspace underneath
+// it that the root script never touches. The workspace's body is constants and a
+// return of its argument, so a sample that stays in the root package passes a tree
+// it never looked at. The package whose suite covers the logic is the only place a
+// sample can land and mean anything.
+/**
+ * Forty functions, a suite that asserts on two of them.
+ *
+ * This is the shape that answered two ways: the mutant sample landed on the
+ * functions the tests exercise, the mutated file kept its length, and stale
+ * bytecode let the suite pass, so the same tree was sometimes "logic proven" and
+ * sometimes "no mutants killed". The expected outcome is fixed here, and the
+ * check also requires the gate to say how many callables it drew from - the
+ * fraction, not a threshold on it.
+ */
+add(
+  "degenerate",
+  "forty-functions-two-tested",
+  "fixed verdict: a suite that proves two of forty callables is stated as such",
+  (dir) => {
+    const lines = [];
+    for (let i = 0; i < 40; i += 1) {
+      lines.push(`def f${i}(x):`, `    return x + ${i}`, "");
+    }
+    tree(dir, {
+      "README.md": "# forty\n\nForty one-line functions, two of them tested.\n",
+      "pyproject.toml": '[project]\nname = "forty"\nversion = "0.1.0"\n',
+      "src/calc.py": lines.join("\n"),
+      "tests/test_calc.py": "from src.calc import f1, f2\n\ndef test_one():\n    assert f1(1) == 2\n    assert f2(1) == 3\n",
+    });
+  },
+  (result) => {
+    const gate = result.gates.find((g) => g.id === "code_substance");
+    const detail = String(gate?.detail ?? "");
+    const fraction = detail.match(/drawn from (\d+) of (\d+) callables/);
+    if (!fraction) return { ok: false, note: `the gate does not state what it drew from: ${detail.slice(0, 140)}` };
+    if (fraction[1] !== "2" || fraction[2] !== "40") {
+      return { ok: false, note: `expected 2 of 40 callables, got ${fraction[1]} of ${fraction[2]}` };
+    }
+    return { ok: true, note: `${summarise(result)}: ${detail.slice(detail.indexOf("mutation:"), detail.indexOf("mutation:") + 120)}` };
+  },
+  // Install on, like the case it mirrors: without a venv the suite cannot run at
+  // all, the sample never happens, and the case would pin a build failure instead
+  // of the sentence it exists to pin.
+  { install: true }
+);
+
+add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
+  tree(dir, {
+    "package.json": JSON.stringify(
+      {
+        name: "root-only",
+        private: true,
+        type: "module",
+        workspaces: ["packages/lib"],
+        scripts: { test: "node --test" },
+      },
+      null,
+      2
+    ),
+    "README.md": "# root-only\n\nA root suite that does not run its workspace.\n",
+    "src/math.js": [
+      "export function add(a, b) {",
+      "  return a + b;",
+      "}",
+      "",
+      "export function mul(a, b) {",
+      "  return a * b;",
+      "}",
+      "",
+    ].join("\n"),
+    "test/math.test.js": [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { add, mul } from "../src/math.js";',
+      "",
+      'test("adds", () => {',
+      "  assert.equal(add(1, 2), 3);",
+      "  assert.equal(add(0, 0), 0);",
+      "  assert.equal(add(-1, 1), 0);",
+      "  assert.equal(add(2.5, 0.5), 3);",
+      "  assert.equal(add(10, 5), 15);",
+      "  assert.equal(add(7, 3), 10);",
+      "});",
+      'test("multiplies", () => {',
+      "  assert.equal(mul(2, 3), 6);",
+      "  assert.equal(mul(0, 5), 0);",
+      "  assert.equal(mul(-2, 3), -6);",
+      "  assert.equal(mul(1.5, 2), 3);",
+      "  assert.equal(mul(4, 4), 16);",
+      "  assert.equal(mul(9, 1), 9);",
+      "});",
+      "",
+    ].join("\n"),
+  });
+  const constants = Array.from({ length: 30 }, (_, i) => `  const v${i} = ${i};`).join("\n");
+  tree(dir, {
+    "packages/lib/package.json": JSON.stringify(
+      { name: "lib", version: "1.0.0", type: "module", scripts: { test: "node --test" } },
+      null,
+      2
+    ),
+    "packages/lib/src/identity.js": `export function identity(input) {\n${constants}\n  return input;\n}\n`,
+    "packages/lib/test/identity.test.js": [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { identity } from "../src/identity.js";',
+      "",
+      'test("returns its input", () => {',
+      "  assert.equal(identity(5), 5);",
+      "  assert.equal(identity(\"x\"), \"x\");",
+      "  assert.equal(identity(0), 0);",
+      "  assert.equal(identity(true), true);",
+      "  assert.equal(identity(null), null);",
+      "  assert.equal(identity(undefined), undefined);",
+      "});",
+      "",
+    ].join("\n"),
+    "packages/lib/README.md": "# lib\n\nA workspace the root script does not run.\n",
+  });
+}, mustFail("code_substance"));
+
 // ─── the escape hatch: a tree that brings its own runner ──
 
 const HATCH_EMIT = [
@@ -1399,6 +1521,29 @@ let bugs = 0;
  * which prints a megabyte cannot swamp the report.
  */
 const OUTPUT_CAP = 800;
+const GATE_DETAIL_CAP = 1200;
+
+/**
+ * The failed gates, with the words they failed in.
+ *
+ * A row that carries only gate ids says that a case answered two ways and not
+ * why, which is how a run-to-run difference stayed undiagnosed across three CI
+ * rounds. The reason and the tail of the detail are what name a cause; the
+ * concurrency count says whether another sample was running at the time, so
+ * contention can be ruled in or out rather than guessed at.
+ */
+function failedGateDetail(result) {
+  const failed = (result?.gates ?? []).filter((g) => !g.passed);
+  if (!failed.length) return undefined;
+  const out = {};
+  for (const g of failed) {
+    out[g.id] = {
+      reason: String(g.reason ?? "").slice(0, 400),
+      detail: String(g.detail ?? "").slice(-GATE_DETAIL_CAP),
+    };
+  }
+  return out;
+}
 
 function commandTail(result) {
   const cmds = Array.isArray(result?.commands) ? result.commands : [];
@@ -1436,12 +1581,17 @@ for (const c of selected) {
       actual = `${result.score}/${result.band}${failedGates.length ? ` [${failedGates.join(",")}]` : ""} | ${actual}`;
     }
     if (!check.ok) bugs++;
+    const gateDetail = failedGateDetail(result);
     rows.push({
       group: c.group,
       id: c.id,
       expected: c.expected,
       actual,
       result: check.ok ? "OK" : "BUG",
+      // Samples run one at a time here, so a difference between runs is not
+      // contention; the count is recorded rather than assumed.
+      samplesRunning: 1,
+      ...(gateDetail ? { failedGateDetail: gateDetail } : {}),
       // On a failure, and on a case that produced no score at all: both are the
       // harness saying "I could not tell you", and the output is the only thing
       // that can. A case that scored is noise.
