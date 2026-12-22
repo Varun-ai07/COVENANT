@@ -97,25 +97,53 @@ export function buildSubscriptions(): EventSubscription[] {
     eventAbiItem: eventFrom(escrowAbi, name),
   });
 
+  const identity = (name: string): EventSubscription => ({
+    name,
+    contractKey: "CovenantIdentity",
+    contractAddress: CONTRACTS.AgentRegistry,
+    eventAbiItem: eventFrom(identityAbi, name),
+  });
+
+  const arbitration = (name: string): EventSubscription => ({
+    name,
+    contractKey: "CovenantArbitration",
+    contractAddress: CONTRACTS.DisputeArbitration,
+    eventAbiItem: eventFrom(disputeAbi, name),
+  });
+
   return [
+    // Task lifecycle: created, submitted, attested, verdicted, paid.
     escrow("TaskCreated"),
     escrow("TaskSubmitted"),
     escrow("SubmissionAttested"),
     escrow("VerdictSubmitted"),
     escrow("TaskCompleted"),
     escrow("TaskSettled"),
-    {
-      name: "AgentRegistered",
-      contractKey: "CovenantIdentity",
-      contractAddress: CONTRACTS.AgentRegistry,
-      eventAbiItem: eventFrom(identityAbi, "AgentRegistered"),
-    },
-    {
-      name: "DisputeCreated",
-      contractKey: "CovenantArbitration",
-      contractAddress: CONTRACTS.DisputeArbitration,
-      eventAbiItem: eventFrom(disputeAbi, "DisputeCreated"),
-    },
+    // The one event both filing paths emit. corven_task files on the escrow and
+    // then on arbitration, and openDispute only reaches the escrow when the task
+    // is not already Disputed, so DisputeCreated alone would miss a dispute a
+    // party filed straight on the escrow with disputeTask.
+    escrow("TaskDisputed"),
+    // Identity: registration, and every reputation move. The escrow is the only
+    // reputation authority, so ReputationUpdated fires inside a settlement the
+    // watcher already sees; it is the only place the delta and the reason are
+    // written down.
+    identity("AgentRegistered"),
+    identity("ReputationUpdated"),
+    // Arbitration: opened, ruled, challenged, appealed, voided. Settlement is
+    // deliberately absent: settleDispute pays through the escrow, which emits
+    // TaskSettled above in the same transaction.
+    arbitration("DisputeCreated"),
+    arbitration("DisputeRuled"),
+    arbitration("RulingChallenged"),
+    arbitration("AppealResolved"),
+    arbitration("DisputeVoided"),
+    // The challenge bond going back to the challenger. Not derivable from the
+    // dispute record: the stake lives in challengeBond[disputeId] and the
+    // challenger in challenger[disputeId], separate from the DisputeStorage that
+    // getDispute returns, and voidDispute zeroes challengeBond before it emits.
+    // So after a void the event is the only place the refunded amount survives.
+    arbitration("ChallengeBondReturned"),
   ];
 }
 
