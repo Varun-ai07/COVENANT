@@ -62,6 +62,12 @@ jobs:
         run: |
           set -u
           : > /tmp/rows.txt
+          # Two batches in one job. The first runs on a cold runner and the second
+          # on whatever state the first left behind; if only the first batch flips,
+          # the cause is that state rather than the gate.
+          BATCHES="${BATCHES:-2}"
+          for batch in $(seq 1 "$BATCHES"); do
+          : > /tmp/batch.txt
           for i in $(seq 1 "$TIMES"); do
             node verifier/conformance/run.mjs --only "$CASE_ID" --json > /tmp/run.json 2>/tmp/run.err || true
             node -e '
@@ -71,7 +77,11 @@ jobs:
               const row = (parsed.cases ?? []).find((c) => c.case === process.env.CASE_ID) ?? {};
               const gates = (row.failedGates ?? []).join(",");
               console.log(`${row.score ?? "?"} ${row.band ?? "?"} [${gates}]`);
-            ' >> /tmp/rows.txt
+            ' >> /tmp/batch.txt
+          done
+          echo "== batch $batch"
+          sort /tmp/batch.txt | uniq -c | sort -rn
+          sed "s/^/batch$batch /" /tmp/batch.txt >> /tmp/rows.txt
           done
           echo "== every run"
           cat /tmp/rows.txt
