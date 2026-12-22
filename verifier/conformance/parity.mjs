@@ -128,6 +128,7 @@ const only = (() => {
 })();
 
 const rows = [];
+const detailLines = [];
 for (const [caseId, want] of Object.entries(golden.cases)) {
   if (only && !only.includes(caseId)) continue;
   let tree = TREES[caseId];
@@ -235,10 +236,14 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
   // The gate that moved is the whole finding, and its detail is what says why:
   // a bare list of gate ids made a coupling divergence look like a scoring one
   // for a whole round. Only the gates the golden does not have are quoted.
-  const movedGates = got.gates
-    .filter((g) => !g.passed && !want.failedGates.includes(g.id))
-    .map((g) => `${g.id}: ${String(g.detail ?? "").slice(0, 200)}`)
-    .join(" | ");
+  const moved = got.gates.filter((g) => !g.passed && !want.failedGates.includes(g.id));
+  const movedGates = moved.map((g) => `${g.id}: ${String(g.detail ?? "").slice(0, 200)}`).join(" | ");
+  // The table has one line per case, and the part that says why is the end of a
+  // long detail: the survivor list, the refusal text, the budget it ran out of.
+  // Cutting it at 200 columns kept that evidence out of the report twice.
+  for (const g of moved) {
+    detailLines.push(`${caseId}  ${g.id}\n    ${String(g.detail ?? "").replace(/\n/g, "\n    ")}${g.reason ? `\n    reason: ${String(g.reason).replace(/\n/g, " ")}\n` : ""}`);
+  }
   const evidenceNote = evidence
     ? " | " +
       evidence.fields
@@ -265,6 +270,12 @@ if (asJson) {
   for (const r of rows) console.log(`${pad(r.case, 34)} ${pad(r.status, 9)} ${r.note}`);
   console.log("");
   console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "));
+  if (detailLines.length) {
+    console.log("");
+    console.log("what moved, in the gate's own words");
+    console.log("-".repeat(120));
+    for (const line of detailLines) console.log(line);
+  }
 }
 
 // Parity is green when every case matched or is accounted for as not comparable.
