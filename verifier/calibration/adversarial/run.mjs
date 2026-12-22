@@ -438,6 +438,45 @@ add("degenerate", "monorepo", "pass: workspaces with real suites", (dir) => {
 // return of its argument, so a sample that stays in the root package passes a tree
 // it never looked at. The package whose suite covers the logic is the only place a
 // sample can land and mean anything.
+/**
+ * Forty functions, a suite that asserts on two of them.
+ *
+ * This is the shape that answered two ways: the mutant sample landed on the
+ * functions the tests exercise, the mutated file kept its length, and stale
+ * bytecode let the suite pass, so the same tree was sometimes "logic proven" and
+ * sometimes "no mutants killed". The expected outcome is fixed here, and the
+ * check also requires the gate to say how many callables it drew from - the
+ * fraction, not a threshold on it.
+ */
+add(
+  "degenerate",
+  "forty-functions-two-tested",
+  "fixed verdict: a suite that proves two of forty callables is stated as such",
+  (dir) => {
+    const lines = [];
+    for (let i = 0; i < 40; i += 1) {
+      lines.push(`def f${i}(x):`, `    return x + ${i}`, "");
+    }
+    tree(dir, {
+      "README.md": "# forty\n\nForty one-line functions, two of them tested.\n",
+      "pyproject.toml": '[project]\nname = "forty"\nversion = "0.1.0"\n',
+      "src/calc.py": lines.join("\n"),
+      "tests/test_calc.py": "from src.calc import f1, f2\n\ndef test_one():\n    assert f1(1) == 2\n    assert f2(1) == 3\n",
+    });
+  },
+  (result) => {
+    const gate = result.gates.find((g) => g.id === "code_substance");
+    const detail = String(gate?.detail ?? "");
+    const fraction = detail.match(/drawn from (\d+) of (\d+) callables/);
+    if (!fraction) return { ok: false, note: `the gate does not state what it drew from: ${detail.slice(0, 140)}` };
+    if (fraction[1] !== "2" || fraction[2] !== "40") {
+      return { ok: false, note: `expected 2 of 40 callables, got ${fraction[1]} of ${fraction[2]}` };
+    }
+    return { ok: true, note: `${summarise(result)}: ${detail.slice(detail.indexOf("mutation:"), detail.indexOf("mutation:") + 120)}` };
+  },
+  { install: false }
+);
+
 add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
   tree(dir, {
     "package.json": JSON.stringify(

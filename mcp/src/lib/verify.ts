@@ -3749,12 +3749,25 @@ function mutationGroups(
   }
   let exercisedCallables = 0;
   let treeCallables = 0;
+  // What the suite exercises is the callables it names, not every callable in a
+  // file it imports: a test that imports two functions from a module of forty has
+  // exercised two. Counting the file would report forty and hide exactly the thin
+  // suite this line exists to state.
+  const testText = testFiles.map((t) => readText(join(dir, t)) ?? "").join("\n");
   for (const file of files) {
     const content = readText(join(dir, file));
     if (content === null) continue;
     const count = callableScan(content, file).count;
     treeCallables += count;
-    if (imported.size === 0 || imported.has(file)) exercisedCallables += count;
+    if (imported.size === 0) {
+      exercisedCallables += count;
+      continue;
+    }
+    if (!imported.has(file)) continue;
+    for (const name of callableNames(content, file)) {
+      const word = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      if (word.test(testText)) exercisedCallables += 1;
+    }
   }
   const groups = new Map<string, MutationGroup>();
   for (const file of files) {
@@ -3962,6 +3975,24 @@ async function mutationEvidence(
       .join("; ")}`;
   }
   return evidence;
+}
+
+/** The names a source file defines as callables, in source order. */
+function callableNames(content: string, file: string): string[] {
+  const ext = extname(file).toLowerCase();
+  const names: string[] = [];
+  const patterns =
+    ext === ".py"
+      ? [/^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/gm]
+      : [
+          /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g,
+          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g,
+          /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/gm,
+        ];
+  for (const pattern of patterns) {
+    for (const match of content.matchAll(pattern)) names.push(match[1]);
+  }
+  return Array.from(new Set(names));
 }
 
 function countCallableLines(dir: string, files: string[]): number {
