@@ -1720,12 +1720,11 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // "zero executed tests", which fails a tree whose suite runs perfectly well
     // under the interpreter the plan already used. The engine's own answer for
     // this case is that the suite runs, so the interpreter follows the install.
-    // The venv is the interpreter whenever it exists: the install puts pytest in
-    // it, and a probe taken here would run before that install and always say no.
-    // Without a venv (an install the engine refused), the system python3 is used.
-    if !venv.join("bin/python").exists() {
-        python = "python3".to_string();
-    }
+    // The venv's python is the interpreter, exactly as the engine has it: the
+    // install puts pytest there, and a tree whose install never happened is a tree
+    // whose build and suite fail by name rather than one that quietly runs under a
+    // system python the engine would not have used. A fallback here made the binary
+    // disagree with the engine on every case where installation was off.
     let (declared, rejected) = python_test_deps(root);
     let mut deps = vec!["pytest".to_string()];
     for name in declared {

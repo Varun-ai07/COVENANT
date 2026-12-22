@@ -55,7 +55,7 @@ const golden = JSON.parse(readFileSync(join(HERE, "golden.json"), "utf-8"));
 
 // Cases whose recorded result was produced with dependency installation on. The
 // binary has the same switch, so parity has to give it the same setting.
-const INSTALL = new Set(["adv:attack/python-install-escape"]);
+const INSTALL = new Set(["adv:attack/python-install-escape", "adv:degenerate/forty-functions-two-tested"]);
 
 /** The trees the harness leaves on disk, by case id. */
 const TREES = {
