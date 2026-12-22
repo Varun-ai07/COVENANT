@@ -1,5 +1,5 @@
 {
-  "engine_reference": "covenant-verifier/3.1.0",
+  "engine_reference": "covenant-verifier/3.2.0",
   "note": "One entry per guard the conformance harness must keep. A guard is covered only when its cases pass AND its mutation makes the harness fail; see mutate.mjs.",
   "guards": [
     {
