@@ -30,6 +30,8 @@ committed under `fixtures/`, each a complete repository.
 | `itsdangerous` | good | Pallets' signing library, Python, pytest suite |
 | `express` | good | Express, JavaScript, mocha suite |
 | `duration-lite` | good | a small, complete library: one 39-line module, eight tests, nineteen assertions. The small end of the range - the shape a scoped deliverable takes |
+| `monorepo` | good | two npm workspaces, each with a real module and a passing suite, run through the root test script. The shape a mutation sample refused when it picked code no test names |
+| `go-skip` | good | a real Go module: seven passing tests and one that calls `t.Skip`, which must not count as executed |
 | `readme-only` | bad | a plan in a README and nothing else |
 | `empty-repo` | bad | a licence file and no code |
 | `four-empty-test-files` | bad | four test files, each a single comment |
@@ -65,6 +67,13 @@ counting every non-comment source line and demanding 60, which measured size: a
 nineteen real assertions. `duration-lite` is the case that holds the small end,
 and `builds-no-logic` is the case that holds the other: eight source lines, no
 function body, still refused.
+
+A sample is only evidence if it lands on code the suite is about. The first four
+mutable lines in a tree are not that: a package of forty one-line exports has
+thirty-seven that no test asserts, and every mutant there survives, which is how
+`monorepo` went from pass to fail. So a callable whose name a test file mentions
+is preferred, the definition line itself is a candidate (a one-line arrow has no
+separate body), and the whole tree is used only when no callable is named at all.
 
 A body of lines is still text, so the gate does not stop there. For trees under
 200 callable lines it mutates statements inside callable bodies and runs the

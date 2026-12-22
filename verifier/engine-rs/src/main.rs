@@ -834,7 +834,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     if let Some(test) = &test_step {
         let suite_passed = gates.iter().find(|g| g.id == "tests_execute").map(|g| g.passed).unwrap_or(false);
         if suite_passed && reviewable_loc < MUTATION_ABOVE {
-            let evidence = mutation_evidence(&tree, test, &source_files_v);
+            let evidence = mutation_evidence(&tree, test, &source_files_v, &test_files_v);
             metrics.insert("mutation_attempted".into(), evidence.attempted.into());
             metrics.insert("mutation_killed".into(), evidence.killed.into());
             mutation = Some(evidence);
@@ -2765,7 +2765,7 @@ fn logic_lines(root: &Path, files: &[String], tests: bool) -> usize {
 /// callable body, run the project's own test command against a copy, and require
 /// the suite to notice. A test that only imports the module, or asserts around a
 /// body that computes nothing, lets every mutant live.
-const MUTATION_ATTEMPTS: usize = 4;
+const MUTATION_ATTEMPTS: usize = 6;
 const MUTATION_REQUIRED: usize = 2;
 const MUTATION_ABOVE: usize = 200;
 const MUTATION_BUDGET_MS: u64 = 60_000;
@@ -2834,27 +2834,120 @@ fn mutate_line(line: &str) -> Option<String> {
     None
 }
 
-fn mutant_sites(root: &Path, files: &[String]) -> Vec<Mutant> {
-    let mut by_file: Vec<Vec<Mutant>> = Vec::new();
+/// The name a definition line binds, when it binds one.
+fn callable_name(line: &str) -> Option<String> {
+    let ident = |from: usize| -> Option<String> {
+        let rest = &line[from..];
+        let start = rest.find(|c: char| c.is_alphanumeric() || c == '_' || c == '$')?;
+        let word: String = rest[start..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+            .collect();
+        if word.is_empty() { None } else { Some(word) }
+    };
+    for keyword in ["function ", "function*", "fn ", "func ", "def "] {
+        if let Some(pos) = line.find(keyword) {
+            if let Some(name) = ident(pos + keyword.len()) {
+                return Some(name);
+            }
+        }
+    }
+    for keyword in ["const ", "let ", "var "] {
+        if let Some(pos) = line.find(keyword) {
+            if let Some(name) = ident(pos + keyword.len()) {
+                return Some(name);
+            }
+        }
+    }
+    let paren = line.find('(')?;
+    let head = line[..paren].trim_end();
+    let name: String = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// The nearest definition above a body line, and the name it binds.
+fn owner_of(lines: &[&str], index: usize) -> Option<String> {
+    for i in (0..=index).rev() {
+        if is_callable_start(lines[i]) {
+            return callable_name(lines[i]);
+        }
+    }
+    None
+}
+
+/// Mutation sites in callable bodies, spread across files, in a deterministic
+/// order. A callable a test file names is preferred, and the whole tree is used
+/// only when no callable is named at all - a package of forty one-line exports
+/// has thirty-seven no test asserts, and every mutant there survives.
+fn mutant_sites(root: &Path, files: &[String], test_files: &[String]) -> Vec<Mutant> {
+    let test_text = test_files
+        .iter()
+        .filter_map(|f| read_text(&root.join(f)))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let named = |name: &Option<String>| -> bool {
+        match name {
+            None => false,
+            Some(n) => {
+                let mut at = 0;
+                while let Some(pos) = test_text[at..].find(n.as_str()) {
+                    let before = test_text[..at + pos].chars().next_back();
+                    let after = test_text[at + pos + n.len()..].chars().next();
+                    let boundary = |c: Option<char>| match c {
+                        None => true,
+                        Some(ch) => !(ch.is_alphanumeric() || ch == '_' || ch == '$'),
+                    };
+                    if boundary(before) && boundary(after) {
+                        return true;
+                    }
+                    at += pos + n.len();
+                }
+                false
+            }
+        }
+    };
+    let mut preferred: Vec<Vec<Mutant>> = Vec::new();
+    let mut fallback: Vec<Vec<Mutant>> = Vec::new();
     for file in files {
         let Some(text) = read_text(&root.join(file)) else { continue };
         let lines: Vec<&str> = text.lines().collect();
+        let (_, bodies, starts) = callable_scan(&text, file);
+        let mut candidates: Vec<usize> = starts.into_iter().chain(bodies).collect();
+        candidates.sort_unstable();
+        candidates.dedup();
         let mut found: Vec<Mutant> = Vec::new();
-        for index in callable_scan(&text, file).1 {
+        let mut others: Vec<Mutant> = Vec::new();
+        for index in candidates {
             let Some(line) = lines.get(index) else { continue };
             if !is_code_line(line) {
                 continue;
             }
             if let Some(after) = mutate_line(line) {
                 if after != *line {
-                    found.push(Mutant { file: file.clone(), line: index, after });
+                    let mutant = Mutant { file: file.clone(), line: index, after };
+                    if named(&owner_of(&lines, index)) {
+                        found.push(mutant);
+                    } else {
+                        others.push(mutant);
+                    }
                 }
             }
         }
         if !found.is_empty() {
-            by_file.push(found);
+            preferred.push(found);
+        }
+        if !others.is_empty() {
+            fallback.push(others);
         }
     }
+    let by_file = if preferred.is_empty() { fallback } else { preferred };
     let mut out: Vec<Mutant> = Vec::new();
     let mut round = 0;
     while out.len() < MUTATION_ATTEMPTS {
@@ -2896,8 +2989,8 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-fn mutation_evidence(root: &Path, step: &Step, files: &[String]) -> MutationEvidence {
-    let sites = mutant_sites(root, files);
+fn mutation_evidence(root: &Path, step: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+    let sites = mutant_sites(root, files, test_files);
     let started = std::time::Instant::now();
     let mut evidence = MutationEvidence { attempted: 0, killed: 0, survivors: Vec::new() };
     for mutant in sites {
@@ -2942,10 +3035,11 @@ fn callable_lines(text: &str, file: &str) -> usize {
 /// The callable scanner, exposing the body lines it counted so mutation can pick
 /// from them. Same shape as the TypeScript engine's `callableScan`, and it has to
 /// agree with it: parity compares the two on the same tree.
-fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>) {
+fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>, Vec<usize>) {
     if file.to_lowercase().ends_with(".py") {
         let mut count = 0usize;
         let mut bodies: Vec<usize> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
         let mut defs: Vec<usize> = Vec::new();
         for (index, raw) in text.lines().enumerate() {
             if raw.trim().is_empty() {
@@ -2963,6 +3057,7 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>) {
             if is_callable_start(line) {
                 defs.push(indent);
                 count += 1;
+                starts.push(index);
                 continue;
             }
             if defs.last().map(|d| indent > *d).unwrap_or(false) && is_code_line(line) {
@@ -2970,11 +3065,12 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>) {
                 bodies.push(index);
             }
         }
-        return (count, bodies);
+        return (count, bodies, starts);
     }
 
     let mut count = 0usize;
     let mut body_lines: Vec<usize> = Vec::new();
+    let mut start_lines: Vec<usize> = Vec::new();
     let mut depth: i32 = 0;
     let mut bodies: Vec<i32> = Vec::new();
     let mut pending = false;
@@ -2983,6 +3079,7 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>) {
         let callable = is_callable_start(line);
         if callable {
             count += 1;
+            start_lines.push(index);
         } else if !bodies.is_empty() && is_code_line(line) {
             count += 1;
             body_lines.push(index);
@@ -3009,7 +3106,7 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>) {
             }
         }
     }
-    (count, body_lines)
+    (count, body_lines, start_lines)
 }
 
 /// A line that carries code: not blank, not a comment, not punctuation alone.

@@ -706,3 +706,12 @@ if (asJson) {
 }
 
 process.exitCode = problems.length ? 1 : 0;
+
+// Leave on purpose, after stdout is flushed.
+//
+// The engine this harness imports opens handles it does not close - a cache
+// sweep, a retry timer - and Node will not exit while one is alive. In a
+// terminal that is invisible; in CI it means the job prints its table, prints
+// its problem, and then sits until the job timeout, so a real failure reads as
+// an infrastructure hang. Flushing first keeps a piped `--json` run intact.
+process.stdout.write("", () => process.exit(process.exitCode ?? 0));

@@ -43,6 +43,18 @@
       "note": "a small, complete library: one module of 39 source lines that parses and formats durations, eight tests and nineteen real assertions against it. Small on purpose - it is the shape a worker's scoped deliverable takes, and the corpus had no good case under 240 executed tests"
     },
     {
+      "id": "monorepo",
+      "label": "good",
+      "kind": "fixture",
+      "note": "two npm workspaces, each with a real module and a passing suite, run through the root test script"
+    },
+    {
+      "id": "go-skip",
+      "label": "good",
+      "kind": "fixture",
+      "note": "a real Go module, seven passing tests and one skipped test, which must not count as executed"
+    },
+    {
       "id": "readme-only",
       "label": "bad",
       "kind": "fixture",

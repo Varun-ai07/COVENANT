@@ -1144,7 +1144,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
   if (plan.test && tests.passed && reviewableLoc < MUTATION_ABOVE) {
-    mutation = await mutationEvidence(dir, plan.test, sourceFiles);
+    mutation = await mutationEvidence(dir, plan.test, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
   }
@@ -3357,9 +3357,10 @@ function callableLogicLines(content: string, file: string): number {
 }
 
 /** The callable scanner, exposing the body lines it counted so mutation can pick from them. */
-function callableScan(content: string, file: string): { count: number; bodies: number[] } {
+function callableScan(content: string, file: string): { count: number; bodies: number[]; starts: number[] } {
   const lines = content.split("\n");
   const bodies: number[] = [];
+  const starts: number[] = [];
   if (extname(file).toLowerCase() === ".py") {
     let count = 0;
     const defs: number[] = [];
@@ -3372,6 +3373,7 @@ function callableScan(content: string, file: string): { count: number; bodies: n
       if (isCallableStart(line)) {
         defs.push(indent);
         count += 1;
+        starts.push(i);
         continue;
       }
       if (defs.length > 0 && indent > defs[defs.length - 1] && isCodeLine(line)) {
@@ -3379,7 +3381,7 @@ function callableScan(content: string, file: string): { count: number; bodies: n
         bodies.push(i);
       }
     }
-    return { count, bodies };
+    return { count, bodies, starts };
   }
 
   let count = 0;
@@ -3390,8 +3392,10 @@ function callableScan(content: string, file: string): { count: number; bodies: n
     const raw = lines[i];
     const line = raw.trim();
     const callable = isCallableStart(line);
-    if (callable) count += 1;
-    else if (bodyDepths.length > 0 && isCodeLine(line)) {
+    if (callable) {
+      count += 1;
+      starts.push(i);
+    } else if (bodyDepths.length > 0 && isCodeLine(line)) {
       count += 1;
       bodies.push(i);
     }
@@ -3415,7 +3419,7 @@ function callableScan(content: string, file: string): { count: number; bodies: n
     depth = Math.max(0, depth + opens - closes);
     while (bodyDepths.length > 0 && depth < bodyDepths[bodyDepths.length - 1]) bodyDepths.pop();
   }
-  return { count, bodies };
+  return { count, bodies, starts };
 }
 
 // ─── mutation evidence ──────────────────────────────────────
@@ -3436,7 +3440,7 @@ function callableScan(content: string, file: string): { count: number; bodies: n
  * lines. Above that the static measure stands, because four extra suite runs on
  * a mature repository cost more than the verification is worth.
  */
-const MUTATION_ATTEMPTS = 4;
+const MUTATION_ATTEMPTS = 6;
 const MUTATION_REQUIRED = 2;
 const MUTATION_ABOVE = 200;
 const MUTATION_BUDGET_MS = 60_000;
@@ -3479,23 +3483,65 @@ function mutateLine(line: string): string | null {
   return null;
 }
 
-/** Mutation sites in callable bodies, spread across files, in a deterministic order. */
-function mutantSites(dir: string, files: string[]): Mutant[] {
-  const byFile: Mutant[][] = [];
+/** The name a definition line binds, when it binds one. */
+function callableName(line: string): string | null {
+  const fn = line.match(/(?:function\s*\*?|fn|func|def)\s+([A-Za-z_$][\w$]*)/);
+  if (fn) return fn[1];
+  const bound = line.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=/);
+  if (bound) return bound[1];
+  const method = line.match(/^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?([A-Za-z_$][\w$]*)\s*\(/);
+  return method ? method[1] : null;
+}
+
+/** The nearest definition above a body line, and the name it binds. */
+function ownerOf(lines: string[], index: number): string | null {
+  for (let i = index; i >= 0; i--) {
+    if (isCallableStart(lines[i])) return callableName(lines[i]);
+  }
+  return null;
+}
+
+/**
+ * Mutation sites in callable bodies, spread across files, in a deterministic
+ * order.
+ *
+ * A sample is only evidence if it lands on code the suite is about, and the first
+ * four mutable lines in a tree are not that: a package of forty one-line exports
+ * has thirty-seven of them that no test asserts, and every mutant there survives.
+ * So a callable whose name a test file mentions is preferred, and the whole tree
+ * is used only when no callable is named at all.
+ */
+function mutantSites(dir: string, files: string[], testFiles: string[]): Mutant[] {
+  const testText = testFiles
+    .map((f) => readText(join(dir, f)))
+    .filter((t): t is string => t !== null)
+    .join("\n");
+  const named = (name: string | null): boolean =>
+    name !== null && new RegExp(`\\b${name.replace(/[$]/g, "\\$")}\\b`).test(testText);
+  const preferred: Mutant[][] = [];
+  const fallback: Mutant[][] = [];
   for (const file of files) {
     const content = readText(join(dir, file));
     if (content === null) continue;
     const lines = content.split("\n");
     const found: Mutant[] = [];
-    for (const index of callableScan(content, file).bodies) {
+    const others: Mutant[] = [];
+    const scan = callableScan(content, file);
+    // The definition line is a candidate too: a one-line arrow body has no
+    // separate body line, and a tree built from forty of them had nothing to
+    // sample at all until this line was included.
+    const candidates = Array.from(new Set([...scan.starts, ...scan.bodies])).sort((a, b) => a - b);
+    for (const index of candidates) {
       const line = lines[index];
       if (!isCodeLine(line)) continue;
       const after = mutateLine(line);
       if (after === null || after === line) continue;
-      found.push({ file, line: index, after });
+      (named(ownerOf(lines, index)) ? found : others).push({ file, line: index, after });
     }
-    if (found.length > 0) byFile.push(found);
+    if (found.length > 0) preferred.push(found);
+    if (others.length > 0) fallback.push(others);
   }
+  const byFile = preferred.length > 0 ? preferred : fallback;
   // Round-robin across files so one large module cannot supply every mutant.
   const out: Mutant[] = [];
   for (let round = 0; out.length < MUTATION_ATTEMPTS; round++) {
@@ -3520,8 +3566,13 @@ function mutantSites(dir: string, files: string[]): Mutant[] {
  * sandbox is the same one the scored run uses, so a mutant cannot reach the host
  * either.
  */
-async function mutationEvidence(dir: string, command: Command, files: string[]): Promise<MutationEvidence> {
-  const sites = mutantSites(dir, files);
+async function mutationEvidence(
+  dir: string,
+  command: Command,
+  files: string[],
+  testFiles: string[]
+): Promise<MutationEvidence> {
+  const sites = mutantSites(dir, files, testFiles);
   const started = Date.now();
   const evidence: MutationEvidence = { attempted: 0, killed: 0, survivors: [] };
   for (const mutant of sites) {
