@@ -1148,11 +1148,14 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     metrics.mutation_killed = mutation.killed;
   }
 
+  // No mutation at all means the suite did not pass, and tests_execute already
+  // carries that: one fact, one failed gate. A sample that ran and came back weak
+  // is this gate's own finding.
   const mutationOk =
-    mutation !== undefined &&
-    mutation.tooSlow === undefined &&
-    mutation.attempted > 0 &&
-    mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted);
+    mutation === undefined ||
+    (mutation.tooSlow === undefined &&
+      mutation.attempted > 0 &&
+      mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted));
 
   // ── gates ─────────────────────────────────────────────────
   const gates: GateReport[] = [build, tests];

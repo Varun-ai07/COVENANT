@@ -840,8 +840,11 @@ fn score(job: &Job) -> Result<Result_, String> {
             mutation = Some(evidence);
         }
     }
+    // No mutation at all means the suite did not pass, and tests_execute already
+    // carries that: one fact, one failed gate. A sample that ran and came back weak
+    // is this gate's own finding.
     let mutation_ok = match &mutation {
-        None => false,
+        None => true,
         Some(m) => {
             m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
         }
