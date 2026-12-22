@@ -355,6 +355,13 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     ///      `bondsHeld` (so the contract claimed to owe money it had no ledger entry
     ///      for) and the arbiter's bond stayed committed to a dispute that no longer
     ///      existed (so `withdrawArbiterBond` could never free it).
+    ///      TRUST BOUNDARY: because the owner may void a challenged dispute instead of
+    ///      answering the appeal, an owner can shield the arbiter from a slash a
+    ///      reversal would have applied. The challenger is not out of pocket - it gets
+    ///      its bond back in full - so this stays inside the owner-as-appeal-court
+    ///      assumption the contract already makes elsewhere, and it is not a way for
+    ///      anyone to take money. It is recorded here rather than left to be
+    ///      discovered: a void ends an appeal, and the owner chooses whether it does.
     function voidDispute(uint256 disputeId) external nonReentrant {
         DisputeStorage storage dispute = _disputes[disputeId];
         if (dispute.taskId == 0) revert DisputeNotFound();
