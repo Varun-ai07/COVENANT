@@ -426,6 +426,12 @@ interface VerificationResult {
   band?: string;
   /** The gate that failed, when the deliverable did not clear the bar. */
   failedGates?: string[];
+  /**
+   * What the criterion check was able to do with the brief. `checked` means the
+   * deliverable was compared to what the task asked for; anything else means it
+   * was not, and the record says which.
+   */
+  brief?: { status: string; reason: string; note: string };
 }
 
 // ─── Rate Limiter ────────────────────────────────────────────
@@ -1389,11 +1395,19 @@ export class AutoVerifier {
         report = await scoreRepository(scoringDir, {
           repoUrl,
           commit,
-          requirements: `task ${taskId}`,
+          // No brief. The escrow stores keccak256 of the pointer the client gave,
+          // not the document, so this verifier cannot recover the text, and
+          // handing the engine a fabricated `task <id>` made it report that the
+          // brief named nothing. It now reports that it had no brief, which is
+          // true and actionable.
           committedFiles,
         });
       } finally {
         scoringCleanup?.();
+      }
+
+      if (report.briefReview && report.briefReview.status !== "checked") {
+        console.warn(`[AutoVerifier] Task ${taskId}: brief not checked (${report.briefReview.reason}): ${report.briefReview.note}`);
       }
 
       return {
@@ -1403,6 +1417,9 @@ export class AutoVerifier {
         evidenceHash: report.evidenceHash,
         band: report.band,
         failedGates: report.gates.filter((g) => !g.passed).map((g) => g.id),
+        ...(report.briefReview
+          ? { brief: { status: report.briefReview.status, reason: report.briefReview.reason, note: report.briefReview.note } }
+          : {}),
       };
     } finally {
       cleanup();
