@@ -106,8 +106,27 @@ the environment ever starts reaping on its own, the bare run fails with "nothing
 leaked in an environment built to leak" instead of passing a green that means
 nothing. `leaky-init` is a test fixture and is not for deployment.
 
+The namespace is made by the first of three mechanisms that passes a probe, and
+the order is not arbitrary. On the CI runner bubblewrap cannot nest: inside a
+bwrap-made pid namespace the sandbox's own probe reports bubblewrap unavailable,
+so the steps run unnamespaced and nothing can leak. That is why the wrapper tries
+`unshare --pid` as root first (root in the initial user namespace can still make
+the namespace the runner's bwrap cannot), then `unshare --pid`, then
+`bwrap --unshare-pid --as-pid-1`, and accepts one only after running the
+sandbox's own probe inside it. A mechanism that cannot run a sandbox inside itself
+is not an environment where a leak is visible, and the run fails with all three
+rejections rather than reporting a green.
+
 CI runs all of this on every push when a C compiler is present, and says so
 loudly when it is not, so the wrapper cannot rot silently.
+
+Measured on CI (ubuntu-latest, 100 steps): bare inside the leaky namespace, 3
+attributable processes before and 103 after, 100 new pid namespaces, and the step
+passes because that is what it is there to see. Under `covenant-init`, 3 before
+and 3 after, no new namespace, flat. Under a wrapper that waits only for its own
+child and sets no subreaper, 4 before and 104 after, 100 new namespaces, and the
+job fails on them. The red run is the point: it is the only thing that makes the
+green one evidence about `covenant-init` rather than about the host.
 
 Two limits are deliberate, and neither is fixed by running in a leaky namespace:
 
