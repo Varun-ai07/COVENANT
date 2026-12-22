@@ -64,7 +64,11 @@ export function registerVerifyTools(server: McpServer): void {
 
           // Run the 3-stage verification pipeline
           const { verifyProject } = await import("../lib/verify.js");
-          const result = await verifyProject(repoUrl, requirements || "No specific requirements", depth as any);
+          // Pass the brief through only when the caller gave one. The old
+          // fallback handed the engine the literal "No specific requirements",
+          // which then read as a brief that names nothing and echoed itself into
+          // the summary as though it were the task.
+          const result = await verifyProject(repoUrl, requirements ?? "", depth as any);
 
           const passed = result.checks.filter((c: any) => c.passed);
           const failed = result.checks.filter((c: any) => !c.passed);

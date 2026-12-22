@@ -76,3 +76,4 @@ mcp/tools/covenant-init
 
 # Rust build output
 verifier/engine-rs/target/
+verifier/proofs/leaky-init

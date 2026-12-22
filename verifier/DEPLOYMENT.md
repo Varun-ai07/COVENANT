@@ -83,10 +83,61 @@ their own (`node --test verifier/proofs/lib/process-attribution.test.mjs`), whic
 CI runs before the proof, so a change that would stop the proof catching a leak
 fails in seconds instead of passing a green proof.
 
-CI runs the same proof on every push when a C compiler is present, and says so
-loudly when it is not, so the wrapper cannot rot silently. Where bubblewrap is
-unavailable the steps run unnamespaced, and the proof says that too: such a run
-can show that host churn does not fail it, not that a namespace was reaped.
+### Where the proof means something
+
+A flat run only says something about the wrapper where a leak is visible. On a
+host whose own PID 1 reaps - systemd on the CI runner - nothing is left behind
+whether `covenant-init` reaps or not, so a wrapper that does nothing at all also
+comes out flat. The proof therefore runs inside a pid namespace whose PID 1 never
+waits (`verifier/proofs/leaky-namespace.mjs`, built on `leaky-init.c`), and CI
+runs it twice: bare, asserting that the environment does leak, and under
+`covenant-init`, asserting that it leaves nothing behind.
+
+```
+node verifier/proofs/build-leaky-init.mjs
+node verifier/proofs/leaky-namespace.mjs \
+  node verifier/proofs/reaping-flat.mjs --steps 100 --assert-leaks
+node verifier/proofs/leaky-namespace.mjs \
+  mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
+```
+
+The first of those is what keeps the proof from turning back into a ritual: if
+the environment ever starts reaping on its own, the bare run fails with "nothing
+leaked in an environment built to leak" instead of passing a green that means
+nothing. `leaky-init` is a test fixture and is not for deployment.
+
+The namespace is made by the first of three mechanisms that passes a probe, and
+the order is not arbitrary. On the CI runner bubblewrap cannot nest: inside a
+bwrap-made pid namespace the sandbox's own probe reports bubblewrap unavailable,
+so the steps run unnamespaced and nothing can leak. That is why the wrapper tries
+`unshare --pid` as root first (root in the initial user namespace can still make
+the namespace the runner's bwrap cannot), then `unshare --pid`, then
+`bwrap --unshare-pid --as-pid-1`, and accepts one only after running the
+sandbox's own probe inside it. A mechanism that cannot run a sandbox inside itself
+is not an environment where a leak is visible, and the run fails with all three
+rejections rather than reporting a green.
+
+CI runs all of this on every push when a C compiler is present, and says so
+loudly when it is not, so the wrapper cannot rot silently.
+
+Measured on CI (ubuntu-latest, 100 steps): bare inside the leaky namespace, 3
+attributable processes before and 103 after, 100 new pid namespaces, and the step
+passes because that is what it is there to see. Under `covenant-init`, 3 before
+and 3 after, no new namespace, flat. Under a wrapper that waits only for its own
+child and sets no subreaper, 4 before and 104 after, 100 new namespaces, and the
+job fails on them. The red run is the point: it is the only thing that makes the
+green one evidence about `covenant-init` rather than about the host.
+
+Two limits are deliberate, and neither is fixed by running in a leaky namespace:
+
+- A process the harness's own init starts during the window looks exactly like an
+  escaped child that reparented to it. Both are attributed, and the printed line
+  names the command, so a reader sees `systemd-resolve` where they expected a
+  sandbox child. Trusting init instead would lose the escape detection with it.
+- Where bubblewrap is unavailable the steps run unnamespaced. The proof prints
+  that and marks its success line `(unnamespaced)`, and it refuses
+  `--assert-leaks`: such a run can show that host churn does not fail it, not
+  that a namespace was reaped.
 
 See also `docs/sandbox-namespace-requirement.md` for the measurement that first
 found the leak.
