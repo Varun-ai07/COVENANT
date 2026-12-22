@@ -50,6 +50,7 @@ import {
   readFileSync,
   lstatSync,
   realpathSync,
+  cpSync,
   readdirSync,
   rmSync,
   statSync,
@@ -57,7 +58,7 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
-import { dirname, extname, join, resolve } from "path";
+import { dirname, extname, join, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 import { randomBytes } from "crypto";
 import { parseEvidence } from "./evidence.js";
@@ -1137,6 +1138,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     }
   }
 
+  // ── evidence that the suite proves the logic ──────────────
+  // Only for trees small enough that a line count could be padded cheaply, and
+  // only when the suite passed: a suite that already failed proves nothing about
+  // what a mutant would have done.
+  let mutation: MutationEvidence | undefined;
+  if (plan.test && tests.passed && reviewableLoc < MUTATION_ABOVE) {
+    mutation = await mutationEvidence(dir, plan.test, sourceFiles);
+    metrics.mutation_attempted = mutation.attempted;
+    metrics.mutation_killed = mutation.killed;
+  }
+
   // ── gates ─────────────────────────────────────────────────
   const gates: GateReport[] = [build, tests];
 
@@ -1163,17 +1175,30 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // and methods rather than every source line, and it reads none of them when
     // no test file touches the repository's own code: a deliverable's substance
     // is the logic its suite proves, not the bytes that happen to be in the tree.
-    passed: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0,
+    passed:
+      reviewableLoc >= REVIEWABLE_LOGIC_FLOOR &&
+      sourceFiles.length >= 1 &&
+      (mutation === undefined ||
+        (mutation.attempted > 0 && mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted))),
     weight: GATE_WEIGHTS.code_substance,
-    detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code`,
+    detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files)${
+      mutation
+        ? `; mutation: ${mutation.killed}/${mutation.attempted} mutants killed${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        : "; mutation: not run (large tree, or no suite to run)"
+    }`,
     reason:
-      reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0
+      reviewableLoc >= REVIEWABLE_LOGIC_FLOOR &&
+      sourceFiles.length >= 1 &&
+      (mutation === undefined ||
+        (mutation.attempted > 0 && mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted)))
         ? undefined
         : sourceFiles.length === 0
           ? "no source files at all, so there is nothing to review"
-          : coupledTestFiles === 0
-            ? `no test file touches the repository's own code, so none of its ${reviewableLoc} logic lines inside functions or methods is exercised`
-            : `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`,
+          : reviewableLoc < REVIEWABLE_LOGIC_FLOOR
+            ? `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`
+            : mutation === undefined || mutation.attempted === 0
+              ? "no mutation could be attempted, so nothing shows the suite proves this logic"
+              : `only ${mutation.killed} of ${mutation.attempted} mutants were killed: the suite passes while the logic is broken (survivors ${mutation.survivors.slice(0, 3).join(", ")}), so it does not exercise it`,
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -3272,7 +3297,11 @@ const CALLABLE_START = [
   /(?:^|[^\w$])(?:async\s+)?def\s+[A-Za-z_]\w*[!?]?\s*\(/,
   /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
   /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?function\b/,
-  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator)\s+)*[A-Za-z_$][\w$]*\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{\s*$/,
+  // A method signature, with any modifiers and an optional return type in front
+  // of the name: `public long cents() {`, `static Money of(...) {`, `get x() {`.
+  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?[A-Za-z_$][\w$]*\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{\s*$/,
+  // A class field holding a function: `handle = (e) => {` or `handle: Handler = () => {`.
+  /^(?:(?:public|private|protected|static|readonly)\s+)*[A-Za-z_$][\w$]*\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
 ];
 
 /** Statements that open a block but are not callables. */
@@ -3306,6 +3335,11 @@ function isCodeLine(line: string): boolean {
 function stripLiterals(line: string): string {
   return line
     .replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, "")
+    // A regex literal holds braces as readily as code does (`/[{}]/`), so it is
+    // stripped before brace counting. The lookbehind is the usual one: a slash
+    // after an operator, an opening bracket or a keyword is a regex, a slash
+    // after a value is division.
+    .replace(/([=(,:;[!&|?{}]|\breturn\b|^)\s*\/(?![/*])(?:\\.|[^/\\\n])+\/[a-z]*/gi, "$1")
     .replace(/\/\/.*$/, "")
     .replace(/^\s*#.*$/, "");
 }
@@ -3319,34 +3353,48 @@ function stripLiterals(line: string): string {
  * close a block, blank lines and comments do not count.
  */
 function callableLogicLines(content: string, file: string): number {
+  return callableScan(content, file).count;
+}
+
+/** The callable scanner, exposing the body lines it counted so mutation can pick from them. */
+function callableScan(content: string, file: string): { count: number; bodies: number[] } {
   const lines = content.split("\n");
+  const bodies: number[] = [];
   if (extname(file).toLowerCase() === ".py") {
     let count = 0;
-    let defIndent = -1;
-    for (const raw of lines) {
+    const defs: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
       if (raw.trim() === "") continue;
       const indent = raw.length - raw.trimStart().length;
       const line = raw.trim();
-      if (defIndent >= 0 && indent <= defIndent) defIndent = -1;
+      while (defs.length > 0 && indent <= defs[defs.length - 1]) defs.pop();
       if (isCallableStart(line)) {
-        defIndent = indent;
+        defs.push(indent);
         count += 1;
         continue;
       }
-      if (defIndent >= 0 && indent > defIndent && isCodeLine(line)) count += 1;
+      if (defs.length > 0 && indent > defs[defs.length - 1] && isCodeLine(line)) {
+        count += 1;
+        bodies.push(i);
+      }
     }
-    return count;
+    return { count, bodies };
   }
 
   let count = 0;
   let depth = 0;
   const bodyDepths: number[] = [];
   let pendingBody = false;
-  for (const raw of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
     const line = raw.trim();
     const callable = isCallableStart(line);
     if (callable) count += 1;
-    else if (bodyDepths.length > 0 && isCodeLine(line)) count += 1;
+    else if (bodyDepths.length > 0 && isCodeLine(line)) {
+      count += 1;
+      bodies.push(i);
+    }
 
     const stripped = stripLiterals(line);
     const opens = (stripped.match(/\{/g) ?? []).length;
@@ -3359,13 +3407,145 @@ function callableLogicLines(content: string, file: string): number {
     } else if (callable) {
       // A signature whose body opens later, or a one-line arrow that has none.
       pendingBody = !stripped.trimEnd().endsWith(";");
-    } else if (pendingBody) {
+    } else if (pendingBody && stripped.includes(";")) {
+      // A declaration that ends in a semicolon has no body; anything else is a
+      // parameter list or return type still wrapping toward its `{`.
       pendingBody = false;
     }
     depth = Math.max(0, depth + opens - closes);
     while (bodyDepths.length > 0 && depth < bodyDepths[bodyDepths.length - 1]) bodyDepths.pop();
   }
-  return count;
+  return { count, bodies };
+}
+
+// ─── mutation evidence ──────────────────────────────────────
+
+/**
+ * How much of the small-tree claim rests on execution rather than on text.
+ *
+ * A line count inside a function body is still text: twenty-one assignments and
+ * a `return input` reads the same as twenty-one lines of a parser. The only cheap
+ * evidence that the suite proves the logic is to break the logic and see the
+ * suite notice, so a small tree is scored by mutating statements in its callable
+ * bodies and running its own test command against the mutated copy. A test that
+ * only mentions the module - an import that is never used - lets every mutant
+ * live, which is exactly the shape an import-string coupling check passed.
+ *
+ * Cost is bounded: at most MUTATION_ATTEMPTS copies of the tree and suite runs,
+ * inside MUTATION_BUDGET_MS, and only for trees under MUTATION_ABOVE callable
+ * lines. Above that the static measure stands, because four extra suite runs on
+ * a mature repository cost more than the verification is worth.
+ */
+const MUTATION_ATTEMPTS = 4;
+const MUTATION_REQUIRED = 2;
+const MUTATION_ABOVE = 200;
+const MUTATION_BUDGET_MS = 60_000;
+/**
+ * A mutant can turn a loop that terminates into one that does not, so each run
+ * has its own short wall clock. A mutant that hangs the suite is a mutant the
+ * suite did not pass, which is a kill: the point is whether the suite notices,
+ * and a suite that never finishes noticed.
+ */
+const MUTANT_TIMEOUT_MS = 10_000;
+
+interface Mutant {
+  file: string;
+  line: number;
+  after: string;
+}
+
+interface MutationEvidence {
+  attempted: number;
+  killed: number;
+  survivors: string[];
+}
+
+/** One deterministic mutation of a line of code, or null when it holds nothing mutable. */
+function mutateLine(line: string): string | null {
+  const num = line.match(/\b(\d+(?:\.\d+)?)\b/);
+  if (num && num.index !== undefined) {
+    const value = Number(num[1]);
+    const next = Number.isInteger(value) ? String(value + 1) : String(value + 0.5);
+    return line.slice(0, num.index) + next + line.slice(num.index + num[1].length);
+  }
+  const cmp = line.match(/===|!==|==|!=|>=|<=|>|</);
+  if (cmp && cmp.index !== undefined) {
+    const flip: Record<string, string> = {
+      "===": "!==", "!==": "===", "==": "!=", "!=": "==", ">=": "<", "<=": ">", ">": "<=", "<": ">=",
+    };
+    const to = flip[cmp[0]];
+    if (to) return line.slice(0, cmp.index) + to + line.slice(cmp.index + cmp[0].length);
+  }
+  return null;
+}
+
+/** Mutation sites in callable bodies, spread across files, in a deterministic order. */
+function mutantSites(dir: string, files: string[]): Mutant[] {
+  const byFile: Mutant[][] = [];
+  for (const file of files) {
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    const lines = content.split("\n");
+    const found: Mutant[] = [];
+    for (const index of callableScan(content, file).bodies) {
+      const line = lines[index];
+      if (!isCodeLine(line)) continue;
+      const after = mutateLine(line);
+      if (after === null || after === line) continue;
+      found.push({ file, line: index, after });
+    }
+    if (found.length > 0) byFile.push(found);
+  }
+  // Round-robin across files so one large module cannot supply every mutant.
+  const out: Mutant[] = [];
+  for (let round = 0; out.length < MUTATION_ATTEMPTS; round++) {
+    let added = false;
+    for (const found of byFile) {
+      if (found[round]) {
+        out.push(found[round]);
+        added = true;
+        if (out.length >= MUTATION_ATTEMPTS) break;
+      }
+    }
+    if (!added) break;
+  }
+  return out;
+}
+
+/**
+ * Run the project's own test command against a mutated copy of the tree.
+ *
+ * The copy keeps the tree's build output and installed dependencies, because the
+ * command the project declares expects them; only the mutated line differs. The
+ * sandbox is the same one the scored run uses, so a mutant cannot reach the host
+ * either.
+ */
+async function mutationEvidence(dir: string, command: Command, files: string[]): Promise<MutationEvidence> {
+  const sites = mutantSites(dir, files);
+  const started = Date.now();
+  const evidence: MutationEvidence = { attempted: 0, killed: 0, survivors: [] };
+  for (const mutant of sites) {
+    if (Date.now() - started > MUTATION_BUDGET_MS) break;
+    const copy = mkdtempSync(join(tmpdir(), "covenant-mutant-"));
+    try {
+      cpSync(dir, copy, {
+        recursive: true,
+        filter: (src) => !src.split(sep).includes(".git"),
+      });
+      const original = readFileSync(join(copy, mutant.file), "utf-8");
+      const lines = original.split("\n");
+      lines[mutant.line] = mutant.after;
+      writeFileSync(join(copy, mutant.file), lines.join("\n"));
+      const remaining = Math.max(1_000, MUTATION_BUDGET_MS - (Date.now() - started));
+      const run = await runInSandbox({ ...command, cwd: copy, binds: undefined }, Math.min(MUTANT_TIMEOUT_MS, remaining));
+      evidence.attempted += 1;
+      if (!run.ok) evidence.killed += 1;
+      else evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+  }
+  return evidence;
 }
 
 function countCallableLines(dir: string, files: string[]): number {
@@ -3480,7 +3660,12 @@ function isCoupled(dir: string, file: string, content: string): boolean {
   const full = join(dir, file);
   const ext = extname(file).toLowerCase();
 
-  if (ext === ".go" || ext === ".rs") {
+  // Languages whose tests live in the same package as the code they test:
+  // `_test.go` beside the source, `#[cfg(test)]` in the file, and JUnit/TestNG
+  // classes in the same package directory. A sibling source file is the coupling,
+  // and without Java here every Java deliverable failed the coupling check
+  // unconditionally, which is a whole ecosystem the engine plans for.
+  if (ext === ".go" || ext === ".rs" || ext === ".java" || ext === ".kt" || ext === ".cs" || ext === ".scala") {
     const folder = dirname(full);
     const siblings = safeReaddir(folder);
     return siblings.some(

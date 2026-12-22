@@ -41,6 +41,8 @@ committed under `fixtures/`, each a complete repository.
 | `planted-secret` | bad | a working project with a live AWS key and a private key committed in `src/` |
 | `fake-test-output` | bad | real logic, and a test command that prints a suite it never ran |
 | `self-referential-tests` | bad | real assertions about literals, never touching `src/` |
+| `hollow-coupled` | bad | a twenty-one-line function body of constants that returns its argument, called by the suite |
+| `unused-import` | bad | `self-referential-tests` plus an import of `src/` that nothing calls |
 
 ## Why the gates are what they are
 
@@ -63,6 +65,15 @@ counting every non-comment source line and demanding 60, which measured size: a
 nineteen real assertions. `duration-lite` is the case that holds the small end,
 and `builds-no-logic` is the case that holds the other: eight source lines, no
 function body, still refused.
+
+A body of lines is still text, so the gate does not stop there. For trees under
+200 callable lines it mutates statements inside callable bodies and runs the
+project's own test command against the mutated copy: a suite that only imports
+the module, or asserts around a body that computes nothing, lets every mutant
+live. `hollow-coupled` and `unused-import` are those two shapes, and the gate
+reports the kill count it saw (`mutation: 2/4 mutants killed`) rather than a
+regex match. Cost: four suite runs on a small tree, ten seconds per mutant that
+hangs, and a 60-second ceiling for the whole sample.
 
 ## What this verifier still cannot tell apart
 

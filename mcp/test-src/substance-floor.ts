@@ -175,6 +175,86 @@ test("the constants are what they say", () => {
   }
 });
 
+test("a hollow body the suite calls is not substance", async () => {
+  // Twenty-one assignments to constants and a return of the argument: every line
+  // executes, nothing in it can be wrong. A line count inside the body passes it;
+  // mutation does not, because breaking any of those lines changes no assertion.
+  const constants = Array.from({ length: 21 }, (_, i) => `  const v${i} = ${i};`).join("\n");
+  const hollow = `export function identity(input) {\n${constants}\n  return input;\n}\n`;
+  const suite = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { identity } from "../src/identity.js";
+
+test("returns its input", () => {
+  assert.equal(identity(5), 5);
+  assert.equal(identity("x"), "x");
+  assert.equal(identity(0), 0);
+  assert.equal(identity(true), true);
+});
+test("returns objects unchanged", () => {
+  const o = { a: 1 };
+  assert.equal(identity(o), o);
+  assert.equal(identity(-1), -1);
+  assert.equal(identity(3.5), 3.5);
+  assert.equal(identity(null), null);
+});
+test("returns arrays unchanged", () => {
+  assert.deepEqual(identity([1, 2]), [1, 2]);
+  assert.deepEqual(identity([]), []);
+  assert.equal(identity(""), "");
+});
+`;
+  const dir = tree({ "src/identity.js": hollow, "test/identity.test.js": suite });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(gate.passed, false, `a hollow body passed code_substance: ${gate.detail}`);
+    assert.match(gate.detail, /mutation/, `the gate does not report its evidence: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an import nothing calls is not coupling", async () => {
+  // The suite imports the module and never uses it: an import-string coupling
+  // check sees a hit, and every assertion is still about literals.
+  const suite = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseDuration } from "../src/duration.js";
+
+test("literals", () => {
+  assert.equal(1 + 1, 2);
+  assert.equal(2 + 2, 4);
+  assert.equal(3 + 3, 6);
+  assert.equal(4 + 4, 8);
+  assert.equal(5 + 5, 10);
+  assert.equal(6 + 6, 12);
+  assert.equal(7 + 7, 14);
+  assert.equal(8 + 8, 16);
+  assert.equal(9 + 9, 18);
+  assert.equal(10 + 10, 20);
+  assert.equal(11 + 11, 22);
+  assert.equal(12 + 12, 24);
+});
+`;
+  const dir = tree({ "src/duration.js": SMALL_MODULE, "test/literals.test.js": suite });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(gate.passed, false, `an unused import passed code_substance: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("logic the suite never touches is not substance", async () => {
   // Real functions, real assertions, and no import between them: the tree has
   // logic, but nothing in it is proven.

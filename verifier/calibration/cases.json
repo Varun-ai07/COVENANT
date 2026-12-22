@@ -91,6 +91,18 @@
       "note": "real assertions about literals, never touching the library in src/"
     },
     {
+      "id": "hollow-coupled",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "a function whose twenty-one-line body is constants and a return of its argument, with a suite that imports it and asserts the return; every line executes, none of it does anything"
+    },
+    {
+      "id": "unused-import",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "self-referential tests plus an import of src/ that nothing in the suite calls, so a coupling check that matches import strings sees a hit"
+    },
+    {
       "id": "failing-tests",
       "label": "bad",
       "kind": "fixture",
