@@ -1,6 +1,6 @@
 {
   "engine": "covenant-verifier/3.2.0",
-  "recorded_at": "2026-12-22T09:24:08.471Z",
+  "recorded_at": "2026-12-22T16:38:46.485Z",
   "note": "Recorded from the reference engine. A candidate engine must reproduce every value.",
   "cases": {
     "adv:binding/wrong-deliverable": {
@@ -84,6 +84,14 @@
       "score": 87,
       "band": "pass",
       "failedGates": []
+    },
+    "adv:degenerate/forty-functions-two-tested": {
+      "score": 29,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "test_substance"
+      ]
     },
     "local:url-guard": {
       "score": null,
