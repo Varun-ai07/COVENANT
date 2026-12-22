@@ -3754,17 +3754,16 @@ function mutationGroups(
   // exercised two. Counting the file would report forty and hide exactly the thin
   // suite this line exists to state.
   const testText = testFiles.map((t) => readText(join(dir, t)) ?? "").join("\n");
+  // Counted by name, not by file: a suite that imports two functions from a module
+  // of forty has exercised two, and an import that does not resolve must not make
+  // the gate claim the whole tree. Counting callables rather than lines keeps the
+  // denominator a number of functions, which is what a reader expects.
   for (const file of files) {
     const content = readText(join(dir, file));
     if (content === null) continue;
-    const count = callableScan(content, file).count;
-    treeCallables += count;
-    if (imported.size === 0) {
-      exercisedCallables += count;
-      continue;
-    }
-    if (!imported.has(file)) continue;
-    for (const name of callableNames(content, file)) {
+    const names = callableNames(content, file);
+    treeCallables += names.length;
+    for (const name of names) {
       const word = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
       if (word.test(testText)) exercisedCallables += 1;
     }
