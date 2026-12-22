@@ -66,6 +66,9 @@ jobs:
             }
             console.log("");
             console.log(moved === 0 ? "every case scored the same on every run" : `${moved} case(s) moved across runs`);
-            for (const v of c.violations ?? []) console.log(`VIOLATION ${v}`);
+            // violations is a count on this runner, not a list; printing it as a
+            // list turned a clean measurement into a red job.
+            console.log(`violations ${c.violations ?? 0}`);
+            if (typeof c.violations === "number" && c.violations > 0) process.exitCode = 1;
             process.exitCode = moved === 0 ? 0 : 1;
           '

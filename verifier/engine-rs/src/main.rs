@@ -1871,11 +1871,34 @@ fn sandbox_args(
     args
 }
 
+/// Directories an absolute command needs inside the namespace.
+///
+/// `command_path("npm")` resolves to the host's npm, which on a CI runner lives
+/// under a toolcache path the sandbox does not otherwise mount: the command then
+/// fails with "bwrap: execvp .../npm: No such file or directory", and a package
+/// that would have run is reported as one whose suite does not pass. Whatever
+/// absolute command a step names, its own directory travels with it.
+fn command_dirs(step: &Step) -> Vec<PathBuf> {
+    let path = Path::new(&step.cmd);
+    if !path.is_absolute() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(dir) = path.parent() {
+        if dir.exists() && dir != Path::new("/usr") && dir != Path::new("/usr/bin") {
+            out.push(dir.to_path_buf());
+        }
+    }
+    out
+}
+
 fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
     let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
     let _ = fs::create_dir_all(&home);
     let node_dir = node_binary_dir();
-    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &step.ro_binds);
+    let mut ro = step.ro_binds.clone();
+    ro.extend(command_dirs(step));
+    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -2606,7 +2629,9 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
     let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
     let _ = fs::create_dir_all(&home);
     let node_dir = node_binary_dir();
-    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &step.ro_binds);
+    let mut ro = step.ro_binds.clone();
+    ro.extend(command_dirs(step));
+    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }

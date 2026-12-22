@@ -53,6 +53,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -3788,6 +3789,36 @@ function mutationGroups(dir: string, files: string[], testFiles: string[], fallb
  * the mutant, only about the suite. A suite that sleeps eleven seconds made every
  * mutant look killed and handed the hollow tree its strongest evidence.
  */
+/**
+ * A mutant must not be able to load code compiled from the unmutated file.
+ *
+ * Python keys its bytecode cache on the source's size and whole-second mtime, and
+ * a line mutation keeps the length: `return x + 1` becomes `return x - 1`, same
+ * size. When the write lands in the second the cache was built for, the interpreter
+ * runs the cached copy, the suite passes, and the mutant is recorded as a survivor.
+ * That is a false negative against the tree - a suite that would have caught the
+ * mutation is reported as one that did not - and it is invisible in the detail,
+ * which showed the sample landing on exactly the functions the tests assert on.
+ *
+ * The cache beside the mutated file is dropped, and the file's mtime is moved
+ * forward so a cache anywhere else that recorded the old second cannot match.
+ */
+function invalidateBytecode(dir: string, file: string) {
+  const path = join(dir, file);
+  try {
+    rmSync(join(dirname(path), "__pycache__"), { recursive: true, force: true });
+  } catch {
+    // A read-only or already-absent cache directory is not a reason to skip the
+    // run: the mtime below invalidates it anyway.
+  }
+  const ahead = Math.floor(Date.now() / 1000) + 2;
+  try {
+    utimesSync(path, ahead, ahead);
+  } catch {
+    // Nothing to do: the file was just written, so its mtime is already new.
+  }
+}
+
 async function mutationEvidence(
   dir: string,
   command: Command,
@@ -3861,6 +3892,7 @@ async function mutationEvidence(
       if (mutant.line >= lines.length) continue;
       lines[mutant.line] = mutant.after;
       writeFileSync(path, lines.join("\n"));
+      invalidateBytecode(dir, mutant.file);
       try {
         const remaining = Math.max(1_000, PER_PACKAGE_BUDGET_MS - (Date.now() - groupStarted));
         const run = await runInSandbox(
