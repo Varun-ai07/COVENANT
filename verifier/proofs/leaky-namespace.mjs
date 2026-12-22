@@ -18,12 +18,24 @@
  *   node verifier/proofs/leaky-namespace.mjs \
  *     mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
  *
- * The namespace is made with bubblewrap, the same tool the sandbox itself needs,
- * so a host that cannot run the sandbox cannot run this either and says so.
+ * Three ways to make the namespace, tried in order, each proven by running the
+ * sandbox's own probe inside it before the real command goes near it:
+ *
+ *   1. unshare --pid as root (sudo -n). The CI runner's own bwrap cannot nest -
+ *      a sandbox inside a bwrap namespace reports itself unavailable - and root
+ *      in the initial user namespace can still make one, so this is the one that
+ *      works there.
+ *   2. unshare --pid unprivileged, for a host that allows user namespaces.
+ *   3. bwrap --unshare-pid --as-pid-1, which works where nesting is permitted
+ *      (a developer box, usually).
+ *
+ * A mechanism that cannot run a sandbox inside itself is not a mechanism: the
+ * probe is the sandbox's own bwrap invocation, so a namespace that cannot nest
+ * one is skipped rather than reported as an environment where nothing leaked.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -40,34 +52,75 @@ if (!existsSync(INIT)) {
   process.exit(2);
 }
 
-const probe = spawnSync("bwrap", ["--version"], { encoding: "utf-8" });
-if (probe.error || probe.status !== 0) {
-  console.error("leaky-namespace: bubblewrap is not available, so no pid namespace can be created here.");
-  console.error("leaky-namespace: without one there is nothing for a sandbox to leak, and this run proves nothing.");
+/** The sandbox's own probe: if this cannot run inside a mechanism, neither can a step. */
+const SANDBOX_PROBE = ["/bin/sh", "-c", "bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true"];
+
+const absolute = (program) => {
+  if (isAbsolute(program)) return program;
+  if (program.includes("/")) return resolve(program);
+  const found = spawnSync("/bin/sh", ["-c", `command -v ${program}`], { encoding: "utf-8" });
+  return found.status === 0 ? found.stdout.trim() : program;
+};
+
+const mechanisms = [
+  {
+    label: "unshare --pid as root",
+    program: "sudo",
+    args: (cmd) => ["-n", "unshare", "--pid", "--fork", "--mount-proc", INIT, ...cmd],
+  },
+  {
+    label: "unshare --pid",
+    program: "unshare",
+    args: (cmd) => ["--pid", "--fork", "--mount-proc", INIT, ...cmd],
+  },
+  {
+    label: "bwrap --unshare-pid --as-pid-1",
+    program: "bwrap",
+    args: (cmd) => [
+      "--unshare-pid",
+      "--as-pid-1",
+      "--die-with-parent",
+      "--dev-bind",
+      "/",
+      "/",
+      "--proc",
+      "/proc",
+      INIT,
+      ...cmd,
+    ],
+  },
+];
+
+// Under sudo the PATH is reset, so the program has to be named in full.
+const resolved = [absolute(command[0]), ...command.slice(1)];
+
+const rejections = [];
+let chosen = null;
+for (const mechanism of mechanisms) {
+  const probe = spawnSync(mechanism.program, mechanism.args(SANDBOX_PROBE), {
+    encoding: "utf-8",
+    timeout: 30_000,
+  });
+  const detail = (probe.stderr || probe.error?.message || "").trim().split("\n").slice(-1)[0] ?? "";
+  if (probe.status === 0) {
+    chosen = mechanism;
+    break;
+  }
+  rejections.push(`${mechanism.label}: ${detail || `exit ${probe.status ?? "none"}`}`);
+}
+
+if (!chosen) {
+  console.error("leaky-namespace: no mechanism here can put a pid namespace above the proof and still run the sandbox inside it.");
+  console.error("leaky-namespace: without one, a leak would be reaped by the host's own init and this proof would prove nothing.");
+  for (const rejection of rejections) console.error(`leaky-namespace:   tried ${rejection}`);
   process.exit(2);
 }
 
-// --as-pid-1 makes leaky-init the sandbox's PID 1 instead of bwrap's own
-// reaping stub; --die-with-parent takes the namespace down with a cancelled
-// step rather than leaving it to time out.
-const args = [
-  "--unshare-pid",
-  "--as-pid-1",
-  "--die-with-parent",
-  "--dev-bind",
-  "/",
-  "/",
-  "--proc",
-  "/proc",
-  INIT,
-  ...command,
-];
-
-console.log(`leaky-namespace: pid 1 is leaky-init, which waits for the one command it starts and for nothing else`);
-console.log(`leaky-namespace: running ${command.join(" ")}`);
-const run = spawnSync("bwrap", args, { stdio: "inherit" });
+console.log(`leaky-namespace: ${chosen.label}; pid 1 is leaky-init, which waits for the one command it starts and for nothing else`);
+console.log(`leaky-namespace: running ${resolved.join(" ")}`);
+const run = spawnSync(chosen.program, chosen.args(resolved), { stdio: "inherit" });
 if (run.error) {
-  console.error(`leaky-namespace: bwrap could not start: ${run.error.message}`);
+  console.error(`leaky-namespace: could not start ${chosen.program}: ${run.error.message}`);
   process.exit(2);
 }
 if (run.signal) {
