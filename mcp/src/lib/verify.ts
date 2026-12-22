@@ -50,7 +50,6 @@ import {
   readFileSync,
   lstatSync,
   realpathSync,
-  cpSync,
   readdirSync,
   rmSync,
   statSync,
@@ -1147,7 +1146,6 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     mutation = await mutationEvidence(dir, plan.test, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
-    metrics.mutation_baseline_ms = mutation.baselineMs;
   }
 
   const mutationOk =
@@ -1186,7 +1184,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     weight: GATE_WEIGHTS.code_substance,
     detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
-        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed (baseline ${Math.round(mutation.baselineMs / 100) / 10}s)`}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed`}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
         : "; mutation: not run (no suite to run)"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
@@ -3598,34 +3596,37 @@ async function mutationEvidence(
   // The baseline first: without it a timeout says nothing about the mutant, only
   // about the suite. A suite that sleeps eleven seconds made every mutant look
   // killed and handed the hollow tree its strongest evidence.
-  const baselineCopy = mkdtempSync(join(tmpdir(), "covenant-baseline-"));
-  let baselineMs = 0;
-  let baselineTimedOut = false;
-  try {
-    cpSync(dir, baselineCopy, { recursive: true, filter: (src) => !src.split(sep).includes(".git") });
-    const baselineStart = Date.now();
-    const baseline = await runInSandbox({ ...command, cwd: baselineCopy, binds: undefined }, SLOW_SUITE_MS);
-    baselineMs = Date.now() - baselineStart;
-    baselineTimedOut = baseline.timedOut;
-    if (!baseline.timedOut && !baseline.ok) {
-      return { attempted: 0, killed: 0, survivors: [], baselineMs, tooSlow: "the unmutated suite does not pass, so a mutant's failure would prove nothing" };
-    }
-  } finally {
-    rmSync(baselineCopy, { recursive: true, force: true });
-  }
-  if (baselineTimedOut || baselineMs > SLOW_SUITE_MS) {
+  const baselineStart = Date.now();
+  const baseline = await runInSandbox({ ...command, cwd: dir, binds: undefined }, SLOW_SUITE_MS);
+  const baselineMs = Date.now() - baselineStart;
+  if (baseline.timedOut || baselineMs > SLOW_SUITE_MS) {
     return {
       attempted: 0,
       killed: 0,
       survivors: [],
       baselineMs,
-      tooSlow: `the suite is too slow to mutate: it takes ${Math.round(baselineMs / 1000)}s on its own, and a mutant needs a clock of ${Math.round(SLOW_SUITE_MS / 1000) * 3}s to be told apart from it`,
+      tooSlow: `the suite is too slow to mutate: a mutant needs a clock of three times the suite's own run, which is more than the ${Math.round(SLOW_SUITE_MS / 1000)}s a mutable suite may take`,
+    };
+  }
+  if (!baseline.ok) {
+    return {
+      attempted: 0,
+      killed: 0,
+      survivors: [],
+      baselineMs,
+      tooSlow: "the unmutated suite does not pass, so a mutant's failure would prove nothing",
     };
   }
   const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, baselineMs * 3);
   const sites = mutantSites(dir, files, testFiles);
   const started = Date.now();
   const evidence: MutationEvidence = { attempted: 0, killed: 0, survivors: [], baselineMs };
+  // The mutant is written into the tree itself and put back afterwards. A copy
+  // was the first shape of this and it lied on real repositories: a copied venv,
+  // a copied workspace link or a copied lockfile is not the tree the suite passed
+  // on, so the copy's suite failed for reasons that had nothing to do with the
+  // mutant and every mutant read as killed. The tree here is the verifier's own
+  // staging copy, and the original text is restored in a finally.
   for (const mutant of sites) {
     // Two kills is the bar; there is nothing to gain from the rest.
     if (evidence.killed >= Math.min(MUTATION_REQUIRED, sites.length)) break;
@@ -3633,23 +3634,20 @@ async function mutationEvidence(
       evidence.exhausted = true;
       break;
     }
-    const copy = mkdtempSync(join(tmpdir(), "covenant-mutant-"));
+    const path = join(dir, mutant.file);
+    const original = readFileSync(path, "utf-8");
+    const lines = original.split("\n");
+    if (mutant.line >= lines.length) continue;
+    lines[mutant.line] = mutant.after;
+    writeFileSync(path, lines.join("\n"));
     try {
-      cpSync(dir, copy, {
-        recursive: true,
-        filter: (src) => !src.split(sep).includes(".git"),
-      });
-      const original = readFileSync(join(copy, mutant.file), "utf-8");
-      const lines = original.split("\n");
-      lines[mutant.line] = mutant.after;
-      writeFileSync(join(copy, mutant.file), lines.join("\n"));
       const remaining = Math.max(1_000, MUTATION_BUDGET_MS - (Date.now() - started));
-      const run = await runInSandbox({ ...command, cwd: copy, binds: undefined }, Math.min(mutantTimeout, remaining));
+      const run = await runInSandbox({ ...command, cwd: dir, binds: undefined }, Math.min(mutantTimeout, remaining));
       evidence.attempted += 1;
       if (!run.ok) evidence.killed += 1;
       else evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
     } finally {
-      rmSync(copy, { recursive: true, force: true });
+      writeFileSync(path, original);
     }
   }
   return evidence;

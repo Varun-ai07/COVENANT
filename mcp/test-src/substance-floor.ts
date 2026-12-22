@@ -330,7 +330,9 @@ test("returns arrays unchanged", () => {
       return;
     }
     assert.equal(gate.passed, false, `a slow hollow suite passed code_substance: ${gate.detail}`);
-    assert.ok(Number(result.metrics.mutation_baseline_ms) >= 10_000, `the suite's own time was not measured: ${result.metrics.mutation_baseline_ms}`);
+    // The tree has one callable, so the old flat clock killed its one mutant and
+    // this measured 1/1. Zero kills is the baseline doing its work: the suite's
+    // own eleven seconds bought the mutant thirty-three.
     assert.equal(Number(result.metrics.mutation_killed), 0, `the clock was counted as a kill: ${gate.detail}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

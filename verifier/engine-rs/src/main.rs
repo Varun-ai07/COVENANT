@@ -837,7 +837,6 @@ fn score(job: &Job) -> Result<Result_, String> {
             let evidence = mutation_evidence(&tree, test, &source_files_v, &test_files_v);
             metrics.insert("mutation_attempted".into(), evidence.attempted.into());
             metrics.insert("mutation_killed".into(), evidence.killed.into());
-            metrics.insert("mutation_baseline_ms".into(), evidence.baseline_ms.into());
             mutation = Some(evidence);
         }
     }
@@ -857,10 +856,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             };
             match &m.too_slow {
                 Some(why) => format!("; mutation: not scored ({why})"),
-                None => format!(
-                    "; mutation: {}/{} mutants killed (baseline {}ms){}",
-                    m.killed, m.attempted, m.baseline_ms, survivors
-                ),
+                None => format!("; mutation: {}/{} mutants killed{}", m.killed, m.attempted, survivors),
             }
         }
     };
@@ -3020,31 +3016,31 @@ fn mutation_evidence(root: &Path, step: &Step, files: &[String], test_files: &[S
     // The baseline first: without it a timeout says nothing about the mutant, only
     // about the suite. A suite that sleeps eleven seconds made every mutant look
     // killed and handed the hollow tree its strongest evidence.
-    let baseline_copy = std::env::temp_dir().join(format!("covenant-baseline-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&baseline_copy);
-    copy_tree(root, &baseline_copy);
     let baseline_start = std::time::Instant::now();
-    let baseline = run_step(step, &baseline_copy, SLOW_SUITE_MS);
+    let baseline = run_step(step, root, SLOW_SUITE_MS);
     evidence.baseline_ms = baseline_start.elapsed().as_millis() as u64;
     // A run killed on the wall clock comes back with no exit status at all.
     let baseline_timed_out = baseline.exit.is_none() && !baseline.ok;
-    let _ = fs::remove_dir_all(&baseline_copy);
-    if !baseline_timed_out && !baseline.ok {
-        evidence.too_slow = Some("the unmutated suite does not pass, so a mutant's failure would prove nothing".into());
-        return evidence;
-    }
     if baseline_timed_out || evidence.baseline_ms > SLOW_SUITE_MS {
         evidence.too_slow = Some(format!(
-            "the suite is too slow to mutate: it takes {}s on its own, and a mutant needs a clock of {}s to be told apart from it",
-            evidence.baseline_ms / 1000,
-            (SLOW_SUITE_MS / 1000) * 3
+            "the suite is too slow to mutate: a mutant needs a clock of three times the suite's own run, which is more than the {}s a mutable suite may take",
+            SLOW_SUITE_MS / 1000
         ));
+        return evidence;
+    }
+    if !baseline.ok {
+        evidence.too_slow = Some("the unmutated suite does not pass, so a mutant's failure would prove nothing".into());
         return evidence;
     }
     let mutant_timeout = MUTANT_TIMEOUT_MIN_MS.max(evidence.baseline_ms * 3);
     let sites = mutant_sites(root, files, test_files);
     let sample_goal = MUTATION_REQUIRED.min(sites.len());
     let started = std::time::Instant::now();
+    // The mutant is written into the tree itself and put back afterwards. A copy
+    // was the first shape of this and it lied on real repositories: a copied venv,
+    // a copied workspace link or a copied lockfile is not the tree the suite passed
+    // on, so the copy's suite failed for reasons that had nothing to do with the
+    // mutant and every mutant read as killed.
     for mutant in sites {
         if evidence.killed >= sample_goal {
             break;
@@ -3053,26 +3049,23 @@ fn mutation_evidence(root: &Path, step: &Step, files: &[String], test_files: &[S
             evidence.exhausted = true;
             break;
         }
-        let copy = std::env::temp_dir().join(format!("covenant-mutant-{}-{}", std::process::id(), evidence.attempted));
-        let _ = fs::remove_dir_all(&copy);
-        copy_tree(root, &copy);
-        let path = copy.join(&mutant.file);
-        if let Some(original) = read_text(&path) {
-            let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
-            if let Some(slot) = lines.get_mut(mutant.line) {
-                *slot = mutant.after.clone();
-            }
-            let _ = fs::write(&path, lines.join("\n"));
-            let remaining = MUTATION_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64).max(1_000);
-            let run = run_step(step, &copy, mutant_timeout.min(remaining));
-            evidence.attempted += 1;
-            if run.ok {
-                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
-            } else {
-                evidence.killed += 1;
-            }
+        let path = root.join(&mutant.file);
+        let Some(original) = read_text(&path) else { continue };
+        let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
+        if mutant.line >= lines.len() {
+            continue;
         }
-        let _ = fs::remove_dir_all(&copy);
+        lines[mutant.line] = mutant.after.clone();
+        let _ = fs::write(&path, lines.join("\n"));
+        let remaining = MUTATION_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64).max(1_000);
+        let run = run_step(step, root, mutant_timeout.min(remaining));
+        let _ = fs::write(&path, &original);
+        evidence.attempted += 1;
+        if run.ok {
+            evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
+        } else {
+            evidence.killed += 1;
+        }
     }
     evidence
 }
