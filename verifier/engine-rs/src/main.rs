@@ -1679,7 +1679,22 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         let _ = fs::create_dir_all(&venv);
         let _ = std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv).output();
     }
-    let python = venv.join("bin/python").to_string_lossy().to_string();
+    let mut python = venv.join("bin/python").to_string_lossy().to_string();
+    // A venv is made before the install is attempted, and an install the engine
+    // refuses leaves it empty: `import pytest` then fails and the suite reads as
+    // "zero executed tests", which fails a tree whose suite runs perfectly well
+    // under the interpreter the plan already used. The engine's own answer for
+    // this case is that the suite runs, so the interpreter follows the install.
+    let imports_pytest = |bin: &str| {
+        std::process::Command::new(bin)
+            .args(["-c", "import pytest"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if !imports_pytest(&python) && imports_pytest("python3") {
+        python = "python3".to_string();
+    }
     let (declared, rejected) = python_test_deps(root);
     let mut deps = vec!["pytest".to_string()];
     for name in declared {
@@ -1884,10 +1899,18 @@ fn command_dirs(step: &Step) -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if let Some(dir) = path.parent() {
-        if dir.exists() && dir != Path::new("/usr") && dir != Path::new("/usr/bin") {
-            out.push(dir.to_path_buf());
+    let Some(mut dir) = path.parent() else { return out };
+    // The shallowest existing ancestor: a namespace has no /opt/hostedtoolcache/...,
+    // so binding that leaf path leaves the command missing. /opt does exist as a
+    // bind target, and the toolcache under it comes with it.
+    while let Some(parent) = dir.parent() {
+        if parent == Path::new("/") || !parent.exists() {
+            break;
         }
+        dir = parent;
+    }
+    if dir.exists() && !["/usr", "/usr/bin", "/bin", "/sbin", "/lib", "/lib64"].iter().any(|d| dir == Path::new(d)) {
+        out.push(dir.to_path_buf());
     }
     out
 }
