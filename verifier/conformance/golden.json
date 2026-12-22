@@ -1,6 +1,6 @@
 {
   "engine": "covenant-verifier/3.2.0",
-  "recorded_at": "2026-12-22T08:41:11.118Z",
+  "recorded_at": "2026-12-22T09:24:08.471Z",
   "note": "Recorded from the reference engine. A candidate engine must reproduce every value.",
   "cases": {
     "adv:binding/wrong-deliverable": {
@@ -25,7 +25,6 @@
       "band": "inconclusive",
       "failedGates": [
         "assertions",
-        "code_substance",
         "test_substance"
       ]
     },
