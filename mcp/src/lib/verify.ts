@@ -772,6 +772,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   }
   let build: GateReport;
   let tests: GateReport;
+  // The command that actually ran the suite. The plan's own command is what the
+  // tree declares, and on a tree whose script is `node --test test/` that is not
+  // always the invocation that works: the evidence command is the one the suite
+  // gate proved, so mutation runs the same thing.
+  let mutationCommand: Command | undefined;
   let executed = 0;
   let failedTests = 0;
   let buildOutput = "";
@@ -1032,6 +1037,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         // executed nothing.
         const token = randomBytes(16).toString("hex");
         const command = await evidenceCommand(plan, runner, token);
+        mutationCommand = command;
         const run = await runIsolatedAsync(command.cmd, command.args, {
           cwd: command.cwd,
           timeoutMs: TEST_TIMEOUT_MS,
@@ -1143,7 +1149,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
   if (plan.test && tests.passed) {
-    mutation = await mutationEvidence(dir, plan.test, sourceFiles, testFiles);
+    mutation = await mutationEvidence(dir, mutationCommand ?? plan.test, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
   }
@@ -2192,7 +2198,11 @@ function goRootOf(bin: string): string | null {
  * environment (no key), no network, a hard wall-clock timeout, and only the cloned
  * tree writable.
  */
-async function runInSandbox(command: Command, timeoutMs: number): Promise<ReturnType<typeof runIsolatedAsync> extends Promise<infer R> ? R : never> {
+async function runInSandbox(
+  command: Command,
+  timeoutMs: number,
+  evidence = false
+): Promise<ReturnType<typeof runIsolatedAsync> extends Promise<infer R> ? R : never> {
   // The node that runs the verifier is not always under /usr (a CI runner
   // installs it under /opt, nvm keeps it under $HOME), and the sandbox binds
   // only system paths. Without this, a command invoked by absolute node path
@@ -2204,6 +2214,10 @@ async function runInSandbox(command: Command, timeoutMs: number): Promise<Return
     ...(command.binds ? { extraBinds: command.binds } : {}),
     extraRoBinds: [nodeDir, ...(command.roBinds ?? [])],
     ...(command.env ? { env: command.env } : {}),
+    // The suite gate's command carries the verifier's reporter, which writes to a
+    // pipe the runner opens. A mutation run reuses that command, so it needs the
+    // pipe too or the reporter has nowhere to write.
+    ...(evidence ? { evidence: true } : {}),
   });
 }
 
@@ -3600,7 +3614,10 @@ async function mutationEvidence(
   // about the suite. A suite that sleeps eleven seconds made every mutant look
   // killed and handed the hollow tree its strongest evidence.
   const baselineStart = Date.now();
-  const baseline = await runInSandbox({ ...command, cwd: dir, binds: undefined }, SLOW_SUITE_MS);
+  // The command keeps its binds: the test runner's evidence reporter lives outside
+  // the tree, and stripping the bind made the suite fail to start, which read as
+  // "the unmutated suite does not pass" on every tree that uses one.
+  const baseline = await runInSandbox({ ...command, cwd: dir }, SLOW_SUITE_MS, true);
   const baselineMs = Date.now() - baselineStart;
   if (baseline.timedOut || baselineMs > SLOW_SUITE_MS) {
     return {
@@ -3645,7 +3662,7 @@ async function mutationEvidence(
     writeFileSync(path, lines.join("\n"));
     try {
       const remaining = Math.max(1_000, MUTATION_BUDGET_MS - (Date.now() - started));
-      const run = await runInSandbox({ ...command, cwd: dir, binds: undefined }, Math.min(mutantTimeout, remaining));
+      const run = await runInSandbox({ ...command, cwd: dir }, Math.min(mutantTimeout, remaining), true);
       evidence.attempted += 1;
       if (!run.ok) evidence.killed += 1;
       else evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
