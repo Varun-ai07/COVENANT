@@ -474,7 +474,10 @@ add(
     }
     return { ok: true, note: `${summarise(result)}: ${detail.slice(detail.indexOf("mutation:"), detail.indexOf("mutation:") + 120)}` };
   },
-  { install: false }
+  // Install on, like the case it mirrors: without a venv the suite cannot run at
+  // all, the sample never happens, and the case would pin a build failure instead
+  // of the sentence it exists to pin.
+  { install: true }
 );
 
 add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
