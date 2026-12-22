@@ -1,0 +1,76 @@
+name: Rate
+
+# How often does one conformance case answer the same way?
+#
+# A case that answers differently across runs on one commit is a defect in the
+# harness, not a fact about the tree: on the runs where it flips, the gate fails a
+# legitimate deliverable. One flip in three and one in fifty need different
+# answers, so the rate comes before any design around it.
+#
+# This is a manual job on purpose. It is a measurement, not a gate: it prints the
+# counts and the failing gate details it saw, and it fails only when the case did
+# not answer the same way every time.
+
+on:
+  workflow_dispatch:
+    inputs:
+      case:
+        description: Conformance case id to repeat
+        required: true
+        default: adv:attack/python-install-escape
+      times:
+        description: How many runs
+        required: true
+        default: "20"
+
+jobs:
+  rate:
+    name: Repeat one case
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
+      - run: npm ci
+      - name: Build every workspace package
+        run: npm run build
+      - name: Repeat the case
+        env:
+          CASE_ID: ${{ inputs.case }}
+          TIMES: ${{ inputs.times }}
+        run: |
+          set -u
+          : > /tmp/rows.txt
+          for i in $(seq 1 "$TIMES"); do
+            node verifier/conformance/run.mjs --only "$CASE_ID" --json > /tmp/run.json 2>/tmp/run.err || true
+            node -e '
+              const fs = require("fs");
+              let parsed = {};
+              try { parsed = JSON.parse(fs.readFileSync("/tmp/run.json", "utf-8")); } catch {}
+              const row = (parsed.cases ?? []).find((c) => c.case === process.env.CASE_ID) ?? {};
+              const gates = (row.failedGates ?? []).join(",");
+              console.log(`${row.score ?? "?"} ${row.band ?? "?"} [${gates}]`);
+            ' >> /tmp/rows.txt
+          done
+          echo "== every run"
+          cat /tmp/rows.txt
+          echo "== counts"
+          sort /tmp/rows.txt | uniq -c | sort -rn
+          distinct=$(sort -u /tmp/rows.txt | wc -l)
+          echo "distinct answers: $distinct"
+          if [ "$distinct" -gt 1 ]; then
+            echo "::error::$CASE_ID answered $distinct different ways across $TIMES runs"
+            exit 1
+          fi
