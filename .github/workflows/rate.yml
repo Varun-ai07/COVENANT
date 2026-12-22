@@ -54,8 +54,11 @@ jobs:
         run: npm run build
       - name: Repeat the case
         env:
-          CASE_ID: ${{ inputs.case }}
-          TIMES: ${{ inputs.times }}
+          # inputs are empty on a push trigger, and an empty TIMES made the loop
+          # run zero times while the job reported success - a green job that
+          # measured nothing is worse than a red one.
+          CASE_ID: ${{ inputs.case || 'adv:attack/python-install-escape' }}
+          TIMES: ${{ inputs.times || '20' }}
         run: |
           set -u
           : > /tmp/rows.txt
@@ -74,8 +77,13 @@ jobs:
           cat /tmp/rows.txt
           echo "== counts"
           sort /tmp/rows.txt | uniq -c | sort -rn
+          runs=$(wc -l < /tmp/rows.txt)
           distinct=$(sort -u /tmp/rows.txt | wc -l)
-          echo "distinct answers: $distinct"
+          echo "runs recorded: $runs, distinct answers: $distinct"
+          if [ "$runs" -ne "$TIMES" ]; then
+            echo "::error::recorded $runs runs, expected $TIMES - the loop did not measure what it claims"
+            exit 1
+          fi
           if [ "$distinct" -gt 1 ]; then
             echo "::error::$CASE_ID answered $distinct different ways across $TIMES runs"
             exit 1
