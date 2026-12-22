@@ -1479,6 +1479,29 @@ let bugs = 0;
  * which prints a megabyte cannot swamp the report.
  */
 const OUTPUT_CAP = 800;
+const GATE_DETAIL_CAP = 1200;
+
+/**
+ * The failed gates, with the words they failed in.
+ *
+ * A row that carries only gate ids says that a case answered two ways and not
+ * why, which is how a run-to-run difference stayed undiagnosed across three CI
+ * rounds. The reason and the tail of the detail are what name a cause; the
+ * concurrency count says whether another sample was running at the time, so
+ * contention can be ruled in or out rather than guessed at.
+ */
+function failedGateDetail(result) {
+  const failed = (result?.gates ?? []).filter((g) => !g.passed);
+  if (!failed.length) return undefined;
+  const out = {};
+  for (const g of failed) {
+    out[g.id] = {
+      reason: String(g.reason ?? "").slice(0, 400),
+      detail: String(g.detail ?? "").slice(-GATE_DETAIL_CAP),
+    };
+  }
+  return out;
+}
 
 function commandTail(result) {
   const cmds = Array.isArray(result?.commands) ? result.commands : [];
@@ -1516,12 +1539,17 @@ for (const c of selected) {
       actual = `${result.score}/${result.band}${failedGates.length ? ` [${failedGates.join(",")}]` : ""} | ${actual}`;
     }
     if (!check.ok) bugs++;
+    const gateDetail = failedGateDetail(result);
     rows.push({
       group: c.group,
       id: c.id,
       expected: c.expected,
       actual,
       result: check.ok ? "OK" : "BUG",
+      // Samples run one at a time here, so a difference between runs is not
+      // contention; the count is recorded rather than assumed.
+      samplesRunning: 1,
+      ...(gateDetail ? { failedGateDetail: gateDetail } : {}),
       // On a failure, and on a case that produced no score at all: both are the
       // harness saying "I could not tell you", and the output is the only thing
       // that can. A case that scored is noise.

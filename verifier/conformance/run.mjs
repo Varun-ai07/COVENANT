@@ -165,6 +165,9 @@ function runAdversarial() {
         // A failing case carries the tail of its own output, so the report says
         // why it failed instead of only that it did.
         note: c.result === "OK" || !c.detail ? c.actual : `${c.actual} | ${c.detail}`,
+        // Not part of the golden: it says why a gate failed, and a golden that
+        // pinned the wording would pin every sentence the engine says.
+        ...(c.failedGateDetail ? { gateDetail: c.failedGateDetail } : {}),
         ...norm,
         ms: c.ms,
       });
@@ -633,14 +636,23 @@ if (!record && existsSync(goldenPath)) {
   for (const row of rows) {
     const want = golden.cases[row.case];
     if (!want) { parity.push(`${row.case}: not in the golden (new case; record it)`); continue; }
+    // When a case answers differently across runs, the gate's own words are the
+    // only thing that can name the cause. The detail is printed beside the parity
+    // line for the gates that differ, never compared against the golden.
+    const differing = (row.failedGates ?? []).filter((g) => !(want.failedGates ?? []).includes(g) || (want.failedGates ?? []).length !== (row.failedGates ?? []).length);
+    const why = differing
+      .map((g) => row.gateDetail?.[g])
+      .filter(Boolean)
+      .map((d) => `\n    ${String(d.reason ?? "").trim()}${d.detail ? `\n    ${String(d.detail).trim().split("\n").slice(-8).join("\n    ")}` : ""}`)
+      .join("");
     if (want.score !== row.score || want.band !== row.band) {
       // Carry the case's own words into the parity line: "got null/null" alone is
       // the report refusing to say what happened, which is how three rows cost a
       // round trip each.
       const said = row.note && row.note !== `${row.score}/${row.band}` ? ` | ${row.note}` : "";
-      parity.push(`${row.case}: golden ${want.score}/${want.band}, got ${row.score}/${row.band}${said}`);
+      parity.push(`${row.case}: golden ${want.score}/${want.band}, got ${row.score}/${row.band}${said}${why}`);
     } else if (JSON.stringify(want.failedGates) !== JSON.stringify(row.failedGates)) {
-      parity.push(`${row.case}: golden gates [${want.failedGates}], got [${row.failedGates}]`);
+      parity.push(`${row.case}: golden gates [${want.failedGates}], got [${row.failedGates}]${why}`);
     }
   }
   problems.push(...parity.map((p) => `parity: ${p}`));
