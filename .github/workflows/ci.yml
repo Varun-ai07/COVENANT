@@ -220,7 +220,13 @@ jobs:
     # The sandbox leaks one zombie and one pid namespace per step unless the
     # server runs under something that waits. This builds the wrapper and proves
     # it holds the counts flat, so it cannot rot silently.
-    name: Reaping init — build and flat proof
+    #
+    # The proof runs inside a pid namespace whose PID 1 never waits
+    # (verifier/proofs/leaky-namespace.mjs). On the runner itself systemd reaps,
+    # so a wrapper that did nothing would also come out flat and the green would
+    # be a ritual. The bare step asserts that the environment does leak; the
+    # wrapped step asserts that covenant-init leaves nothing behind in it.
+    name: Reaping init — a leak the wrapper must not leave
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -237,22 +243,27 @@ jobs:
       - run: npm ci
       - name: Build every workspace package
         run: npm run build
-      - name: Build covenant-init
+      - name: Build covenant-init, and the leaky init the proof runs under
         id: init
         run: |
           if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
             npm run build:init --workspace @varun-ai07/covenant-mcp
+            node verifier/proofs/build-leaky-init.mjs
             echo "built=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::No C compiler on this runner: covenant-init was not built and the flat proof did not run. Deployments still need an init (docker --init, tini, s6)."
+            echo "::warning::No C compiler on this runner: covenant-init was not built and neither reaping step ran. Deployments still need an init (docker --init, tini, s6)."
             echo "built=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: The leak, for the record
+      # Without this step a broken wrapper would still pass: the runner's own
+      # PID 1 reaps what the sandbox leaves. It asserts that the environment
+      # leaks, so the step after it is evidence about covenant-init and not
+      # about systemd.
+      - name: The environment leaks — bare steps under a PID 1 that never waits
         if: steps.init.outputs.built == 'true'
-        run: node verifier/proofs/reaping-flat.mjs --steps 100
+        run: node verifier/proofs/leaky-namespace.mjs node verifier/proofs/reaping-flat.mjs --steps 100 --assert-leaks
       - name: The same run under covenant-init, which must be flat
         if: steps.init.outputs.built == 'true'
-        run: mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
+        run: node verifier/proofs/leaky-namespace.mjs mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
 
   verifier:
     # The verifier is the part of this product that judges other people's code.
