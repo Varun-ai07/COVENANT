@@ -46,6 +46,24 @@
  * nothing and says why: guessing here is worse than silence, because a wrong
  * capability produces a confident finding about the wrong symbol.
  *
+ * ## What the review reports when it cannot check
+ *
+ * "Found nothing" and "could not read the brief" are different outcomes, and the
+ * report keeps them apart: a score that comes back clean is read as a pass on
+ * the brief, so an unread brief must never be able to look like one that was
+ * read and found wanting nothing.
+ *
+ *   - `checked`: a capability was resolved and the edge was walked.
+ *   - `names_nothing`: the brief was read, and it names no resolvable capability.
+ *     There was nothing to check; the tree is scored on its own gates.
+ *   - `not_a_brief`: the caller handed in a task reference or a placeholder
+ *     instead of the brief. The brief was never read.
+ *   - `no_brief`: the caller had no brief to give. The brief was never read.
+ *
+ * The last two are facts about the handoff, not about the brief, and the note
+ * says so in those words. A caller that needs the brief checked (`requireBrief`
+ * on `scoreRepository`) turns them into a refusal rather than a pass.
+ *
  * The chosen design has one property worth arguing about: it prefers what the
  * brief marked over what the brief said. A brief that backticks the wrong token
  * will be checked against the wrong token. That is accepted for v0, because the
@@ -61,6 +79,13 @@ import { join } from "path";
 
 /** Which kind of thing the brief named. It decides how a definition looks. */
 export type CapabilityKind = "symbol" | "path" | "verb";
+
+/**
+ * What the review was able to do with the text it was given. Only `checked` and
+ * `names_nothing` mean the brief itself was read; `not_a_brief` and `no_brief`
+ * mean it never reached this module, and they are never reported as if it had.
+ */
+export type BriefReason = "checked" | "names_nothing" | "not_a_brief" | "no_brief";
 
 export interface Capability {
   kind: CapabilityKind;
@@ -103,6 +128,8 @@ export interface CriterionFinding {
 export interface BriefReview {
   /** "checked" means a capability was resolved and the edge was walked. */
   status: "checked" | "unresolved";
+  /** Why. The four cases are not interchangeable; see BriefReason. */
+  reason: BriefReason;
   /**
    * One line, always present: what was checked, or why nothing was. This is the
    * log line the caller writes when status is "unresolved".
@@ -113,7 +140,7 @@ export interface BriefReview {
 }
 
 /** Bumped when a change here could move which capability is chosen or found. */
-export const BRIEF_REVIEW_VERSION = "brief-criteria/0.1.0";
+export const BRIEF_REVIEW_VERSION = "brief-criteria/0.2.0";
 
 // ─── Extraction ──────────────────────────────────────────────
 
@@ -164,6 +191,35 @@ function normalise(raw: string): string {
   return token;
 }
 
+/**
+ * The identifier a marked span names, when the span is written the way a brief
+ * writes it rather than the way the tree stores it. A brief says
+ * `parse_duration(&str)` or `Interval::merge`; a tree defines `fn parse_duration`
+ * and `fn merge` inside `impl Interval`. Left alone, both spans are rejected as
+ * tokens and the capability is invisible, which is the failure this module
+ * exists to prevent: not a wrong answer, but no answer.
+ *
+ * Generic applications are deliberately not unwrapped. `Interval<T>` and
+ * `Vec<Interval>` cannot both be reduced by one rule without guessing which of
+ * the two names the brief meant, and a guess puts a confident finding about the
+ * wrong symbol in front of a client, which is worse than the silence it would
+ * replace.
+ */
+function normaliseSpan(raw: string): string {
+  let token = raw.trim();
+  // `parse_duration(&str)` -> `parse_duration`
+  const call = /^([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\(/.exec(token);
+  if (call) token = call[1];
+  // `Interval::merge` -> `merge`: the tree defines the method, not the path.
+  if (/^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+$/.test(token)) token = token.slice(token.lastIndexOf("::") + 2);
+  return token;
+}
+
+/** A capability the brief marked itself: the span's code form, not its prose. */
+function pushSpan(list: Capability[], kind: CapabilityKind, raw: string, offset: number, rank: number): void {
+  push(list, kind, normaliseSpan(raw), offset, rank);
+}
+
 function push(list: Capability[], kind: CapabilityKind, name: string, offset: number, rank: number): void {
   const token = normalise(name);
   if (!acceptableName(token)) return;
@@ -187,12 +243,12 @@ export function extractCapabilities(brief: string): Capability[] {
     // `GET /api/fee` carries a method and a path: rank 2 takes the path.
     const withMethod = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S+)$/i.exec(inner);
     if (withMethod) push(found, "path", withMethod[1], m.index, 2);
-    else push(found, "symbol", inner, m.index, 1);
+    else pushSpan(found, "symbol", inner, m.index, 1);
   }
   const quoted = /["']([^"'\n]{1,80})["']/g;
   while ((m = quoted.exec(text)) !== null) {
     const inner = m[1].trim();
-    if (isCodeShaped(inner)) push(found, inner.startsWith("/") ? "path" : "symbol", inner, m.index, 1);
+    if (isCodeShaped(inner)) pushSpan(found, inner.startsWith("/") ? "path" : "symbol", inner, m.index, 1);
   }
 
   // Rank 2: an HTTP method and a path, unquoted.
@@ -225,7 +281,7 @@ export function extractCapabilities(brief: string): Capability[] {
     if (NOT_A_NAME.has(name.toLowerCase())) continue;
     const kind: CapabilityKind = name.startsWith("/") ? "path" : /^(?:command|subcommand|cli verb)$/i.test(m[0].split(/\s+/)[0]) ? "verb" : "symbol";
     // A path is a path whatever rank found it; the pass at the end re-checks.
-    push(found, kind, name, m.index, 5);
+    pushSpan(found, kind, name, m.index, 5);
   }
 
   // Rank 6: a bare code-shaped token. Weaker than every mark above, so it only
@@ -279,6 +335,12 @@ function definitionPatterns(name: string): RegExp[] {
     new RegExp(`^\\s*func\\s+(?:\\([^)]*\\)\\s*)?${n}\\s*\\(`),
     // Rust
     new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:const\\s+)?fn\\s+${n}\\b`),
+    // Rust types. A brief that names a type is naming the struct or the trait,
+    // and a tree that defines it there is not missing the capability.
+    new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|union|trait)\\s+${n}\\b`),
+    new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?type\\s+${n}\\b`),
+    // TS/TSX interfaces and type aliases, for the same reason.
+    new RegExp(`^\\s*(?:export\\s+)?(?:declare\\s+)?(?:interface|type)\\s+${n}\\b`),
     // Java/Kotlin/C#. A modifier is required: without one, a line that starts
     // with a call (`if ComputeFee(1000) != 10`) reads as a declaration, which is
     // how a call in a test file was being mistaken for a definition.
@@ -331,8 +393,10 @@ function findDefinition(dir: string, files: string[], capability: Capability): L
 /** The first call from a test file, in a sorted walk. */
 function findCall(dir: string, testFiles: string[], capability: Capability): Located | null {
   const n = escapeRe(capability.name);
-  // A call, not a mention: the name opens a call, optionally through a dot.
-  const callShape = new RegExp(`(?:^|[^\\w$.])${n}\\s*\\(|\\.\\s*${n}\\s*\\(`);
+  // A call, a method, or a use of a type's associated item: `merge(`, `.merge(`,
+  // `Interval::merge(`, `Interval::new(`. A type the brief names is exercised by
+  // naming it, and a tree whose tests do that is not missing the edge.
+  const callShape = new RegExp(`(?:^|[^\\w$.])${n}\\s*\\(|\\.\\s*${n}\\s*\\(|${n}\\s*::`);
   const literal = quoted(capability.name);
   const definitions = capability.kind === "symbol" ? definitionPatterns(capability.name) : [];
   for (const file of [...testFiles].sort()) {
@@ -394,6 +458,21 @@ function cite(at: Located): CriterionCitation {
 }
 
 /**
+ * The two strings the tool layer used to hand the verifier in place of a brief:
+ * `task ${taskId}` from the auto-verifier and "No specific requirements" from
+ * the verify tool. Both arrived as `requirements` and both came back as "the
+ * brief names nothing", which is a true statement about the handoff and a false
+ * one about the brief. Both callers now pass no brief at all; this stays as a
+ * guard, because a caller that fabricates a brief must not be believed.
+ */
+const TASK_REFERENCE = /^(?:task|job)\s*[:#-]?\s*(?:0x[0-9a-f]+|\d+)$/i;
+const NO_REQUIREMENTS = /^no specific requirements\.?$/i;
+
+function isPlaceholder(text: string): boolean {
+  return TASK_REFERENCE.test(text) || NO_REQUIREMENTS.test(text);
+}
+
+/**
  * Walk the one edge: is the capability the brief names defined in the tree, and
  * does any test file call it?
  *
@@ -403,7 +482,7 @@ function cite(at: Located): CriterionCitation {
  */
 export function reviewBrief(
   dir: string,
-  requirements: string,
+  requirements: string | null | undefined,
   files: string[],
   testFiles: string[]
 ): BriefReview {
@@ -411,7 +490,17 @@ export function reviewBrief(
   if (!brief) {
     return {
       status: "unresolved",
-      note: "no brief text was supplied, so no criterion was checked",
+      reason: "no_brief",
+      note: "no brief was available to the verifier, so nothing checked the deliverable against the task",
+      capability: null,
+      findings: [],
+    };
+  }
+  if (isPlaceholder(brief)) {
+    return {
+      status: "unresolved",
+      reason: "not_a_brief",
+      note: `the verifier was handed "${brief}", which is a reference to a task and not the brief, so nothing checked the deliverable against the task`,
       capability: null,
       findings: [],
     };
@@ -420,8 +509,9 @@ export function reviewBrief(
   if (!capability) {
     return {
       status: "unresolved",
+      reason: "names_nothing",
       note:
-        "brief names no resolvable capability (no code span, path, call shape or named symbol), so no criterion was checked",
+        "the brief was read and names no resolvable capability (no code span, path, call shape or named symbol), so no criterion was checked",
       capability: null,
       findings: [],
     };
@@ -430,8 +520,17 @@ export function reviewBrief(
   // A definition is a claim about the deliverable, so the test files are not
   // searched for one: a helper defined in a test is not the capability the
   // brief asked the tree to provide.
+  //
+  // A file can be both, and in Rust it usually is: the suite lives in the same
+  // file as the code, under `#[cfg(test)]`, so the caller lists that file as a
+  // test file. Dropping it from the definition search made every Rust crate look
+  // like it defined nothing the brief named. Integration tests under `tests/`
+  // stay excluded, because a helper defined there is still not the API.
   const testSet = new Set(testFiles);
-  const sourceFiles = files.filter((f) => !testSet.has(f));
+  const inlineTestSources = new Set(
+    testFiles.filter((f) => f.endsWith(".rs") && !/(?:^|\/)tests?\//.test(f))
+  );
+  const sourceFiles = files.filter((f) => !testSet.has(f) || inlineTestSources.has(f));
   const definition = findDefinition(dir, sourceFiles, capability);
   const call = findCall(dir, testFiles, capability);
   const label = capability.kind === "path" ? `endpoint ${capability.name}` : capability.kind === "verb" ? `CLI verb ${capability.name}` : capability.name;
@@ -439,6 +538,7 @@ export function reviewBrief(
   if (definition && call) {
     return {
       status: "checked",
+      reason: "checked",
       note: `${label} is defined at ${definition.path}:${definition.line} and called from ${call.path}:${call.line}`,
       capability,
       findings: [],
@@ -449,6 +549,7 @@ export function reviewBrief(
     const at = cite(definition);
     return {
       status: "checked",
+      reason: "checked",
       note: `${label} is defined at ${definition.path}:${definition.line} and no test file calls it`,
       capability,
       findings: [
@@ -468,6 +569,7 @@ export function reviewBrief(
     const at = cite(call);
     return {
       status: "checked",
+      reason: "checked",
       note: `${label} is called from ${call.path}:${call.line} and defined in no source file`,
       capability,
       findings: [
@@ -485,6 +587,7 @@ export function reviewBrief(
 
   return {
     status: "checked",
+    reason: "checked",
     note: `${label} is defined nowhere and called from no test file`,
     capability,
     findings: [

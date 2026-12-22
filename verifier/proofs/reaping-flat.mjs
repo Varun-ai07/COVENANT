@@ -14,6 +14,17 @@
  *   node verifier/proofs/reaping-flat.mjs --steps 100
  *   mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
  *
+ * Both of those only mean something where a leak is visible. On a host whose
+ * PID 1 reaps, a wrapper that does nothing at all also comes out flat, so the
+ * proof runs under leaky-namespace.mjs in CI, and the bare run there asserts
+ * that the environment leaks (--assert-leaks) before the wrapped run asserts
+ * that it does not:
+ *
+ *   node verifier/proofs/leaky-namespace.mjs \
+ *     node verifier/proofs/reaping-flat.mjs --steps 100 --assert-leaks
+ *   node verifier/proofs/leaky-namespace.mjs \
+ *     mcp/tools/covenant-init node verifier/proofs/reaping-flat.mjs --steps 100 --assert-flat
+ *
  * The counts are attributed, not raw: see lib/process-attribution.mjs. Only
  * processes this harness could have created are counted, so a kworker the kernel
  * starts mid-run cannot fail the proof and a leak cannot be hidden by host
@@ -49,6 +60,11 @@ const arg = (name, fallback) => {
 };
 const steps = Number(arg("steps", "100"));
 const assertFlat = process.argv.includes("--assert-flat");
+const assertLeaks = process.argv.includes("--assert-leaks");
+if (assertFlat && assertLeaks) {
+  console.error("reaping-flat: --assert-flat and --assert-leaks are opposite claims; pass one of them.");
+  process.exit(2);
+}
 
 // Without bubblewrap the steps run unnamespaced: there is no pid namespace to
 // leak, so the run can only show that host churn does not fail it. Say so, rather
@@ -79,7 +95,9 @@ for (let i = 0; i < steps; i++) {
 // wait is bounded: a leak does not settle, it only grows.
 const started = Date.now();
 let run = judge();
-while (Date.now() - started < 15_000 && run.grew.length > 0) {
+// Only a wrapper is expected to settle. A leak does not settle, it only grows, so
+// the run that is supposed to leak does not sit here for the whole wait.
+while (assertFlat && Date.now() - started < 15_000 && run.grew.length > 0) {
   await new Promise((r) => setTimeout(r, 250));
   run = judge();
 }
@@ -129,6 +147,27 @@ if (appeared.length === 0) {
     console.log(`  ${row.kind.padEnd(14)} ${where}`);
   }
   if (appeared.length > 40) console.log(`  ... ${appeared.length - 40} more not shown`);
+}
+
+if (assertLeaks) {
+  // The other direction of the same proof. A run in an environment that reaps
+  // on its own would be flat even under a wrapper that does nothing, so a flat
+  // bare run here is a failure of the environment, not a pass: it would make the
+  // wrapped run beside it evidence of nothing. Refuse to report one.
+  if (!namespaced) {
+    console.error(
+      "reaping-flat: --assert-leaks needs a pid namespace to leak, and bubblewrap is not available here.",
+    );
+    process.exit(2);
+  }
+  if (run.grew.length === 0) {
+    console.error(
+      "reaping-flat: nothing leaked in an environment built to leak: something above this run reaps orphans, " +
+        "so a flat run under the wrapper beside it would say nothing about the wrapper.",
+    );
+    process.exit(1);
+  }
+  console.log(`reaping-flat: leaks as expected: ${run.grew.map((g) => `${g.what} +${g.by}`).join(", ")}`);
 }
 
 if (assertFlat) {

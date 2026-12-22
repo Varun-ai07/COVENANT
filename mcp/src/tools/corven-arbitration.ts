@@ -572,8 +572,12 @@ async function signRuling(
       [disputeId, ruling, splitBps, chainId, address]
     )
   );
+  // The account object, not its address: a bare address makes viem fall back to
+  // the node's personal_sign, which the public Base Sepolia endpoints do not
+  // serve, so a ruling signature failed there every time. The object signs
+  // locally.
   return await walletClient.signMessage({
-    account: account.address,
+    account,
     message: { raw: packed },
   });
 }

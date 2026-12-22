@@ -290,6 +290,36 @@ export function getPublicClient(): any {
   return _publicClient;
 }
 
+/**
+ * A wallet client that refuses to sign with an address where an account belongs.
+ *
+ * viem reads a string account as "ask the node to sign": it sends personal_sign
+ * (or eth_sign) to the RPC. The public Base Sepolia endpoints do not serve that
+ * method, so the call fails in production - and succeeds on a local Hardhat node,
+ * which is exactly how a release that never worked against the real endpoint
+ * stayed green in the proofs. The guard makes the mistake fail where it is made,
+ * on any node, and names the fix.
+ */
+function guardSignMessage(client: any): any {
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === "signMessage") {
+        return (args: { account?: unknown }) => {
+          if (typeof args?.account === "string") {
+            throw new Error(
+              "signMessage needs the account object, not its address: a bare address makes viem ask the node to sign " +
+                "(personal_sign/eth_sign), which the public Base Sepolia endpoints do not serve. Pass account: getAccount()."
+            );
+          }
+          return target.signMessage(args);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 export function getWalletClient(): any {
   if (WALLET_MODE !== "autonomous") return null;
   const key = getPrivateKey();
@@ -297,11 +327,13 @@ export function getWalletClient(): any {
 
   if (!_walletClient) {
     _account = privateKeyToAccount(key as `0x${string}`);
-    _walletClient = createWalletClient({
-      account: _account,
-      chain: CHAIN,
-      transport: http(RPC_URL, { timeout: RPC_TIMEOUT_MS }),
-    });
+    _walletClient = guardSignMessage(
+      createWalletClient({
+        account: _account,
+        chain: CHAIN,
+        transport: http(RPC_URL, { timeout: RPC_TIMEOUT_MS }),
+      })
+    );
   }
   return _walletClient;
 }
