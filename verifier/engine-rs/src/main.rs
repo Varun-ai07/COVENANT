@@ -3393,6 +3393,12 @@ fn imports_own_code(root: &Path, rel: &str, text: &str) -> bool {
             if root_name.is_empty() {
                 continue;
             }
+            // A Python import names a top-level module, which is resolved from the
+            // tree root - `from src.calc import f1` in tests/test_calc.py is
+            // <tree>/src/calc.py, not <tree>/tests/src/calc.py. Checking only the
+            // test file's own directory made every such test look uncoupled, and
+            // once code_substance started requiring coupling the binary failed
+            // this case where the engine passes it.
             for candidate in [
                 dir.join(root_name),
                 dir.join(root_name).join("__init__.py"),
@@ -3401,6 +3407,13 @@ fn imports_own_code(root: &Path, rel: &str, text: &str) -> bool {
                 dir.join("src").join(format!("{root_name}.py")),
                 dir.join("lib").join(root_name),
                 dir.join("lib").join(format!("{root_name}.py")),
+                Path::new(root_name).to_path_buf(),
+                Path::new(root_name).join("__init__.py"),
+                Path::new(&format!("{root_name}.py")).to_path_buf(),
+                Path::new("src").join(root_name),
+                Path::new("src").join(format!("{root_name}.py")),
+                Path::new("lib").join(root_name),
+                Path::new("lib").join(format!("{root_name}.py")),
             ] {
                 if root.join(&candidate).exists() {
                     return true;
