@@ -66,6 +66,7 @@ import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
 import { runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
 import { reviewBrief, type BriefReview } from "./brief-criteria.js";
+import { bindBrief, type BriefCommitment } from "./brief-binding.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -368,6 +369,23 @@ export interface ScoreOptions {
    * `brief_unbound` instead of a pass that reads as a pass on the task.
    */
   requireBrief?: boolean;
+  /**
+   * The brief's own bytes, as the client wrote them. This is what gets judged
+   * against: `requirements` is the text the criterion review reads, and a caller
+   * that has the document hands it here so the same bytes are both hashed and
+   * read.
+   */
+  brief?: string | Uint8Array;
+  /**
+   * The commitment the task was created with, read from the chain by the caller.
+   *
+   * When this is present the run is bound to a task, and a brief that does not
+   * hash to it is refused (`brief_unbound`) instead of scored: a pass that was
+   * never compared to the task reads exactly like one that was. Absent means the
+   * caller is scoring a tree with no task behind it - the calibration corpus, a
+   * bare `verify <repo>` - and nothing about a brief is claimed.
+   */
+  briefCommitment?: BriefCommitment;
 }
 
 // ─── Policy ──────────────────────────────────────────────────
@@ -539,8 +557,48 @@ export async function verifyProject(
  */
 export async function scoreRepository(dir: string, options: ScoreOptions = {}): Promise<VerificationResult> {
   const depth = options.depth ?? "standard";
-  const requirements = options.requirements ?? "";
+  // The brief's bytes are what the commitment is over, so when the caller has
+  // them they are also the text the criterion review reads. One document, not
+  // two copies that can drift.
+  const requirements =
+    options.brief === undefined
+      ? options.requirements ?? ""
+      : typeof options.brief === "string"
+        ? options.brief
+        : Buffer.from(options.brief).toString("utf8");
   const repoUrl = options.repoUrl ?? dir;
+
+  // ── the brief, bound to the task ───────────────────────────
+  // This runs before anything about the tree is read, and before the sandbox and
+  // toolchain refusals below: an unbound brief is a fact about the task, not
+  // about this host or this tree, and a run that cannot say which document it is
+  // judging must not come back with a number that reads as a judgement. The
+  // design's rule (docs/verifier-v4-design.md §9) is a refusal, not a verdict.
+  let briefBinding: ReturnType<typeof bindBrief> | null = null;
+  if (options.briefCommitment) {
+    briefBinding = bindBrief(options.brief ?? options.requirements, options.briefCommitment);
+    if (briefBinding.status === "unbound") {
+      return refusalResult({
+        code: "brief_unbound",
+        detail: briefBinding.detail,
+        recommendation:
+          briefBinding.reason === "no_brief"
+            ? `Hand the verifier the brief the task was created with; it must hash to ${options.briefCommitment.hash}`
+            : "Score the deliverable against the brief the task was created with, or create a new task whose commitment matches the work",
+        repoUrl,
+        commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+        deliverableHash: hashTree(dir),
+        metrics: {
+          brief_commitment: options.briefCommitment.hash,
+          brief_source: options.briefCommitment.source,
+          brief_block: Number(options.briefCommitment.blockNumber),
+          ...(briefBinding.actual ? { brief_actual: briefBinding.actual } : {}),
+        },
+        commands: [],
+        secretFindings: [],
+      });
+    }
+  }
 
   const files = walk(dir);
   // A Rust crate keeps its tests inline, under #[cfg(test)], so a file is test

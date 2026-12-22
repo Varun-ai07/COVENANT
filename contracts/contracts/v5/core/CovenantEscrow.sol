@@ -189,6 +189,18 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
     // ═══════════════════════════════════════════════════════════════
 
     event TaskCreated(uint256 indexed taskId, address indexed client, bytes32 metaHash);
+    /// @notice The brief the task was created with, restated in the submission block.
+    /// @dev `submitWork` overwrites `task.metaHash` with the attestation hash, so
+    ///      after a submission `getTask` no longer reports what the client asked
+    ///      for. The creation value then survives only in the TaskCreated log of
+    ///      the creation block, which a verifier can reach only through a block
+    ///      search it has to bound. Emitting it here, in the block a verifier
+    ///      already looks at for the submission, puts the commitment where it is
+    ///      read: one event, no storage slot, no new selector, nothing to
+    ///      migrate. A task created before this event existed has only its
+    ///      TaskCreated log, and a reader that does not find this event has to
+    ///      fall back to that and say which path it took.
+    event TaskBriefBound(uint256 indexed taskId, bytes32 briefHash);
     event TaskFunded(uint256 indexed taskId, uint128 amount);
     event TaskSubmitted(uint256 indexed taskId, address indexed worker, bytes32 deliverableHash);
     /// @notice The portable record of a submission.
@@ -380,6 +392,11 @@ contract CovenantEscrow is OwnableUpgradeable, ReentrancyGuardUpgradeable, Pausa
         _checkAttestation(att, taskId, repoUrl, path, keyMaterial, workerSignature);
 
         bytes32 attestationHash = keccak256(abi.encode(att));
+
+        // The commitment the client made at creation, emitted before the line
+        // below destroys it. Read from storage, not from an argument, so what is
+        // announced is exactly the value the task was created with.
+        emit TaskBriefBound(taskId, task.metaHash);
 
         // CEI: state before the events, as everywhere else in this contract.
         task.status = TaskStatus.Submitted;
