@@ -1963,7 +1963,13 @@ fn command_dirs(step: &Step) -> Vec<PathBuf> {
         }
         dir = parent;
     }
-    if dir.exists() && !["/usr", "/usr/bin", "/bin", "/sbin", "/lib", "/lib64"].iter().any(|d| dir == Path::new(d)) {
+    // Never the temp root: a venv lives under /tmp, and binding /tmp read-only
+    // after the venv's writable bind shadows it, so pip then fails with "Read-only
+    // file system" on the venv's own site-packages.
+    let skip = [
+        "/", "/usr", "/usr/bin", "/bin", "/sbin", "/lib", "/lib64", "/tmp", "/var", "/etc", "/dev", "/proc", "/sys",
+    ];
+    if dir.exists() && !skip.iter().any(|d| dir == Path::new(d)) {
         out.push(dir.to_path_buf());
     }
     out
