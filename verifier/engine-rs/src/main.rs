@@ -1670,7 +1670,11 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // Per run, not per tree: a venv keyed by the tree is found again by the next
     // run, so the same tree proves different things depending on what is left in
     // the temp directory.
-    let venv = std::env::temp_dir().join(format!("covenant-venv-{}-{}", std::process::id(), now_secs()));
+    // A scratch directory named by random bytes, not by pid and the clock: two
+    // python plans starting in the same second in one process would share a venv,
+    // and the first one to finish would delete the other's interpreter. The engine
+    // has always named its venv with random bytes; this side now matches it.
+    let venv = std::env::temp_dir().join(format!("covenant-venv-{}", random_suffix()));
     if allow_install && !venv.join("bin/python").exists() {
         let _ = fs::create_dir_all(&venv);
         let _ = std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv).output();
@@ -1763,6 +1767,25 @@ fn record(kind: &'static str, label: &str, run: &Run) -> CommandRecord {
         output = output[cut..].to_string();
     }
     CommandRecord { kind, cmd: label.to_string(), exit: run.exit, output }
+}
+
+/// Twelve random bytes as hex, for naming a scratch directory nothing else shares.
+fn random_suffix() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 12];
+    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
+        Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        // A host without /dev/urandom still needs a name: pid plus nanoseconds is
+        // weaker, but it is only a scratch path.
+        Err(_) => format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ),
+    }
 }
 
 fn node_binary_dir() -> Option<PathBuf> {

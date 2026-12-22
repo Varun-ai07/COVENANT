@@ -3819,7 +3819,15 @@ async function mutationEvidence(
     };
     evidence.groups.push(record);
     const baselineStart = Date.now();
-    const baseline = await runInSandbox({ ...group.command }, SLOW_SUITE_MS, true);
+    let baseline = await runInSandbox({ ...group.command }, SLOW_SUITE_MS, true);
+    // One clean re-run before a baseline failure is believed. The same command
+    // passed the suite gate moments earlier, so a first failure is at least as
+    // likely to be the environment as the tree, and a retry that passes scores the
+    // sample normally. Only a second failure is evidence, and it is reported as a
+    // refusal that fails the gate by name - never as a pass.
+    if (!baseline.ok && !baseline.timedOut) {
+      baseline = await runInSandbox({ ...group.command }, SLOW_SUITE_MS, true);
+    }
     record.baselineMs = Date.now() - baselineStart;
     evidence.baselineMs = Math.max(evidence.baselineMs, record.baselineMs);
     if (baseline.timedOut || record.baselineMs > SLOW_SUITE_MS) {

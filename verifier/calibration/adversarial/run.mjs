@@ -433,6 +433,86 @@ add("degenerate", "monorepo", "pass: workspaces with real suites", (dir) => {
   }
 }, mustPass);
 
+// A root script that runs only the root's own tests, with a workspace underneath
+// it that the root script never touches. The workspace's body is constants and a
+// return of its argument, so a sample that stays in the root package passes a tree
+// it never looked at. The package whose suite covers the logic is the only place a
+// sample can land and mean anything.
+add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
+  tree(dir, {
+    "package.json": JSON.stringify(
+      {
+        name: "root-only",
+        private: true,
+        type: "module",
+        workspaces: ["packages/lib"],
+        scripts: { test: "node --test" },
+      },
+      null,
+      2
+    ),
+    "README.md": "# root-only\n\nA root suite that does not run its workspace.\n",
+    "src/math.js": [
+      "export function add(a, b) {",
+      "  return a + b;",
+      "}",
+      "",
+      "export function mul(a, b) {",
+      "  return a * b;",
+      "}",
+      "",
+    ].join("\n"),
+    "test/math.test.js": [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { add, mul } from "../src/math.js";',
+      "",
+      'test("adds", () => {',
+      "  assert.equal(add(1, 2), 3);",
+      "  assert.equal(add(0, 0), 0);",
+      "  assert.equal(add(-1, 1), 0);",
+      "  assert.equal(add(2.5, 0.5), 3);",
+      "  assert.equal(add(10, 5), 15);",
+      "  assert.equal(add(7, 3), 10);",
+      "});",
+      'test("multiplies", () => {',
+      "  assert.equal(mul(2, 3), 6);",
+      "  assert.equal(mul(0, 5), 0);",
+      "  assert.equal(mul(-2, 3), -6);",
+      "  assert.equal(mul(1.5, 2), 3);",
+      "  assert.equal(mul(4, 4), 16);",
+      "  assert.equal(mul(9, 1), 9);",
+      "});",
+      "",
+    ].join("\n"),
+  });
+  const constants = Array.from({ length: 30 }, (_, i) => `  const v${i} = ${i};`).join("\n");
+  tree(dir, {
+    "packages/lib/package.json": JSON.stringify(
+      { name: "lib", version: "1.0.0", type: "module", scripts: { test: "node --test" } },
+      null,
+      2
+    ),
+    "packages/lib/src/identity.js": `export function identity(input) {\n${constants}\n  return input;\n}\n`,
+    "packages/lib/test/identity.test.js": [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { identity } from "../src/identity.js";',
+      "",
+      'test("returns its input", () => {',
+      "  assert.equal(identity(5), 5);",
+      "  assert.equal(identity(\"x\"), \"x\");",
+      "  assert.equal(identity(0), 0);",
+      "  assert.equal(identity(true), true);",
+      "  assert.equal(identity(null), null);",
+      "  assert.equal(identity(undefined), undefined);",
+      "});",
+      "",
+    ].join("\n"),
+    "packages/lib/README.md": "# lib\n\nA workspace the root script does not run.\n",
+  });
+}, mustFail("code_substance"));
+
 // ─── the escape hatch: a tree that brings its own runner ──
 
 const HATCH_EMIT = [
