@@ -3664,6 +3664,25 @@ function packageCommand(dir: string, pkg: string, fallback: Command): { command:
   return { command: fallback, label: `${name}: the declared test command` };
 }
 
+/** A package's own build command, or null when it declares none. */
+function packageBuild(dir: string, pkg: string): Command | null {
+  try {
+    const declared = JSON.parse(readFileSync(join(dir, pkg, "package.json"), "utf-8"));
+    const script = declared?.scripts?.build;
+    if (typeof script !== "string" || script.trim() === "") return null;
+    const nodeDir = dirname(whichBinary("node") ?? process.execPath);
+    return {
+      cmd: whichBinary("npm") ?? "npm",
+      args: ["run", "build"],
+      cwd: join(dir, pkg),
+      binds: [dir],
+      env: { PATH: `${nodeDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` },
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Candidate mutants, grouped by the package whose suite would prove them. */
 function mutationGroups(dir: string, files: string[], testFiles: string[], fallback: Command): MutationGroup[] {
   const known = new Set(files);
@@ -3819,6 +3838,18 @@ async function mutationEvidence(
       }
     }
   }
+  // Put the artefacts back. A package's suite usually builds first, so a mutant
+  // run leaves a dist/ compiled from mutated source, and restoring the source
+  // does not rebuild it: the tree would be left with a binary that does not match
+  // its own code, which is how the CLI proof failed after its verifier section
+  // passed. The build runs once per package that declares one.
+  for (const group of evidence.groups) {
+    if (group.refused !== undefined) continue;
+    const build = packageBuild(dir, group.key);
+    if (build === null) continue;
+    await runInSandbox(build, BUILD_TIMEOUT_MS);
+  }
+
   const usable = evidence.groups.some((g) => g.refused === undefined);
   if (!usable && evidence.groups.length > 0) {
     evidence.tooSlow = `no package's suite could be used: ${evidence.groups
