@@ -79,3 +79,32 @@ test("a dead endpoint that never comes back gives up with the task still unhandl
   assert.equal(calls, 4, "bounded, not infinite");
   assert.equal(result.attempts, 4);
 });
+
+// The verdict write on the free Base Sepolia endpoint: the transaction never
+// reached the chain, and the nonce-only retry did not recognise it, so the
+// verdict was reported as lost and the task stayed unpayable.
+const throttled = () =>
+  Object.assign(new Error("HTTP request failed.\n\nStatus: 429\nURL: https://sepolia.base.org"), {
+    shortMessage: "HTTP request failed.",
+    details: "Too Many Requests",
+  });
+
+test("a throttled endpoint is a transport failure, not a verdict", () => {
+  assert.equal(classifyWriteError(throttled()), "transport");
+});
+
+test("a throttled verdict write is retried with backoff and lands", async () => {
+  const delays: number[] = [];
+  let calls = 0;
+  const result = await writeWithRetry(
+    async () => {
+      calls++;
+      if (calls < 3) throw throttled();
+      return "0xverdict";
+    },
+    { attempts: 6, baseDelayMs: 1000, maxDelayMs: 20_000, sleep: async (ms) => { delays.push(ms); } }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(calls, 3, "the throttled attempts are resent, not dropped");
+  assert.deepEqual(delays, [1000, 2000], "the wait grows between attempts");
+});

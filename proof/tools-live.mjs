@@ -15,7 +15,7 @@
  * Every check prints PASS or FAIL with its evidence. The script exits non-zero
  * when any check fails.
  */
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -159,6 +159,39 @@ async function withServer(key, fn) {
 
 const txOf = (text) => (text.match(/0x[0-9a-f]{64}/i) || [])[0] ?? "";
 
+// The public key a submission names. The escrow checks only that the bytes are
+// there and that the attestation's fingerprint is their sha256; a real commit
+// signature is the verifier's business, not this proof's.
+const KEY_DIR = mkdtempSync(join(tmpdir(), "tools-live-key-"));
+const COMMIT_KEY = join(KEY_DIR, "commit-key.pub");
+writeFileSync(COMMIT_KEY, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILtoolsLiveProofKeyOnly00000000000000000 tools-live\n");
+
+/**
+ * Submit through the MCP server, the way a worker's client does.
+ *
+ * This proof used to submit by calling the escrow itself, and that is how the
+ * tool's own attestation went unproven: it was built with issuedAt 0, so every
+ * submission through the tool reverted AttestationNotFresh while this script
+ * stayed green. The tool is the surface a user has; the tool is what this calls.
+ */
+async function submitViaTool(key, id) {
+  const { fakeGitIds } = await import("./lib/attestation.mjs");
+  const ids = fakeGitIds(`tools-live-${id}`);
+  return withServer(key, async (call) => {
+    const r = await call("corven_task", {
+      action: "submit",
+      taskId: Number(id),
+      deliverableHash: `https://github.com/example/tool-layer-${id}`,
+      commit: ids.commit,
+      tree: ids.tree,
+      path: "",
+      commitKey: COMMIT_KEY,
+      confirm: true,
+    });
+    return { isError: r.isError, text: r.text, tx: txOf(r.text) };
+  });
+}
+
 async function main() {
   await register(worker);
   await register(client);
@@ -197,6 +230,46 @@ async function main() {
     record(!r.isError, "corven_task claim", r.isError ? r.text.slice(0, 300) : txOf(r.text));
   });
 
+  // --- submit and release through the tool layer ------------------------------
+  // Both of these were broken in the shipped package and neither was covered
+  // here: submit was called on the escrow directly, and release was not called
+  // at all. They run through the MCP server now, so a regression is red in CI.
+  const toolSubmitTask = await newTask({ from: client, to: worker });
+  const toolSubmit = await submitViaTool(KEYS.worker, toolSubmitTask.id);
+  record(
+    !toolSubmit.isError && Boolean(toolSubmit.tx),
+    "corven_task submit",
+    toolSubmit.isError ? toolSubmit.text.slice(0, 300) : toolSubmit.tx
+  );
+  {
+    const t = await escrow.getTask(toolSubmitTask.id);
+    // TaskStatus: None 0, Created 1, Funded 2, Submitted 3, Disputed 4, Completed 5.
+    record(Number(t.status) === 3, "corven_task submit leaves the task Submitted", `status=${Number(t.status)}`);
+  }
+
+  const releaseTask = await newTask({ from: client, to: worker });
+  const releaseSubmit = await submitViaTool(KEYS.worker, releaseTask.id);
+  record(
+    !releaseSubmit.isError,
+    "corven_task submit (release leg)",
+    releaseSubmit.isError ? releaseSubmit.text.slice(0, 300) : releaseSubmit.tx
+  );
+  await recordVerdict(releaseTask.id, 90);
+  const workerBefore = await provider.getBalance(worker.address);
+  await withServer(KEYS.client, async (call) => {
+    const r = await call("corven_task", { action: "verify", taskId: Number(releaseTask.id), confirm: true });
+    record(!r.isError, "corven_task verify (release)", r.isError ? r.text.slice(0, 300) : txOf(r.text));
+  });
+  {
+    const t = await escrow.getTask(releaseTask.id);
+    const workerAfter = await provider.getBalance(worker.address);
+    record(
+      Number(t.status) === 5 && workerAfter > workerBefore,
+      "release completes the task and pays the worker",
+      `status=${Number(t.status)} worker ${ethers.formatEther(workerBefore)} -> ${ethers.formatEther(workerAfter)}`
+    );
+  }
+
   // --- the client's paths -----------------------------------------------------
   await withServer(KEYS.client, async (call) => {
     const refund = await call("corven_task", { action: "refund", taskId: Number(refundTask.id), confirm: true });
@@ -204,7 +277,7 @@ async function main() {
 
     const read = await call("corven_task", { action: "verdict", taskId: Number(claimTask.id) });
     record(
-      !read.isError && /Passes:\s*true/i.test(read.text) && /Threshold When Accepted:\s*70/i.test(read.text),
+      !read.isError && /Passes:\s*(true|yes)/i.test(read.text) && /Threshold When Accepted:\s*80/i.test(read.text),
       "corven_task verdict",
       read.text.replace(/\s+/g, " ").slice(0, 220)
     );
@@ -232,6 +305,13 @@ async function main() {
 
   // --- the arbiter / escrow owner's paths -------------------------------------
   await withServer(KEYS.owner, async (call) => {
+    // A ruling is only worth what is behind it: submitRuling refuses an arbiter
+    // whose free bond does not cover the dispute (the larger of 0.002 ETH and
+    // 5% of the task amount). The bond landed after this proof was written, so
+    // it was never posted here and every ruling reverted ArbiterNotBonded.
+    const bond = await call("corven_arbitration", { action: "post_bond", amount: "0.02", confirm: true });
+    record(!bond.isError, "corven_arbitration post_bond", bond.isError ? bond.text.slice(0, 300) : txOf(bond.text));
+
     const window = await call("corven_arbitration", { action: "void_window" });
     record(!window.isError && /Seconds:\s*\d+/i.test(window.text), "corven_arbitration void_window", window.text.replace(/\s+/g, " ").slice(0, 200));
 
@@ -244,6 +324,10 @@ async function main() {
     const split = await call("corven_arbitration", { action: "split_bps", disputeId: Number(ruleDisputeId) });
     record(!split.isError && /Worker Split Bps:\s*6000/i.test(split.text), "corven_arbitration split_bps", split.text.replace(/\s+/g, " ").slice(0, 160));
 
+    // A ruling is a proposal for the challenge window, not a payout: settle
+    // reverts RulingDelayNotPassed until the window has run. Nothing advanced
+    // the clock here before, so this leg had never settled anything.
+    await advance(3 * 24 * 3600);
     const settle = await call("corven_arbitration", { action: "settle", disputeId: Number(ruleDisputeId), confirm: true });
     record(!settle.isError, "corven_arbitration settle", settle.isError ? settle.text.slice(0, 300) : txOf(settle.text));
 
@@ -382,8 +466,12 @@ async function main() {
     ["uint256", "uint8", "uint16", "uint256", "address"],
     [v5Dispute, 2, 0, 31337, ARB]
   );
+  // Same bond rule as the tool path above: a ruling without bond behind it reverts.
+  await sdkTx("SDKv5 postArbiterBond", v5AsOwner.postArbiterBond(ethers.parseEther("0.01")));
   const rulingSig = await owner.signMessage(ethers.getBytes(packed));
   await sdkTx("SDKv5 submitRuling", v5AsOwner.submitRuling(v5Dispute, 2, 0, rulingSig));
+  // Same challenge window as the tool path: the ruling is not payable until it runs.
+  await advance(3 * 24 * 3600);
   try {
     record((await v5AsOwner.splitBpsOf(v5Dispute)) === 0, "SDKv5 splitBpsOf", String(await v5AsOwner.splitBpsOf(v5Dispute)));
   } catch (e) {

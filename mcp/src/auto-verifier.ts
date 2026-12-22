@@ -1480,19 +1480,38 @@ export class AutoVerifier {
       });
 
       const walletClient = this.walletClient;
-      const hash = await sendSerialised<Hash>(
-        this.writes,
+      // A throttled endpoint is a transport failure, not a lost verdict: the
+      // transaction never reached the chain, so it is resent with backoff. The
+      // free Base Sepolia endpoint answered "Too Many Requests" once and the
+      // verdict was dropped, leaving a scored task nobody could pay; the nonce
+      // retry alone never covered a 429 because it only looks for nonce races.
+      const write = await writeWithRetry(
         () =>
-          walletClient.writeContract({
-            address: COVENANT_ESCROW,
-            abi: ESCROW_ABI,
-            functionName: "submitVerdict",
-            args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
-            chain: this.chain,
-            account: walletClient.account,
-          }),
-        { onRetry: (n, err) => console.error(`[AutoVerifier] Task ${job.taskId}: verdict write lost a nonce race (attempt ${n}), resending: ${err instanceof Error ? err.message : err}`) }
+          sendSerialised<Hash>(
+            this.writes,
+            () =>
+              walletClient.writeContract({
+                address: COVENANT_ESCROW,
+                abi: ESCROW_ABI,
+                functionName: "submitVerdict",
+                args: [message.taskId, message.score, message.nonce, message.issuedAt, signature],
+                chain: this.chain,
+                account: walletClient.account,
+              }),
+            { onRetry: (n, err) => console.error(`[AutoVerifier] Task ${job.taskId}: verdict write lost a nonce race (attempt ${n}), resending: ${err instanceof Error ? err.message : err}`) }
+          ),
+        {
+          attempts: 6,
+          baseDelayMs: 1000,
+          maxDelayMs: 20_000,
+          onAttempt: (n, kind, err) =>
+            console.error(
+              `[AutoVerifier] Task ${job.taskId}: verdict write attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`
+            ),
+        }
       );
+      if (!write.ok) throw write.error;
+      const hash = write.value;
 
       job.verdictTx = hash;
       console.error(`[AutoVerifier] Task ${job.taskId}: verdict ${message.score}/100 submitted (${result.verdict}). TX: ${hash}`);
