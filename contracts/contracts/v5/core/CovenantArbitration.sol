@@ -116,6 +116,10 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     event ArbiterBondPosted(address indexed arbiter, uint256 amount);
     event ArbiterBondWithdrawn(address indexed arbiter, uint256 amount);
     event RulingChallenged(uint256 indexed disputeId, address indexed challenger, uint256 bond);
+    /// @notice A challenge bond went back to the challenger because the dispute it
+    ///         was filed against was voided. Nothing was decided, so nothing is
+    ///         forfeited - the same rule the stakes follow.
+    event ChallengeBondReturned(uint256 indexed disputeId, address indexed challenger, uint256 amount);
     /// @notice `upheld` true means the appeal kept the ruling, so the challenger paid.
     event AppealResolved(uint256 indexed disputeId, uint16 clientBps, bool upheld, uint256 slashToChallenger, uint256 slashToOther);
     event RulingDelayUpdated(uint256 delay);
@@ -343,6 +347,14 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
     ///      stays Disputed, and the escrow owner settles it through
     ///      CovenantEscrow.settleDisputedTask(). Nobody should read a void as the
     ///      task having been decided.
+    ///      A void also ends everything that was hanging off the dispute: an open
+    ///      challenge and the bond behind it, and the arbiter bond the ruling tied
+    ///      up. Nothing was decided, so nothing is forfeited - the challenger gets
+    ///      its bond back in full and the arbiter's commitment is released. Leaving
+    ///      those behind was a real defect: the challenger's bond stayed counted in
+    ///      `bondsHeld` (so the contract claimed to owe money it had no ledger entry
+    ///      for) and the arbiter's bond stayed committed to a dispute that no longer
+    ///      existed (so `withdrawArbiterBond` could never free it).
     function voidDispute(uint256 disputeId) external nonReentrant {
         DisputeStorage storage dispute = _disputes[disputeId];
         if (dispute.taskId == 0) revert DisputeNotFound();
@@ -350,6 +362,14 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
 
         bool byWindow = false;
         if (msg.sender == arbiter || msg.sender == owner()) {
+            // An open challenge is a question for the appeal court, and the arbiter
+            // is the party that question is about. Voiding would let the arbiter
+            // erase a challenge to its own ruling and keep the bond it would have
+            // lost, so only the court itself (the owner) may void a challenged
+            // dispute. The cost is liveness, not safety: an owner that will not
+            // answer the appeal leaves it open, which is the freeze an owner can
+            // already cause by not ruling.
+            if (challengeOpen[disputeId] && msg.sender != owner()) revert ChallengePending();
             // Unchanged rule: a live dispute is settled through a ruling, not voided.
             (, , , , uint8 status, , ) = _getTask(dispute.taskId);
             if (status == uint8(TaskStatus.Disputed)) revert NotDisputable();
@@ -366,6 +386,18 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         uint96 clientStake = dispute.clientStake;
         uint96 workerStake = dispute.workerStake;
 
+        // Everything that hung off this dispute goes with it. Read the challenge
+        // fields before clearing them: the bond is still in `bondsHeld` and still
+        // the challenger's money until this block moves it.
+        uint256 challengeStake = challengeBond[disputeId];
+        address challengerAddr = challenger[disputeId];
+        challengeBond[disputeId] = 0;
+        challengeOpen[disputeId] = false;
+        if (challengeStake > 0) bondsHeld -= challengeStake;
+        // A ruling that will never settle must not keep the arbiter's bond
+        // committed; `committedBonds` is what caps `withdrawArbiterBond`.
+        _releaseArbiterBond(disputeId);
+
         dispute.settled = true;
         openDisputeOfTask[dispute.taskId] = 0;
         dispute.clientStake = 0;
@@ -379,6 +411,11 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         if (workerStake > 0) {
             (bool workerOk, ) = worker.call{value: workerStake}("");
             require(workerOk, "worker stake return failed");
+        }
+        if (challengeStake > 0) {
+            (bool challengerOk, ) = challengerAddr.call{value: challengeStake}("");
+            require(challengerOk, "challenge bond return failed");
+            emit ChallengeBondReturned(disputeId, challengerAddr, challengeStake);
         }
 
         emit DisputeVoided(disputeId, clientStake, workerStake);
@@ -615,6 +652,9 @@ contract CovenantArbitration is OwnableUpgradeable, ReentrancyGuardUpgradeable, 
         if (appealResolved[disputeId]) revert AlreadyResolved();
 
         DisputeStorage storage dispute = _disputes[disputeId];
+        // A voided dispute has no appeal: its challenge and its bond were returned
+        // when it was voided, and there is nothing left for the court to decide.
+        if (dispute.settled) revert AlreadySettled();
         (address client, address worker, , , , , ) = _getTask(dispute.taskId);
         if (msg.sender == client || msg.sender == worker) revert Unauthorized();
         uint16 ruledBps = _ruledClientBps(dispute);
