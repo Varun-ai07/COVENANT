@@ -3766,7 +3766,11 @@ async function mutationEvidence(
       continue;
     }
     if (!baseline.ok) {
-      record.refused = "its suite does not pass on the unmutated tree";
+      // Quote what it said. A refusal that only says "does not pass" hides the
+      // difference between a suite that fails and a suite that never started, and
+      // that difference has cost two CI runs already.
+      const said = firstFailure(`${baseline.stdout}\n${baseline.stderr}`) ?? "it printed no failure";
+      record.refused = `its suite does not pass on the unmutated tree: ${said.slice(0, 160)}`;
       continue;
     }
     const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
