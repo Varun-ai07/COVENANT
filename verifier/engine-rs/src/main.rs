@@ -828,15 +828,42 @@ fn score(job: &Job) -> Result<Result_, String> {
         weight: weight("assertions"),
         detail: format!("{real_assertions} real assertions, {executed} executed tests"),
     });
+    // Evidence that the suite proves the logic, for trees small enough that a
+    // line count inside a function body could be padded cheaply.
+    let mut mutation: Option<MutationEvidence> = None;
+    if let Some(test) = &test_step {
+        let suite_passed = gates.iter().find(|g| g.id == "tests_execute").map(|g| g.passed).unwrap_or(false);
+        if suite_passed && reviewable_loc < MUTATION_ABOVE {
+            let evidence = mutation_evidence(&tree, test, &source_files_v);
+            metrics.insert("mutation_attempted".into(), evidence.attempted.into());
+            metrics.insert("mutation_killed".into(), evidence.killed.into());
+            mutation = Some(evidence);
+        }
+    }
+    let mutation_ok = match &mutation {
+        None => true,
+        Some(m) => m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted),
+    };
+    let mutation_detail = match &mutation {
+        None => "; mutation: not run (large tree, or no suite to run)".to_string(),
+        Some(m) => {
+            let survivors = if m.survivors.is_empty() {
+                String::new()
+            } else {
+                format!(", survivors {}", m.survivors.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+            };
+            format!("; mutation: {}/{} mutants killed{}", m.killed, m.attempted, survivors)
+        }
+    };
     gates.push(Gate {
         id: "code_substance",
-        // Substance is the logic inside functions and methods, and only when the
-        // suite touches the tree's own code: a line count measured size, which
-        // passed padding and refused a small complete module.
-        passed: reviewable_loc >= REVIEWABLE_LOGIC_FLOOR && source_files >= 1 && coupled_files > 0,
+        // Substance is the logic inside functions and methods, and for a small
+        // tree it is the logic the suite proves: a line count measured size,
+        // which passed padding and refused a small complete module.
+        passed: reviewable_loc >= REVIEWABLE_LOGIC_FLOOR && source_files >= 1 && mutation_ok,
         weight: weight("code_substance"),
         detail: format!(
-            "{reviewable_loc} logic lines inside functions and methods ({source_loc} source lines across {source_files} files), {coupled_files} of {test_files} test files touch the repo's own code"
+            "{reviewable_loc} logic lines inside functions and methods ({source_loc} source lines across {source_files} files){mutation_detail}"
         ),
     });
     let empty_ratio = if test_files == 0 { 1.0 } else { empty_files as f64 / test_files as f64 };
@@ -2732,6 +2759,175 @@ fn logic_lines(root: &Path, files: &[String], tests: bool) -> usize {
 /// agree with it: parity compares the two on the same tree. Python blocks are
 /// read by indentation, everything else by brace depth, and a definition line
 /// counts on its own so a file of one-line arrows is not invisible.
+// ─── mutation evidence ──────────────────────────────────────
+
+/// Same evidence path as the TypeScript engine: break a statement inside a
+/// callable body, run the project's own test command against a copy, and require
+/// the suite to notice. A test that only imports the module, or asserts around a
+/// body that computes nothing, lets every mutant live.
+const MUTATION_ATTEMPTS: usize = 4;
+const MUTATION_REQUIRED: usize = 2;
+const MUTATION_ABOVE: usize = 200;
+const MUTATION_BUDGET_MS: u64 = 60_000;
+const MUTANT_TIMEOUT_MS: u64 = 10_000;
+
+struct Mutant {
+    file: String,
+    line: usize,
+    after: String,
+}
+
+struct MutationEvidence {
+    attempted: usize,
+    killed: usize,
+    survivors: Vec<String>,
+}
+
+fn mutate_line(line: &str) -> Option<String> {
+    let bytes: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == '.') {
+                end += 1;
+            }
+            let prev_ok = start == 0 || !(bytes[start - 1].is_alphanumeric() || bytes[start - 1] == '_');
+            if prev_ok {
+                let text: String = bytes[start..end].iter().collect();
+                if let Ok(value) = text.parse::<f64>() {
+                    let next = if value.fract() == 0.0 {
+                        format!("{}", value as i64 + 1)
+                    } else {
+                        format!("{}", value + 0.5)
+                    };
+                    let mut out = String::new();
+                    out.extend(&bytes[..start]);
+                    out.push_str(&next);
+                    out.extend(&bytes[end..]);
+                    return Some(out);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    for (from, to) in [
+        ("!==", "==="),
+        ("===", "!=="),
+        ("!=", "=="),
+        ("==", "!="),
+        (">=", "<"),
+        ("<=", ">"),
+        (">", "<="),
+        ("<", ">="),
+    ] {
+        if let Some(pos) = line.find(from) {
+            let mut out = String::from(&line[..pos]);
+            out.push_str(to);
+            out.push_str(&line[pos + from.len()..]);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn mutant_sites(root: &Path, files: &[String]) -> Vec<Mutant> {
+    let mut by_file: Vec<Vec<Mutant>> = Vec::new();
+    for file in files {
+        let Some(text) = read_text(&root.join(file)) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let mut found: Vec<Mutant> = Vec::new();
+        for index in callable_scan(&text, file).1 {
+            let Some(line) = lines.get(index) else { continue };
+            if !is_code_line(line) {
+                continue;
+            }
+            if let Some(after) = mutate_line(line) {
+                if after != *line {
+                    found.push(Mutant { file: file.clone(), line: index, after });
+                }
+            }
+        }
+        if !found.is_empty() {
+            by_file.push(found);
+        }
+    }
+    let mut out: Vec<Mutant> = Vec::new();
+    let mut round = 0;
+    while out.len() < MUTATION_ATTEMPTS {
+        let mut added = false;
+        for found in &by_file {
+            if let Some(m) = found.get(round) {
+                out.push(Mutant { file: m.file.clone(), line: m.line, after: m.after.clone() });
+                added = true;
+                if out.len() >= MUTATION_ATTEMPTS {
+                    break;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+    out
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    let _ = fs::create_dir_all(dst);
+    let Ok(entries) = fs::read_dir(src) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => copy_tree(&from, &to),
+            Ok(t) if t.is_file() => {
+                let _ = fs::copy(&from, &to);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mutation_evidence(root: &Path, step: &Step, files: &[String]) -> MutationEvidence {
+    let sites = mutant_sites(root, files);
+    let started = std::time::Instant::now();
+    let mut evidence = MutationEvidence { attempted: 0, killed: 0, survivors: Vec::new() };
+    for mutant in sites {
+        if started.elapsed().as_millis() as u64 > MUTATION_BUDGET_MS {
+            break;
+        }
+        let copy = std::env::temp_dir().join(format!("covenant-mutant-{}-{}", std::process::id(), evidence.attempted));
+        let _ = fs::remove_dir_all(&copy);
+        copy_tree(root, &copy);
+        let path = copy.join(&mutant.file);
+        if let Some(original) = read_text(&path) {
+            let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
+            if let Some(slot) = lines.get_mut(mutant.line) {
+                *slot = mutant.after.clone();
+            }
+            let _ = fs::write(&path, lines.join("\n"));
+            let remaining = MUTATION_BUDGET_MS.saturating_sub(started.elapsed().as_millis() as u64).max(1_000);
+            let run = run_step(step, &copy, MUTANT_TIMEOUT_MS.min(remaining));
+            evidence.attempted += 1;
+            if run.ok {
+                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
+            } else {
+                evidence.killed += 1;
+            }
+        }
+        let _ = fs::remove_dir_all(&copy);
+    }
+    evidence
+}
+
 fn callable_logic_lines(root: &Path, files: &[String]) -> usize {
     files
         .iter()
@@ -2740,43 +2936,56 @@ fn callable_logic_lines(root: &Path, files: &[String]) -> usize {
 }
 
 fn callable_lines(text: &str, file: &str) -> usize {
+    callable_scan(text, file).0
+}
+
+/// The callable scanner, exposing the body lines it counted so mutation can pick
+/// from them. Same shape as the TypeScript engine's `callableScan`, and it has to
+/// agree with it: parity compares the two on the same tree.
+fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>) {
     if file.to_lowercase().ends_with(".py") {
         let mut count = 0usize;
-        let mut def_indent: Option<usize> = None;
-        for raw in text.lines() {
+        let mut bodies: Vec<usize> = Vec::new();
+        let mut defs: Vec<usize> = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
             if raw.trim().is_empty() {
                 continue;
             }
             let indent = raw.len() - raw.trim_start().len();
             let line = raw.trim();
-            if let Some(d) = def_indent {
+            while let Some(&d) = defs.last() {
                 if indent <= d {
-                    def_indent = None;
+                    defs.pop();
+                } else {
+                    break;
                 }
             }
             if is_callable_start(line) {
-                def_indent = Some(indent);
+                defs.push(indent);
                 count += 1;
                 continue;
             }
-            if def_indent.map(|d| indent > d).unwrap_or(false) && is_code_line(line) {
+            if defs.last().map(|d| indent > *d).unwrap_or(false) && is_code_line(line) {
                 count += 1;
+                bodies.push(index);
             }
         }
-        return count;
+        return (count, bodies);
     }
 
     let mut count = 0usize;
+    let mut body_lines: Vec<usize> = Vec::new();
     let mut depth: i32 = 0;
     let mut bodies: Vec<i32> = Vec::new();
     let mut pending = false;
-    for raw in text.lines() {
+    for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
         let callable = is_callable_start(line);
         if callable {
             count += 1;
         } else if !bodies.is_empty() && is_code_line(line) {
             count += 1;
+            body_lines.push(index);
         }
         let stripped = strip_literals(line);
         let opens = stripped.matches('{').count() as i32;
@@ -2786,7 +2995,9 @@ fn callable_lines(text: &str, file: &str) -> usize {
             pending = false;
         } else if callable {
             pending = !stripped.trim_end().ends_with(';');
-        } else if pending {
+        } else if pending && stripped.contains(';') {
+            // A declaration that ends in a semicolon has no body; anything else is
+            // a parameter list or return type still wrapping toward its `{`.
             pending = false;
         }
         depth = (depth + opens - closes).max(0);
@@ -2798,7 +3009,7 @@ fn callable_lines(text: &str, file: &str) -> usize {
             }
         }
     }
-    count
+    (count, body_lines)
 }
 
 /// A line that carries code: not blank, not a comment, not punctuation alone.
