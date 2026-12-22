@@ -1737,7 +1737,11 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
             deps.push(name);
         }
     }
-    let wheelhouse = std::env::temp_dir().join("covenant-wheels");
+    // The same cache root the engine uses: wheels fetched by one engine are found
+    // by the other, and a warm cache means a run that needs no network behaves the
+    // same in both. A private wheelhouse made this binary install pytest from the
+    // network every time, and where that fails the venv has no pytest at all.
+    let wheelhouse = std::env::temp_dir().join("covenant-verify-cache").join("wheels");
     if allow_install {
         // A bind of a directory that does not exist fails the whole run, and pip
         // would create it only inside the namespace, where the next step cannot
@@ -1759,6 +1763,9 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         // The virtualenv is the interpreter this step runs, so it has to be in the
         // namespace; the wheelhouse is where the next step finds the wheels.
         dl.binds = vec![wheelhouse.clone()];
+        // The engine keeps pip's cache under the same root; without it every run
+        // re-downloads and a run that cannot reach the index has no wheels.
+        dl.env.push(("PIP_CACHE_DIR".into(), std::env::temp_dir().join("covenant-verify-cache").join("pip").to_string_lossy().to_string()));
         dl.ro_binds = venv_bind.clone();
         install.push(dl);
         let mut local = vec![
