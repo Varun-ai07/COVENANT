@@ -91,6 +91,14 @@ export interface Capability {
   kind: CapabilityKind;
   /** The token as the brief spelled it, normalised to its code form. */
   name: string;
+  /**
+   * The type the brief attached it to, when it wrote one: `Interval` in
+   * `Interval::merge`. A method name alone is not the capability the brief
+   * named: `merge` exists on every cache, queue and map in the world, so
+   * resolving it without its receiver passes a tree that never had an
+   * `Interval`, and reports the absence of a symbol the brief never named.
+   */
+  scope?: string;
   /** Where in the brief it was found, for the report. 1-based character offset. */
   offset: number;
   /** The rank that selected it, so a reader can see why this token won. */
@@ -205,19 +213,25 @@ function normalise(raw: string): string {
  * wrong symbol in front of a client, which is worse than the silence it would
  * replace.
  */
-function normaliseSpan(raw: string): string {
+function splitSpan(raw: string): { name: string; scope?: string } {
   let token = raw.trim();
   // `parse_duration(&str)` -> `parse_duration`
   const call = /^([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\(/.exec(token);
   if (call) token = call[1];
-  // `Interval::merge` -> `merge`: the tree defines the method, not the path.
-  if (/^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+$/.test(token)) token = token.slice(token.lastIndexOf("::") + 2);
-  return token;
+  // `Interval::merge` keeps both halves: the tree defines the method inside a
+  // type, and the type is part of what the brief asked for.
+  const parts = token.split("::");
+  if (parts.length > 1) return { name: parts[parts.length - 1], scope: parts[parts.length - 2] };
+  return { name: token };
 }
 
 /** A capability the brief marked itself: the span's code form, not its prose. */
 function pushSpan(list: Capability[], kind: CapabilityKind, raw: string, offset: number, rank: number): void {
-  push(list, kind, normaliseSpan(raw), offset, rank);
+  const { name, scope } = splitSpan(raw);
+  const token = normalise(name);
+  if (!acceptableName(token)) return;
+  const receiver = scope && acceptableName(scope) ? scope : undefined;
+  list.push({ kind, name: token, ...(receiver ? { scope: receiver } : {}), offset, rank });
 }
 
 function push(list: Capability[], kind: CapabilityKind, name: string, offset: number, rank: number): void {
@@ -365,16 +379,94 @@ function quoted(name: string): RegExp {
   return new RegExp(`["'\`]${n}["'\`]`);
 }
 
+/** The last line of the braced block that opens at or after `from`, or null. */
+function blockEnd(lines: string[], from: number): number | null {
+  let depth = 0;
+  let started = false;
+  for (let j = from; j < lines.length; j++) {
+    for (const ch of lines[j]) {
+      if (ch === "{") {
+        depth++;
+        started = true;
+      } else if (ch === "}") {
+        depth--;
+      }
+    }
+    if (started && depth <= 0) return j;
+    // No brace within three lines: a declaration without a body, such as a
+    // trait signature or `#[cfg(test)] mod tests;`.
+    if (!started && j > from + 2) return null;
+  }
+  return null;
+}
+
+/**
+ * The line ranges of every block that declares `scope`: a Rust `impl`, a class,
+ * a struct, an interface, an object. A method is a definition of the brief's
+ * capability only inside the type the brief named.
+ */
+function typeBlockRanges(lines: string[], scope: string): Array<[number, number]> {
+  const s = escapeRe(scope);
+  const opens = new RegExp(
+    `^\\s*(?:` +
+      `impl(?:<[^>]*>)?\\s+(?:[\\w:<>]+\\s+for\\s+)?${s}\\b` +
+      `|(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?class\\s+${s}\\b` +
+      `|(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|union|trait)\\s+${s}\\b` +
+      `|(?:export\\s+)?(?:declare\\s+)?(?:interface|type)\\s+${s}\\b` +
+      `|object\\s+${s}\\b` +
+    `)`
+  );
+  const ranges: Array<[number, number]> = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!opens.test(lines[i])) continue;
+    const end = blockEnd(lines, i);
+    if (end !== null) ranges.push([i, end]);
+  }
+  return ranges;
+}
+
+/**
+ * The line ranges a `#[cfg(test)]` attribute covers: the attribute itself and
+ * the item it attributes. Rust keeps the suite in the file it tests, and a
+ * helper declared under that attribute belongs to the suite, not to the
+ * deliverable, so it is not the definition the brief asked for.
+ */
+function cfgTestRanges(lines: string[]): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*#\[cfg\(test\)\]/.test(lines[i])) continue;
+    const end = blockEnd(lines, i) ?? i;
+    ranges.push([i, end]);
+    i = end;
+  }
+  return ranges;
+}
+
+function inRanges(ranges: Array<[number, number]>, line: number): boolean {
+  return ranges.some(([a, b]) => line >= a && line <= b);
+}
+
 /** The first definition in a sorted walk. Deterministic by construction. */
-function findDefinition(dir: string, files: string[], capability: Capability): Located | null {
+function findDefinition(
+  dir: string,
+  files: string[],
+  capability: Capability,
+  inlineTestSources?: Set<string>
+): Located | null {
   const patterns = capability.kind === "symbol" ? definitionPatterns(capability.name) : [];
   const literal = quoted(capability.name);
   for (const file of [...files].sort()) {
     const lines = readLines(join(dir, file));
     if (lines === null) continue;
+    const testRegions = inlineTestSources?.has(file) ? cfgTestRanges(lines) : [];
+    const blocks = capability.scope ? typeBlockRanges(lines, capability.scope) : null;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (COMMENT_LINE.test(line)) continue;
+      if (inRanges(testRegions, i)) continue;
+      // A scoped capability is defined inside the type the brief named, and
+      // nowhere else: `merge` in `Cache` is not `Interval::merge`.
+      if (blocks !== null && !inRanges(blocks, i)) continue;
       if (capability.kind === "symbol") {
         if (patterns.some((re) => re.test(line))) return { path: file, line: i + 1 };
       } else if (capability.kind === "path") {
@@ -531,9 +623,16 @@ export function reviewBrief(
     testFiles.filter((f) => f.endsWith(".rs") && !/(?:^|\/)tests?\//.test(f))
   );
   const sourceFiles = files.filter((f) => !testSet.has(f) || inlineTestSources.has(f));
-  const definition = findDefinition(dir, sourceFiles, capability);
+  const definition = findDefinition(dir, sourceFiles, capability, inlineTestSources);
   const call = findCall(dir, testFiles, capability);
-  const label = capability.kind === "path" ? `endpoint ${capability.name}` : capability.kind === "verb" ? `CLI verb ${capability.name}` : capability.name;
+  const label =
+    capability.kind === "path"
+      ? `endpoint ${capability.name}`
+      : capability.kind === "verb"
+      ? `CLI verb ${capability.name}`
+      : capability.scope
+      ? `${capability.scope}::${capability.name}`
+      : capability.name;
 
   if (definition && call) {
     return {
@@ -559,7 +658,30 @@ export function reviewBrief(
           capability,
           [at],
           `The brief names ${label}. It is defined at ${definition.path}:${definition.line}, but no test file calls it, so nothing in the suite exercises the capability the task asked for.`,
-          { side: "call", detail: `no call to ${capability.name} from any of the ${testFiles.length} test files` }
+          { side: "call", detail: `no call to ${label} from any of the ${testFiles.length} test files` }
+        ),
+      ],
+    };
+  }
+
+  // A scoped capability with no definition on its type is absent, whether or not
+  // some call shape exists: `a.merge(b)` is not evidence that the tree has
+  // `Interval::merge`, and a receiver this check cannot type must not turn the
+  // absence into a pass, nor into a claim that the call was the capability.
+  if (!definition && capability.scope) {
+    return {
+      status: "checked",
+      reason: "checked",
+      note: `${label} is defined on no type in the tree${call ? `; the only call shape is ${call.path}:${call.line}` : ""}`,
+      capability,
+      findings: [
+        finding(
+          "criteria/v0/absent",
+          "major",
+          capability,
+          [],
+          `The brief names ${label}. No source file defines it on ${capability.scope}, so the deliverable does not contain the capability the task asked for.${call ? ` A call shape appears at ${call.path}:${call.line}, but a receiver this check cannot type is not evidence that it is ${label}.` : ""}`,
+          { side: "definition", detail: `no definition of ${label} inside ${capability.scope} in the ${sourceFiles.length} non-test files` }
         ),
       ],
     };
@@ -579,7 +701,7 @@ export function reviewBrief(
           capability,
           [at],
           `The brief names ${label}. It is called from ${call.path}:${call.line}, but no source file defines it, so the test cannot be exercising the deliverable's own code.`,
-          { side: "definition", detail: `no definition of ${capability.name} anywhere in the ${sourceFiles.length} non-test files` }
+          { side: "definition", detail: `no definition of ${label} anywhere in the ${sourceFiles.length} non-test files` }
         ),
       ],
     };
@@ -597,7 +719,7 @@ export function reviewBrief(
         capability,
         [],
         `The brief names ${label}. No source file defines it and no test file calls it: the deliverable does not contain the capability the task asked for.`,
-        { side: "both", detail: `no definition and no test call for ${capability.name} in the tree` }
+        { side: "both", detail: `no definition and no test call for ${label} in the tree` }
       ),
     ],
   };
