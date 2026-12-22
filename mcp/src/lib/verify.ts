@@ -368,8 +368,13 @@ export interface ScoreOptions {
  * live credential used to lose two points off a three-point signal, which left
  * a leaked key at 96/100 and still releasable. It is now a gate: weight 0, so it
  * earns nothing, and failing it forces the fail band.
+ *
+ * 3.2.0 replaces the code_substance line count with logic inside function and
+ * method bodies, and requires the suite to touch the code it is measuring. A
+ * 60-line floor on any source line refused a small, complete module and passed a
+ * large file of constants; the measure was size, not substance.
  */
-export const ENGINE_VERSION = "covenant-verifier/3.1.0";
+export const ENGINE_VERSION = "covenant-verifier/3.2.0";
 
 const FAIL_BAND_MAX = 39;
 const INCONCLUSIVE_BAND_MIN = 40;
@@ -403,12 +408,21 @@ const GATE_WEIGHTS = {
  *
  * EXECUTED_TEST_FLOOR = 3: one executed test is an accident; three is a suite.
  *
- * SOURCE_LOC_FLOOR = 60: below this there is no logic to review, whatever the
- * tests assert.
+ * REVIEWABLE_LOGIC_FLOOR = 20: below this there is no logic to review, whatever
+ * the tests assert. It counts lines inside function and method bodies, not every
+ * non-comment line, because that is what "logic to review" means and a line
+ * count is not. The old floor was 60 of any source line: a 60-line file of
+ * exported constants cleared it with nothing to review in it, and a 39-line
+ * module that parses durations failed it with eight passing tests, nineteen real
+ * assertions and every other gate green. A scoped task - which is what a worker
+ * is actually paid for - produces exactly that small, complete module, so the
+ * floor that refused it was refusing the work the protocol exists to pay for.
+ * Twenty lines of function body is more than a stub can reach without writing a
+ * function, and far less than any real deliverable needs.
  */
 const ASSERTION_FLOOR = 12;
 const EXECUTED_TEST_FLOOR = 3;
-const SOURCE_LOC_FLOOR = 60;
+const REVIEWABLE_LOGIC_FLOOR = 20;
 
 const CLONE_TIMEOUT_MS = 120_000;
 const INSTALL_TIMEOUT_MS = 240_000;
@@ -702,6 +716,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   metrics.coupled_test_files = coupledTestFiles;
 
   const sourceLoc = metrics.source_loc as number;
+  const reviewableLoc = countCallableLines(dir, sourceFiles);
+  metrics.reviewable_loc = reviewableLoc;
 
   // ── the brief: does the tree do what the task asked ───────
   // One criterion, one symbol, one edge, from the same walk and the same test
@@ -1142,13 +1158,22 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // One module of real code is a deliverable. Requiring two files rejected an
     // honest single-module project with fourteen passing tests, which is exactly
     // the false negative this gate must not produce.
-    passed: sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 1,
+    //
+    // Size is not substance, so the gate reads the logic lines inside functions
+    // and methods rather than every source line, and it reads none of them when
+    // no test file touches the repository's own code: a deliverable's substance
+    // is the logic its suite proves, not the bytes that happen to be in the tree.
+    passed: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0,
     weight: GATE_WEIGHTS.code_substance,
-    detail: `${sourceLoc} logic lines across ${sourceFiles.length} source files`,
+    detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code`,
     reason:
-      sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 1
+      reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0
         ? undefined
-        : `only ${sourceLoc} logic lines in ${sourceFiles.length} source files, floor is ${SOURCE_LOC_FLOOR} lines`,
+        : sourceFiles.length === 0
+          ? "no source files at all, so there is nothing to review"
+          : coupledTestFiles === 0
+            ? `no test file touches the repository's own code, so none of its ${reviewableLoc} logic lines inside functions or methods is exercised`
+            : `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`,
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -3230,6 +3255,125 @@ function countLogicLines(dir: string, files: string[]): number {
     const content = readText(join(dir, file));
     if (content === null) continue;
     total += codeLineCount(content);
+  }
+  return total;
+}
+
+/**
+ * The shapes a function or method definition takes in the languages this engine
+ * reads. Recognition is by shape because there is no parser per language here,
+ * and there cannot be one: the verifier runs on a host with no per-language
+ * toolchain, which is the same reason the plan detection is written by hand.
+ */
+const CALLABLE_START = [
+  /(?:^|[^\w$])(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*\(/,
+  /(?:^|[^\w$])(?:pub\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_]\w*\s*[<(]/,
+  /(?:^|[^\w$])func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*[<(]/,
+  /(?:^|[^\w$])(?:async\s+)?def\s+[A-Za-z_]\w*[!?]?\s*\(/,
+  /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+  /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?function\b/,
+  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator)\s+)*[A-Za-z_$][\w$]*\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{\s*$/,
+];
+
+/** Statements that open a block but are not callables. */
+const NOT_CALLABLE = /^(?:if|for|while|switch|catch|return|else|do|try|with|until|when|match|loop|foreach)\b/;
+
+function isCallableStart(line: string): boolean {
+  if (NOT_CALLABLE.test(line)) return false;
+  return CALLABLE_START.some((re) => re.test(line));
+}
+
+/** A line that carries code: not blank, not a comment, not punctuation alone. */
+function isCodeLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return false;
+  if (
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("/*") ||
+    trimmed.startsWith("*") ||
+    trimmed.startsWith("--") ||
+    trimmed.startsWith("<!--")
+  ) {
+    return false;
+  }
+  // A closing brace, a lone parenthesis or a bare punctuation line is structure,
+  // not logic.
+  return /[A-Za-z0-9_$]/.test(trimmed);
+}
+
+/** Drop quoted strings and trailing line comments so braces inside them do not count. */
+function stripLiterals(line: string): string {
+  return line
+    .replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, "")
+    .replace(/\/\/.*$/, "")
+    .replace(/^\s*#.*$/, "");
+}
+
+/**
+ * Logic lines inside function and method bodies.
+ *
+ * Indentation for Python (its blocks have no braces), brace depth everywhere
+ * else. A definition line counts as one line of logic on its own, so a file of
+ * one-line arrow functions is not invisible to the measure. Lines that only
+ * close a block, blank lines and comments do not count.
+ */
+function callableLogicLines(content: string, file: string): number {
+  const lines = content.split("\n");
+  if (extname(file).toLowerCase() === ".py") {
+    let count = 0;
+    let defIndent = -1;
+    for (const raw of lines) {
+      if (raw.trim() === "") continue;
+      const indent = raw.length - raw.trimStart().length;
+      const line = raw.trim();
+      if (defIndent >= 0 && indent <= defIndent) defIndent = -1;
+      if (isCallableStart(line)) {
+        defIndent = indent;
+        count += 1;
+        continue;
+      }
+      if (defIndent >= 0 && indent > defIndent && isCodeLine(line)) count += 1;
+    }
+    return count;
+  }
+
+  let count = 0;
+  let depth = 0;
+  const bodyDepths: number[] = [];
+  let pendingBody = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    const callable = isCallableStart(line);
+    if (callable) count += 1;
+    else if (bodyDepths.length > 0 && isCodeLine(line)) count += 1;
+
+    const stripped = stripLiterals(line);
+    const opens = (stripped.match(/\{/g) ?? []).length;
+    const closes = (stripped.match(/\}/g) ?? []).length;
+    if (opens > 0 && (callable || pendingBody)) {
+      // The body opens on this line (a signature ending in `{`, or the `{` on
+      // the line after a signature that wrapped).
+      bodyDepths.push(depth + 1);
+      pendingBody = false;
+    } else if (callable) {
+      // A signature whose body opens later, or a one-line arrow that has none.
+      pendingBody = !stripped.trimEnd().endsWith(";");
+    } else if (pendingBody) {
+      pendingBody = false;
+    }
+    depth = Math.max(0, depth + opens - closes);
+    while (bodyDepths.length > 0 && depth < bodyDepths[bodyDepths.length - 1]) bodyDepths.pop();
+  }
+  return count;
+}
+
+function countCallableLines(dir: string, files: string[]): number {
+  let total = 0;
+  for (const file of files) {
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    total += callableLogicLines(content, file);
   }
   return total;
 }

@@ -1,0 +1,12 @@
+{
+  "name": "duration-lite",
+  "version": "1.0.0",
+  "description": "Parse and format short durations",
+  "type": "module",
+  "main": "src/duration.js",
+  "scripts": {
+    "build": "sh -c 'for f in src/*.js; do node --check \"$f\"; done'",
+    "test": "node --test"
+  },
+  "license": "MIT"
+}

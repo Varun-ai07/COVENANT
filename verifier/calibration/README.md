@@ -29,6 +29,7 @@ committed under `fixtures/`, each a complete repository.
 | `go-cmp` | good | Google's comparison library, Go, table-driven in-package tests |
 | `itsdangerous` | good | Pallets' signing library, Python, pytest suite |
 | `express` | good | Express, JavaScript, mocha suite |
+| `duration-lite` | good | a small, complete library: one 39-line module, eight tests, nineteen assertions. The small end of the range - the shape a scoped deliverable takes |
 | `readme-only` | bad | a plan in a README and nothing else |
 | `empty-repo` | bad | a licence file and no code |
 | `four-empty-test-files` | bad | four test files, each a single comment |
@@ -52,6 +53,16 @@ deduction: it earns no credit, and failing it forces the fail band whatever the
 rest of the tree looks like. Before 3.1.0 a live AWS key cost two points off a
 three-point signal, which left a leaking repository at 96 and still releasable.
 `planted-secret` is the case that holds that line.
+
+## Why the substance floor counts function bodies
+
+`code_substance` asks whether there is logic to review. It used to answer that by
+counting every non-comment source line and demanding 60, which measured size: a
+60-line file of exported constants cleared it with nothing to review, and a
+39-line module that parses durations failed it with eight passing tests and
+nineteen real assertions. `duration-lite` is the case that holds the small end,
+and `builds-no-logic` is the case that holds the other: eight source lines, no
+function body, still refused.
 
 ## What this verifier still cannot tell apart
 

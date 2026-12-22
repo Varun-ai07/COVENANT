@@ -1,0 +1,211 @@
+/**
+ * The code_substance gate measures substance, not size.
+ *
+ * It used to count every non-comment line in a source file and demand 60. That
+ * refused a small, complete module - the shape a worker's scoped deliverable
+ * actually takes - while a large file of exported constants cleared it with
+ * nothing in it to review. These tests pin both directions: a small real module
+ * passes, and a padded one does not.
+ *
+ * The gate is asserted directly rather than through the band, because a host
+ * without bubblewrap returns before any gate runs (45, inconclusive, one
+ * `sandbox` gate) and the corpus must still be able to prove the measure there.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { scoreRepository } from "../src/lib/verify.js";
+import { test as nodeTest } from "node:test";
+
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
+  });
+};
+
+const PKG = {
+  name: "substance-fixture",
+  version: "1.0.0",
+  private: true,
+  type: "module",
+  scripts: {
+    build: "sh -c 'for f in src/*.js; do node --check \"$f\"; done'",
+    test: "node --test",
+  },
+};
+
+function tree(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "covenant-substance-"));
+  mkdirSync(join(dir, "src"), { recursive: true });
+  mkdirSync(join(dir, "test"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), JSON.stringify(PKG));
+  writeFileSync(join(dir, "README.md"), "# fixture\n\nA fixture for the substance gate.\n");
+  for (const [path, body] of Object.entries(files)) writeFileSync(join(dir, path), body);
+  return dir;
+}
+
+/** The gate, or a refusal the test can read instead of asserting on a band. */
+async function substance(dir: string) {
+  const result = await scoreRepository(dir, { install: false, repoUrl: `fixture:${dir}` });
+  const gate = result.gates.find((g) => g.id === "code_substance");
+  return { result, gate };
+}
+
+const SMALL_MODULE = `const UNITS = { ms: 1, s: 1000, m: 60000, h: 3600000 };
+const ORDER = ["h", "m", "s", "ms"];
+
+export function parseDuration(text) {
+  if (typeof text !== "string" || text.trim() === "") {
+    throw new TypeError("duration must be a non-empty string");
+  }
+  const pattern = /(\\d+(?:\\.\\d+)?)\\s*(ms|s|m|h)/g;
+  let total = 0;
+  let parts = 0;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    total += Number(match[1]) * UNITS[match[2]];
+    parts += 1;
+  }
+  if (parts === 0) throw new SyntaxError("not a duration: " + text);
+  return Math.round(total);
+}
+
+export function formatDuration(ms) {
+  let rest = Math.round(ms);
+  const out = [];
+  for (const unit of ORDER) {
+    const size = UNITS[unit];
+    const count = Math.floor(rest / size);
+    if (count > 0) {
+      out.push(count + unit);
+      rest -= count * size;
+    }
+  }
+  return out.length > 0 ? out.join("") : "0ms";
+}
+`;
+
+const SMALL_SUITE = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseDuration, formatDuration } from "../src/duration.js";
+
+test("parses single units", () => {
+  assert.equal(parseDuration("500ms"), 500);
+  assert.equal(parseDuration("90s"), 90000);
+  assert.equal(parseDuration("2m"), 120000);
+});
+
+test("adds compound parts", () => {
+  assert.equal(parseDuration("1h30m"), 5400000);
+  assert.equal(parseDuration("1h 30m"), 5400000);
+  assert.equal(parseDuration("1h"), 3600000);
+});
+
+test("rejects junk", () => {
+  assert.throws(() => parseDuration(""), TypeError);
+  assert.throws(() => parseDuration("soon"), SyntaxError);
+});
+
+test("formats back", () => {
+  assert.equal(formatDuration(5400000), "1h30m");
+  assert.equal(formatDuration(90000), "1m30s");
+  assert.equal(formatDuration(500), "500ms");
+  assert.equal(formatDuration(0), "0ms");
+});
+`;
+
+test("a small complete module has substance", async () => {
+  const dir = tree({ "src/duration.js": SMALL_MODULE, "test/duration.test.js": SMALL_SUITE });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      // No sandbox on this host: the run refuses before any gate, which is the
+      // engine's documented behaviour, not a verdict on the tree.
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(
+      gate.passed,
+      true,
+      `a ${result.metrics.source_loc}-line module with a real suite failed code_substance: ${gate.detail}`
+    );
+    assert.equal(result.band, "pass", `the small module did not reach the pass band: ${result.summary}`);
+    assert.ok(result.score >= 80, `expected >= 80, got ${result.score}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a padded tree of constants has no substance, however many lines it has", async () => {
+  // 80 top-level declarations: more lines than the old floor, no logic at all.
+  const constants = Array.from({ length: 80 }, (_, i) => `export const C${i} = ${i};`).join("\n") + "\n";
+  const suite = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11 } from "../src/constants.js";
+
+test("the constants are what they say", () => {
+  assert.equal(C0, 0);
+  assert.equal(C1, 1);
+  assert.equal(C2, 2);
+  assert.equal(C3, 3);
+  assert.equal(C4, 4);
+  assert.equal(C5, 5);
+  assert.equal(C6, 6);
+  assert.equal(C7, 7);
+  assert.equal(C8, 8);
+  assert.equal(C9, 9);
+  assert.equal(C10, 10);
+  assert.equal(C11, 11);
+});
+`;
+  const dir = tree({ "src/constants.js": constants, "test/constants.test.js": suite });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(result.metrics.source_loc, 80, `the fixture is not the size it claims: ${result.metrics.source_loc}`);
+    assert.equal(gate.passed, false, `80 lines of exported constants passed code_substance: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("logic the suite never touches is not substance", async () => {
+  // Real functions, real assertions, and no import between them: the tree has
+  // logic, but nothing in it is proven.
+  const suite = `import { test } from "node:test";
+import assert from "node:assert/strict";
+
+test("literals", () => {
+  assert.equal(1 + 1, 2);
+  assert.equal(2 + 2, 4);
+  assert.equal(3 + 3, 6);
+  assert.equal(4 + 4, 8);
+  assert.equal(5 + 5, 10);
+  assert.equal(6 + 6, 12);
+  assert.equal(7 + 7, 14);
+  assert.equal(8 + 8, 16);
+  assert.equal(9 + 9, 18);
+  assert.equal(10 + 10, 20);
+  assert.equal(11 + 11, 22);
+  assert.equal(12 + 12, 24);
+});
+`;
+  const dir = tree({ "src/duration.js": SMALL_MODULE, "test/literals.test.js": suite });
+  try {
+    const { result, gate } = await substance(dir);
+    if (!gate) {
+      assert.equal(result.band, "inconclusive");
+      assert.match(result.inconclusiveReason ?? "", /bubblewrap/);
+      return;
+    }
+    assert.equal(gate.passed, false, `uncoupled logic passed code_substance: ${gate.detail}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

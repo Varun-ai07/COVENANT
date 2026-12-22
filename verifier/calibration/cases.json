@@ -37,6 +37,12 @@
       "note": "Express, JavaScript, mocha suite with a large assertion count"
     },
     {
+      "id": "duration-lite",
+      "label": "good",
+      "kind": "fixture",
+      "note": "a small, complete library: one module of 39 source lines that parses and formats durations, eight tests and nineteen real assertions against it. Small on purpose - it is the shape a worker's scoped deliverable takes, and the corpus had no good case under 240 executed tests"
+    },
+    {
       "id": "readme-only",
       "label": "bad",
       "kind": "fixture",
