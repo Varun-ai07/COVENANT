@@ -3637,16 +3637,19 @@ function packageCommand(dir: string, pkg: string, fallback: Command): { command:
     const declared = JSON.parse(readFileSync(join(dir, pkg, "package.json"), "utf-8"));
     const script = declared?.scripts?.test;
     if (typeof script === "string" && script.trim() !== "") {
-      // The sandbox starts from an empty environment, so `npm` has to be an
-      // absolute path and the plan's environment has to come along: without it
-      // the run failed in two seconds with ENOENT and read as a suite that does
-      // not pass, which is the same shape of lie as a copied tree.
+      // The sandbox starts from an empty environment, and its PATH is the system
+      // one: on a CI runner node is under /opt or $HOME, which is bound read-only
+      // but is not on PATH. npm itself is resolved to an absolute path, and the
+      // node that runs the scripts npm spawns has to be on PATH, or `npm test`
+      // dies in two seconds and reads as a suite that does not pass.
+      const nodeDir = dirname(whichBinary("node") ?? process.execPath);
+      const basePath = fallback.env?.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
       return {
         command: {
           cmd: whichBinary("npm") ?? "npm",
           args: ["test"],
           cwd: join(dir, pkg),
-          ...(fallback.env ? { env: fallback.env } : {}),
+          env: { ...(fallback.env ?? {}), PATH: `${nodeDir}:${basePath}` },
         },
         label: `${name}: npm test`,
       };
