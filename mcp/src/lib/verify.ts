@@ -57,7 +57,7 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
-import { dirname, extname, join, resolve, sep } from "path";
+import { dirname, extname, join, posix, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 import { randomBytes } from "crypto";
 import { parseEvidence } from "./evidence.js";
@@ -1193,7 +1193,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     weight: GATE_WEIGHTS.code_substance,
     detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
-        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed`}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, baseline ${Math.round(g.baselineMs / 100) / 10}s of ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
         : "; mutation: not run (no suite to run)"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
@@ -3473,15 +3473,18 @@ function callableScan(content: string, file: string): { count: number; bodies: n
  */
 const MUTATION_ATTEMPTS = 6;
 const MUTATION_REQUIRED = 2;
-/** Wall clock the whole sample may take, baseline included. */
-const MUTATION_BUDGET_MS = 300_000;
+/** Wall clock the whole sample may take, baseline runs included. */
+const MUTATION_BUDGET_MS = 600_000;
+/** How many packages a sample may visit before it stops looking. */
+const MUTATION_PACKAGES = 2;
+const PER_PACKAGE_BUDGET_MS = MUTATION_BUDGET_MS / MUTATION_PACKAGES;
 /**
- * A mutant's clock is three times the suite's own, so the sample needs about six
- * baselines to reach its two kills. A suite that cannot fit that inside the
- * budget is refused by name: mutating it would produce timeouts, and a timeout
- * from a suite this slow says nothing about the mutant.
+ * A package's suite is refused by name when its own run leaves no room for the
+ * two kills inside the package's budget: mutating it would spend the budget on
+ * baselines and report nothing. The mutant clock is three times the baseline, so
+ * a timeout still means "much slower than this suite normally is".
  */
-const SLOW_SUITE_MS = MUTATION_BUDGET_MS / (MUTATION_REQUIRED * 3);
+const SLOW_SUITE_MS = PER_PACKAGE_BUDGET_MS / MUTATION_REQUIRED;
 const MUTANT_TIMEOUT_MIN_MS = 10_000;
 
 interface Mutant {
@@ -3490,13 +3493,30 @@ interface Mutant {
   after: string;
 }
 
+interface MutationGroupEvidence {
+  /** Tree-relative package directory, "." for the root. */
+  key: string;
+  /** Which command ran that package's suite. */
+  label: string;
+  attempted: number;
+  killed: number;
+  /** The unmutated suite's own wall clock, in milliseconds. */
+  baselineMs: number;
+  /** Milliseconds this package was allowed to spend. */
+  budgetMs: number;
+  /** Set when this package's suite could not be used, and why. */
+  refused?: string;
+}
+
 interface MutationEvidence {
   attempted: number;
   killed: number;
   survivors: string[];
+  /** One entry per package the sample visited, in the order it visited them. */
+  groups: MutationGroupEvidence[];
   /** The unmutated suite's own wall clock, in milliseconds. */
   baselineMs: number;
-  /** Set when the suite is too slow for a mutant to be distinguished from it. */
+  /** Set when no package's suite could be used at all. */
   tooSlow?: string;
   /** Set when the sample stopped on the budget before it had enough mutants. */
   exhausted?: boolean;
@@ -3540,69 +3560,160 @@ function ownerOf(lines: string[], index: number): string | null {
 }
 
 /**
- * Mutation sites in callable bodies, spread across files, in a deterministic
- * order.
+ * Where a sample may land, and which suite proves it.
  *
- * A sample is only evidence if it lands on code the suite is about, and the first
- * four mutable lines in a tree are not that: a package of forty one-line exports
- * has thirty-seven of them that no test asserts, and every mutant there survives.
- * So a callable whose name a test file mentions is preferred, and the whole tree
- * is used only when no callable is named at all.
+ * A sample is only evidence if it lands on code the suite is about. Two things
+ * decide that, and both are structural rather than textual:
+ *
+ *  - a candidate file is one a test file imports by resolved path, not one whose
+ *    function names happen to appear in a test. Name matching found
+ *    `agents/scripts/demo.ts` in this repository because a test mentions a symbol
+ *    with the same name, and nothing the declared command runs ever touches it.
+ *  - the suite that runs is the one belonging to the package the file is in, not
+ *    the root command. A root script that covers two of three workspaces says
+ *    nothing about the third, so mutating the third measures the wrong suite.
+ *
+ * A tree with no relative imports at all (Go, Python, Rust) has no import graph to
+ * read, so it keeps the declared command and the whole tree, which is how those
+ * ecosystems' own test commands work.
  */
-function mutantSites(dir: string, files: string[], testFiles: string[]): Mutant[] {
-  const testText = testFiles
-    .map((f) => readText(join(dir, f)))
-    .filter((t): t is string => t !== null)
-    .join("\n");
-  const named = (name: string | null): boolean =>
-    name !== null && new RegExp(`\\b${name.replace(/[$]/g, "\\$")}\\b`).test(testText);
-  const preferred: Mutant[][] = [];
-  const fallback: Mutant[][] = [];
+function importSpecifiers(text: string): string[] {
+  const out: string[] = [];
+  for (const re of [
+    /\bfrom\s+["']([^"']+)["']/g,
+    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+    /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g,
+    /\bimport\s+["']([^"']+)["']/g,
+  ]) {
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(text)) !== null) out.push(match[1]);
+  }
+  return out;
+}
+
+/** A relative import resolved to a tree-relative file, or null. */
+function resolveImport(fromFile: string, spec: string, known: Set<string>): string | null {
+  if (!spec.startsWith(".")) return null;
+  const base = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+  const candidates = [
+    base,
+    base.replace(/\.js$/, ".ts"),
+    base.replace(/\.js$/, ".tsx"),
+    base.replace(/\.js$/, ".mts"),
+    base.replace(/\.mjs$/, ".mts"),
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.js`,
+    `${base}/index.ts`,
+    `${base}/index.js`,
+  ];
+  for (const candidate of candidates) if (known.has(candidate)) return candidate;
+  return null;
+}
+
+/** The tree-relative directory of the nearest package.json above a file. */
+function nearestPackage(dir: string, file: string): string {
+  let current = posix.dirname(file);
+  for (;;) {
+    if (current === "." || current === "" || current === "/") return ".";
+    if (existsSync(join(dir, current, "package.json"))) return current;
+    const parent = posix.dirname(current);
+    if (parent === current) return ".";
+    current = parent;
+  }
+}
+
+interface MutationGroup {
+  key: string;
+  command: Command;
+  label: string;
+  mutants: Mutant[];
+}
+
+/** The command that runs one package's own suite, and a label naming it. */
+function packageCommand(dir: string, pkg: string, fallback: Command): { command: Command; label: string } {
+  const name = pkg === "." ? "root" : pkg;
+  try {
+    const declared = JSON.parse(readFileSync(join(dir, pkg, "package.json"), "utf-8"));
+    const script = declared?.scripts?.test;
+    if (typeof script === "string" && script.trim() !== "") {
+      return { command: { cmd: "npm", args: ["test"], cwd: join(dir, pkg) }, label: `${name}: npm test` };
+    }
+  } catch {
+    // No package.json here, or not JSON: the declared command stands.
+  }
+  return { command: fallback, label: `${name}: the declared test command` };
+}
+
+/** Candidate mutants, grouped by the package whose suite would prove them. */
+function mutationGroups(dir: string, files: string[], testFiles: string[], fallback: Command): MutationGroup[] {
+  const known = new Set(files);
+  const testSet = new Set(testFiles);
+  const imported = new Set<string>();
+  for (const test of testFiles) {
+    const text = readText(join(dir, test));
+    if (text === null) continue;
+    for (const spec of importSpecifiers(text)) {
+      const target = resolveImport(test, spec, known);
+      if (target !== null && !testSet.has(target)) imported.add(target);
+    }
+  }
+  const groups = new Map<string, MutationGroup>();
   for (const file of files) {
     const content = readText(join(dir, file));
     if (content === null) continue;
     const lines = content.split("\n");
-    const found: Mutant[] = [];
-    const others: Mutant[] = [];
     const scan = callableScan(content, file);
     // The definition line is a candidate too: a one-line arrow body has no
     // separate body line, and a tree built from forty of them had nothing to
     // sample at all until this line was included.
     const candidates = Array.from(new Set([...scan.starts, ...scan.bodies])).sort((a, b) => a - b);
+    const sites: Mutant[] = [];
     for (const index of candidates) {
       const line = lines[index];
       if (!isCodeLine(line)) continue;
       const after = mutateLine(line);
       if (after === null || after === line) continue;
-      (named(ownerOf(lines, index)) ? found : others).push({ file, line: index, after });
+      sites.push({ file, line: index, after });
     }
-    if (found.length > 0) preferred.push(found);
-    if (others.length > 0) fallback.push(others);
-  }
-  const byFile = preferred.length > 0 ? preferred : fallback;
-  // Round-robin across files so one large module cannot supply every mutant.
-  const out: Mutant[] = [];
-  for (let round = 0; out.length < MUTATION_ATTEMPTS; round++) {
-    let added = false;
-    for (const found of byFile) {
-      if (found[round]) {
-        out.push(found[round]);
-        added = true;
-        if (out.length >= MUTATION_ATTEMPTS) break;
-      }
+    if (sites.length === 0) continue;
+    // No import graph to read means the ecosystem's own command covers the tree.
+    if (imported.size > 0 && !imported.has(file)) continue;
+    const pkg = imported.size > 0 ? nearestPackage(dir, file) : ".";
+    const existing = groups.get(pkg);
+    if (existing) existing.mutants.push(...sites);
+    else {
+      // The root package is the one the plan already ran, and its command is the
+      // one the suite gate proved. Only a nested package needs a command derived
+      // from its own package.json.
+      const { command, label } =
+        pkg === "."
+          ? { command: fallback, label: "root: the declared test command" }
+          : packageCommand(dir, pkg, fallback);
+      groups.set(pkg, { key: pkg, command, label, mutants: sites });
     }
-    if (!added) break;
   }
-  return out;
+  // The package with the most candidates first: it is the one most likely to be
+  // where the deliverable's logic actually is.
+  return Array.from(groups.values())
+    .sort((a, b) => b.mutants.length - a.mutants.length || a.key.localeCompare(b.key))
+    .slice(0, MUTATION_PACKAGES);
 }
 
 /**
- * Run the project's own test command against a mutated copy of the tree.
+ * How much of the small-tree claim rests on execution rather than on text.
  *
- * The copy keeps the tree's build output and installed dependencies, because the
- * command the project declares expects them; only the mutated line differs. The
- * sandbox is the same one the scored run uses, so a mutant cannot reach the host
- * either.
+ * A line count inside a function body is still text: twenty-one assignments and a
+ * `return input` reads the same as twenty-one lines of a parser. The only cheap
+ * evidence that the suite proves the logic is to break the logic and see the
+ * suite notice, so callable bodies are mutated and the package's own suite is run
+ * against the mutated tree. A test that only mentions the module - an import that
+ * is never used - lets every mutant live, which is exactly the shape an
+ * import-string coupling check passed.
+ *
+ * The baseline comes first, per package: without it a timeout says nothing about
+ * the mutant, only about the suite. A suite that sleeps eleven seconds made every
+ * mutant look killed and handed the hollow tree its strongest evidence.
  */
 async function mutationEvidence(
   dir: string,
@@ -3610,65 +3721,86 @@ async function mutationEvidence(
   files: string[],
   testFiles: string[]
 ): Promise<MutationEvidence> {
-  // The baseline first: without it a timeout says nothing about the mutant, only
-  // about the suite. A suite that sleeps eleven seconds made every mutant look
-  // killed and handed the hollow tree its strongest evidence.
-  const baselineStart = Date.now();
-  // The command keeps its binds: the test runner's evidence reporter lives outside
-  // the tree, and stripping the bind made the suite fail to start, which read as
-  // "the unmutated suite does not pass" on every tree that uses one.
-  const baseline = await runInSandbox({ ...command, cwd: dir }, SLOW_SUITE_MS, true);
-  const baselineMs = Date.now() - baselineStart;
-  if (baseline.timedOut || baselineMs > SLOW_SUITE_MS) {
-    return {
-      attempted: 0,
-      killed: 0,
-      survivors: [],
-      baselineMs,
-      tooSlow: `the suite is too slow to mutate: a mutant needs a clock of three times the suite's own run, which is more than the ${Math.round(SLOW_SUITE_MS / 1000)}s a mutable suite may take`,
-    };
-  }
-  if (!baseline.ok) {
-    return {
-      attempted: 0,
-      killed: 0,
-      survivors: [],
-      baselineMs,
-      tooSlow: "the unmutated suite does not pass, so a mutant's failure would prove nothing",
-    };
-  }
-  const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, baselineMs * 3);
-  const sites = mutantSites(dir, files, testFiles);
+  const groups = mutationGroups(dir, files, testFiles, command);
+  const evidence: MutationEvidence = {
+    attempted: 0,
+    killed: 0,
+    survivors: [],
+    groups: [],
+    baselineMs: 0,
+  };
   const started = Date.now();
-  const evidence: MutationEvidence = { attempted: 0, killed: 0, survivors: [], baselineMs };
-  // The mutant is written into the tree itself and put back afterwards. A copy
-  // was the first shape of this and it lied on real repositories: a copied venv,
-  // a copied workspace link or a copied lockfile is not the tree the suite passed
-  // on, so the copy's suite failed for reasons that had nothing to do with the
-  // mutant and every mutant read as killed. The tree here is the verifier's own
-  // staging copy, and the original text is restored in a finally.
-  for (const mutant of sites) {
-    // Two kills is the bar; there is nothing to gain from the rest.
-    if (evidence.killed >= Math.min(MUTATION_REQUIRED, sites.length)) break;
+  for (const group of groups) {
+    if (evidence.killed >= MUTATION_REQUIRED) break;
     if (Date.now() - started > MUTATION_BUDGET_MS) {
       evidence.exhausted = true;
       break;
     }
-    const path = join(dir, mutant.file);
-    const original = readFileSync(path, "utf-8");
-    const lines = original.split("\n");
-    if (mutant.line >= lines.length) continue;
-    lines[mutant.line] = mutant.after;
-    writeFileSync(path, lines.join("\n"));
-    try {
-      const remaining = Math.max(1_000, MUTATION_BUDGET_MS - (Date.now() - started));
-      const run = await runInSandbox({ ...command, cwd: dir }, Math.min(mutantTimeout, remaining), true);
-      evidence.attempted += 1;
-      if (!run.ok) evidence.killed += 1;
-      else evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
-    } finally {
-      writeFileSync(path, original);
+    const record: MutationGroupEvidence = {
+      key: group.key,
+      label: group.label,
+      attempted: 0,
+      killed: 0,
+      baselineMs: 0,
+      budgetMs: PER_PACKAGE_BUDGET_MS,
+    };
+    evidence.groups.push(record);
+    const baselineStart = Date.now();
+    const baseline = await runInSandbox({ ...group.command }, SLOW_SUITE_MS, true);
+    record.baselineMs = Date.now() - baselineStart;
+    evidence.baselineMs = Math.max(evidence.baselineMs, record.baselineMs);
+    if (baseline.timedOut || record.baselineMs > SLOW_SUITE_MS) {
+      record.refused = `its suite did not finish inside the ${Math.round(SLOW_SUITE_MS / 1000)}s a mutable suite may take`;
+      continue;
     }
+    if (!baseline.ok) {
+      record.refused = "its suite does not pass on the unmutated tree";
+      continue;
+    }
+    const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
+    const groupStarted = Date.now();
+    // The mutant is written into the tree itself and put back afterwards. A copy
+    // is not the tree the suite passed on: a copied venv, workspace link or
+    // lockfile fails for reasons that have nothing to do with the mutant, and
+    // every mutant then reads as killed.
+    for (const mutant of group.mutants) {
+      if (evidence.killed >= MUTATION_REQUIRED) break;
+      if (Date.now() - groupStarted > PER_PACKAGE_BUDGET_MS) {
+        evidence.exhausted = true;
+        break;
+      }
+      if (evidence.attempted >= MUTATION_ATTEMPTS) break;
+      const path = join(dir, mutant.file);
+      const original = readFileSync(path, "utf-8");
+      const lines = original.split("\n");
+      if (mutant.line >= lines.length) continue;
+      lines[mutant.line] = mutant.after;
+      writeFileSync(path, lines.join("\n"));
+      try {
+        const remaining = Math.max(1_000, PER_PACKAGE_BUDGET_MS - (Date.now() - groupStarted));
+        const run = await runInSandbox(
+          { ...group.command },
+          Math.min(mutantTimeout, remaining),
+          true
+        );
+        evidence.attempted += 1;
+        record.attempted += 1;
+        if (!run.ok) {
+          evidence.killed += 1;
+          record.killed += 1;
+        } else {
+          evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
+        }
+      } finally {
+        writeFileSync(path, original);
+      }
+    }
+  }
+  const usable = evidence.groups.some((g) => g.refused === undefined);
+  if (!usable && evidence.groups.length > 0) {
+    evidence.tooSlow = `no package's suite could be used: ${evidence.groups
+      .map((g) => `${g.key} ${g.refused}`)
+      .join("; ")}`;
   }
   return evidence;
 }
