@@ -1206,7 +1206,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     weight: GATE_WEIGHTS.code_substance,
     detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
-        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed, drawn from ${mutation.exercisedCallables ?? "?"} of ${mutation.treeCallables ?? "?"} callables the suite exercises`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
         : "; mutation: not run (no suite to run)"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
@@ -3556,6 +3556,16 @@ interface MutationEvidence {
   tooSlow?: string;
   /** Set when the sample stopped on the budget before it had enough mutants. */
   exhausted?: boolean;
+  /**
+   * Callables the sample could draw from, and callables the tree has.
+   *
+   * "2 of 6 mutants killed" reads as "the logic is proven" when the suite touches
+   * two functions out of forty. The fraction is stated in the detail instead of
+   * being turned into a threshold: code_substance refuses work that does nothing,
+   * and test_substance owns coverage.
+   */
+  exercisedCallables?: number;
+  treeCallables?: number;
 }
 
 /** One deterministic mutation of a line of code, or null when it holds nothing mutable. */
@@ -3720,7 +3730,12 @@ function packageBuild(dir: string, pkg: string): Command | null {
 }
 
 /** Candidate mutants, grouped by the package whose suite would prove them. */
-function mutationGroups(dir: string, files: string[], testFiles: string[], fallback: Command): MutationGroup[] {
+function mutationGroups(
+  dir: string,
+  files: string[],
+  testFiles: string[],
+  fallback: Command
+): { groups: MutationGroup[]; exercisedCallables: number; treeCallables: number } {
   const known = new Set(files);
   const testSet = new Set(testFiles);
   const imported = new Set<string>();
@@ -3731,6 +3746,15 @@ function mutationGroups(dir: string, files: string[], testFiles: string[], fallb
       const target = resolveImport(test, spec, known);
       if (target !== null && !testSet.has(target)) imported.add(target);
     }
+  }
+  let exercisedCallables = 0;
+  let treeCallables = 0;
+  for (const file of files) {
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    const count = callableScan(content, file).count;
+    treeCallables += count;
+    if (imported.size === 0 || imported.has(file)) exercisedCallables += count;
   }
   const groups = new Map<string, MutationGroup>();
   for (const file of files) {
@@ -3769,9 +3793,13 @@ function mutationGroups(dir: string, files: string[], testFiles: string[], fallb
   }
   // The package with the most candidates first: it is the one most likely to be
   // where the deliverable's logic actually is.
-  return Array.from(groups.values())
-    .sort((a, b) => b.mutants.length - a.mutants.length || a.key.localeCompare(b.key))
-    .slice(0, MUTATION_PACKAGES);
+  return {
+    groups: Array.from(groups.values())
+      .sort((a, b) => b.mutants.length - a.mutants.length || a.key.localeCompare(b.key))
+      .slice(0, MUTATION_PACKAGES),
+    exercisedCallables,
+    treeCallables,
+  };
 }
 
 /**
@@ -3825,8 +3853,10 @@ async function mutationEvidence(
   files: string[],
   testFiles: string[]
 ): Promise<MutationEvidence> {
-  const groups = mutationGroups(dir, files, testFiles, command);
+  const { groups, exercisedCallables, treeCallables } = mutationGroups(dir, files, testFiles, command);
   const evidence: MutationEvidence = {
+    exercisedCallables,
+    treeCallables,
     attempted: 0,
     killed: 0,
     survivors: [],
