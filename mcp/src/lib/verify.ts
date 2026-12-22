@@ -1193,7 +1193,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     weight: GATE_WEIGHTS.code_substance,
     detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
-        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, baseline ${Math.round(g.baselineMs / 100) / 10}s of ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
         : "; mutation: not run (no suite to run)"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk

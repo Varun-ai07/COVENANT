@@ -231,14 +231,21 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
     ? refusalNote
     : want.score === null
       ? "no score recorded"
-      : `${got.verdict.score}/${got.band}${scoreSame ? "" : ` (golden ${want.score}/${want.band} [${want.failedGates}])`}`;
+      : `${got.verdict.score}/${got.band}${scoreSame ? "" : ` (golden ${want.score}/${want.band} [${want.failedGates}], got [${failedGates}])`}`;
+  // The gate that moved is the whole finding, and its detail is what says why:
+  // a bare list of gate ids made a coupling divergence look like a scoring one
+  // for a whole round. Only the gates the golden does not have are quoted.
+  const movedGates = got.gates
+    .filter((g) => !g.passed && !want.failedGates.includes(g.id))
+    .map((g) => `${g.id}: ${String(g.detail ?? "").slice(0, 200)}`)
+    .join(" | ");
   const evidenceNote = evidence
     ? " | " +
       evidence.fields
         .map((f) => `${f.name}: want ${JSON.stringify(f.expected)}, got ${f.actual === undefined ? "MISSING" : JSON.stringify(f.actual)}${f.status === "MATCH" ? "" : ` [${f.status}]`}`)
         .join("; ")
     : "";
-  const extraNote = extra.length ? ` | ${extra.join("; ")}` : "";
+  const extraNote = `${extra.length ? ` | ${extra.join("; ")}` : ""}${movedGates ? ` | ${movedGates}` : ""}`;
   rows.push({
     case: caseId,
     status: same ? (evidence ? "EV-MATCH" : "MATCH") : "DIFF",
