@@ -188,6 +188,14 @@ function problemsWith(tool: ToolShape): string[] {
   // A tool whose handler never reads `action` cannot be judged action by action -
   // but a description that lists several actions for it is claiming a menu that
   // does not exist, so it has to say that every one of them does the same thing.
+  //
+  // Two limits, noted rather than fixed. "Never reads action" is decided from the
+  // source text: a handler that falls through on a generic error instead of the
+  // string "Unknown action" is not recognised as non-dispatching, and if it also
+  // advertises a menu this rule stays silent about it. And the marker is a word
+  // list, so a description that says the same thing in other words still fails -
+  // which is the direction to fail in, because the reader then gets a plain
+  // statement rather than a hedge.
   if (tool.branches.size === 0) {
     const advertised = advertisedActions(tool.description);
     const saysSo = NO_DISPATCH_WORDS.some((word) => tool.description.toLowerCase().includes(word));
