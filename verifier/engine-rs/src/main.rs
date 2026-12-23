@@ -829,6 +829,13 @@ fn score(job: &Job) -> Result<Result_, String> {
     let test_files_v: Vec<String> = files.iter().filter(|f| is_test(f)).cloned().collect();
     let source_files = source_files_v.len();
     let reviewable_loc = callable_logic_lines(&tree, &source_files_v);
+    // The surface the suite is about: measured once, read by test_substance and
+    // stated in the detail of both gates that talk about coverage.
+    let surface = public_surface(&tree, &files, &test_files_v);
+    let (exercised_callables, tree_callables) = callable_surface(&tree, &files, &test_files_v);
+    let public_ok = surface_ok(surface.exercised, surface.total);
+    metrics.insert("public_callables".into(), surface.total.into());
+    metrics.insert("exercised_public_callables".into(), surface.exercised.into());
     metrics.insert("executed_tests".into(), executed.into());
     metrics.insert("failed_tests".into(), failed_tests.into());
     metrics.insert("assertions".into(), real_assertions.into());
@@ -876,47 +883,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
         }
     };
-    let mutation_detail = match &mutation {
-        None => "; mutation: not run (no suite to run)".to_string(),
-        Some(m) => {
-            let survivors = if m.survivors.is_empty() {
-                String::new()
-            } else {
-                format!(", survivors {}", m.survivors.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
-            };
-            match &m.too_slow {
-                Some(why) => format!("; mutation: not scored ({why})"),
-                None => format!(
-                    "; mutation: {}/{} mutants killed{}{}",
-                    m.killed,
-                    m.attempted,
-                    if m.groups.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " [{}]",
-                            m.groups
-                                .iter()
-                                .map(|g| format!(
-                                    "{}, {}/{}, budget {}s{}",
-                                    g.label,
-                                    g.killed,
-                                    g.attempted,
-                                    g.budget_ms / 1000,
-                                    match &g.refused {
-                                        Some(why) => format!(", refused: {why}"),
-                                        None => String::new(),
-                                    }
-                                ))
-                                .collect::<Vec<String>>()
-                                .join("; ")
-                        )
-                    },
-                    survivors
-                ),
-            }
-        }
-    };
+    let mutation_detail = mutation_detail(&mutation, exercised_callables, tree_callables);
     gates.push(Gate {
         id: "code_substance",
         // Substance is the logic inside functions and methods, and for a small
@@ -932,9 +899,14 @@ fn score(job: &Job) -> Result<Result_, String> {
     let coupling = if test_files == 0 { 0.0 } else { coupled_files as f64 / test_files as f64 };
     gates.push(Gate {
         id: "test_substance",
-        passed: test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5,
+        // The public surface is part of what this gate is for. A suite that names
+        // two callables of forty is exercised in name only, and this gate is where
+        // that is refused; the tree-wide fraction code_substance states cannot
+        // carry the rule, because it counts private helpers and control-flow
+        // keywords and so cannot fall as low as a thin surface should.
+        passed: test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5 && public_ok,
         weight: weight("test_substance"),
-        detail: format!("{test_files} test files, {empty_files} empty, {test_cases} test cases, {coupled_files} touch the repo's own code"),
+        detail: test_substance_detail(test_files, empty_files, test_cases, coupled_files, &surface),
     });
     // A live credential is disqualifying, not a quality deduction.
     gates.push(Gate {
@@ -3253,17 +3225,7 @@ fn package_build(root: &Path, pkg: &str, fallback: &Step) -> Option<Step> {
 /// relative imports at all has no import graph to read and keeps the declared
 /// command over the whole tree.
 fn mutation_groups(root: &Path, files: &[String], test_files: &[String], fallback: &Step) -> Vec<MutationGroup> {
-    let mut imported: Vec<String> = Vec::new();
-    for test in test_files {
-        let Some(text) = read_text(&root.join(test)) else { continue };
-        for spec in import_specifiers(&text) {
-            if let Some(target) = resolve_import(test, &spec, files) {
-                if !test_files.contains(&target) && !imported.contains(&target) {
-                    imported.push(target);
-                }
-            }
-        }
-    }
+    let imported = imported_source_files(root, files, test_files);
     let mut groups: Vec<MutationGroup> = Vec::new();
     for file in files {
         let Some(text) = read_text(&root.join(file)) else { continue };
@@ -3439,6 +3401,677 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
         ));
     }
     evidence
+}
+
+// ─── the surface a suite is about ───────────────────────────
+//
+// Two numbers the engine states in a gate's detail, reproduced here because a
+// gate that says two different things depending on which engine scored it is not
+// one gate. Both are measured from shape, as the engine measures them, and the
+// shapes are the engine's (mcp/src/lib/verify.ts, callableNames and
+// publicCallables), blind spots included: a control-flow line written
+// `while (...) {` counts as a name there, so it counts here.
+
+/// Three public callables named, or the whole surface when it is smaller.
+///
+/// Not a fraction, for the reason the engine gives: the corpus's own good case
+/// `monorepo` names three of forty exports per package, so a fraction refuses a
+/// deliverable the corpus calls legitimate. The rule refuses a suite that proves
+/// two callables of forty and passes one that proves three.
+const PUBLIC_CALLABLE_FLOOR: usize = 3;
+
+fn c_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
+}
+
+fn c_ident(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// Skip spaces and tabs only.
+fn skip_blank(c: &[char], mut i: usize) -> usize {
+    while i < c.len() && (c[i] == ' ' || c[i] == '\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Skip any whitespace, newlines included.
+fn skip_space(c: &[char], mut i: usize) -> usize {
+    while i < c.len() && c[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Read an identifier at `i`, after any spaces.
+fn ident_at(c: &[char], i: usize) -> Option<(String, usize)> {
+    let mut j = skip_blank(c, i);
+    if j >= c.len() || !c_ident_start(c[j]) {
+        return None;
+    }
+    let start = j;
+    while j < c.len() && c_ident(c[j]) {
+        j += 1;
+    }
+    Some((c[start..j].iter().collect(), j))
+}
+
+/// Does `word` sit at `i` as a whole word?
+fn word_at(c: &[char], i: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    if i + w.len() > c.len() || c[i..i + w.len()] != w[..] {
+        return false;
+    }
+    let before_ok = i == 0 || !c_ident(c[i - 1]);
+    let after = i + w.len();
+    let after_ok = after >= c.len() || !c_ident(c[after]);
+    before_ok && after_ok
+}
+
+fn dedup(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The source files a test file imports by resolved path.
+///
+/// Shared by the mutation sample and the public-surface measure: both ask what
+/// the suite is about, and both must answer it the same way, or a file can count
+/// toward one number and not the other.
+fn imported_source_files(root: &Path, files: &[String], test_files: &[String]) -> Vec<String> {
+    let mut imported: Vec<String> = Vec::new();
+    for test in test_files {
+        let Some(text) = read_text(&root.join(test)) else { continue };
+        for spec in import_specifiers(&text) {
+            if let Some(target) = resolve_import(test, &spec, files) {
+                if !test_files.contains(&target) && !imported.contains(&target) {
+                    imported.push(target);
+                }
+            }
+        }
+    }
+    imported
+}
+
+/// The names a file defines as callables, in source order.
+fn callable_names(text: &str, rel: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if rel.to_lowercase().ends_with(".py") {
+        for line in text.lines() {
+            let t = line.trim_start();
+            let mut rest = t;
+            if let Some(after) = rest.strip_prefix("async") {
+                if after.starts_with(|ch: char| ch.is_whitespace()) {
+                    rest = after.trim_start();
+                }
+            }
+            let Some(after) = rest.strip_prefix("def") else { continue };
+            if !after.starts_with(|ch: char| ch.is_whitespace()) {
+                continue;
+            }
+            let c: Vec<char> = after.chars().collect();
+            if let Some((name, j)) = ident_at(&c, 0) {
+                let j = skip_blank(&c, j);
+                if j < c.len() && c[j] == '(' {
+                    names.push(name);
+                }
+            }
+        }
+        return dedup(names);
+    }
+    let c: Vec<char> = text.chars().collect();
+    // `function NAME (`
+    for i in 0..c.len() {
+        if word_at(&c, i, "function") {
+            if let Some((name, j)) = ident_at(&c, i + 8) {
+                let j = skip_blank(&c, j);
+                if j < c.len() && c[j] == '(' {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    // `const NAME = (` - a binding only counts when it is bound to a function.
+    for kw in ["const", "let", "var"] {
+        for i in 0..c.len() {
+            if word_at(&c, i, kw) {
+                if let Some((name, mut j)) = ident_at(&c, i + kw.len()) {
+                    j = skip_blank(&c, j);
+                    if j < c.len() && c[j] == '=' {
+                        j = skip_blank(&c, j + 1);
+                        if word_at(&c, j, "async") {
+                            j = skip_blank(&c, j + 5);
+                        }
+                        if j < c.len() && c[j] == '(' {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `modifier* NAME(...) {` - a method, and also a control-flow line, which is
+    // the engine's blind spot and therefore this one's.
+    for start in line_starts(&c) {
+        let mut j = skip_blank(&c, start);
+        loop {
+            let mut advanced = false;
+            for kw in ["public", "private", "protected", "static", "async", "readonly"] {
+                if word_at(&c, j, kw) {
+                    j = skip_blank(&c, j + kw.len());
+                    advanced = true;
+                    break;
+                }
+            }
+            if !advanced {
+                break;
+            }
+        }
+        if let Some((name, k)) = ident_at(&c, j) {
+            let k = skip_blank(&c, k);
+            if k < c.len() && c[k] == '(' {
+                let mut m = k + 1;
+                while m < c.len() && c[m] != ')' {
+                    m += 1;
+                }
+                if m < c.len() {
+                    let m = skip_space(&c, m + 1);
+                    if m < c.len() && c[m] == '{' {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+    dedup(names)
+}
+
+fn line_starts(c: &[char]) -> Vec<usize> {
+    let mut out = vec![0];
+    for (i, ch) in c.iter().enumerate() {
+        if *ch == '\n' {
+            out.push(i + 1);
+        }
+    }
+    out
+}
+
+/// What a package offers, by the shape each language exports in.
+///
+/// The tree-wide callable count answers a different question: it counts every
+/// definition, so private helpers outweigh the surface a client can call. This
+/// one counts the surface, and every ecosystem spells it differently: `export` in
+/// ESM, `module.exports` in CommonJS, a name without a leading underscore in
+/// Python (honouring `__all__`), a capital letter in Go, `pub fn` in Rust, and
+/// `public`/`external` on a Solidity function.
+fn public_callables(text: &str, rel: &str) -> Vec<String> {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_lowercase();
+    let mut names: Vec<String> = Vec::new();
+    match ext.as_str() {
+        "py" => {
+            if let Some(pos) = text.find("__all__") {
+                let after = text[pos + "__all__".len()..].trim_start();
+                if let Some(after) = after.strip_prefix('=') {
+                    let after = after.trim_start();
+                    if let Some(inner) = after.strip_prefix('[') {
+                        if let Some(end) = inner.find(']') {
+                            for part in inner[..end].split(',') {
+                                let p = part.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+                                if !p.is_empty() && p.chars().next().map(c_ident_start).unwrap_or(false) && p.chars().all(c_ident) {
+                                    names.push(p.to_string());
+                                }
+                            }
+                            return dedup(names);
+                        }
+                    }
+                }
+            }
+            // Module-level definitions and classes, plus the public methods of
+            // public classes: `Serializer.dumps` is API, `Serializer._loads` is not.
+            let mut class_indent: Option<usize> = None;
+            let mut class_name: Option<String> = None;
+            for raw in text.lines() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let indent = raw.chars().take_while(|ch| ch.is_whitespace()).count();
+                let line = raw.trim();
+                if let Some(ci) = class_indent {
+                    if indent <= ci && !line.starts_with("class ") {
+                        class_indent = None;
+                        class_name = None;
+                    }
+                }
+                if let Some(rest) = line.strip_prefix("class ") {
+                    let c: Vec<char> = rest.chars().collect();
+                    if let Some((name, _)) = ident_at(&c, 0) {
+                        class_indent = Some(indent);
+                        class_name = Some(name.clone());
+                        if !name.starts_with('_') {
+                            names.push(name);
+                        }
+                    }
+                    continue;
+                }
+                let mut rest = line;
+                if let Some(after) = rest.strip_prefix("async") {
+                    if after.starts_with(|ch: char| ch.is_whitespace()) {
+                        rest = after.trim_start();
+                    }
+                }
+                let Some(after) = rest.strip_prefix("def") else { continue };
+                if !after.starts_with(|ch: char| ch.is_whitespace()) {
+                    continue;
+                }
+                let c: Vec<char> = after.chars().collect();
+                let Some((name, _)) = ident_at(&c, 0) else { continue };
+                let is_method = class_indent.map(|ci| indent > ci).unwrap_or(false);
+                if is_method {
+                    if let Some(owner) = &class_name {
+                        if !owner.starts_with('_') && !name.starts_with('_') {
+                            names.push(format!("{owner}.{name}"));
+                        }
+                    }
+                } else if !name.starts_with('_') {
+                    names.push(name);
+                }
+            }
+        }
+        "go" => {
+            // Go's export rule is the capital letter, on a function and on a
+            // method alike.
+            for line in text.lines() {
+                let Some(rest) = line.strip_prefix("func") else { continue };
+                if !rest.starts_with(|ch: char| ch.is_whitespace()) {
+                    continue;
+                }
+                let c: Vec<char> = rest.chars().collect();
+                let mut j = skip_space(&c, 0);
+                if j < c.len() && c[j] == '(' {
+                    while j < c.len() && c[j] != ')' {
+                        j += 1;
+                    }
+                    j = skip_space(&c, j + 1);
+                }
+                if let Some((name, k)) = ident_at(&c, j) {
+                    let first = name.chars().next().unwrap_or('a');
+                    let k = skip_space(&c, k);
+                    if first.is_uppercase() && k < c.len() && (c[k] == '(' || c[k] == '<') {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        "rs" => {
+            for line in text.lines() {
+                let t = line.trim_start();
+                let Some(rest) = t.strip_prefix("pub") else { continue };
+                if !rest.starts_with(|ch: char| ch.is_whitespace()) {
+                    continue;
+                }
+                let c: Vec<char> = rest.chars().collect();
+                let mut j = skip_space(&c, 0);
+                for kw in ["async", "unsafe"] {
+                    if word_at(&c, j, kw) {
+                        j = skip_space(&c, j + kw.len());
+                    }
+                }
+                if !word_at(&c, j, "fn") {
+                    continue;
+                }
+                if let Some((name, _)) = ident_at(&c, j + 2) {
+                    names.push(name);
+                }
+            }
+        }
+        "sol" => {
+            for line in text.lines() {
+                let t = line.trim_start();
+                let Some(rest) = t.strip_prefix("function") else { continue };
+                if !rest.starts_with(|ch: char| ch.is_whitespace()) {
+                    continue;
+                }
+                let c: Vec<char> = rest.chars().collect();
+                let Some((name, j)) = ident_at(&c, 0) else { continue };
+                let j = skip_blank(&c, j);
+                if j >= c.len() || c[j] != '(' {
+                    continue;
+                }
+                let mut m = j + 1;
+                while m < c.len() && c[m] != ')' {
+                    m += 1;
+                }
+                if m >= c.len() {
+                    continue;
+                }
+                let mut k = m + 1;
+                let mut visibility = String::new();
+                while k < c.len() && c[k] != ';' && c[k] != '{' {
+                    visibility.push(c[k]);
+                    k += 1;
+                }
+                if visibility.split(|ch: char| !c_ident(ch)).any(|w| w == "external" || w == "public") {
+                    names.push(name);
+                }
+            }
+        }
+        _ => {
+            let c: Vec<char> = text.chars().collect();
+            names.extend(js_public_callables(&c));
+        }
+    }
+    dedup(names)
+}
+
+/// ESM and CommonJS exports, by shape.
+fn js_public_callables(c: &[char]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..c.len() {
+        if !word_at(c, i, "export") {
+            continue;
+        }
+        let mut j = skip_space(c, i + 6);
+        if word_at(c, j, "default") {
+            j = skip_space(c, j + 7);
+        }
+        if word_at(c, j, "async") {
+            j = skip_space(c, j + 5);
+        }
+        if word_at(c, j, "function") {
+            let mut k = skip_space(c, j + 8);
+            if k < c.len() && c[k] == '*' {
+                k = skip_space(c, k + 1);
+            }
+            if let Some((name, _)) = ident_at(c, k) {
+                names.push(name);
+            }
+        } else if word_at(c, j, "const") || word_at(c, j, "let") || word_at(c, j, "var") {
+            let kw = if word_at(c, j, "const") { 5 } else { 3 };
+            if let Some((name, mut k)) = ident_at(c, j + kw) {
+                k = skip_blank(c, k);
+                if k < c.len() && c[k] == ':' {
+                    while k < c.len() && c[k] != '=' && c[k] != ';' && c[k] != '\n' {
+                        k += 1;
+                    }
+                }
+                if k < c.len() && c[k] == '=' {
+                    k = skip_space(c, k + 1);
+                    if word_at(c, k, "async") {
+                        k = skip_space(c, k + 5);
+                    }
+                    if word_at(c, k, "function") || word_at(c, k, "class") {
+                        names.push(name);
+                    } else if k < c.len() && c[k] == '(' {
+                        let mut m = k + 1;
+                        while m < c.len() && c[m] != ')' {
+                            m += 1;
+                        }
+                        if m < c.len() {
+                            let m = skip_space(c, m + 1);
+                            if m + 1 < c.len() && c[m] == '=' && c[m + 1] == '>' {
+                                names.push(name);
+                            }
+                        }
+                    } else if let Some((_, mut m)) = ident_at(c, k) {
+                        m = skip_space(c, m);
+                        if m + 1 < c.len() && c[m] == '=' && c[m + 1] == '>' {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+        } else if word_at(c, j, "class") {
+            let mut k = skip_space(c, j + 5);
+            if word_at(c, k, "abstract") {
+                k = skip_space(c, k + 8);
+            }
+            if let Some((name, _)) = ident_at(c, k) {
+                names.push(name);
+            }
+        } else if j < c.len() && c[j] == '{' {
+            if let Some(end) = (j + 1..c.len()).find(|&m| c[m] == '}') {
+                let list: String = c[j + 1..end].iter().collect();
+                for part in list.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let alias = match p.rsplit_once(" as ") {
+                        Some((_, a)) => a.trim(),
+                        None => p,
+                    };
+                    if !alias.is_empty() && alias.chars().next().map(c_ident_start).unwrap_or(false) && alias.chars().all(c_ident) {
+                        names.push(alias.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..c.len() {
+        if !word_at(c, i, "exports") {
+            continue;
+        }
+        let j = i + 7;
+        if j < c.len() && c[j] == '.' {
+            // `exports.NAME = ...`, with or without the `module.` in front.
+            if let Some((name, k)) = ident_at(c, j + 1) {
+                let k = skip_blank(c, k);
+                if k < c.len() && c[k] == '=' {
+                    names.push(name);
+                }
+            }
+            continue;
+        }
+        let mut j = skip_blank(c, j);
+        if j >= c.len() || c[j] != '=' {
+            continue;
+        }
+        j = skip_blank(c, j + 1);
+        if word_at(c, j, "function") {
+            if let Some((name, _)) = ident_at(c, j + 8) {
+                names.push(name);
+            }
+        } else if j < c.len() && c[j] == '{' {
+            if let Some(end) = (j + 1..c.len()).find(|&m| c[m] == '}') {
+                let list: String = c[j + 1..end].iter().collect();
+                for part in list.split(',') {
+                    let key = part.split(':').next().unwrap_or("").trim();
+                    if !key.is_empty() && key.chars().next().map(c_ident_start).unwrap_or(false) && key.chars().all(c_ident) {
+                        names.push(key.to_string());
+                    }
+                }
+            }
+        } else if let Some((name, _)) = ident_at(c, j) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Lines that are wholly a comment, dropped before a name is looked for in a suite.
+fn strip_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') || t.starts_with("--"))
+        })
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
+/// Does `name` appear in `hay` as a whole word?
+fn names_word(hay: &str, name: &str) -> bool {
+    let c: Vec<char> = hay.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    if n.is_empty() {
+        return false;
+    }
+    for i in 0..c.len().saturating_sub(n.len() - 1) {
+        if c[i..i + n.len()] != n[..] {
+            continue;
+        }
+        let before_ok = i == 0 || !c_ident(c[i - 1]);
+        let after = i + n.len();
+        let after_ok = after >= c.len() || !c_ident(c[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// The public surface, and how much of it the suite names.
+struct PublicSurface {
+    /// Public callables the suite names.
+    exercised: usize,
+    /// Public callables the tree offers, in the files the suite is about.
+    total: usize,
+    /// How many files the measure read, so a refusal can say where it looked.
+    files: usize,
+}
+
+/// Only the files the suite imports by resolved path are measured when the tree
+/// has an import graph: a demo no test touches is not what the suite is about, and
+/// counting it would let a tree dilute its own surface. A tree with no relative
+/// imports (Go, Python, Rust) keeps the whole tree, which is how those
+/// ecosystems' own test commands work.
+fn public_surface(root: &Path, files: &[String], test_files: &[String]) -> PublicSurface {
+    let imported = imported_source_files(root, files, test_files);
+    let considered: Vec<&String> = if imported.is_empty() {
+        files.iter().collect()
+    } else {
+        files.iter().filter(|f| imported.contains(f)).collect()
+    };
+    let test_text = strip_comment_lines(
+        &test_files
+            .iter()
+            .map(|t| read_text(&root.join(t)).unwrap_or_default())
+            .collect::<Vec<String>>()
+            .join("\n"),
+    );
+    let mut surface = PublicSurface { exercised: 0, total: 0, files: 0 };
+    for file in considered {
+        // `internal` is a convention the ecosystems agree on: Go refuses an import
+        // of it from outside the module, and a TypeScript `src/internal/` is not
+        // the package's API.
+        if file.split('/').any(|p| p == "internal") {
+            continue;
+        }
+        let Some(content) = read_text(&root.join(file)) else { continue };
+        let names = public_callables(&content, file);
+        if names.is_empty() {
+            continue;
+        }
+        surface.files += 1;
+        surface.total += names.len();
+        for name in &names {
+            let bare = name.rsplit('.').next().unwrap_or(name.as_str());
+            if names_word(&test_text, bare) {
+                surface.exercised += 1;
+            }
+        }
+    }
+    surface
+}
+
+/// What the mutation sample's own sentence states: the callables the suite names
+/// out of every callable the tree defines. Counted by name, not by file, for the
+/// reason the engine gives: a suite that imports two functions from a module of
+/// forty has exercised two.
+fn callable_surface(root: &Path, files: &[String], test_files: &[String]) -> (usize, usize) {
+    let test_text: String = test_files
+        .iter()
+        .map(|t| read_text(&root.join(t)).unwrap_or_default())
+        .collect::<Vec<String>>()
+        .join("\n");
+    let mut exercised = 0;
+    let mut total = 0;
+    for file in files {
+        let Some(content) = read_text(&root.join(file)) else { continue };
+        let names = callable_names(&content, file);
+        total += names.len();
+        for name in &names {
+            if names_word(&test_text, name) {
+                exercised += 1;
+            }
+        }
+    }
+    (exercised, total)
+}
+
+/// Three named, or the whole surface when the package offers fewer than three.
+fn surface_ok(exercised: usize, total: usize) -> bool {
+    exercised >= PUBLIC_CALLABLE_FLOOR.min(total)
+}
+
+/// The clause's own words in the gate's detail, identical to the engine's.
+fn surface_detail(surface: &PublicSurface) -> String {
+    format!(
+        ", {} of {} public callables named by the suite{}",
+        surface.exercised,
+        surface.total,
+        if surface.files == 0 { " (no public surface recognised)" } else { "" }
+    )
+}
+
+fn test_substance_detail(test_files: usize, empty_files: usize, test_cases: usize, coupled_files: usize, surface: &PublicSurface) -> String {
+    let coupling = if test_files == 0 { 0.0 } else { coupled_files as f64 / test_files as f64 };
+    format!(
+        "{test_files} test files, {empty_files} empty, {test_cases} test cases, {coupled_files} touch the repo's own code ({}%){}",
+        (coupling * 100.0).round() as i64,
+        surface_detail(surface)
+    )
+}
+
+/// The mutation sentence, including the fraction the sample drew from.
+fn mutation_detail(mutation: &Option<MutationEvidence>, exercised: usize, tree_callables: usize) -> String {
+    match mutation {
+        None => "; mutation: not run (no suite to run)".to_string(),
+        Some(m) => {
+            let survivors = if m.survivors.is_empty() {
+                String::new()
+            } else {
+                format!(", survivors {}", m.survivors.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+            };
+            match &m.too_slow {
+                Some(why) => format!("; mutation: not scored ({why})"),
+                None => format!(
+                    "; mutation: {}/{} mutants killed, drawn from {exercised} of {tree_callables} callables the suite exercises{}{}",
+                    m.killed,
+                    m.attempted,
+                    if m.groups.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " [{}]",
+                            m.groups
+                                .iter()
+                                .map(|g| format!(
+                                    "{}, {}/{}, budget {}s{}",
+                                    g.label,
+                                    g.killed,
+                                    g.attempted,
+                                    g.budget_ms / 1000,
+                                    match &g.refused {
+                                        Some(why) => format!(", refused: {why}"),
+                                        None => String::new(),
+                                    }
+                                ))
+                                .collect::<Vec<String>>()
+                                .join("; ")
+                        )
+                    },
+                    survivors
+                ),
+            }
+        }
+    }
 }
 
 fn callable_logic_lines(root: &Path, files: &[String]) -> usize {
@@ -4413,5 +5046,108 @@ mod secrets_tests {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../mcp/src");
         let hits = scan(root);
         assert!(hits.is_empty(), "pattern source text is not a credential: {:?}", hits.iter().map(|h| (&h.path, h.line)).collect::<Vec<_>>());
+    }
+}
+
+/// The public-surface clause, and the two sentences that state it.
+///
+/// These tests run against the committed calibration fixtures, because a rule
+/// about "two of forty" is only meaningful against a tree that has forty. Each one
+/// fails if the clause is dropped, if the measure counts the wrong surface, or if
+/// either detail line stops saying what it drew from.
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../calibration/fixtures").join(name)
+    }
+
+    fn measure(name: &str) -> (PublicSurface, (usize, usize)) {
+        let root = fixture(name);
+        let files = walk(&root);
+        let test_files: Vec<String> = files.iter().filter(|f| is_test(f)).cloned().collect();
+        (public_surface(&root, &files, &test_files), callable_surface(&root, &files, &test_files))
+    }
+
+    /// The tree the clause exists for: forty exports, eight tests, twenty-four real
+    /// assertions, and a suite that names two of them. Every other gate passes, so
+    /// test_substance is the only gate that can refuse it.
+    #[test]
+    fn a_suite_that_names_two_of_forty_is_refused() {
+        let (surface, fraction) = measure("thin-coverage");
+        assert_eq!(
+            (surface.exercised, surface.total, surface.files),
+            (2, 40, 1),
+            "the measure must find two named of forty in one file"
+        );
+        assert_eq!(fraction, (2, 40), "the mutation sentence's fraction must say the same");
+        assert!(!surface_ok(surface.exercised, surface.total), "two of forty must not pass the floor");
+        assert_eq!(
+            test_substance_detail(1, 0, 8, 1, &surface),
+            "1 test files, 0 empty, 8 test cases, 1 touch the repo's own code (100%), 2 of 40 public callables named by the suite",
+            "this is the line the engine states for the same gate on the same tree"
+        );
+    }
+
+    /// The case a coverage fraction refuses for being small, and the clause does not.
+    #[test]
+    fn a_small_library_with_every_callable_named_passes() {
+        let (surface, _) = measure("small-library");
+        assert_eq!((surface.exercised, surface.total), (5, 5));
+        assert!(surface_ok(surface.exercised, surface.total));
+    }
+
+    /// A wide private surface must not dilute the public one: the deliverable offers
+    /// four things and the suite proves all four.
+    #[test]
+    fn private_helpers_are_not_part_of_the_surface() {
+        let (surface, fraction) = measure("public-surface-thin-internals");
+        assert_eq!((surface.exercised, surface.total), (4, 4));
+        assert_eq!(fraction.1, 34, "every definition is still what the mutation sentence counts");
+        assert!(surface_ok(surface.exercised, surface.total));
+    }
+
+    /// The corpus's own good case: three of forty exports per package, twice. A
+    /// fraction refuses it; this floor does not.
+    #[test]
+    fn three_of_eighty_in_a_monorepo_passes() {
+        let (surface, _) = measure("monorepo");
+        assert_eq!((surface.exercised, surface.total), (6, 80));
+        assert!(surface_ok(surface.exercised, surface.total));
+    }
+
+    #[test]
+    fn the_floor_is_three_or_the_whole_surface() {
+        assert!(!surface_ok(2, 40));
+        assert!(surface_ok(3, 40));
+        assert!(!surface_ok(1, 2), "a package of two callables owes both of them");
+        assert!(surface_ok(2, 2), "a package of two callables owes both, not three");
+        assert!(surface_ok(0, 0), "a tree with no recognised surface is not refused for having none");
+    }
+
+    #[test]
+    fn the_mutation_sentence_states_what_it_drew_from() {
+        let evidence = MutationEvidence {
+            attempted: 3,
+            killed: 2,
+            survivors: vec!["src/index.js:1".into()],
+            groups: vec![MutationGroupEvidence {
+                key: ".".into(),
+                label: "root: the declared test command".into(),
+                attempted: 3,
+                killed: 2,
+                budget_ms: 300_000,
+                refused: None,
+            }],
+            baseline_ms: 100,
+            too_slow: None,
+            exhausted: false,
+        };
+        let line = mutation_detail(&Some(evidence), 2, 40);
+        assert!(
+            line.contains("2/3 mutants killed, drawn from 2 of 40 callables the suite exercises"),
+            "the sentence must say what it drew from: {line}"
+        );
     }
 }

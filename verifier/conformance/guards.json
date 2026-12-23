@@ -408,6 +408,21 @@
         "find": "drawn from ${mutation.exercisedCallables ?? \"?\"} of ${mutation.treeCallables ?? \"?\"} callables the suite exercises",
         "replace": ""
       }
+    },
+    {
+      "id": "G31",
+      "code": "public_surface",
+      "name": "test substance reads the public surface the suite names, not only the suite's size",
+      "stops": "a suite that names two callables of forty passing the gate whose whole job is test quality, because the other four checks in it pass",
+      "observable": true,
+      "cases": [
+        "adv:degenerate/thin-coverage"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "      couplingRatio >= 0.5 &&\n      publicOk,",
+        "replace": "      couplingRatio >= 0.5,"
+      }
     }
   ]
 }
