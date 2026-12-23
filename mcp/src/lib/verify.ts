@@ -3485,13 +3485,15 @@ const CALLABLE_START = [
  * wrong exclusion hides a definition, and a language this table cannot name may
  * allow any word at all as an identifier. C and C++ are the cases that proved it:
  * they are in SOURCE_EXTS, they allow `match`, `loop`, `foreach`, `when` and
- * `until` as function names, and falling back to the union below stopped counting
- * a C function called `match`.
+ * `until` as function names, and a shared list that excluded those words stopped
+ * counting a C function called `match`.
  *
- * The union is kept for the logic-line scan, which knows no language and has
- * always used it (see isCallableStart).
+ * There is no union of these lists, and no caller reads them without a file. Both
+ * counters - the names a file defines and the logic-line scan - take the file, so
+ * `match (p) {` is one thing in a .js file and another in a .rs file, and a
+ * JavaScript method named `match`, `loop` or `foreach` is a callable to both of
+ * them or to neither.
  */
-const CONTROL_FLOW_UNION = ["if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "until", "when", "match", "loop", "foreach"];
 const JS_CONTROL_FLOW = ["if", "for", "while", "switch", "catch", "with"];
 /** C reserves these and nothing else that opens a block with a head. */
 const C_CONTROL_FLOW = ["if", "for", "while", "switch", "do"];
@@ -3528,13 +3530,13 @@ function leadingWord(line: string): string | null {
 /**
  * Whether a line opens a block in a statement rather than a definition.
  *
- * No file at all is the logic-line scan asking, and it gets the union: it decides
- * only whether a block opened, it has always used the union, and it has no file to
- * read a language from. A file whose language is not in the table excludes
- * nothing, for the reason the table's comment gives.
+ * The file is required: a word is excluded only where that language reserves it,
+ * so a caller with no file would have to guess a language, and a guess here either
+ * hides a definition or counts a statement as one. A file whose language is not in
+ * the table excludes nothing, for the reason the table's comment gives.
  */
-function isControlFlowLine(line: string, file = ""): boolean {
-  const words = file === "" ? CONTROL_FLOW_UNION : CONTROL_FLOW[extname(file).toLowerCase()] ?? [];
+function isControlFlowLine(line: string, file: string): boolean {
+  const words = CONTROL_FLOW[extname(file).toLowerCase()] ?? [];
   const word = leadingWord(line);
   return word !== null && words.includes(word);
 }
@@ -3607,8 +3609,28 @@ function statementWords(ext: string): readonly string[] {
 }
 
 
-function isCallableStart(line: string): boolean {
-  if (isControlFlowLine(line)) return false;
+/**
+ * Whether a line starts a definition, in the file's own language.
+ *
+ * The file is not optional. This is the guard the name counter applies too, and
+ * the two have to agree about what a callable is: the scan's count is the
+ * logic-line denominator and the draw a mutation sample is taken from, while the
+ * counter's count is the tree's callable total, so a definition one of them sees
+ * and the other does not is a number stated against the wrong denominator. A
+ * JavaScript method named `match` used to be exactly that.
+ */
+function isCallableStart(line: string, file: string): boolean {
+  const ext = extname(file).toLowerCase();
+  if (isControlFlowLine(line, file)) return false;
+  // A word that opens a statement rather than naming a type cannot begin a
+  // definition, and the shape that carries a return type reads `else if (x) {`
+  // and `return function () {` as one. The scan has always excluded these lines;
+  // now that it reads the file's language instead of the union, `return`, `else`,
+  // `do` and `try` are no longer in the list it reads, so the same words are
+  // checked here from the table that says which of them open a statement in this
+  // language. Without this the per-language change would have counted them.
+  const leading = leadingWord(line);
+  if (leading !== null && statementWords(ext).includes(leading)) return false;
   return CALLABLE_START.some((re) => re.test(line));
 }
 
@@ -3674,7 +3696,7 @@ export function callableScan(content: string, file: string): { count: number; bo
       const indent = raw.length - raw.trimStart().length;
       const line = raw.trim();
       while (defs.length > 0 && indent <= defs[defs.length - 1]) defs.pop();
-      if (isCallableStart(line)) {
+      if (isCallableStart(line, file)) {
         defs.push(indent);
         count += 1;
         starts.push(i);
@@ -3695,7 +3717,7 @@ export function callableScan(content: string, file: string): { count: number; bo
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const line = raw.trim();
-    const callable = isCallableStart(line);
+    const callable = isCallableStart(line, file);
     if (callable) {
       count += 1;
       starts.push(i);
@@ -3841,9 +3863,9 @@ function callableName(line: string): string | null {
 }
 
 /** The nearest definition above a body line, and the name it binds. */
-function ownerOf(lines: string[], index: number): string | null {
+function ownerOf(lines: string[], index: number, file: string): string | null {
   for (let i = index; i >= 0; i--) {
-    if (isCallableStart(lines[i])) return callableName(lines[i]);
+    if (isCallableStart(lines[i], file)) return callableName(lines[i]);
   }
   return null;
 }
@@ -4244,11 +4266,11 @@ async function mutationEvidence(
  * language, so a word that is a legal method name in that language - `match`,
  * `loop`, `foreach`, `when` - is still a callable there.
  *
- * This is not yet the same guard the logic-line scan uses: callableScan calls
- * isCallableStart, which has no file and therefore the union, so a JavaScript
- * method named `match` is a callable here and not a callable start there, and its
- * body lines are not counted as logic. That asymmetry is its own change, because
- * closing it moves code_substance.
+ * This is the same guard the logic-line scan uses: callableScan calls
+ * isCallableStart with the same file, so the two counters cannot disagree about
+ * what a callable is. They used to, because the scan read a union of every
+ * language's words while this one read the file's, and a JavaScript method named
+ * `match` was a callable here and not a callable start there.
  */
 export function callableNames(content: string, file: string): string[] {
   const ext = extname(file).toLowerCase();

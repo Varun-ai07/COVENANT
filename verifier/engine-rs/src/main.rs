@@ -3527,10 +3527,12 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
     // `public int size () {` were not callables in any language, and a tree in
     // any of them contributed almost nothing to the callable count.
     //
-    // This is not yet the guard the logic-line scan uses: is_callable_start has no
-    // file and therefore the union, so a JavaScript method named `match` is a
-    // callable here and not a callable start there. That asymmetry is its own
-    // change, because closing it moves code_substance.
+    // This is the same guard the logic-line scan uses: callable_scan calls
+    // is_callable_start with the same extension, so the two counters cannot
+    // disagree about what a callable is. They used to, because the scan read a
+    // union of every language's words while this one read the file's, and a
+    // JavaScript method named `match` was a callable here and not a callable
+    // start there.
     for start in line_starts(&c) {
         let mut j = skip_blank(&c, start);
         loop {
@@ -4203,6 +4205,7 @@ fn callable_lines(text: &str, file: &str) -> usize {
 /// from them. Same shape as the TypeScript engine's `callableScan`, and it has to
 /// agree with it: parity compares the two on the same tree.
 fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>, Vec<usize>) {
+    let ext = ext_of(file);
     if file.to_lowercase().ends_with(".py") {
         let mut count = 0usize;
         let mut bodies: Vec<usize> = Vec::new();
@@ -4221,7 +4224,7 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>, Vec<usize>) {
                     break;
                 }
             }
-            if is_callable_start(line) {
+            if is_callable_start(line, &ext) {
                 defs.push(indent);
                 count += 1;
                 starts.push(index);
@@ -4243,7 +4246,7 @@ fn callable_scan(text: &str, file: &str) -> (usize, Vec<usize>, Vec<usize>) {
     let mut pending = false;
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
-        let callable = is_callable_start(line);
+        let callable = is_callable_start(line, &ext);
         if callable {
             count += 1;
             start_lines.push(index);
@@ -4343,15 +4346,14 @@ fn strip_literals(line: &str) -> String {
 /// wrong exclusion hides a definition, and a language this table cannot name may
 /// allow any word at all as an identifier. C and C++ are the cases that proved
 /// it: they are source files here, they allow `match`, `loop`, `foreach`, `when`
-/// and `until` as function names, and falling back to the union below stopped
-/// counting a C function called `match`.
+/// and `until` as function names, and a shared list that excluded those words
+/// stopped counting a C function called `match`.
 ///
-/// The union is kept for the logic-line scan, which knows no language and has
-/// always used it (see `is_callable_start`).
-const CONTROL_FLOW_UNION: &[&str] = &[
-    "if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "until",
-    "when", "match", "loop", "foreach",
-];
+/// There is no union of these lists, and no caller reads them without a file.
+/// Both counters - the names a file defines and the logic-line scan - take the
+/// file, so `match (p) {` is one thing in a .js file and another in a .rs file,
+/// and a JavaScript method named `match`, `loop` or `foreach` is a callable to
+/// both of them or to neither.
 const JS_CONTROL_FLOW: &[&str] = &["if", "for", "while", "switch", "catch", "with"];
 /// C reserves these and nothing else that opens a block with a head.
 const C_CONTROL_FLOW: &[&str] = &["if", "for", "while", "switch", "do"];
@@ -4376,20 +4378,30 @@ fn control_flow_words(ext: &str) -> &'static [&'static str] {
     }
 }
 
-/// The logic-line scan's own test: it knows no language and has always used the
-/// union, so it keeps it. See `is_control_word_in` for the name counter's.
-fn is_control_word(word: &str) -> bool {
-    CONTROL_FLOW_UNION.contains(&word)
-}
-
 /// Whether a word opens a statement rather than a definition in this language.
+///
+/// Both counters ask this with the file's extension: the name counter and the
+/// logic-line scan must agree about what a callable is, so neither of them has a
+/// language-free list to fall back on.
 fn is_control_word_in(word: &str, ext: &str) -> bool {
     control_flow_words(ext).contains(&word)
 }
 
+/// The extension of a repository-relative path, lowercased, without the dot.
+fn ext_of(file: &str) -> String {
+    file.rsplit('.').next().unwrap_or("").to_lowercase()
+}
+
 /// The shapes a function or method definition takes in the languages this engine
 /// reads. Recognition is by shape because there is no parser per language here.
-fn is_callable_start(line: &str) -> bool {
+///
+/// The extension is not optional. This is the guard the name counter applies too
+/// (`callable_names`), and the two have to agree about what a callable is: the
+/// scan's count is the logic-line denominator and the draw a mutation sample is
+/// taken from, while the counter's count is the tree's callable total. A
+/// JavaScript method named `match` used to be a callable to one and not the
+/// other, because this read a union of every language's words.
+fn is_callable_start(line: &str, ext: &str) -> bool {
     let l = line.trim();
     if l.is_empty() {
         return false;
@@ -4398,7 +4410,18 @@ fn is_callable_start(line: &str) -> bool {
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
-    if !first.is_empty() && is_control_word(&first) {
+    if !first.is_empty() && is_control_word_in(&first, ext) {
+        return false;
+    }
+    // A word that opens a statement rather than naming a type cannot begin a
+    // definition, and the shape that carries a return type reads `else if (x) {`
+    // and `return function () {` as one. The scan has always excluded these
+    // lines; now that it reads the file's language instead of the union,
+    // `return`, `else`, `do` and `try` are no longer in the list it reads, so the
+    // same words are checked here from the table that says which of them open a
+    // statement in this language. Without this the per-language change would have
+    // counted them.
+    if !first.is_empty() && is_statement_word_in(&first, ext) {
         return false;
     }
     for kw in ["function ", "function*", "fn ", "func ", "def "] {
@@ -4420,7 +4443,7 @@ fn is_callable_start(line: &str) -> bool {
             let head = l[..paren].trim();
             if let Some(name) = head.split_whitespace().last() {
                 if !name.is_empty()
-                    && !is_control_word(name)
+                    && !is_control_word_in(name, ext)
                     && name.chars().next().map(|c| c.is_alphabetic() || c == '_' || c == '$').unwrap_or(false)
                     && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 {
@@ -5400,15 +5423,40 @@ mod surface_tests {
         // `match` is reserved in Rust and an ordinary method name in JavaScript,
         // so the same shape is a statement in one file and a callable in the other.
         assert_eq!(callable_names("class S {\n  match (pattern) {\n    return 1;\n  }\n}\n", "src/s.js"), vec!["match"]);
-        // The known asymmetry, asserted rather than left implicit: the scan calls
-        // is_callable_start, which takes no file and excludes the union, so the
-        // same method is not a callable start to it. Closing that moves
-        // code_substance and is tracked separately.
+        // The scan reads the same extension the counter does, so the method is a
+        // callable start to both and its body line is logic. Read the union here
+        // and both go missing: a JavaScript method named `match`, `loop` or
+        // `foreach` was counted by the counter and invisible to the scan.
+        let (scan_count, scan_bodies, scan_starts) =
+            callable_scan("class S {\n  match (pattern) {\n    return 1;\n  }\n}\n", "src/s.js");
+        assert_eq!(scan_starts, vec![1], "the method named match is a callable start in JavaScript");
+        assert_eq!(scan_bodies, vec![2], "its body line is logic, and a place mutation may draw from");
+        assert_eq!(scan_count, 2, "the definition and its body line, and nothing else");
+        // The same shape in Rust is a match statement, and neither counter counts it.
         assert_eq!(
-            callable_scan("class S {\n  match (pattern) {\n    return 1;\n  }\n}\n", "src/s.js").2.len(),
-            0,
-            "the scan still uses the union"
+            callable_scan("fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n", "src/pick.rs").2,
+            vec![0],
+            "only the fn is a callable start in Rust"
         );
+        // A word excluded for one language is still counted for the next: each of
+        // these is a legal method name where it is written.
+        for (word, file) in [
+            ("match", "src/m.js"),
+            ("loop", "src/m.js"),
+            ("foreach", "src/m.js"),
+            ("when", "src/m.js"),
+            ("until", "src/m.js"),
+        ] {
+            let source = format!("class K {{\n  {} (x) {{\n    return x;\n  }}\n}}\n", word);
+            assert_eq!(callable_names(&source, file), vec![word.to_string()], "{} is a method name in {}", word, file);
+            assert_eq!(callable_scan(&source, file).2, vec![1], "{} is a callable start to the scan too", word);
+        }
+        // And a word that is a statement in that language reads as one on both sides.
+        for (word, file) in [("while", "src/m.js"), ("switch", "src/m.js"), ("if", "src/m.cs")] {
+            let source = format!("{} (x) {{\n  go();\n}}\n", word);
+            assert!(!callable_names(&source, file).contains(&word.to_string()), "{} is not a callable in {}", word, file);
+            assert!(callable_scan(&source, file).2.is_empty(), "{} is not a callable start in {}", word, file);
+        }
         assert!(
             !callable_names("fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n", "src/pick.rs")
                 .contains(&"match".to_string()),
@@ -5425,6 +5473,9 @@ mod surface_tests {
             vec!["match"],
             "an unnamed extension excludes nothing: over-counting is the safe direction"
         );
+        // The scan agrees there too: an unnamed extension excludes nothing for it
+        // as well, so `match` is a callable start and its body line is logic.
+        assert_eq!(callable_scan("match (p) {\n  return 1;\n}\n", "src/m.zz").2, vec![0]);
     }
 
     #[test]
