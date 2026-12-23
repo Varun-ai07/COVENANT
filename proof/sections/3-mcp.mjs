@@ -84,7 +84,13 @@ await runSection("3. MCP server over stdio", async () => {
     payment: "0.1",
     deadline,
     confirm: true,
-    descriptionHash: "proof-task",
+    // The brief itself, not a bare label. Since the brief commitment landed, the
+    // tool hashes a document's bytes: `brief` is the document, `briefPath` is a
+    // file, and `descriptionHash` is a pointer it fetches first - a string that is
+    // neither is refused rather than hashed blindly, which is the point of the
+    // change. This used to pass "proof-task" and the tool hashed it as though it
+    // were a brief.
+    brief: "A task that proves the tool writes a task to the chain: create it, read it back, and settle it.",
   });
   const countAfter = await escrow.taskCount();
   check(

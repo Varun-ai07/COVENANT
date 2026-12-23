@@ -67,6 +67,13 @@ const DELIBERATELY_UNWATCHED = new Set([
     // that needs to act on a dispute has to read the task's disputeCount from getTask
     // rather than wait for an event. TaskFunded/TaskFailed/TaskCancelled/
     // TaskClaimedByWorker do land on a task the watcher already tracks by taskId.
+    // The brief's commitment, emitted at submission so it survives the metaHash
+    // overwrite. Nothing acts on it as a live signal: the verifier reads it at the
+    // submission block it already has, and an agent that wants the commitment for a
+    // task it cares about reads it by taskId from that block's logs rather than from
+    // a feed it would have to keep in sync. Watching it would duplicate a value the
+    // escrow already carries in the task's own history.
+    "TaskBriefBound",
     "TaskFunded",
     "TaskFailed",
     "TaskCancelled",

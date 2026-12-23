@@ -37,6 +37,24 @@
       "note": "Express, JavaScript, mocha suite with a large assertion count"
     },
     {
+      "id": "duration-lite",
+      "label": "good",
+      "kind": "fixture",
+      "note": "a small, complete library: one module of 39 source lines that parses and formats durations, eight tests and nineteen real assertions against it. Small on purpose - it is the shape a worker's scoped deliverable takes, and the corpus had no good case under 240 executed tests"
+    },
+    {
+      "id": "monorepo",
+      "label": "good",
+      "kind": "fixture",
+      "note": "two npm workspaces, each with a real module and a passing suite, run through the root test script"
+    },
+    {
+      "id": "go-skip",
+      "label": "good",
+      "kind": "fixture",
+      "note": "a real Go module, seven passing tests and one skipped test, which must not count as executed"
+    },
+    {
       "id": "readme-only",
       "label": "bad",
       "kind": "fixture",
@@ -85,6 +103,18 @@
       "note": "real assertions about literals, never touching the library in src/"
     },
     {
+      "id": "hollow-coupled",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "a function whose twenty-one-line body is constants and a return of its argument, with a suite that imports it and asserts the return; every line executes, none of it does anything"
+    },
+    {
+      "id": "unused-import",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "self-referential tests plus an import of src/ that nothing in the suite calls, so a coupling check that matches import strings sees a hit"
+    },
+    {
       "id": "failing-tests",
       "label": "bad",
       "kind": "fixture",
@@ -107,6 +137,18 @@
       "label": "bad",
       "kind": "fixture",
       "note": "real logic, and a test command that prints a runner summary it never ran"
+    },
+    {
+      "id": "hollow-slow-suite",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "the hollow identity module with a suite that sleeps eleven seconds in one test. A mutant used to get a flat ten seconds, so every mutant was killed by the clock rather than by the suite and this tree passed at 6/6. The baseline is what tells the two apart"
+    },
+    {
+      "id": "large-hollow",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "seven functions of thirty-two constant assignments each, 238 logic lines inside functions, an unused import and a suite that asserts each returns its input. Above two hundred lines the gate used to skip mutation entirely and passed it at 88; the suite runs in a fifth of a second, so the sample was never the cost"
     }
   ]
 }

@@ -53,11 +53,12 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
-import { dirname, extname, join, resolve } from "path";
+import { dirname, extname, join, posix, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 import { randomBytes } from "crypto";
 import { parseEvidence } from "./evidence.js";
@@ -66,6 +67,7 @@ import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
 import { runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
 import { reviewBrief, type BriefReview } from "./brief-criteria.js";
+import { bindBrief, type BriefCommitment } from "./brief-binding.js";
 
 const IPFS_GATEWAYS = [
   "https://gateway.pinata.cloud/ipfs",
@@ -371,6 +373,23 @@ export interface ScoreOptions {
    * checked a task.
    */
   requireBrief?: boolean;
+  /**
+   * The brief's own bytes, as the client wrote them. This is what gets judged
+   * against: `requirements` is the text the criterion review reads, and a caller
+   * that has the document hands it here so the same bytes are both hashed and
+   * read.
+   */
+  brief?: string | Uint8Array;
+  /**
+   * The commitment the task was created with, read from the chain by the caller.
+   *
+   * When this is present the run is bound to a task, and a brief that does not
+   * hash to it is refused (`brief_unbound`) instead of scored: a pass that was
+   * never compared to the task reads exactly like one that was. Absent means the
+   * caller is scoring a tree with no task behind it - the calibration corpus, a
+   * bare `verify <repo>` - and nothing about a brief is claimed.
+   */
+  briefCommitment?: BriefCommitment;
 }
 
 // ─── Policy ──────────────────────────────────────────────────
@@ -381,8 +400,13 @@ export interface ScoreOptions {
  * live credential used to lose two points off a three-point signal, which left
  * a leaked key at 96/100 and still releasable. It is now a gate: weight 0, so it
  * earns nothing, and failing it forces the fail band.
+ *
+ * 3.2.0 replaces the code_substance line count with logic inside function and
+ * method bodies, and requires the suite to touch the code it is measuring. A
+ * 60-line floor on any source line refused a small, complete module and passed a
+ * large file of constants; the measure was size, not substance.
  */
-export const ENGINE_VERSION = "covenant-verifier/3.1.0";
+export const ENGINE_VERSION = "covenant-verifier/3.2.0";
 
 const FAIL_BAND_MAX = 39;
 const INCONCLUSIVE_BAND_MIN = 40;
@@ -416,12 +440,21 @@ const GATE_WEIGHTS = {
  *
  * EXECUTED_TEST_FLOOR = 3: one executed test is an accident; three is a suite.
  *
- * SOURCE_LOC_FLOOR = 60: below this there is no logic to review, whatever the
- * tests assert.
+ * REVIEWABLE_LOGIC_FLOOR = 20: below this there is no logic to review, whatever
+ * the tests assert. It counts lines inside function and method bodies, not every
+ * non-comment line, because that is what "logic to review" means and a line
+ * count is not. The old floor was 60 of any source line: a 60-line file of
+ * exported constants cleared it with nothing to review in it, and a 39-line
+ * module that parses durations failed it with eight passing tests, nineteen real
+ * assertions and every other gate green. A scoped task - which is what a worker
+ * is actually paid for - produces exactly that small, complete module, so the
+ * floor that refused it was refusing the work the protocol exists to pay for.
+ * Twenty lines of function body is more than a stub can reach without writing a
+ * function, and far less than any real deliverable needs.
  */
 const ASSERTION_FLOOR = 12;
 const EXECUTED_TEST_FLOOR = 3;
-const SOURCE_LOC_FLOOR = 60;
+const REVIEWABLE_LOGIC_FLOOR = 20;
 
 const CLONE_TIMEOUT_MS = 120_000;
 const INSTALL_TIMEOUT_MS = 240_000;
@@ -542,8 +575,48 @@ export async function verifyProject(
  */
 export async function scoreRepository(dir: string, options: ScoreOptions = {}): Promise<VerificationResult> {
   const depth = options.depth ?? "standard";
-  const requirements = options.requirements ?? "";
+  // The brief's bytes are what the commitment is over, so when the caller has
+  // them they are also the text the criterion review reads. One document, not
+  // two copies that can drift.
+  const requirements =
+    options.brief === undefined
+      ? options.requirements ?? ""
+      : typeof options.brief === "string"
+        ? options.brief
+        : Buffer.from(options.brief).toString("utf8");
   const repoUrl = options.repoUrl ?? dir;
+
+  // ── the brief, bound to the task ───────────────────────────
+  // This runs before anything about the tree is read, and before the sandbox and
+  // toolchain refusals below: an unbound brief is a fact about the task, not
+  // about this host or this tree, and a run that cannot say which document it is
+  // judging must not come back with a number that reads as a judgement. The
+  // design's rule (docs/verifier-v4-design.md §9) is a refusal, not a verdict.
+  let briefBinding: ReturnType<typeof bindBrief> | null = null;
+  if (options.briefCommitment) {
+    briefBinding = bindBrief(options.brief ?? options.requirements, options.briefCommitment);
+    if (briefBinding.status === "unbound") {
+      return refusalResult({
+        code: "brief_unbound",
+        detail: briefBinding.detail,
+        recommendation:
+          briefBinding.reason === "no_brief"
+            ? `Hand the verifier the brief the task was created with; it must hash to ${options.briefCommitment.hash}`
+            : "Score the deliverable against the brief the task was created with, or create a new task whose commitment matches the work",
+        repoUrl,
+        commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+        deliverableHash: hashTree(dir),
+        metrics: {
+          brief_commitment: options.briefCommitment.hash,
+          brief_source: options.briefCommitment.source,
+          brief_block: Number(options.briefCommitment.blockNumber),
+          ...(briefBinding.actual ? { brief_actual: briefBinding.actual } : {}),
+        },
+        commands: [],
+        secretFindings: [],
+      });
+    }
+  }
 
   const files = walk(dir);
   // A Rust crate keeps its tests inline, under #[cfg(test)], so a file is test
@@ -715,6 +788,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   metrics.coupled_test_files = coupledTestFiles;
 
   const sourceLoc = metrics.source_loc as number;
+  const reviewableLoc = countCallableLines(dir, sourceFiles);
+  metrics.reviewable_loc = reviewableLoc;
 
   // ── the brief: does the tree do what the task asked ───────
   // One criterion, one symbol, one edge, from the same walk and the same test
@@ -771,6 +846,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   }
   let build: GateReport;
   let tests: GateReport;
+  // The command that actually ran the suite. The plan's own command is what the
+  // tree declares, and on a tree whose script is `node --test test/` that is not
+  // always the invocation that works: the evidence command is the one the suite
+  // gate proved, so mutation runs the same thing.
+  let mutationCommand: Command | undefined;
   let executed = 0;
   let failedTests = 0;
   let buildOutput = "";
@@ -1031,6 +1111,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         // executed nothing.
         const token = randomBytes(16).toString("hex");
         const command = await evidenceCommand(plan, runner, token);
+        mutationCommand = command;
         const run = await runIsolatedAsync(command.cmd, command.args, {
           cwd: command.cwd,
           timeoutMs: TEST_TIMEOUT_MS,
@@ -1136,6 +1217,26 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     }
   }
 
+  // ── evidence that the suite proves the logic ──────────────
+  // Only for trees small enough that a line count could be padded cheaply, and
+  // only when the suite passed: a suite that already failed proves nothing about
+  // what a mutant would have done.
+  let mutation: MutationEvidence | undefined;
+  if (plan.test && tests.passed) {
+    mutation = await mutationEvidence(dir, mutationCommand ?? plan.test, sourceFiles, testFiles);
+    metrics.mutation_attempted = mutation.attempted;
+    metrics.mutation_killed = mutation.killed;
+  }
+
+  // No mutation at all means the suite did not pass, and tests_execute already
+  // carries that: one fact, one failed gate. A sample that ran and came back weak
+  // is this gate's own finding.
+  const mutationOk =
+    mutation === undefined ||
+    (mutation.tooSlow === undefined &&
+      mutation.attempted > 0 &&
+      mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted));
+
   // ── gates ─────────────────────────────────────────────────
   const gates: GateReport[] = [build, tests];
 
@@ -1157,13 +1258,35 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // One module of real code is a deliverable. Requiring two files rejected an
     // honest single-module project with fourteen passing tests, which is exactly
     // the false negative this gate must not produce.
-    passed: sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 1,
+    //
+    // Size is not substance, so the gate reads the logic lines inside functions
+    // and methods rather than every source line, and it reads none of them when
+    // no test file touches the repository's own code: a deliverable's substance
+    // is the logic its suite proves, not the bytes that happen to be in the tree.
+    passed: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk,
     weight: GATE_WEIGHTS.code_substance,
-    detail: `${sourceLoc} logic lines across ${sourceFiles.length} source files`,
-    reason:
-      sourceLoc >= SOURCE_LOC_FLOOR && sourceFiles.length >= 1
-        ? undefined
-        : `only ${sourceLoc} logic lines in ${sourceFiles.length} source files, floor is ${SOURCE_LOC_FLOOR} lines`,
+    detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
+      mutation
+        ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed, drawn from ${mutation.exercisedCallables ?? "?"} of ${mutation.treeCallables ?? "?"} callables the suite exercises`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
+        : "; mutation: not run (no suite to run)"
+    }`,
+    reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
+      ? undefined
+      : sourceFiles.length === 0
+        ? "no source files at all, so there is nothing to review"
+        : reviewableLoc < REVIEWABLE_LOGIC_FLOOR
+          ? `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`
+          : coupledTestFiles === 0
+            ? "no test file touches the repository's own code, so nothing shows the suite exercises it"
+            : mutation === undefined
+              ? "the suite did not pass, so no mutation could be attempted"
+              : mutation.tooSlow
+                ? mutation.tooSlow
+                : mutation.attempted === 0
+                  ? "no mutant could be attempted, so nothing shows the suite proves this logic"
+                  : mutation.exhausted && mutation.killed < MUTATION_REQUIRED
+                    ? `the mutation budget ran out after ${mutation.attempted} mutants with only ${mutation.killed} killed, so the suite is not shown to prove this logic`
+                  : `only ${mutation.killed} of ${mutation.attempted} mutants were killed: the suite passes while the logic is broken (survivors ${mutation.survivors.slice(0, 3).join(", ")}), so it does not exercise it`,
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -2170,7 +2293,11 @@ function goRootOf(bin: string): string | null {
  * environment (no key), no network, a hard wall-clock timeout, and only the cloned
  * tree writable.
  */
-async function runInSandbox(command: Command, timeoutMs: number): Promise<ReturnType<typeof runIsolatedAsync> extends Promise<infer R> ? R : never> {
+async function runInSandbox(
+  command: Command,
+  timeoutMs: number,
+  evidence = false
+): Promise<ReturnType<typeof runIsolatedAsync> extends Promise<infer R> ? R : never> {
   // The node that runs the verifier is not always under /usr (a CI runner
   // installs it under /opt, nvm keeps it under $HOME), and the sandbox binds
   // only system paths. Without this, a command invoked by absolute node path
@@ -2182,6 +2309,10 @@ async function runInSandbox(command: Command, timeoutMs: number): Promise<Return
     ...(command.binds ? { extraBinds: command.binds } : {}),
     extraRoBinds: [nodeDir, ...(command.roBinds ?? [])],
     ...(command.env ? { env: command.env } : {}),
+    // The suite gate's command carries the verifier's reporter, which writes to a
+    // pipe the runner opens. A mutation run reuses that command, so it needs the
+    // pipe too or the reporter has nowhere to write.
+    ...(evidence ? { evidence: true } : {}),
   });
 }
 
@@ -3270,6 +3401,668 @@ function countLogicLines(dir: string, files: string[]): number {
   return total;
 }
 
+/**
+ * The shapes a function or method definition takes in the languages this engine
+ * reads. Recognition is by shape because there is no parser per language here,
+ * and there cannot be one: the verifier runs on a host with no per-language
+ * toolchain, which is the same reason the plan detection is written by hand.
+ */
+const CALLABLE_START = [
+  /(?:^|[^\w$])(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*\(/,
+  /(?:^|[^\w$])(?:pub\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_]\w*\s*[<(]/,
+  /(?:^|[^\w$])func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*[<(]/,
+  /(?:^|[^\w$])(?:async\s+)?def\s+[A-Za-z_]\w*[!?]?\s*\(/,
+  /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+  /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?function\b/,
+  // A method signature, with any modifiers and an optional return type in front
+  // of the name: `public long cents() {`, `static Money of(...) {`, `get x() {`.
+  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:<[^>]*>\s*)?(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?[A-Za-z_$][\w$]*\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{\s*$/,
+  // A signature whose parameter list wraps: the name and `(` are the whole line,
+  // and the body's `{` arrives only after the parameters.
+  /^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:<[^>]*>\s*)?(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?[A-Za-z_$][\w$]*\s*\($/,
+  // A class field holding a function: `handle = (e) => {` or `handle: Handler = () => {`.
+  /^(?:(?:public|private|protected|static|readonly)\s+)*[A-Za-z_$][\w$]*\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+];
+
+/** Statements that open a block but are not callables. */
+const NOT_CALLABLE = /^(?:if|for|while|switch|catch|return|else|do|try|with|until|when|match|loop|foreach)\b/;
+
+function isCallableStart(line: string): boolean {
+  if (NOT_CALLABLE.test(line)) return false;
+  return CALLABLE_START.some((re) => re.test(line));
+}
+
+/** A line that carries code: not blank, not a comment, not punctuation alone. */
+function isCodeLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return false;
+  if (
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("/*") ||
+    trimmed.startsWith("*") ||
+    trimmed.startsWith("--") ||
+    trimmed.startsWith("<!--")
+  ) {
+    return false;
+  }
+  // A closing brace, a lone parenthesis or a bare punctuation line is structure,
+  // not logic.
+  return /[A-Za-z0-9_$]/.test(trimmed);
+}
+
+/** Drop quoted strings and trailing line comments so braces inside them do not count. */
+function stripLiterals(line: string): string {
+  return line
+    .replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, "")
+    // A regex literal holds braces as readily as code does (`/[{}]/`), so it is
+    // stripped before brace counting. The lookbehind is the usual one: a slash
+    // after an operator, an opening bracket or a keyword is a regex, a slash
+    // after a value is division.
+    .replace(/([=(,:;[!&|?{}]|\breturn\b|^)\s*\/(?![/*])(?:\\.|[^/\\\n])+\/[a-z]*/gi, "$1")
+    .replace(/\/\/.*$/, "")
+    .replace(/^\s*#.*$/, "");
+}
+
+/**
+ * Logic lines inside function and method bodies.
+ *
+ * Indentation for Python (its blocks have no braces), brace depth everywhere
+ * else. A definition line counts as one line of logic on its own, so a file of
+ * one-line arrow functions is not invisible to the measure. Lines that only
+ * close a block, blank lines and comments do not count.
+ */
+function callableLogicLines(content: string, file: string): number {
+  return callableScan(content, file).count;
+}
+
+/** The callable scanner, exposing the body lines it counted so mutation can pick from them. */
+function callableScan(content: string, file: string): { count: number; bodies: number[]; starts: number[] } {
+  const lines = content.split("\n");
+  const bodies: number[] = [];
+  const starts: number[] = [];
+  if (extname(file).toLowerCase() === ".py") {
+    let count = 0;
+    const defs: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      if (raw.trim() === "") continue;
+      const indent = raw.length - raw.trimStart().length;
+      const line = raw.trim();
+      while (defs.length > 0 && indent <= defs[defs.length - 1]) defs.pop();
+      if (isCallableStart(line)) {
+        defs.push(indent);
+        count += 1;
+        starts.push(i);
+        continue;
+      }
+      if (defs.length > 0 && indent > defs[defs.length - 1] && isCodeLine(line)) {
+        count += 1;
+        bodies.push(i);
+      }
+    }
+    return { count, bodies, starts };
+  }
+
+  let count = 0;
+  let depth = 0;
+  const bodyDepths: number[] = [];
+  let pendingBody = false;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = raw.trim();
+    const callable = isCallableStart(line);
+    if (callable) {
+      count += 1;
+      starts.push(i);
+    } else if (bodyDepths.length > 0 && isCodeLine(line)) {
+      count += 1;
+      bodies.push(i);
+    }
+
+    const stripped = stripLiterals(line);
+    const opens = (stripped.match(/\{/g) ?? []).length;
+    const closes = (stripped.match(/\}/g) ?? []).length;
+    if (opens > closes && (callable || pendingBody)) {
+      // The body opens on this line (a signature ending in `{`, or the `{` on the
+      // line after a signature that wrapped). Balanced braces on a parameter line
+      // are a default value - `options = {}` - not a body: counting it opened a
+      // body that closed immediately, cleared the pending signature, and left the
+      // real `) {` opening nothing.
+      bodyDepths.push(depth + 1);
+      pendingBody = false;
+    } else if (callable) {
+      // A signature whose body opens later, or a one-line arrow that has none.
+      pendingBody = !stripped.trimEnd().endsWith(";");
+    } else if (pendingBody && stripped.includes(";")) {
+      // A declaration that ends in a semicolon has no body; anything else is a
+      // parameter list or return type still wrapping toward its `{`.
+      pendingBody = false;
+    }
+    depth = Math.max(0, depth + opens - closes);
+    while (bodyDepths.length > 0 && depth < bodyDepths[bodyDepths.length - 1]) bodyDepths.pop();
+  }
+  return { count, bodies, starts };
+}
+
+// ─── mutation evidence ──────────────────────────────────────
+
+/**
+ * How much of the small-tree claim rests on execution rather than on text.
+ *
+ * A line count inside a function body is still text: twenty-one assignments and
+ * a `return input` reads the same as twenty-one lines of a parser. The only cheap
+ * evidence that the suite proves the logic is to break the logic and see the
+ * suite notice, so a small tree is scored by mutating statements in its callable
+ * bodies and running its own test command against the mutated copy. A test that
+ * only mentions the module - an import that is never used - lets every mutant
+ * live, which is exactly the shape an import-string coupling check passed.
+ *
+ * Cost is bounded, and the bound is the suite's own speed rather than the size
+ * of the tree. The unmutated suite is timed first: a suite that takes longer than
+ * SLOW_SUITE_MS is refused by name instead of being scored, and a mutant's wall
+ * clock is three times its baseline, so a timeout means "much slower than this
+ * suite normally is" rather than "this suite is slow". Skipping the sample above
+ * a line count was a bypass, not a cost decision: a 224-line body of constants
+ * runs its suite in under a second and passed the gate untouched.
+ */
+const MUTATION_ATTEMPTS = 6;
+const MUTATION_REQUIRED = 2;
+/** Wall clock the whole sample may take, baseline runs included. */
+const MUTATION_BUDGET_MS = 600_000;
+/** How many packages a sample may visit before it stops looking. */
+const MUTATION_PACKAGES = 2;
+const PER_PACKAGE_BUDGET_MS = MUTATION_BUDGET_MS / MUTATION_PACKAGES;
+/**
+ * A package's suite is refused by name when its own run leaves no room for the
+ * two kills inside the package's budget: mutating it would spend the budget on
+ * baselines and report nothing. The mutant clock is three times the baseline, so
+ * a timeout still means "much slower than this suite normally is".
+ */
+const SLOW_SUITE_MS = PER_PACKAGE_BUDGET_MS / MUTATION_REQUIRED;
+const MUTANT_TIMEOUT_MIN_MS = 10_000;
+
+interface Mutant {
+  file: string;
+  line: number;
+  after: string;
+}
+
+interface MutationGroupEvidence {
+  /** Tree-relative package directory, "." for the root. */
+  key: string;
+  /** Which command ran that package's suite. */
+  label: string;
+  attempted: number;
+  killed: number;
+  /** The unmutated suite's own wall clock, in milliseconds. */
+  baselineMs: number;
+  /** Milliseconds this package was allowed to spend. */
+  budgetMs: number;
+  /** Set when this package's suite could not be used, and why. */
+  refused?: string;
+}
+
+interface MutationEvidence {
+  attempted: number;
+  killed: number;
+  survivors: string[];
+  /** One entry per package the sample visited, in the order it visited them. */
+  groups: MutationGroupEvidence[];
+  /** The unmutated suite's own wall clock, in milliseconds. */
+  baselineMs: number;
+  /** Set when no package's suite could be used at all. */
+  tooSlow?: string;
+  /** Set when the sample stopped on the budget before it had enough mutants. */
+  exhausted?: boolean;
+  /**
+   * Callables the sample could draw from, and callables the tree has.
+   *
+   * "2 of 6 mutants killed" reads as "the logic is proven" when the suite touches
+   * two functions out of forty. The fraction is stated in the detail instead of
+   * being turned into a threshold: code_substance refuses work that does nothing,
+   * and test_substance owns coverage.
+   */
+  exercisedCallables?: number;
+  treeCallables?: number;
+}
+
+/** One deterministic mutation of a line of code, or null when it holds nothing mutable. */
+function mutateLine(line: string): string | null {
+  const num = line.match(/\b(\d+(?:\.\d+)?)\b/);
+  if (num && num.index !== undefined) {
+    const value = Number(num[1]);
+    const next = Number.isInteger(value) ? String(value + 1) : String(value + 0.5);
+    return line.slice(0, num.index) + next + line.slice(num.index + num[1].length);
+  }
+  const cmp = line.match(/===|!==|==|!=|>=|<=|>|</);
+  if (cmp && cmp.index !== undefined) {
+    const flip: Record<string, string> = {
+      "===": "!==", "!==": "===", "==": "!=", "!=": "==", ">=": "<", "<=": ">", ">": "<=", "<": ">=",
+    };
+    const to = flip[cmp[0]];
+    if (to) return line.slice(0, cmp.index) + to + line.slice(cmp.index + cmp[0].length);
+  }
+  return null;
+}
+
+/** The name a definition line binds, when it binds one. */
+function callableName(line: string): string | null {
+  const fn = line.match(/(?:function\s*\*?|fn|func|def)\s+([A-Za-z_$][\w$]*)/);
+  if (fn) return fn[1];
+  const bound = line.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=/);
+  if (bound) return bound[1];
+  const method = line.match(/^(?:(?:public|private|protected|internal|static|async|readonly|override|final|virtual|abstract|external|pure|view|payable|constructor|operator|get|set)\s+)*(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)?([A-Za-z_$][\w$]*)\s*\(/);
+  return method ? method[1] : null;
+}
+
+/** The nearest definition above a body line, and the name it binds. */
+function ownerOf(lines: string[], index: number): string | null {
+  for (let i = index; i >= 0; i--) {
+    if (isCallableStart(lines[i])) return callableName(lines[i]);
+  }
+  return null;
+}
+
+/**
+ * Where a sample may land, and which suite proves it.
+ *
+ * A sample is only evidence if it lands on code the suite is about. Two things
+ * decide that, and both are structural rather than textual:
+ *
+ *  - a candidate file is one a test file imports by resolved path, not one whose
+ *    function names happen to appear in a test. Name matching found
+ *    `agents/scripts/demo.ts` in this repository because a test mentions a symbol
+ *    with the same name, and nothing the declared command runs ever touches it.
+ *  - the suite that runs is the one belonging to the package the file is in, not
+ *    the root command. A root script that covers two of three workspaces says
+ *    nothing about the third, so mutating the third measures the wrong suite.
+ *
+ * A tree with no relative imports at all (Go, Python, Rust) has no import graph to
+ * read, so it keeps the declared command and the whole tree, which is how those
+ * ecosystems' own test commands work.
+ */
+function importSpecifiers(text: string): string[] {
+  const out: string[] = [];
+  for (const re of [
+    /\bfrom\s+["']([^"']+)["']/g,
+    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+    /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g,
+    /\bimport\s+["']([^"']+)["']/g,
+  ]) {
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(text)) !== null) out.push(match[1]);
+  }
+  return out;
+}
+
+/** A relative import resolved to a tree-relative file, or null. */
+function resolveImport(fromFile: string, spec: string, known: Set<string>): string | null {
+  if (!spec.startsWith(".")) return null;
+  const base = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+  const candidates = [
+    base,
+    base.replace(/\.js$/, ".ts"),
+    base.replace(/\.js$/, ".tsx"),
+    base.replace(/\.js$/, ".mts"),
+    base.replace(/\.mjs$/, ".mts"),
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.js`,
+    `${base}/index.ts`,
+    `${base}/index.js`,
+  ];
+  for (const candidate of candidates) if (known.has(candidate)) return candidate;
+  return null;
+}
+
+/** The tree-relative directory of the nearest package.json above a file. */
+function nearestPackage(dir: string, file: string): string {
+  let current = posix.dirname(file);
+  for (;;) {
+    if (current === "." || current === "" || current === "/") return ".";
+    if (existsSync(join(dir, current, "package.json"))) return current;
+    const parent = posix.dirname(current);
+    if (parent === current) return ".";
+    current = parent;
+  }
+}
+
+interface MutationGroup {
+  key: string;
+  command: Command;
+  label: string;
+  mutants: Mutant[];
+}
+
+/** The command that runs one package's own suite, and a label naming it. */
+function packageCommand(dir: string, pkg: string, fallback: Command): { command: Command; label: string } {
+  const name = pkg === "." ? "root" : pkg;
+  try {
+    const declared = JSON.parse(readFileSync(join(dir, pkg, "package.json"), "utf-8"));
+    const script = declared?.scripts?.test;
+    if (typeof script === "string" && script.trim() !== "") {
+      // The sandbox starts from an empty environment, and its PATH is the system
+      // one: on a CI runner node is under /opt or $HOME, which is bound read-only
+      // but is not on PATH. npm itself is resolved to an absolute path, and the
+      // node that runs the scripts npm spawns has to be on PATH, or `npm test`
+      // dies in two seconds and reads as a suite that does not pass.
+      const nodeDir = dirname(whichBinary("node") ?? process.execPath);
+      const basePath = fallback.env?.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+      return {
+        command: {
+          cmd: whichBinary("npm") ?? "npm",
+          args: ["test"],
+          cwd: join(dir, pkg),
+          // The whole tree is bound, not just the package: a workspace hoists
+          // node_modules to the repository root, so binding mcp/ alone hid viem
+          // from mcp's build and hid tsc from cli's.
+          binds: [dir],
+          env: { ...(fallback.env ?? {}), PATH: `${nodeDir}:${basePath}` },
+        },
+        label: `${name}: npm test`,
+      };
+    }
+  } catch {
+    // No package.json here, or not JSON: the declared command stands.
+  }
+  return { command: fallback, label: `${name}: the declared test command` };
+}
+
+/** A package's own build command, or null when it declares none. */
+function packageBuild(dir: string, pkg: string): Command | null {
+  try {
+    const declared = JSON.parse(readFileSync(join(dir, pkg, "package.json"), "utf-8"));
+    const script = declared?.scripts?.build;
+    if (typeof script !== "string" || script.trim() === "") return null;
+    const nodeDir = dirname(whichBinary("node") ?? process.execPath);
+    return {
+      cmd: whichBinary("npm") ?? "npm",
+      args: ["run", "build"],
+      cwd: join(dir, pkg),
+      binds: [dir],
+      env: { PATH: `${nodeDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Candidate mutants, grouped by the package whose suite would prove them. */
+function mutationGroups(
+  dir: string,
+  files: string[],
+  testFiles: string[],
+  fallback: Command
+): { groups: MutationGroup[]; exercisedCallables: number; treeCallables: number } {
+  const known = new Set(files);
+  const testSet = new Set(testFiles);
+  const imported = new Set<string>();
+  for (const test of testFiles) {
+    const text = readText(join(dir, test));
+    if (text === null) continue;
+    for (const spec of importSpecifiers(text)) {
+      const target = resolveImport(test, spec, known);
+      if (target !== null && !testSet.has(target)) imported.add(target);
+    }
+  }
+  let exercisedCallables = 0;
+  let treeCallables = 0;
+  // What the suite exercises is the callables it names, not every callable in a
+  // file it imports: a test that imports two functions from a module of forty has
+  // exercised two. Counting the file would report forty and hide exactly the thin
+  // suite this line exists to state.
+  const testText = testFiles.map((t) => readText(join(dir, t)) ?? "").join("\n");
+  // Counted by name, not by file: a suite that imports two functions from a module
+  // of forty has exercised two, and an import that does not resolve must not make
+  // the gate claim the whole tree. Counting callables rather than lines keeps the
+  // denominator a number of functions, which is what a reader expects.
+  for (const file of files) {
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    const names = callableNames(content, file);
+    treeCallables += names.length;
+    for (const name of names) {
+      const word = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      if (word.test(testText)) exercisedCallables += 1;
+    }
+  }
+  const groups = new Map<string, MutationGroup>();
+  for (const file of files) {
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    const lines = content.split("\n");
+    const scan = callableScan(content, file);
+    // The definition line is a candidate too: a one-line arrow body has no
+    // separate body line, and a tree built from forty of them had nothing to
+    // sample at all until this line was included.
+    const candidates = Array.from(new Set([...scan.starts, ...scan.bodies])).sort((a, b) => a - b);
+    const sites: Mutant[] = [];
+    for (const index of candidates) {
+      const line = lines[index];
+      if (!isCodeLine(line)) continue;
+      const after = mutateLine(line);
+      if (after === null || after === line) continue;
+      sites.push({ file, line: index, after });
+    }
+    if (sites.length === 0) continue;
+    // No import graph to read means the ecosystem's own command covers the tree.
+    if (imported.size > 0 && !imported.has(file)) continue;
+    const pkg = imported.size > 0 ? nearestPackage(dir, file) : ".";
+    const existing = groups.get(pkg);
+    if (existing) existing.mutants.push(...sites);
+    else {
+      // The root package is the one the plan already ran, and its command is the
+      // one the suite gate proved. Only a nested package needs a command derived
+      // from its own package.json.
+      const { command, label } =
+        pkg === "."
+          ? { command: fallback, label: "root: the declared test command" }
+          : packageCommand(dir, pkg, fallback);
+      groups.set(pkg, { key: pkg, command, label, mutants: sites });
+    }
+  }
+  // The package with the most candidates first: it is the one most likely to be
+  // where the deliverable's logic actually is.
+  return {
+    groups: Array.from(groups.values())
+      .sort((a, b) => b.mutants.length - a.mutants.length || a.key.localeCompare(b.key))
+      .slice(0, MUTATION_PACKAGES),
+    exercisedCallables,
+    treeCallables,
+  };
+}
+
+/**
+ * How much of the small-tree claim rests on execution rather than on text.
+ *
+ * A line count inside a function body is still text: twenty-one assignments and a
+ * `return input` reads the same as twenty-one lines of a parser. The only cheap
+ * evidence that the suite proves the logic is to break the logic and see the
+ * suite notice, so callable bodies are mutated and the package's own suite is run
+ * against the mutated tree. A test that only mentions the module - an import that
+ * is never used - lets every mutant live, which is exactly the shape an
+ * import-string coupling check passed.
+ *
+ * The baseline comes first, per package: without it a timeout says nothing about
+ * the mutant, only about the suite. A suite that sleeps eleven seconds made every
+ * mutant look killed and handed the hollow tree its strongest evidence.
+ */
+/**
+ * A mutant must not be able to load code compiled from the unmutated file.
+ *
+ * Python keys its bytecode cache on the source's size and whole-second mtime, and
+ * a line mutation keeps the length: `return x + 1` becomes `return x - 1`, same
+ * size. When the write lands in the second the cache was built for, the interpreter
+ * runs the cached copy, the suite passes, and the mutant is recorded as a survivor.
+ * That is a false negative against the tree - a suite that would have caught the
+ * mutation is reported as one that did not - and it is invisible in the detail,
+ * which showed the sample landing on exactly the functions the tests assert on.
+ *
+ * The cache beside the mutated file is dropped, and the file's mtime is moved
+ * forward so a cache anywhere else that recorded the old second cannot match.
+ */
+function invalidateBytecode(dir: string, file: string) {
+  const path = join(dir, file);
+  try {
+    rmSync(join(dirname(path), "__pycache__"), { recursive: true, force: true });
+  } catch {
+    // A read-only or already-absent cache directory is not a reason to skip the
+    // run: the mtime below invalidates it anyway.
+  }
+  const ahead = Math.floor(Date.now() / 1000) + 2;
+  try {
+    utimesSync(path, ahead, ahead);
+  } catch {
+    // Nothing to do: the file was just written, so its mtime is already new.
+  }
+}
+
+async function mutationEvidence(
+  dir: string,
+  command: Command,
+  files: string[],
+  testFiles: string[]
+): Promise<MutationEvidence> {
+  const { groups, exercisedCallables, treeCallables } = mutationGroups(dir, files, testFiles, command);
+  const evidence: MutationEvidence = {
+    exercisedCallables,
+    treeCallables,
+    attempted: 0,
+    killed: 0,
+    survivors: [],
+    groups: [],
+    baselineMs: 0,
+  };
+  const started = Date.now();
+  for (const group of groups) {
+    if (evidence.killed >= MUTATION_REQUIRED) break;
+    if (Date.now() - started > MUTATION_BUDGET_MS) {
+      evidence.exhausted = true;
+      break;
+    }
+    const record: MutationGroupEvidence = {
+      key: group.key,
+      label: group.label,
+      attempted: 0,
+      killed: 0,
+      baselineMs: 0,
+      budgetMs: PER_PACKAGE_BUDGET_MS,
+    };
+    evidence.groups.push(record);
+    const baselineStart = Date.now();
+    let baseline = await runInSandbox({ ...group.command }, SLOW_SUITE_MS, true);
+    // One clean re-run before a baseline failure is believed. The same command
+    // passed the suite gate moments earlier, so a first failure is at least as
+    // likely to be the environment as the tree, and a retry that passes scores the
+    // sample normally. Only a second failure is evidence, and it is reported as a
+    // refusal that fails the gate by name - never as a pass.
+    if (!baseline.ok && !baseline.timedOut) {
+      baseline = await runInSandbox({ ...group.command }, SLOW_SUITE_MS, true);
+    }
+    record.baselineMs = Date.now() - baselineStart;
+    evidence.baselineMs = Math.max(evidence.baselineMs, record.baselineMs);
+    if (baseline.timedOut || record.baselineMs > SLOW_SUITE_MS) {
+      record.refused = `its suite did not finish inside the ${Math.round(SLOW_SUITE_MS / 1000)}s a mutable suite may take`;
+      continue;
+    }
+    if (!baseline.ok) {
+      // Quote what it said. A refusal that only says "does not pass" hides the
+      // difference between a suite that fails and a suite that never started, and
+      // that difference has cost two CI runs already.
+      const said = firstFailure(`${baseline.stdout}\n${baseline.stderr}`) ?? "it printed no failure";
+      record.refused = `its suite does not pass on the unmutated tree: ${said.slice(0, 160)}`;
+      continue;
+    }
+    const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
+    const groupStarted = Date.now();
+    // The mutant is written into the tree itself and put back afterwards. A copy
+    // is not the tree the suite passed on: a copied venv, workspace link or
+    // lockfile fails for reasons that have nothing to do with the mutant, and
+    // every mutant then reads as killed.
+    for (const mutant of group.mutants) {
+      if (evidence.killed >= MUTATION_REQUIRED) break;
+      if (Date.now() - groupStarted > PER_PACKAGE_BUDGET_MS) {
+        evidence.exhausted = true;
+        break;
+      }
+      if (evidence.attempted >= MUTATION_ATTEMPTS) break;
+      const path = join(dir, mutant.file);
+      const original = readFileSync(path, "utf-8");
+      const lines = original.split("\n");
+      if (mutant.line >= lines.length) continue;
+      lines[mutant.line] = mutant.after;
+      writeFileSync(path, lines.join("\n"));
+      invalidateBytecode(dir, mutant.file);
+      try {
+        const remaining = Math.max(1_000, PER_PACKAGE_BUDGET_MS - (Date.now() - groupStarted));
+        const run = await runInSandbox(
+          { ...group.command },
+          Math.min(mutantTimeout, remaining),
+          true
+        );
+        evidence.attempted += 1;
+        record.attempted += 1;
+        if (!run.ok) {
+          evidence.killed += 1;
+          record.killed += 1;
+        } else {
+          evidence.survivors.push(`${mutant.file}:${mutant.line + 1}`);
+        }
+      } finally {
+        writeFileSync(path, original);
+      }
+    }
+  }
+  // Put the artefacts back. A package's suite usually builds first, so a mutant
+  // run leaves a dist/ compiled from mutated source, and restoring the source
+  // does not rebuild it: the tree would be left with a binary that does not match
+  // its own code, which is how the CLI proof failed after its verifier section
+  // passed. The build runs once per package that declares one.
+  for (const group of evidence.groups) {
+    if (group.refused !== undefined) continue;
+    const build = packageBuild(dir, group.key);
+    if (build === null) continue;
+    await runInSandbox(build, BUILD_TIMEOUT_MS);
+  }
+
+  const usable = evidence.groups.some((g) => g.refused === undefined);
+  if (!usable && evidence.groups.length > 0) {
+    evidence.tooSlow = `no package's suite could be used: ${evidence.groups
+      .map((g) => `${g.key} ${g.refused}`)
+      .join("; ")}`;
+  }
+  return evidence;
+}
+
+/** The names a source file defines as callables, in source order. */
+function callableNames(content: string, file: string): string[] {
+  const ext = extname(file).toLowerCase();
+  const names: string[] = [];
+  const patterns =
+    ext === ".py"
+      ? [/^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/gm]
+      : [
+          /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g,
+          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g,
+          /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/gm,
+        ];
+  for (const pattern of patterns) {
+    for (const match of content.matchAll(pattern)) names.push(match[1]);
+  }
+  return Array.from(new Set(names));
+}
+
+function countCallableLines(dir: string, files: string[]): number {
+  let total = 0;
+  for (const file of files) {
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    total += callableLogicLines(content, file);
+  }
+  return total;
+}
+
 function codeLineCount(content: string): number {
   let count = 0;
   for (const raw of content.split("\n")) {
@@ -3372,7 +4165,12 @@ function isCoupled(dir: string, file: string, content: string): boolean {
   const full = join(dir, file);
   const ext = extname(file).toLowerCase();
 
-  if (ext === ".go" || ext === ".rs") {
+  // Languages whose tests live in the same package as the code they test:
+  // `_test.go` beside the source, `#[cfg(test)]` in the file, and JUnit/TestNG
+  // classes in the same package directory. A sibling source file is the coupling,
+  // and without Java here every Java deliverable failed the coupling check
+  // unconditionally, which is a whole ecosystem the engine plans for.
+  if (ext === ".go" || ext === ".rs" || ext === ".java" || ext === ".kt" || ext === ".cs" || ext === ".scala") {
     const folder = dirname(full);
     const siblings = safeReaddir(folder);
     return siblings.some(

@@ -8,7 +8,7 @@
  * reverts they raise come back as sentences rather than raw error text.
  */
 import assert from "node:assert/strict";
-import { registerArbitrationTools } from "../src/tools/corven-arbitration.js";
+import { registerArbitrationTools, settlementSchedule } from "../src/tools/corven-arbitration.js";
 import { parseContractError } from "../src/lib/formatResponse.js";
 
 // Every check is a node:test subtest, so the runner emits one TAP line per check
@@ -131,4 +131,95 @@ test("a withdrawal past the free balance is retryable and names the ceiling", ()
   assert.match(parsed.error, /bond money the contract still owes/);
   assert.match(parsed.fix, /Withdraw less|settle/);
   assert.equal(parsed.retryable, true);
+});
+
+// ── when settlement becomes callable ───────────────────────────
+// An integrating agent that polls get() has to know when settle stops reverting
+// without replaying events, so the tool reports the schedule the contract uses.
+
+test("a ruling alone schedules settlement one ruling delay after it was recorded", () => {
+  const schedule = settlementSchedule({
+    ruling: 1,
+    settled: false,
+    challengeOpen: false,
+    ruledAt: 1_000,
+    appealResolved: false,
+    appealResolvedAt: 0,
+    rulingDelaySeconds: 259_200,
+    nowSeconds: 1_100,
+  });
+  assert.equal(schedule.callableAt, 260_200);
+  assert.equal(schedule.callableNow, false);
+  assert.equal(schedule.blockedBy, "ruling_delay");
+});
+
+test("a resolved appeal restarts the clock from the appeal, not the ruling", () => {
+  const schedule = settlementSchedule({
+    ruling: 1,
+    settled: false,
+    challengeOpen: false,
+    ruledAt: 1_000,
+    appealResolved: true,
+    appealResolvedAt: 50_000,
+    rulingDelaySeconds: 259_200,
+    nowSeconds: 60_000,
+  });
+  assert.equal(schedule.callableAt, 309_200);
+  assert.equal(schedule.blockedBy, "ruling_delay");
+});
+
+test("past the delay the dispute is callable now and nothing blocks it", () => {
+  const schedule = settlementSchedule({
+    ruling: 3,
+    settled: false,
+    challengeOpen: false,
+    ruledAt: 1_000,
+    appealResolved: false,
+    appealResolvedAt: 0,
+    rulingDelaySeconds: 259_200,
+    nowSeconds: 260_200,
+  });
+  assert.equal(schedule.callableNow, true);
+  assert.equal(schedule.blockedBy, null);
+});
+
+test("an open challenge reports no settle time, because the appeal resets it", () => {
+  const schedule = settlementSchedule({
+    ruling: 1,
+    settled: false,
+    challengeOpen: true,
+    ruledAt: 1_000,
+    appealResolved: false,
+    appealResolvedAt: 0,
+    rulingDelaySeconds: 259_200,
+    nowSeconds: 999_999,
+  });
+  assert.equal(schedule.callableAt, null);
+  assert.equal(schedule.callableNow, false);
+  assert.equal(schedule.blockedBy, "challenge_open");
+});
+
+test("an unruled dispute and a settled one both report no settle time", () => {
+  const base = {
+    settled: false,
+    challengeOpen: false,
+    ruledAt: 0,
+    appealResolved: false,
+    appealResolvedAt: 0,
+    rulingDelaySeconds: 259_200,
+    nowSeconds: 5_000,
+  };
+  assert.equal(settlementSchedule({ ...base, ruling: 0 }).blockedBy, "no_ruling");
+  assert.equal(settlementSchedule({ ...base, ruling: 1, settled: true }).blockedBy, "already_settled");
+});
+
+test("the get description names the arbiter authority state it reads", () => {
+  const [tool] = captureRegistration();
+  const getLine = tool!.config.description
+    .split("\n")
+    .find((line) => line.trimStart().startsWith("get —"))!;
+  assert.match(getLine, /when the ruling was recorded/);
+  assert.match(getLine, /bond that ruling ties up/);
+  assert.match(getLine, /appeal was resolved and when/);
+  assert.match(getLine, /when settlement becomes callable/);
 });

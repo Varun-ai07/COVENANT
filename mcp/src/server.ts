@@ -32,6 +32,7 @@ import { registerVerifyTools } from "./tools/corven-verify.js";
 import { registerMatchTools } from "./tools/corven-match.js";
 import { registerRouterTools } from "./tools/corven-router.js";
 import { registerStatsTools } from "./tools/corven-stats.js";
+import { registerEventsTools } from "./tools/corven-events.js";
 import { registerFiatTools } from "./tools/corven-fiat.js";
 import { registerMultiTools } from "./tools/corven-multi.js";
 import { registerIPFSUploadTool } from "./tools/corven-ipfs.js";
@@ -101,7 +102,8 @@ export function createServer(): McpServer {
 
   // ── Infrastructure ────────────────────────────────────────────
   registerRouterTools(server);       // corven_router: multicall, quickstart
-  registerStatsTools(server);        // corven_stats: stats, leaderboard
+  registerStatsTools(server);        // corven_stats: stats, leaderboard, recent_events
+  registerEventsTools(server);       // corven_events: poll (the only event path; there is no push delivery)
   registerFiatTools(server);         // corven_fiat: url, providers
   registerIPFSUploadTool(server);    // corven_upload_ipfs: upload to IPFS
 

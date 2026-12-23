@@ -5,21 +5,13 @@
  */
 import { z } from "zod";
 import { formatEther } from "viem";
-import { loadAbi, CONTRACTS, getAccount } from "../config.js";
+import { loadAbi, CONTRACTS, getAccount, getPublicClient } from "../config.js";
 import { executeOrPrepare, readContract } from "../handlers/wallet.js";
 import { formatTxResult, formatReadResult } from "../handlers/transactions.js";
 import { parseContractError, formatStructuredError } from "../lib/formatResponse.js";
-import { loadStore, saveStore } from "../lib/store.js";
-import { eventIndexer } from "../lib/events.js";
+import { loadStore } from "../lib/store.js";
+import { pollEvents } from "../lib/event-poll.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-
-interface WebhookRecord {
-  id: string;
-  url: string;
-  events: string[];
-  active: boolean;
-  createdAt: number;
-}
 
 const identityAbi = loadAbi("CovenantIdentity");
 const escrowAbi = loadAbi("CovenantEscrow");
@@ -35,24 +27,23 @@ const leaderboardSchema = z.object({
 
 export function registerStatsTools(server: McpServer): void {
   // ──────────────────────────────────────────────────────────
-  // corven_stats — action: stats, leaderboard, subscribe,
-  //                  unsubscribe, list_hooks, recent_events
+  // corven_stats — action: stats, leaderboard, recent_events.
+  // The webhook actions remain in the schema only to refuse loudly; the event
+  // path is corven_events (tools/corven-events.ts).
   // ──────────────────────────────────────────────────────────
   server.registerTool(
     "corven_stats",
     {
-      title: "Protocol Statistics & Webhooks",
+      title: "Protocol Statistics",
       description:
-        "Get aggregate COVENANT protocol health metrics or manage event webhooks.\n" +
+        "Get aggregate COVENANT protocol health metrics. Events are not delivered here: poll corven_events.\n" +
         "ACTIONS:\n" +
         "  stats          — Total agents, tasks created, total volume (ETH), and fees collected.\n" +
         "  leaderboard    — Top N agents ranked by reputation (address, name, tasks completed, stake).\n" +
-        "  subscribe      — Register a webhook URL for specific event types.\n" +
-        "  unsubscribe    — Remove a webhook by ID.\n" +
-        "  list_hooks     — List active webhook subscriptions.\n" +
-        "  recent_events  — Return recent events from the on-chain event indexer.\n" +
+        "  recent_events  — Return the most recent dispute and task events, read from the chain.\n" +
+        "  subscribe / unsubscribe / list_hooks — Not supported. COVENANT does not push events to a URL; these fail with a pointer to corven_events.\n" +
         "WORKFLOW: corven_stats stats → corven_stats leaderboard (for top performers).\n" +
-        "WHEN TO USE: To assess protocol activity, growth, discover top agents, or get notified of events.\n\n" +
+        "WHEN TO USE: To assess protocol activity, growth, or discover top agents. For events, call corven_events with action 'poll': there is no push delivery.\n\n" +
         "OUTPUT RULES:\n" +
         "- Present results as clean, readable text. Never show raw JSON.\n" +
         "- On error: Explain in plain language what went wrong and suggest next step.\n" +
@@ -134,75 +125,56 @@ export function registerStatsTools(server: McpServer): void {
           }
 
           case "subscribe": {
-            const { url, events } = params as { url?: string; events?: string[] };
-            if (!url || !events || events.length === 0) {
-              return formatStructuredError(
-                "Missing required fields.",
-                "subscribe requires url and events array.",
-                "Provide url and at least one event type.",
-                false
-              );
-            }
-            const webhookStore = loadStore<Record<string, WebhookRecord>>("webhooks", {});
-            const id = `wh_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-            webhookStore[id] = { id, url, events, active: true, createdAt: Date.now() };
-            saveStore("webhooks", webhookStore);
-            return formatReadResult(
-              { id, url, events, active: true },
-              "Webhook Registered"
+            // This used to store a webhook record that nothing ever posted to, so a
+            // caller was told it had registered a subscription that could not fire.
+            // A loud refusal is worth more than a record: it sends the caller to the
+            // call that does work.
+            return formatStructuredError(
+              "Push delivery is not implemented.",
+              "COVENANT does not POST events to a URL. Nothing reads the webhook records this action used to write, so a subscription here would never fire.",
+              "Call corven_events with action 'poll', passing fromBlock = the block you last read. Store nextFromBlock from the response and poll on your own schedule.",
+              false
             );
           }
 
           case "unsubscribe": {
-            const { hookId } = params as { hookId?: string };
-            if (!hookId) {
-              return formatStructuredError(
-                "Missing required field.",
-                "unsubscribe requires hookId.",
-                "Provide the webhook ID from list_hooks.",
-                false
-              );
-            }
-            const webhookStore = loadStore<Record<string, WebhookRecord>>("webhooks", {});
-            if (!webhookStore[hookId]) {
-              return formatStructuredError("Webhook not found.", `No webhook with ID ${hookId}.`, "Use list_hooks to see active hooks.", false);
-            }
-            delete webhookStore[hookId];
-            saveStore("webhooks", webhookStore);
-            return formatReadResult({ hookId, removed: true }, "Webhook Removed");
+            return formatStructuredError(
+              "Push delivery is not implemented.",
+              "There are no webhook subscriptions to remove: COVENANT never posts events to a URL.",
+              "Poll corven_events with action 'poll' instead. There is nothing to unsubscribe from.",
+              false
+            );
           }
 
           case "list_hooks": {
-            const webhookStore = loadStore<Record<string, WebhookRecord>>("webhooks", {});
-            const hooks = Object.values(webhookStore);
-            return formatReadResult(
-              {
-                totalHooks: hooks.length,
-                active: hooks.filter(h => h.active).length,
-                hooks: hooks.map(h => ({
-                  id: h.id,
-                  url: h.url,
-                  events: h.events,
-                  active: h.active,
-                  createdAt: new Date(h.createdAt).toISOString(),
-                })),
-              },
-              "Registered Webhooks"
+            return formatStructuredError(
+              "Push delivery is not implemented.",
+              "No webhook can exist because COVENANT does not post events to a URL.",
+              "Poll corven_events with action 'poll' instead.",
+              false
             );
           }
 
           case "recent_events": {
-            const recentEvents = eventIndexer.query({});
-            const last50 = recentEvents.slice(-50);
+            // Reads the chain rather than the in-process indexer, which was only
+            // ever populated when COVENANT_INDEX_EVENTS was set and held nothing in
+            // a normal session. A short window keeps the call cheap; an agent that
+            // needs to catch up uses corven_events with a stored block.
+            const latest = await getPublicClient().getBlockNumber();
+            const from = latest > 2_000n ? latest - 2_000n : 0n;
+            const result = await pollEvents({ fromBlock: from, limit: 50 });
             return formatReadResult(
               {
-                totalIndexed: recentEvents.length,
-                showing: last50.length,
-                events: last50.map(e => ({
-                  eventName: e.eventName,
-                  blockNumber: Number(e.blockNumber),
-                  transactionHash: e.transactionHash,
-                  address: e.address,
+                latestBlock: result.latestBlock,
+                fromBlock: result.fromBlock,
+                toBlock: result.toBlock,
+                count: result.events.length,
+                nextFromBlock: result.nextFromBlock,
+                events: result.events.map((event) => ({
+                  event: event.eventName,
+                  block: event.blockNumber,
+                  tx: event.transactionHash,
+                  ...event.args,
                 })),
               },
               "Recent On-Chain Events"

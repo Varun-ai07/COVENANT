@@ -58,7 +58,7 @@ export function registerArbitrationTools(server: McpServer): void {
         "  challenge — Challenge a ruling inside its window (needs disputeId, amount). Client or worker only, and the challenge bond must be at least the arbiter bond tied up by this dispute. An open challenge stops settlement outright and puts the split in front of the appeal court, which is the contract owner. Reverts NotParty, NotRuled, ChallengeWindowClosed, ChallengeAlreadyOpen, AlreadyResolved or BondTooSmall.\n" +
         "  resolve_appeal — The appeal court decides a challenged ruling (needs disputeId, clientBps). Owner only. clientBps is the CLIENT share, 0-10000. A changed split pays the challenger out of the arbiter bond; an upheld ruling pays the other party out of the challenge bond. After it, settlement waits out the ruling delay again. Reverts NoChallenge, AlreadyResolved or InvalidSplit.\n" +
         "  void — Release both stakes from a dispute that will not be settled by a ruling (needs disputeId). Two ways in: the arbiter or owner, once the task has already left Disputed by another route; or anyone, once the void window has passed since the dispute was created and no ruling was recorded. IMPORTANT: voiding returns the stakes only. The escrow task stays Disputed and still has to be settled separately (corven_task action 'settle_dispute'). A void is not a decision.\n" +
-        "  get — Read a dispute: task id, disputant, ruling, split in basis points, when it was created, the evidence hash, both stakes and whether it is settled. Costs nothing.\n" +
+        "  get — Read a dispute: task id, disputant, ruling, split in basis points, when it was created, the evidence hash, both stakes and whether it is settled. It also reads the arbiter authority state: when the ruling was recorded, the bond that ruling ties up, whether a challenge is open and for how much, whether an appeal was resolved and when, and when settlement becomes callable. Costs nothing.\n" +
         "  split_bps — Read the worker's share of a Split award in basis points. Costs nothing.\n" +
         "  void_window — Read the staleness window, in seconds, that has to pass before an unruled dispute can be voided by anyone, plus the contract's minimum and default. Costs nothing.\n\n" +
         "WORKFLOW: create -> stake (both parties) -> post_bond (arbiter, once, before the first ruling) -> rule (arbiter) -> settle after the ruling delay. A party that believes the ruling is wrong calls challenge inside the window, and the owner answers with resolve_appeal. If no ruling ever comes, anyone can void after the window, then the escrow owner settles the task.\n\n" +
@@ -347,7 +347,10 @@ export function registerArbitrationTools(server: McpServer): void {
             challengerAddress,
             challengeBondWei,
             appealResolvedFlag,
+            appealResolvedAtRaw,
             finalBps,
+            rulingDelayRaw,
+            defaultRulingDelayRaw,
           ] = await Promise.all([
             readContract(arbAddress, ABI, "ruledAt", [disputeId], { skipCache: true }),
             readContract(arbAddress, ABI, "arbiterBondByDispute", [disputeId], { skipCache: true }),
@@ -355,7 +358,10 @@ export function registerArbitrationTools(server: McpServer): void {
             readContract(arbAddress, ABI, "challenger", [disputeId], { skipCache: true }),
             readContract(arbAddress, ABI, "challengeBond", [disputeId], { skipCache: true }),
             readContract(arbAddress, ABI, "appealResolved", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "appealResolvedAt", [disputeId], { skipCache: true }),
             readContract(arbAddress, ABI, "finalClientBps", [disputeId], { skipCache: true }),
+            readContract(arbAddress, ABI, "rulingDelay", [], { skipCache: true }),
+            readContract(arbAddress, ABI, "DEFAULT_RULING_DELAY", [], { skipCache: true }),
           ]);
           if (BigInt(d.taskId) === 0n) {
             return formatStructuredError(
@@ -365,6 +371,20 @@ export function registerArbitrationTools(server: McpServer): void {
               false
             );
           }
+          // The contract reads a stored zero as the default, so report the delay that
+          // settleDispute will actually apply, not the raw storage slot.
+          const rulingDelaySeconds =
+            BigInt(rulingDelayRaw) === 0n ? Number(defaultRulingDelayRaw) : Number(rulingDelayRaw);
+          const schedule = settlementSchedule({
+            ruling: Number(d.ruling),
+            settled: Boolean(d.settled),
+            challengeOpen: Boolean(challengeOpenFlag),
+            ruledAt: Number(ruledAt),
+            appealResolved: Boolean(appealResolvedFlag),
+            appealResolvedAt: Number(appealResolvedAtRaw),
+            rulingDelaySeconds,
+            nowSeconds: Math.floor(Date.now() / 1000),
+          });
           return formatReadResult({
             disputeId: String(disputeId),
             taskId: String(d.taskId),
@@ -385,6 +405,11 @@ export function registerArbitrationTools(server: McpServer): void {
             challengeBondEth: formatEther(challengeBondWei),
             appealResolved: Boolean(appealResolvedFlag),
             finalClientBps: Number(finalBps),
+            appealResolvedAt: Number(appealResolvedAtRaw),
+            rulingDelaySeconds,
+            settleableAt: schedule.callableAt,
+            settleableNow: schedule.callableNow,
+            settlementBlockedBy: schedule.blockedBy,
           }, `Dispute #${disputeId}`);
         }
 
@@ -424,6 +449,39 @@ export function registerArbitrationTools(server: McpServer): void {
       }
     }
   );
+}
+
+/**
+ * When a settle call stops reverting, read off the same fields settleDispute
+ * reads and in the same order: a settled dispute is done, an unruled one has
+ * nothing to settle, an open challenge sends the split to the appeal court, and
+ * otherwise the clock runs from the appeal when one was resolved and from the
+ * ruling when none was. An open challenge has no knowable settle time, because
+ * resolving it restarts the clock, so it reports none rather than a stale one.
+ */
+export type SettlementSchedule = {
+  callableAt: number | null;
+  callableNow: boolean;
+  blockedBy: "already_settled" | "no_ruling" | "challenge_open" | "ruling_delay" | null;
+};
+
+export function settlementSchedule(state: {
+  ruling: number;
+  settled: boolean;
+  challengeOpen: boolean;
+  ruledAt: number;
+  appealResolved: boolean;
+  appealResolvedAt: number;
+  rulingDelaySeconds: number;
+  nowSeconds: number;
+}): SettlementSchedule {
+  if (state.settled) return { callableAt: null, callableNow: false, blockedBy: "already_settled" };
+  if (state.ruling === 0) return { callableAt: null, callableNow: false, blockedBy: "no_ruling" };
+  if (state.challengeOpen) return { callableAt: null, callableNow: false, blockedBy: "challenge_open" };
+  const clockStart = state.appealResolved ? state.appealResolvedAt : state.ruledAt;
+  const callableAt = clockStart + state.rulingDelaySeconds;
+  const callableNow = state.nowSeconds >= callableAt;
+  return { callableAt, callableNow, blockedBy: callableNow ? null : "ruling_delay" };
 }
 
 /**
@@ -514,8 +572,12 @@ async function signRuling(
       [disputeId, ruling, splitBps, chainId, address]
     )
   );
+  // The account object, not its address: a bare address makes viem fall back to
+  // the node's personal_sign, which the public Base Sepolia endpoints do not
+  // serve, so a ruling signature failed there every time. The object signs
+  // locally.
   return await walletClient.signMessage({
-    account: account.address,
+    account,
     message: { raw: packed },
   });
 }

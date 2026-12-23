@@ -69,7 +69,7 @@ async function main() {
     functionName: "register",
     args: [0, metadataRoot],
     value: stake,
-    account: account.address,
+    account: account,
   });
 
   const hash = await walletClient.writeContract(request);

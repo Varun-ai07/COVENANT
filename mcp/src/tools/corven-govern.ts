@@ -187,8 +187,11 @@ export function registerGovernTools(server: McpServer): void {
           if (!walletClient) {
             return formatStructuredError("No wallet client.", "Voting needs a wallet to sign with.", "Set up a wallet to perform write operations.", false);
           }
+          // The account object, not its address: a bare address makes viem fall
+          // back to the node's personal_sign, which the public Base Sepolia
+          // endpoints do not serve. The object signs locally.
           const guardianSignature = await walletClient.signMessage({
-            account: account.address as Address,
+            account,
             message: { raw: messageHash },
           });
           // CovenantGovernance.submitVotes(proposalId, forVotes, againstVotes,
