@@ -3665,7 +3665,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     // definitions adds a phantom to the denominator - the same
                     // failure as `while`, one shape over.
                     if let Some(prev) = &previous {
-                        if is_statement_word(prev) {
+                        if is_statement_word_in(prev, ext) {
                             return None;
                         }
                     }
@@ -3690,25 +3690,20 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
 /// A word that opens a statement rather than naming a type, so a definition
 /// shape cannot begin with it. `go func () {` is a goroutine launch, not a
 /// function returning `go`.
-fn is_statement_word(word: &str) -> bool {
-    matches!(
-        word,
-        "go" | "defer"
-            | "return"
-            | "new"
-            | "range"
-            | "chan"
-            | "else"
-            | "case"
-            | "do"
-            | "try"
-            | "throw"
-            | "await"
-            | "yield"
-            | "goto"
-            | "break"
-            | "continue"
-    )
+///
+/// Per language, because `new` is the word where one list has to be wrong: in
+/// Java `new Runnable () {` is an anonymous class, and in C# `new public void
+/// Foo () {` is a real definition that hides a base member. An exclusion that
+/// hides a definition is the failure this whole family of checks exists to
+/// prevent, so `new` is a statement word in Java and Kotlin and a modifier in C#.
+fn is_statement_word_in(word: &str, ext: &str) -> bool {
+    match word {
+        "return" | "else" | "case" | "do" | "try" | "throw" | "await" | "yield" | "goto"
+        | "break" | "continue" => true,
+        "go" | "defer" | "range" | "chan" => ext == "go",
+        "new" => matches!(ext, "java" | "kt"),
+        _ => false,
+    }
 }
 
 fn line_starts(c: &[char]) -> Vec<usize> {
@@ -5340,6 +5335,20 @@ mod surface_tests {
         assert!(callable_names("defer func () {\n}", "src/x.go").is_empty(), "a defer");
         assert!(callable_names("return func () {\n}", "src/x.go").is_empty(), "returning a closure");
         assert!(callable_names("new Runnable () {\n}", "src/X.java").is_empty(), "an anonymous class");
+    }
+
+    /// `new` is a modifier in C# and a statement word in Java, and one list would
+    /// have to be wrong about one of them. The Go half runs in the same test so a
+    /// repair that loosens the lookahead everywhere cannot pass it.
+    #[test]
+    fn new_is_a_modifier_in_csharp_and_a_statement_in_java() {
+        assert_eq!(
+            callable_names("new public void Foo () {\n}", "src/X.cs"),
+            vec!["Foo".to_string()],
+            "hiding a base member with new is still a definition"
+        );
+        assert!(callable_names("go func () {\n}", "src/x.go").is_empty(), "the Go phantom must stay out");
+        assert!(callable_names("new Runnable () {\n}", "src/X.java").is_empty(), "the Java anonymous class must stay out");
     }
 
     /// Also measured: the shape wanted the brace straight after the parameter

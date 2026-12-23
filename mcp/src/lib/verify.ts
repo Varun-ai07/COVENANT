@@ -3579,7 +3579,33 @@ const TYPED_DEFINITION =
   // `return func () {` and `new Runnable () {` all read as definitions without
   // it - four ordinary statements that would each add a phantom to the
   // denominator, which is the `while` failure one shape over.
-  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?!(?:go|defer|return|new|range|chan|else|case|do|try|throw|await|yield|goto|break|continue)\b)(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
+  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
+
+/**
+ * The words that open a statement rather than name a type, per language, so a
+ * typed shape cannot begin with one.
+ *
+ * `new` is the reason this is per language rather than one list: in Java
+ * `new Runnable () {` is an anonymous class, and in C# `new public void Foo () {`
+ * is a real definition that hides a base member. One list would have to be wrong
+ * about one of them, and an exclusion that hides a definition is the failure this
+ * whole family of checks exists to prevent.
+ */
+function statementWords(ext: string): readonly string[] {
+  const common = ["return", "else", "case", "do", "try", "throw", "await", "yield", "goto", "break", "continue"];
+  switch (ext) {
+    case ".go":
+      return ["go", "defer", "range", "chan", ...common];
+    case ".java":
+    case ".kt":
+      return ["new", ...common];
+    case ".cs":
+      return common;
+    default:
+      return common;
+  }
+}
+
 
 function isCallableStart(line: string): boolean {
   if (isControlFlowLine(line)) return false;
@@ -4239,9 +4265,12 @@ export function callableNames(content: string, file: string): string[] {
   for (const raw of content.split("\n")) {
     const line = raw.trim();
     if (line === "" || isControlFlowLine(line, file)) continue;
+    const leading = leadingWord(line);
     for (const pattern of patterns) {
       const match = line.match(pattern);
-      if (match && !isControlFlowWord(match[1], file)) names.push(match[1]);
+      if (!match) continue;
+      if (pattern === TYPED_DEFINITION && leading !== null && statementWords(ext).includes(leading)) continue;
+      if (!isControlFlowWord(match[1], file)) names.push(match[1]);
     }
   }
   return Array.from(new Set(names));

@@ -162,3 +162,14 @@ test("a definition with a trailing qualifier or a leading annotation is a callab
   assert.deepEqual(callableNames("@Override public int size () {\n}", "src/X.java"), ["size"]);
   assert.deepEqual(callableNames("void foo () const noexcept override {\n}", "src/x.cpp"), ["foo"]);
 });
+
+test("new is a modifier in C# and a statement word in Java", () => {
+  // One list cannot be right about both: `new public void Foo () {` is a real
+  // C# definition that hides a base member, and `new Runnable () {` is a Java
+  // anonymous class. The Go case runs in the same test so a repair that loosens
+  // the lookahead for every language cannot pass it.
+  assert.deepEqual(callableNames("new public void Foo () {\n}", "src/X.cs"), ["Foo"]);
+  assert.deepEqual(callableNames("public new void Foo () {\n}", "src/X.cs"), ["Foo"]);
+  assert.deepEqual(callableNames("new Runnable () {\n}", "src/X.java"), []);
+  assert.deepEqual(callableNames("go func () {\n}", "src/x.go"), []);
+});
