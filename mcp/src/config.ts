@@ -373,7 +373,6 @@ export function getAccount(): any {
 // ============================================================
 
 import AgentRegistryAbi from "./abis/AgentRegistry.json" with { type: "json" };
-import TaskEscrowAbi from "./abis/TaskEscrow.json" with { type: "json" };
 import ReceiptVerifierAbi from "./abis/ReceiptVerifier.json" with { type: "json" };
 import OpenTaskMarketAbi from "./abis/OpenTaskMarket.json" with { type: "json" };
 import ParallelTaskBatchAbi from "./abis/ParallelTaskBatch.json" with { type: "json" };

@@ -45,6 +45,12 @@ const escrowSource = readFileSync(
   join(REPO, "contracts", "contracts", "v5", "core", "CovenantEscrow.sol"),
   "utf8",
 );
+const arbitrationAbi: any[] = JSON.parse(
+  readFileSync(join(HERE, "..", "src", "abis", "CovenantArbitration.json"), "utf8"),
+).abi;
+const identityAbi: any[] = JSON.parse(
+  readFileSync(join(HERE, "..", "src", "abis", "CovenantIdentity.json"), "utf8"),
+).abi;
 
 const topicOf = (item: any): Hex =>
   encodeEventTopics({ abi: [item] })[0] as Hex;
@@ -84,12 +90,13 @@ test("every watcher subscription is an event entry of the shipped artifact", () 
  * rather than defaulted into silence.
  */
 const DELIBERATELY_UNWATCHED = new Set([
-  // money and lifecycle. These are not redundant with the watched set: a task that is
-  // disputed and then voided after the void window emits TaskDisputed and nothing the
-  // watcher sees, so a watcher without it sees a submitted task that stopped. An agent
-  // that needs to act on a dispute has to read the task's disputeCount from getTask
-  // rather than wait for an event. TaskFunded/TaskFailed/TaskCancelled/
-  // TaskClaimedByWorker do land on a task the watcher already tracks by taskId.
+  // money and lifecycle. These are not redundant with the watched set:
+  // TaskFunded/TaskFailed/TaskCancelled/TaskClaimedByWorker all land on a task the
+  // watcher already tracks by taskId, and each is read back from getTask. Disputes
+  // are the exception and are watched (TaskDisputed, DisputeCreated, DisputeRuled,
+  // RulingChallenged, AppealResolved, DisputeVoided): a party has no other way to
+  // learn that a dispute was filed against it, that a ruling it can challenge
+  // exists, or that the dispute was voided while the task stayed frozen.
   // The brief's commitment, emitted at submission so it survives the metaHash
   // overwrite. Nothing acts on it as a live signal: the verifier reads it at the
   // submission block it already has, and an agent that wants the commitment for a
@@ -101,7 +108,6 @@ const DELIBERATELY_UNWATCHED = new Set([
   "TaskFailed",
   "TaskCancelled",
   "TaskClaimedByWorker",
-  "TaskDisputed",
   "BatchSettled",
   "RefundIssued",
   "EmergencyWithdraw",
@@ -170,6 +176,121 @@ test("the watcher covers every escrow event except the ones named above", () => 
     [...DELIBERATELY_UNWATCHED].sort(),
     "an escrow event is neither watched nor named as deliberately unwatched",
   );
+});
+
+/**
+ * The arbitration and identity events the watcher does not subscribe to.
+ *
+ * Same rule as the escrow's list: an event that exists and is watched by nobody stays
+ * silent, so every one of them is decided here instead of defaulted into silence. The
+ * reasons come from the contracts, not from taste:
+ *
+ *   - DisputeSettled is the arbitration side of a settlement that lands as the escrow's
+ *     TaskSettled in the same transaction, with the same payouts and the same final
+ *     clientBps (settleDispute reads finalClientBps before it pays). DisputeStakesReleased
+ *     is emitted beside it in that same call.
+ *   - DisputeVoidedAfterWindow is emitted in the same call as DisputeVoided, which is
+ *     watched; it adds only the window value that was in force.
+ *   - DisputeStaked is a party funding its own side of a dispute it filed or was named
+ *     in; the running stakes are read back from getDispute.
+ *   - ReputationRootUpdated anchors an off-chain score for an oracle. No contract reads
+ *     reputationRoot, and reputationOf is the per-agent answer, so no agent acts on it.
+ *   - AgentDeactivated, AgentMetadataUpdated, StakeIncreased and StakeWithdrawn are
+ *     self-initiated: only the agent's own owner can call them.
+ *   - CapabilityGranted/CapabilityRevoked and ReputationAuthorityUpdated are read at the
+ *     point of use (match, hire, settlement), not acted on by a watcher.
+ *   - configuration, proxy plumbing and emergency admin are not activity an agent acts on.
+ */
+const DELIBERATELY_UNWATCHED_ARBITRATION = new Set([
+  "DisputeStaked",
+  "DisputeSettled",
+  "DisputeStakesReleased",
+  "DisputeVoidedAfterWindow",
+  "ArbiterBondPosted",
+  "ArbiterBondWithdrawn",
+  "DisputeVoidWindowUpdated",
+  "RulingDelayUpdated",
+  "EmergencyWithdraw",
+  "OwnershipTransferred",
+  "Initialized",
+  "Paused",
+  "Unpaused",
+  "AdminChanged",
+  "BeaconUpgraded",
+  "Upgraded",
+]);
+
+const DELIBERATELY_UNWATCHED_IDENTITY = new Set([
+  "AgentDeactivated",
+  "AgentMetadataUpdated",
+  "StakeIncreased",
+  "StakeWithdrawn",
+  "CapabilityGranted",
+  "CapabilityRevoked",
+  "ReputationAuthorityUpdated",
+  "ReputationRootUpdated",
+  "EmergencyWithdraw",
+  "OwnershipTransferred",
+  "Initialized",
+  "Paused",
+  "Unpaused",
+  "AdminChanged",
+  "BeaconUpgraded",
+  "Upgraded",
+]);
+
+/**
+ * Every event a contract declares is either watched or named as deliberately unwatched.
+ * A new event in either artifact fails this until someone decides about it.
+ */
+function assertCoverage(contractKey: string, abi: any[], named: Set<string>): void {
+  const watched = new Set(
+    buildSubscriptions()
+      .filter((subscription) => subscription.contractKey === contractKey)
+      .map((subscription) => subscription.name),
+  );
+  const declared = abi
+    .filter((entry) => entry.type === "event")
+    .map((entry) => entry.name as string);
+  const unwatched = declared.filter((name) => !watched.has(name)).sort();
+  assert.deepEqual(
+    unwatched,
+    [...named].sort(),
+    `${contractKey}: an event is neither watched nor named as deliberately unwatched`,
+  );
+}
+
+test("the watcher covers every arbitration event except the ones named above", () => {
+  assertCoverage("CovenantArbitration", arbitrationAbi, DELIBERATELY_UNWATCHED_ARBITRATION);
+});
+
+test("the watcher covers every identity event except the ones named above", () => {
+  assertCoverage("CovenantIdentity", identityAbi, DELIBERATELY_UNWATCHED_IDENTITY);
+});
+
+/**
+ * The dispute transitions a party has to act on, in the order the contract allows them.
+ *
+ * These are the events an agent cannot reconstruct from anything it already watches:
+ * a dispute filed on the escrow alone, a ruling that opens a challenge window, the
+ * challenge that freezes settlement, the appeal that fixes the final split, and the
+ * void that closes a dispute while leaving the escrow task Disputed.
+ */
+test("the dispute transitions a party must act on are watched", () => {
+  const watched = new Set(buildSubscriptions().map((subscription) => subscription.name));
+  for (const name of [
+    "TaskDisputed",
+    "DisputeCreated",
+    "DisputeRuled",
+    "RulingChallenged",
+    "AppealResolved",
+    "DisputeVoided",
+  ]) {
+    assert.ok(watched.has(name), `${name} is a dispute transition nobody is told about`);
+  }
+  // Settlement is the escrow's event, and watching both would report one payout twice.
+  assert.ok(!watched.has("DisputeSettled"), "DisputeSettled duplicates TaskSettled");
+  assert.ok(watched.has("TaskSettled"), "TaskSettled is how a settlement is reported");
 });
 
 test("the two events that say money can move are watched", () => {
