@@ -163,18 +163,28 @@ reviewer has to read.
 `node verifier/conformance/parity.mjs` against `engine-rs/target/release/covenant-verifier`:
 
 ```
-4 EV-MATCH, 15 MATCH, 2 NO-TREE   (21 cases, 0 DIFF)
+4 EV-MATCH, 15 MATCH, 2 NO-TREE   (21 cases at the last full run, 0 DIFF)
 ```
+
+That split is from the last full run. The golden holds **29** cases, measured
+2026-12-23 (`jq '.cases|length' verifier/conformance/golden.json`); the four
+counts above are inherited from the 21-case run and need a parity run to be true
+of 29, so read the total as measured and the split as stale. The categories have
+moved too: three of the four cases listed under N/A below now record a score
+(`build-exfiltrates-environment` 88/pass, `python-install-escape` 45/inconclusive,
+`aws-access-key` 39/fail), so only `adv:binding/wrong-deliverable` and
+`local:url-guard` still have `score: null`.
 
 - **MATCH** means the binary reproduces the golden exactly: same score, same band,
   same failed-gate set.
 - **EV-MATCH** means the case asserts evidence rather than a score, and the binary
   reproduced every field the case names: the four evidence cases, and the binding
   case, which is compared on six attestation vectors.
-- **N/A** (4): `adv:binding/wrong-deliverable`, `adv:attack/build-exfiltrates-environment`,
+- **N/A** (4 at that run): `adv:binding/wrong-deliverable`, `adv:attack/build-exfiltrates-environment`,
   `adv:attack/python-install-escape`, `adv:secrets/aws-access-key`. Their golden
-  entry has `score: null`, because the case's check asserts on evidence (what
-  escaped, which credential matched), not on a number. Nothing here is verified
+  entry had `score: null`, because the case's check asserts on evidence (what
+  escaped, which credential matched), not on a number. The last three now carry a
+  score; see the note above. Nothing here is verified
   agreement: the binary's evidence fields are not compared, only the fact that it
   did not disagree on a score. A structured expectation per case is the fix.
 - **NO-TREE** (2): `local:url-guard`, `local:ipfs-stub` are API-level checks: they
