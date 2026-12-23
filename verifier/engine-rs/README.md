@@ -64,8 +64,12 @@ summary. A live credential drops the run to the fail band whatever else passed.
 Against the TypeScript engine's goldens, on a host with namespaces available:
 
 ```
-4 N/A, 15 MATCH, 2 NO-TREE     (21 cases, 0 DIFF)
+4 N/A, 15 MATCH, 2 NO-TREE     (21 cases at the last full run, 0 DIFF)
 ```
+
+That split is from the last full run; the golden holds 29 cases, measured
+2026-12-23 (`jq '.cases|length' verifier/conformance/golden.json`), so the total
+is measured and the split is stale until the next parity run.
 
 `N/A` are cases whose golden records evidence rather than a score; `NO-TREE` are
 API-level checks with no tree to hand a binary. Neither counts as agreement.
