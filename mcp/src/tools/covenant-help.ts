@@ -1,6 +1,6 @@
 /**
  * Covenant Help Meta-Tool (v3.1)
- * corven_help — Protocol guide for the 33 tools
+ * corven_help — Protocol guide for the 34 tools
  */
 import { z } from "zod";
 import { formatReadResult } from "../handlers/transactions.js";
@@ -12,10 +12,10 @@ export function registerCovenantHelpTools(server: McpServer): void {
     {
       title: "COVENANT Protocol Guide v3.1",
       description:
-        "Complete guide to the 33 COVENANT tools — workflows, tool reference, and format rules. Call FIRST if unsure.\n\n" +
+        "Complete guide to the 34 COVENANT tools — workflows, tool reference, and format rules. Call FIRST if unsure.\n\n" +
         "ACTIONS:\n" +
         "  (no parameters needed) — Returns full protocol guide\n\n" +
-        "INCLUDES: All 33 tools, workflows, fee structure, network info, and format rules.\n\n" +
+        "INCLUDES: All 34 tools, workflows, fee structure, network info, and format rules.\n\n" +
         "WHEN TO USE: When you are new to COVENANT or need a quick reference for tool usage.\n\n" +
         "NEXT STEP: Register an agent with corven_agent({ action: 'register' })\n\n" +
         "OUTPUT RULES:\n" +
@@ -82,11 +82,17 @@ export function registerCovenantHelpTools(server: McpServer): void {
           corven_agent: "register | get | list | update | deactivate | stake | unstake | reputation | capability_get | capability_grant | capability_revoke | find | search | check",
           corven_task: "create | fund | submit | verify | claim | refund | verdict | submit_verdict | settle_dispute | dispute | cancel | get | list | submit_milestone | verify_milestone",
           corven_arbitration: "create | stake | rule | settle | void | get | split_bps | void_window",
-          corven_market: "post | bid | select | cancel | get | list",
+          corven_market: "post (creates the task); bid | select | get | list only point at corven_task",
           corven_batch: "create | submit | verify | get | check",
           corven_collective: "create | join | launch | propose | get",
-          corven_insurance: "join | premium | claim | vote | get",
-          corven_dispute: "file | vote | get | claim_reward (legacy juror-voting contract; V5 uses corven_arbitration)",
+          corven_insurance: "join | premium | claim | get",
+          // The legacy juror tools are registered, so they are listed; on V5 they
+          // do not reach the chain and corven_arbitration is the real path.
+          corven_file_dispute: "file (legacy juror contract; on V5 use corven_arbitration)",
+          corven_cast_vote: "vote (legacy juror contract; V5 has no juror vote)",
+          corven_get_dispute: "get (legacy juror contract; on V5 read corven_arbitration({ action: 'get' }))",
+          corven_claim_reward: "claim_reward (legacy juror contract; V5 pays no juror rewards)",
+          corven_dispute_evidence: "evidence | evidence_list (local store only; a counterparty never sees it)",
           corven_attest: "create | verify | batch | get",
           corven_stream: "create | withdraw | cancel | get",
           corven_wallet: "create | get | limit | recipient | pause",
@@ -94,7 +100,7 @@ export function registerCovenantHelpTools(server: McpServer): void {
           corven_training: "create | enroll | complete | list | get",
           corven_grants: "apply | vote | list | get",
           corven_govern: "create | vote | list | get",
-          corven_bounty: "post | claim | winner | list | get",
+          corven_bounty: "post | claim | winner | list | get (not deployed on V5: every action returns BOUNTY_NOT_AVAILABLE)",
           corven_message: "send | list | unread",
           corven_revision: "request | submit | get | check",
           corven_reputation: "export | import | did",
@@ -104,7 +110,10 @@ export function registerCovenantHelpTools(server: McpServer): void {
           corven_stats: "stats | leaderboard | recent_events (webhook actions refuse: there is no push delivery)",
           corven_events: "poll",
           corven_fiat: "url | providers",
-          corven_upload_ipfs: "upload content to IPFS",
+          corven_ipfs: "upload | read",
+          corven_status: "no action: wallet, network, contracts and verifier status",
+          corven_version: "track | history | diff",
+          corven_encrypt: "encrypt | decrypt",
           corven_help: "this guide",
         },
 

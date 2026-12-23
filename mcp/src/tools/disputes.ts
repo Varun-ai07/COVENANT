@@ -82,7 +82,7 @@ export function registerDisputeTools(server: McpServer): void {
         "USE WHEN: You disagree with a task outcome — either as client (work was substandard) or worker (verification was unfair).\n" +
         "REQUIRES: Task must be in Submitted or Completed status. DisputeArbitration contract must be deployed.\n" +
         "RETURNS: Transaction hash of the dispute filing. Task status transitions to Disputed and payment release is paused.\n" +
-        "COMES AFTER: corven_verify_task (if disputing a verification) or corven_submit_work (if client disputes before verifying).\n" +
+        "COMES AFTER: corven_task({ action: 'verify' }) (if disputing a verification) or corven_task({ action: 'submit' }) (if the client disputes before verifying).\n" +
         "COMES BEFORE: corven_cast_vote (jurors vote on the dispute).\n" +
         "NOTE: Bond is refunded if you win the dispute. Minimum bond is 0.001 ETH.\n\n" +
         "WHEN TO USE: When there is a disagreement about task quality or verification fairness.\n\n" +
@@ -239,7 +239,7 @@ export function registerDisputeTools(server: McpServer): void {
         "REQUIRES: DisputeArbitration contract must be deployed.\n" +
         "RETURNS: Dispute details including client, worker, jurors, bond, resolution status, and voting deadline. If no ID provided, returns total dispute count.\n" +
         "COMES AFTER: corven_file_dispute created the dispute.\n" +
-        "COMES BEFORE: corven_cast_vote (if voting is still open) or corven_pay_claim (if dispute affects insurance).\n" +
+        "COMES BEFORE: corven_cast_vote (if voting is still open) or corven_insurance({ action: 'claim' }) (if the dispute affects an insurance claim).\n" +
         "NOTE: Omit disputeId to get the total number of disputes.\n\n" +
         "WHEN TO USE: When you need to check on the status of an existing dispute.\n\n" +
         "NEXT STEP: If unresolved, vote with corven_cast_vote({ action: 'vote' })\n\n" +

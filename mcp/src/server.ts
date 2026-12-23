@@ -69,7 +69,7 @@ export function createServer(): McpServer {
 
   // ── Task Lifecycle ────────────────────────────────────────────
   registerTaskTools(server);         // corven_task: create, fund, submit, verify, dispute, get
-  registerMarketTools(server);       // corven_market: post, bid, select, cancel, get, list
+  registerMarketTools(server);       // corven_market: post creates the task; bid/select/get/list point at corven_task
   registerBatchTools(server);        // corven_batch: create, submit, verify, get, check
   registerCollectiveTools(server);   // corven_collective: create, join, launch, propose, get
 
@@ -105,7 +105,7 @@ export function createServer(): McpServer {
   registerStatsTools(server);        // corven_stats: stats, leaderboard, recent_events
   registerEventsTools(server);       // corven_events: poll (the only event path; there is no push delivery)
   registerFiatTools(server);         // corven_fiat: url, providers
-  registerIPFSUploadTool(server);    // corven_upload_ipfs: upload to IPFS
+  registerIPFSUploadTool(server);    // corven_ipfs: upload, read
 
   // ── Status ────────────────────────────────────────────────────
   registerStatusTool(server);        // corven_status: system status dashboard
