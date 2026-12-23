@@ -116,3 +116,23 @@ test("a language with no entry excludes nothing", () => {
     // is the safe direction.
     assert.deepEqual(callableNames("match (p) {\n  return 1;\n}\n", "src/m.zz"), ["match"]);
 });
+test("a statement whose prefix is one bare word is not a definition", () => {
+    // Measured, not imagined: each of these read as a definition before the
+    // lookahead, and each would have added a phantom to the denominator - the
+    // `while` failure one shape over. They are goroutine launch, defer, returning
+    // a closure, and an anonymous class.
+    assert.deepEqual(callableNames("go func () {\n}", "src/x.go"), [], "a goroutine launch is not a definition");
+    assert.deepEqual(callableNames("defer func () {\n}", "src/x.go"), [], "a defer is not a definition");
+    assert.deepEqual(callableNames("return func () {\n}", "src/x.go"), [], "returning a closure is not a definition");
+    assert.deepEqual(callableNames("new Runnable () {\n}", "src/X.java"), [], "an anonymous class is not a definition");
+});
+test("a definition with a trailing qualifier or a leading annotation is a callable", () => {
+    // Also measured: the shape wanted the brace straight after the parameter list,
+    // so every qualified C++ definition and every annotated Java one was missed.
+    assert.deepEqual(callableNames("void foo () const {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("void foo () override {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("void foo () noexcept {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("void foo () final {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("@Override public int size () {\n}", "src/X.java"), ["size"]);
+    assert.deepEqual(callableNames("void foo () const noexcept override {\n}", "src/x.cpp"), ["foo"]);
+});

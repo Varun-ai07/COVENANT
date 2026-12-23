@@ -3570,7 +3570,16 @@ function isControlFlowWord(word: string, file: string): boolean {
  * `const parse = (text) => ...` out: `=` is not a type character.
  */
 const TYPED_DEFINITION =
-  /^(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/;
+  // A definition that carries a return type, with any leading annotation and any
+  // trailing qualifier: `int main (void) {`, `char * copy (const char *) {`,
+  // `void foo () const {`, `@Override public int size () {`.
+  //
+  // The lookahead is the part that keeps a statement out. A prefix that is one
+  // bare word is not evidence of a type, and `go func () {`, `defer func () {`,
+  // `return func () {` and `new Runnable () {` all read as definitions without
+  // it - four ordinary statements that would each add a phantom to the
+  // denominator, which is the `while` failure one shape over.
+  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?!(?:go|defer|return|new|range|chan|else|case|do|try|throw|await|yield|goto|break|continue)\b)(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
 
 function isCallableStart(line: string): boolean {
   if (isControlFlowLine(line)) return false;

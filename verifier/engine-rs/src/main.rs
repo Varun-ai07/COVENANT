@@ -3567,11 +3567,43 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
     if m >= c.len() {
         return None;
     }
-    let m = skip_space(c, m + 1);
-    if m < c.len() && c[m] == '{' {
-        Some(name)
-    } else {
-        None
+    let mut m = skip_space(c, m + 1);
+    // A definition may carry qualifiers between its parameter list and its body,
+    // and in modern C++ and Java it usually does: `void foo () const {`,
+    // `void foo () override {`, `void foo () noexcept {`, `void foo () final {`,
+    // and Java's `throws IOException {`. Wanting the brace straight after the
+    // parenthesis missed every one of them.
+    let mut after_throws = false;
+    loop {
+        if m < c.len() && c[m] == '{' {
+            return Some(name);
+        }
+        if m < c.len() && c[m] == '&' {
+            m = skip_space(c, m + 1);
+            if m < c.len() && c[m] == '&' {
+                m = skip_space(c, m + 1);
+            }
+            continue;
+        }
+        let Some((word, k)) = ident_at(c, m) else { return None };
+        let qualifier = matches!(
+            word.as_str(),
+            "const" | "override" | "final" | "noexcept" | "volatile" | "throws"
+        );
+        if qualifier {
+            after_throws = word == "throws";
+            m = skip_space(c, k);
+            continue;
+        }
+        // The type a `throws` clause names, and only that.
+        if after_throws {
+            m = skip_space(c, k);
+            if m < c.len() && c[m] == '.' {
+                m = skip_space(c, m + 1);
+            }
+            continue;
+        }
+        return None;
     }
 }
 
@@ -3598,14 +3630,49 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
         return if is_control_word_in(&name, ext) { None } else { Some(name) };
     }
     let mut j = start;
+    // A leading annotation is part of the definition, not a type: `@Override
+    // public int size () {`. Without this, every annotated Java method was
+    // missed, which in modern Java is most of them.
+    loop {
+        let a = skip_blank(c, j);
+        if a < c.len() && c[a] == '@' {
+            match ident_at(c, a + 1) {
+                Some((_, k)) => {
+                    j = skip_blank(c, k);
+                    if j < c.len() && c[j] == '.' {
+                        j += 1;
+                        continue;
+                    }
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        break;
+    }
     let mut tokens = 0usize;
+    let mut previous: Option<String> = None;
     while j < c.len() {
-        if let Some((_, k)) = ident_at(c, j) {
+        if let Some((word, k)) = ident_at(c, j) {
             if tokens > 0 {
                 if let Some(name) = name_before_brace(c, j) {
-                    return if is_control_word_in(&name, ext) { None } else { Some(name) };
+                    if is_control_word_in(&name, ext) {
+                        return None;
+                    }
+                    // A prefix that is one bare word is not evidence of a type.
+                    // `go func () {`, `defer func () {`, `return func () {` and
+                    // `new Runnable () {` are statements, and reading them as
+                    // definitions adds a phantom to the denominator - the same
+                    // failure as `while`, one shape over.
+                    if let Some(prev) = &previous {
+                        if is_statement_word(prev) {
+                            return None;
+                        }
+                    }
+                    return Some(name);
                 }
             }
+            previous = Some(word);
             j = k;
             tokens += 1;
             continue;
@@ -3618,6 +3685,30 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
         return None;
     }
     None
+}
+
+/// A word that opens a statement rather than naming a type, so a definition
+/// shape cannot begin with it. `go func () {` is a goroutine launch, not a
+/// function returning `go`.
+fn is_statement_word(word: &str) -> bool {
+    matches!(
+        word,
+        "go" | "defer"
+            | "return"
+            | "new"
+            | "range"
+            | "chan"
+            | "else"
+            | "case"
+            | "do"
+            | "try"
+            | "throw"
+            | "await"
+            | "yield"
+            | "goto"
+            | "break"
+            | "continue"
+    )
 }
 
 fn line_starts(c: &[char]) -> Vec<usize> {
@@ -5238,6 +5329,35 @@ mod surface_tests {
         assert!(!surface_ok(1, 2), "a package of two callables owes both of them");
         assert!(surface_ok(2, 2), "a package of two callables owes both, not three");
         assert!(surface_ok(0, 0), "a tree with no recognised surface is not refused for having none");
+    }
+
+    /// Measured, not imagined: each of these read as a definition before the
+    /// statement words were excluded, and each would add a phantom to the
+    /// denominator - the `while` failure one shape over.
+    #[test]
+    fn a_statement_whose_prefix_is_one_bare_word_is_not_a_definition() {
+        assert!(callable_names("go func () {\n}", "src/x.go").is_empty(), "a goroutine launch");
+        assert!(callable_names("defer func () {\n}", "src/x.go").is_empty(), "a defer");
+        assert!(callable_names("return func () {\n}", "src/x.go").is_empty(), "returning a closure");
+        assert!(callable_names("new Runnable () {\n}", "src/X.java").is_empty(), "an anonymous class");
+    }
+
+    /// Also measured: the shape wanted the brace straight after the parameter
+    /// list, so every qualified C++ definition and every annotated Java one was
+    /// missed, and in modern C++ and Java those are the common forms.
+    #[test]
+    fn a_qualified_or_annotated_definition_is_a_callable() {
+        let cases = [
+            ("void foo () const {\n}", "src/x.cpp", "foo"),
+            ("void foo () override {\n}", "src/x.cpp", "foo"),
+            ("void foo () noexcept {\n}", "src/x.cpp", "foo"),
+            ("void foo () final {\n}", "src/x.cpp", "foo"),
+            ("void foo () const noexcept override {\n}", "src/x.cpp", "foo"),
+            ("@Override public int size () {\n}", "src/X.java", "size"),
+        ];
+        for (src, ext, want) in cases {
+            assert_eq!(callable_names(src, ext), vec![want.to_string()], "{}", src);
+        }
     }
 
     /// A control-flow line is not a callable, and a method whose name is a
