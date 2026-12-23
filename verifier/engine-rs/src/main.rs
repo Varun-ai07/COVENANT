@@ -2194,29 +2194,6 @@ fn tally(out: &str, family: Family) -> (usize, usize) {
     }
 }
 
-/// The runner has to be the command, not a word anywhere in the script.
-fn starts_with_runner(script: &str) -> bool {
-    let first = script.split(['&', ';']).next().unwrap_or("").trim();
-    let prefixes = [
-        "node --test",
-        "vitest",
-        "jest",
-        "mocha",
-        "pytest",
-        "py.test",
-        "go test",
-        "cargo test",
-        "npm run test",
-        "npx vitest",
-        "npx jest",
-        "npx mocha",
-    ];
-    if !prefixes.iter().any(|p| first.starts_with(p)) {
-        return false;
-    }
-    !(script.contains("node -e") || script.contains("console.log"))
-}
-
 // ─── the build's proof ──────────────────────────────────────
 
 /// A build script whose only effect is to print something or stamp a file. This
@@ -3024,58 +3001,6 @@ fn mutate_line(line: &str) -> Option<String> {
     None
 }
 
-/// The name a definition line binds, when it binds one.
-fn callable_name(line: &str) -> Option<String> {
-    let ident = |from: usize| -> Option<String> {
-        let rest = &line[from..];
-        let start = rest.find(|c: char| c.is_alphanumeric() || c == '_' || c == '$')?;
-        let word: String = rest[start..]
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-            .collect();
-        if word.is_empty() { None } else { Some(word) }
-    };
-    for keyword in ["function ", "function*", "fn ", "func ", "def "] {
-        if let Some(pos) = line.find(keyword) {
-            if let Some(name) = ident(pos + keyword.len()) {
-                return Some(name);
-            }
-        }
-    }
-    for keyword in ["const ", "let ", "var "] {
-        if let Some(pos) = line.find(keyword) {
-            if let Some(name) = ident(pos + keyword.len()) {
-                return Some(name);
-            }
-        }
-    }
-    let paren = line.find('(')?;
-    let head = line[..paren].trim_end();
-    let name: String = head
-        .chars()
-        .rev()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if name.is_empty() { None } else { Some(name) }
-}
-
-/// The nearest definition above a body line, and the name it binds.
-fn owner_of(lines: &[&str], index: usize) -> Option<String> {
-    for i in (0..=index).rev() {
-        if is_callable_start(lines[i]) {
-            return callable_name(lines[i]);
-        }
-    }
-    None
-}
-
-/// Mutation sites in callable bodies, spread across files, in a deterministic
-/// order. A callable a test file names is preferred, and the whole tree is used
-/// only when no callable is named at all - a package of forty one-line exports
-/// has thirty-seven no test asserts, and every mutant there survives.
 /// Relative import specifiers written in a test file.
 fn import_specifiers(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -4736,12 +4661,6 @@ fn walk_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
     }
 }
 
-fn sha256(bytes: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().to_vec()
-}
-
 /// Every file in the tree, including the directories a walk for scoring skips:
 /// a snapshot of the build has to see what the build wrote.
 fn walk_all(root: &Path) -> Vec<String> {
@@ -5041,15 +4960,6 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
         }
     }
     hits
-}
-
-
-fn is_source_like(rel: &str) -> bool {
-    const EXTS: &[&str] = &[
-        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".rs", ".java", ".rb", ".php",
-        ".env", ".toml", ".yaml", ".yml", ".json",
-    ];
-    EXTS.iter().any(|e| rel.ends_with(e))
 }
 
 // ─── tests ──────────────────────────────────────────────────
