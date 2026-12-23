@@ -88,6 +88,20 @@ export function describeVerifierKeySet(keySet: readonly string[]): string {
   return `${addresses.length} address(es): ${addresses.length ? addresses.join(", ") : "(none)"}`;
 }
 
+/**
+ * Whether a refusal recorded under `recorded` should be re-evaluated now that the
+ * declaration reads `current`.
+ *
+ * Only a declaration that can be read, and differs from the one the refusal was
+ * made under, re-opens the task. An unreadable set is not a fix: the operator has
+ * broken something, and treating that as a change re-scores every refused task in
+ * the store, a clone and a suite each, to reach the same refusal.
+ */
+export function declarationChanged(recorded: string | undefined, current: string | undefined): boolean {
+  if (current === undefined) return false;
+  return current !== recorded;
+}
+
 /** Throws when the task's worker is one of the verifier's own addresses. */
 export function assertWorkerOutsideKeySet(worker: string, keySet: readonly string[]): void {
   const needle = worker.toLowerCase();

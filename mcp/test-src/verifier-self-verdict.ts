@@ -17,6 +17,7 @@ import { test as nodeTest } from "node:test";
 import {
   VERIFIER_KEY_SET_ENV,
   assertWorkerOutsideKeySet,
+  declarationChanged,
   describeVerifierKeySet,
   parseVerifierKeySet,
   verifierKeySet,
@@ -245,6 +246,23 @@ test("an unreadable key set is a service failure, not a refusal of the task", as
     if (previous === undefined) delete process.env[VERIFIER_KEY_SET_ENV];
     else process.env[VERIFIER_KEY_SET_ENV] = previous;
   }
+});
+
+/**
+ * The re-open rule, and the direction it must not bend in.
+ *
+ * A refused record is skipped while the declaration that produced it stands, and
+ * re-evaluated when the operator changes the declaration. An UNREADABLE current
+ * set is not a change: the operator has broken something, and treating that as a
+ * fix re-opens every refused record in the store, a clone and a suite each, to
+ * reach the same refusal. The inverted condition (re-open unless readable and
+ * equal) passes the two obvious cases and fails the first assertion here.
+ */
+test("an unreadable declaration does not re-open a refused record", () => {
+  assert.equal(declarationChanged("0xaa,0xbb", undefined), false, "an unreadable set is not a fix");
+  assert.equal(declarationChanged("0xaa,0xbb", "0xaa,0xbb"), false, "the same set keeps the refusal");
+  assert.equal(declarationChanged("0xaa,0xbb", "0xaa,0xcc"), true, "a changed set re-opens");
+  assert.equal(declarationChanged(undefined, "0xaa,0xbb"), true, "a record with no set re-opens once");
 });
 
 test("the key set is read from the environment variable the docs name", () => {

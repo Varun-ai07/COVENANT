@@ -49,6 +49,7 @@ import {
 import { assertWorkerRegistered } from "./lib/worker-registration.js";
 import {
   assertWorkerOutsideKeySet,
+  declarationChanged,
   describeVerifierKeySet,
   verifierKeySet,
 } from "./lib/verifier-key-set.js";
@@ -858,7 +859,7 @@ export class AutoVerifier {
         if (prior?.status === "handled") continue;
         if (prior?.status === "refused") {
           const current = this.currentKeySet();
-          if (current !== undefined && current === prior.keySet) continue;
+          if (!declarationChanged(prior.keySet, current)) continue;
           console.error(
             `[AutoVerifier] Reconciliation: task ${taskId} was refused under ${prior.keySet ?? "(unrecorded set)"}, ` +
               `the declaration is now ${current ?? "(unreadable)"}; re-evaluating it.`
