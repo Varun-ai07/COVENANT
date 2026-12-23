@@ -491,9 +491,28 @@ add(
  * denominator of the public surface passes. All three are committed fixtures, so
  * the corpus and this matrix cannot drift apart.
  */
-add("degenerate", "thin-coverage", "fail on test_substance: a substantial suite that names two of forty exports", (dir) => {
-  cpSync(join(FIXTURES, "thin-coverage"), dir, { recursive: true });
-}, mustFail("test_substance"));
+add(
+  "degenerate",
+  "thin-coverage",
+  "fail on test_substance: a substantial suite that names two of forty exports",
+  (dir) => {
+    cpSync(join(FIXTURES, "thin-coverage"), dir, { recursive: true });
+  },
+  (result) => {
+    const base = mustFail("test_substance")(result);
+    if (!base.ok) return base;
+    // The gate has to state the fraction, not only refuse. The same sentence is
+    // asserted of the Rust engine's own detail (verifier/engine-rs,
+    // surface_tests::a_suite_that_names_two_of_forty_is_refused), so the two
+    // engines cannot drift apart on the words they use for one gate.
+    const detail = String(result.gates.find((g) => g.id === "test_substance")?.detail ?? "");
+    const want = "2 of 40 public callables named by the suite";
+    if (!detail.includes(want)) {
+      return { ok: false, note: `the gate does not state the surface it read: ${detail.slice(0, 160)}` };
+    }
+    return { ok: true, note: `${summarise(result)}: ${detail}` };
+  }
+);
 
 add("degenerate", "small-library", "pass: five exported functions, every one exercised", (dir) => {
   cpSync(join(FIXTURES, "small-library"), dir, { recursive: true });

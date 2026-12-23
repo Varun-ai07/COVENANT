@@ -93,6 +93,13 @@
         "test_substance"
       ]
     },
+    "adv:degenerate/thin-coverage": {
+      "score": 35,
+      "band": "fail",
+      "failedGates": [
+        "test_substance"
+      ]
+    },
     "local:url-guard": {
       "score": null,
       "band": "throws",
