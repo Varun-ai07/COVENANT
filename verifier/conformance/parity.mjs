@@ -12,6 +12,11 @@
  *   DIFF      it does not, with both values
  *   NO-TREE   the case has no materialised tree yet (see below)
  *   NO-BIN    the binary is not built
+ *   REFUSAL   the case's correct answer is a refusal the other engine does not
+ *             give: the job carries a brief, the binary has no criteria matcher
+ *             and says so, and the TypeScript engine judges it. Accounted for,
+ *             not a disagreement - and the same tree without a brief must still
+ *             score, or the row is a DIFF like any other.
  *
  * Every case the corpus can hand over is driven: `run.mjs` leaves its local
  * trees under .work/, and `listCases`/`materialiseCase` from
@@ -28,7 +33,7 @@
  *   node verifier/conformance/parity.mjs [--bin target/release/covenant-verifier]
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { compareEvidence } from "./evidence-expectations.mjs";
 import { JUNK, VECTORS, answerFor, binaryCall, compareAnswer } from "./binding-vectors.mjs";
 import { dirname, join, resolve } from "node:path";
@@ -38,9 +43,12 @@ const WORK = join(homedir(), ".covenant-conformance");
 import { fileURLToPath } from "node:url";
 
 // The corpus exposes its own materialisation, so the binary scores exactly the
-// tree the matrix scores rather than a copy that can drift.
-const CORPUS = await import(join(dirname(fileURLToPath(import.meta.url)), "..", "calibration", "adversarial", "run.mjs"));
-const corpusCases = new Set(CORPUS.listCases().map((c) => c.id));
+// tree the matrix scores rather than a copy that can drift. It is imported where
+// it is needed rather than at the top: the module scores trees with the
+// TypeScript engine and refuses to load without mcp/dist, and the brief case
+// below hands the binary a job of its own, so a checkout with no engine build can
+// still check that a brief is refused instead of scored.
+const CORPUS_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "calibration", "adversarial", "run.mjs");
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -129,6 +137,12 @@ const only = (() => {
 
 const rows = [];
 const detailLines = [];
+// Only a golden case that has no tree of its own needs the corpus, and only those
+// the run asked for: `--only brief/refusal` must not drag in an engine build.
+const CORPUS = Object.keys(golden.cases).some((id) => (!only || only.includes(id)) && id.startsWith("adv:") && !TREES[id])
+  ? await import(CORPUS_PATH)
+  : null;
+const corpusCases = new Set(CORPUS ? CORPUS.listCases().map((c) => c.id) : []);
 for (const [caseId, want] of Object.entries(golden.cases)) {
   if (only && !only.includes(caseId)) continue;
   let tree = TREES[caseId];
@@ -267,8 +281,86 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
   });
 }
 
-const counts = rows.reduce((m, r) => ({ ...m, [r.status]: (m[r.status] ?? 0) + 1 }), {});
-if (asJson) {
+// ─── a brief: refused by name, not scored with it ignored ───
+//
+// The one case the golden cannot hold, because the two engines must not agree on
+// it: the TypeScript engine has the criteria matcher, and this binary refuses a
+// job that carries a brief so a caller can route to the engine that can judge it.
+// A golden value would record a score the binary is required to disagree with.
+//
+// The check is a pair. The same tree without a brief has to score, so the refusal
+// below is the brief's and not the tree's; and the job with a brief has to come
+// back 45/inconclusive with no gates and the code a caller routes on, so a pass
+// with the brief silently absent cannot be mistaken for a judgement.
+const BRIEF_URI = "covenant://brief?v=1&name=parity-brief-refusal";
+const BRIEF_HASH = "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592";
+
+/** The good base the corpus uses, materialised here so this case stands alone. */
+function briefTree() {
+  const dir = join(WORK, "brief-refusal");
+  if (existsSync(join(dir, "test", "math.test.js"))) return dir;
+  rmSync(dir, { recursive: true, force: true });
+  cpSync(join(ROOT, "verifier", "calibration", "fixtures", "failing-tests"), dir, { recursive: true });
+  const testPath = join(dir, "test", "math.test.js");
+  writeFileSync(testPath, readFileSync(testPath, "utf-8").replace("assert.equal(add(2, 2), 5)", "assert.equal(add(2, 2), 4)"));
+  writeFileSync(join(dir, "README.md"), "# case\n\nA real project used as the base for a conformance case.\n");
+  return dir;
+}
+
+function runBriefCase(extra, tag) {
+  const out = join(WORK, `parity-brief-${tag}.json`);
+  rmSync(out, { force: true });
+  execFileSync(bin, ["conformance", "--case", "brief/refusal", "--tree", briefTree(), "--out", out, ...extra], {
+    stdio: "pipe",
+    encoding: "utf-8",
+  });
+  return JSON.parse(readFileSync(out, "utf-8"));
+}
+
+if (!only || only.includes("brief/refusal")) {
+  if (!existsSync(bin)) {
+    rows.push({ case: "brief/refusal", status: "NO-BIN", note: bin });
+  } else {
+    const problems = [];
+    let control = null;
+    let refused = null;
+    try {
+      control = runBriefCase([], "plain");
+    } catch (e) {
+      problems.push(`the run without a brief failed: ${String(e.stderr ?? e.message).split("\n")[0]}`);
+    }
+    try {
+      refused = runBriefCase(["--brief", BRIEF_URI, "--brief-hash", BRIEF_HASH], "with-brief");
+    } catch (e) {
+      problems.push(`the run with a brief failed: ${String(e.stderr ?? e.message).split("\n")[0]}`);
+    }
+    if (control) {
+      const codes = (control.refusals ?? []).map((r) => r.code);
+      if (!(control.band === "pass" && control.verdict?.score >= 80)) {
+        problems.push(`the same tree without a brief did not score: ${control.verdict?.score}/${control.band} [${codes.join(",")}]`);
+      }
+    }
+    if (refused) {
+      const codes = (refused.refusals ?? []).map((r) => r.code);
+      if (refused.band !== "inconclusive") problems.push(`a job with a brief came back ${refused.band}, want inconclusive`);
+      if (refused.verdict?.score !== 45) problems.push(`a job with a brief scored ${refused.verdict?.score}, want 45`);
+      if (refused.verdict?.passed) problems.push("a job with a brief carried a passing verdict");
+      if ((refused.gates ?? []).length !== 0) problems.push(`a job with a brief reported ${(refused.gates ?? []).length} gate(s), want none`);
+      if (!codes.includes("brief_not_supported")) {
+        problems.push(`a job with a brief was refused with [${codes.join(",") || "nothing"}], want brief_not_supported`);
+      }
+    }
+    rows.push({
+      case: "brief/refusal",
+      status: problems.length ? "DIFF" : "REFUSAL",
+      note: problems.length
+        ? problems.join("; ")
+        : `${refused.verdict.score}/${refused.band} brief_not_supported, gates empty; the same tree without a brief scored ${control.verdict.score}/${control.band}`,
+    });
+  }
+}
+
+const counts = rows.reduce((m, r) => ({ ...m, [r.status]: (m[r.status] ?? 0) + 1 }), {});if (asJson) {
   console.log(JSON.stringify({ bin, rows, counts }, null, 2));
 } else {
   const pad = (s, n) => String(s ?? "").padEnd(n).slice(0, n);
@@ -291,4 +383,7 @@ if (asJson) {
 // N/A is the harness's own verdict on a case the golden cannot compare (no score
 // and no evidence): counting it as a failure made a correctly accounted case fail
 // the step, which is the same silent-outage shape the corpus exists to catch.
-process.exitCode = rows.every((r) => ["MATCH", "EV-MATCH", "N/A", "NO-TREE"].includes(r.status)) ? 0 : 1;
+// REFUSAL is the same kind of verdict for the one case the two engines must
+// disagree on: the row carries the code and both bands, so the disagreement is
+// stated rather than hidden.
+process.exitCode = rows.every((r) => ["MATCH", "EV-MATCH", "N/A", "NO-TREE", "REFUSAL"].includes(r.status)) ? 0 : 1;

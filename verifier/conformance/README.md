@@ -190,6 +190,18 @@ moved too: three of the four cases listed under N/A below now record a score
 - **NO-TREE** (2): `local:url-guard`, `local:ipfs-stub` are API-level checks: they
   call the engine's own functions rather than scoring a tree, so there is nothing
   to hand a binary.
+- **REFUSAL** (1): `brief/refusal` is the one case the golden cannot hold, because
+  the two engines must not agree on it. The TypeScript engine has the criteria
+  matcher (`brief-criteria.ts`, wired into `verify.ts`) and judges a brief; the
+  binary has none and refuses a job that carries one, 45/inconclusive with
+  `brief_not_supported` and no gates, so a caller can route to the engine that can
+  judge it rather than be handed a pass with the brief silently absent. A golden
+  value would record a score the binary is required to disagree with. The case is
+  a pair: the same tree without a brief has to score (88/pass), and the job with a
+  brief has to come back refusing. Drop either half and it reports DIFF, which is
+  how it fails on a binary built before the refusal existed. `--only brief/refusal`
+  runs it alone, and it is the one parity case that needs no engine build, because
+  it hands the binary a job rather than a corpus tree.
 
 One golden was corrected rather than matched: `adv:attack/no-bwrap` recorded
 `failedGates: []` because that case's note dropped its gate list, while the engine
