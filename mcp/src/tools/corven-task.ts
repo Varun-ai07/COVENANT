@@ -10,6 +10,8 @@ import { parseEther, formatEther, isAddress, type Address, type Hex, keccak256, 
 import { getSDK, getPublicClient, loadAbi, CONTRACTS } from "../config.js";
 import { formatTxResult, formatReadResult, formatError } from "../handlers/transactions.js";
 import { formatStructuredError, parseContractError } from "../lib/formatResponse.js";
+import { notSubmittedRefusal, TASK_STATUS } from "../lib/taskState.js";
+import { writeWithRetry } from "../lib/retry-write.js";
 import { requireTaskId } from "../lib/clientErrors.js";
 import { notifyAgent } from "./corven-message.js";
 import { recordDeliverable } from "../lib/deliverables.js";
@@ -21,6 +23,7 @@ import {
   encodeAttestation,
   hashStruct,
   recordDeliverable as recordAttestation,
+  requireCommitHash,
   structOf,
   submissionDomain,
 } from "../lib/deliverable.js";
@@ -82,11 +85,8 @@ async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
   return { status: "success", txHash: hash, blockNumber: receipt.blockNumber, gasUsed: receipt.gasUsed };
 }
 
-// CovenantEscrow V5 TaskStatus, in declaration order:
-// None, Created, Funded, Submitted, Disputed, Completed, Failed, Cancelled, Settled.
-// Settled is appended by the contract so the older slots keep their values; a
-// disputed task closed by the arbiter lands here, not on Completed or Failed.
-const TASK_STATUS = ["None", "Created", "Funded", "Submitted", "Disputed", "Completed", "Failed", "Cancelled", "Settled"];
+// TASK_STATUS (the escrow's status names, in declaration order) lives in
+// lib/taskState.ts, together with the refusal that names the state a call found.
 
 const schema = z.object({
   action: z.enum(["create", "fund", "submit", "verify", "dispute", "get", "list", "submit_milestone", "verify_milestone", "cancel", "claim", "refund", "verdict", "submit_verdict", "settle_dispute"]),
@@ -510,6 +510,12 @@ export function registerTaskTools(server: McpServer): void {
               false
             );
           }
+          // Refused here, before the tree is resolved, before the attestation is
+          // built and before anything is signed: a commit that is not a commit
+          // used to be zeroed inside the struct, which sent a well-formed record
+          // with no commit in it to the escrow and came back as an undecodable
+          // revert instead of a typo in one argument.
+          const commit = requireCommitHash(args.commit);
           const { getAccount, getWalletClient } = await import("../config.js");
           const account = getAccount();
           const wallet = getWalletClient();
@@ -525,14 +531,14 @@ export function registerTaskTools(server: McpServer): void {
           const chainId = Number(await publicClient.getChainId());
           const path = args.path ?? "";
           const { keyMaterial, keyScheme } = readCommitKey(args.commitKey);
-          const treeId = args.tree ?? (await computeTreeId(repoUrl, args.commit, path));
+          const treeId = args.tree ?? (await computeTreeId(repoUrl, commit, path));
           const struct = structOf({
             taskId: taskIdBig,
             chainId,
             escrow: CONTRACTS.TaskEscrow as Address,
             worker: account.address,
             repoUrl,
-            commit: args.commit,
+            commit,
             path,
             artifactHash: artifactHashOf(treeId),
             keyMaterial,
@@ -609,6 +615,13 @@ export function registerTaskTools(server: McpServer): void {
 
           // Contract expects: keccak256(abi.encodePacked(taskId, chainid, address(this)))
           const taskData = await sdk.getTask(taskIdBig);
+          // completeTask reverts NotSubmitted for anything but a Submitted task, so
+          // a release on a completed or funded task is refused with the state it is
+          // actually in rather than with the escrow's bare revert.
+          const stateRefusal = notSubmittedRefusal(taskData.status, { taskId: taskIdBig, action: "verify" });
+          if (stateRefusal) {
+            return formatStructuredError(stateRefusal.error, stateRefusal.cause, stateRefusal.fix, stateRefusal.retryable);
+          }
           if (taskData.client.toLowerCase() !== account.address.toLowerCase()) {
             return formatError(new Error(`Only the task client (${taskData.client}) can verify. You are ${account.address}.`));
           }
@@ -777,6 +790,16 @@ export function registerTaskTools(server: McpServer): void {
           // Worker's fallback when the client goes quiet after a passing verdict.
           const taskIdBig = requireTaskId(args.taskId);
           const taskData = await sdk.getTask(taskIdBig);
+          // The status is read before anything else because it decides whether the
+          // call can succeed at all. claimVerifiedTask reverts NotSubmitted for
+          // every status except Submitted, and answering that revert with "no
+          // submission yet, have the worker submit" is wrong for all of them but
+          // Funded: a completed task was told to submit work it had already been
+          // paid for. This refusal names the state and the action it allows.
+          const stateRefusal = notSubmittedRefusal(taskData.status, { taskId: taskIdBig, action: "claim" });
+          if (stateRefusal) {
+            return formatStructuredError(stateRefusal.error, stateRefusal.cause, stateRefusal.fix, stateRefusal.retryable);
+          }
           const acct = (await import("../config.js")).getAccount();
           if (!acct) return formatError(new Error("Wallet required. Set PRIVATE_KEY in ~/.covenant/config.json"));
           if (String(taskData.worker).toLowerCase() !== acct.address.toLowerCase()) {
@@ -943,14 +966,31 @@ export function registerTaskTools(server: McpServer): void {
               toProceed: "Call corven_task again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
-          const hash = await sdk.submitVerdict(
-            taskIdBig,
-            args.score,
-            BigInt(args.nonce),
-            BigInt(args.issuedAt),
-            args.verifierSignature as `0x${string}`
+          const score = args.score;
+          const nonce = args.nonce;
+          const issuedAt = args.issuedAt;
+          const verifierSignature = args.verifierSignature;
+          // A signed verdict is worth resending. A transport failure means it never
+          // reached the chain: the nonce is only consumed when it does, and issuedAt
+          // stays fresh long enough for a retry. A revert is the chain answering, so
+          // the loop stops on the first one and the reason is reported. Without this
+          // a single 429 on the public endpoint dropped a verdict the caller still
+          // held, leaving the task Submitted with its money in escrow.
+          const write = await writeWithRetry(
+            () => sdk.submitVerdict(taskIdBig, score, BigInt(nonce), BigInt(issuedAt), verifierSignature as `0x${string}`),
+            {
+              attempts: 5,
+              baseDelayMs: 1000,
+              maxDelayMs: 8000,
+              onAttempt: (n, kind, err) =>
+                console.error(`[corven_task] submit_verdict attempt ${n} failed (${kind}): ${err instanceof Error ? err.message : err}`),
+            }
           );
-          return formatTxResult(await waitAndFormat(hash));
+          if (!write.ok) {
+            const parsed = parseContractError(write.error);
+            return formatStructuredError(parsed.error, parsed.cause, parsed.fix, parsed.retryable);
+          }
+          return formatTxResult(await waitAndFormat(write.value));
         }
 
         if (action === "settle_dispute") {
