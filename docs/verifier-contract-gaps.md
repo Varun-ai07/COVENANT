@@ -65,9 +65,12 @@ above in three ways that should be stated rather than implied:
 
 1. It depends on the verifier behaving. A dishonest verifier, or any other
    client of the escrow, simply does not run this code.
-2. It covers only the addresses declared. An operator that leaves its worker
-   address out of `VERIFIER_KEY_SET` is not caught, and nothing in the software
-   can tell whether the declaration is complete.
+2. It covers only the addresses declared. The list is every address the operator
+   holds, including a contract wallet it controls: a Safe that submits work is
+   still an address the operator holds, and is exactly the case an operator will
+   not think of as one of its own. An operator that leaves a worker address out of
+   `VERIFIER_KEY_SET` is not caught, and nothing in the software can tell whether
+   the declaration is complete.
 3. It is worker-side only. A verifier that is also the task's client, under a
    second address, is not refused by this check. That variant pays the operator
    back its own escrow rather than more, but a failing verdict from a

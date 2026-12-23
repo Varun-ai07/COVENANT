@@ -47,7 +47,11 @@ import {
   type SubmissionStruct,
 } from "./lib/deliverable.js";
 import { assertWorkerRegistered } from "./lib/worker-registration.js";
-import { assertWorkerOutsideKeySet, verifierKeySet } from "./lib/verifier-key-set.js";
+import {
+  assertWorkerOutsideKeySet,
+  describeVerifierKeySet,
+  verifierKeySet,
+} from "./lib/verifier-key-set.js";
 import { verifyCommitSignature } from "./lib/commit-signature.js";
 import { resolveAttestedDeliverable } from "./lib/deliverable.js";
 import {
@@ -95,9 +99,11 @@ interface ReconciledRecord {
   recordedThreshold?: number;
   /**
    * `handled` means the job reached a terminal state and there is nothing left to
-   * do; `failed` means it did not, and the task stays visible and is retried.
+   * do; `failed` means it did not, and the task stays visible and is retried;
+   * `refused` means the verifier declined to judge the submission at all (its
+   * worker is one of the verifier's own addresses), which no retry can change.
    */
-  status: "handled" | "failed";
+  status: "handled" | "failed" | "refused";
   /** Why the last attempt failed, in the verifier's words. */
   reason?: string;
   attempts?: number;
@@ -395,6 +401,12 @@ interface VerificationJob {
   reason?: string;
   /** The verdict transaction, once it is on chain. */
   verdictTx?: string;
+  /**
+   * Set when this service refused to sign because the task's worker is one of its
+   * own addresses. Nothing about that changes on a retry, so the job is closed
+   * rather than re-scored.
+   */
+  refusedSelf?: boolean;
   /** When the next attempt is due, for a job waiting on a fixable precondition. */
   retryAt?: number;
   /** Set when the reconciliation pass queued this job, so its outcome is recorded. */
@@ -606,6 +618,18 @@ export class AutoVerifier {
     console.error(`[AutoVerifier] Poll interval: ${pollIntervalMs}ms`);
     console.error(`[AutoVerifier] Wallet: ${this.walletClient ? "configured" : "read-only"}`);
 
+    // The declaration the refusal depends on. An operator has to be able to see
+    // whether VERIFIER_KEY_SET was read at all: an empty set covers only the
+    // signing address, and looks exactly like a set nobody declared.
+    try {
+      const set = verifierKeySet(this.walletClient?.account?.address as string | undefined);
+      console.error(`[AutoVerifier] Verifier key set: ${describeVerifierKeySet(set)}`);
+    } catch (e) {
+      console.error(
+        `[AutoVerifier] Verifier key set unreadable, so no verdict will be signed: ${e instanceof Error ? e.message : e}`
+      );
+    }
+
     // Get current block as starting point
     // Start behind the tip, not at it. A task submitted while the RPC was
     // failing was never seen: the poll resumed past its event and the task sat
@@ -811,7 +835,10 @@ export class AutoVerifier {
         const submission = String(live[6]);
         const key = `${taskId}:${submission}`;
         const prior = this.reconciledRecords.get(key);
-        if (prior?.status === "handled") continue;
+        // A refusal is terminal for the same reason a handled job is: the worker is
+        // one of the verifier's own addresses, so every re-score would pay for a
+        // clone and a suite to reach the same refusal.
+        if (prior?.status === "handled" || prior?.status === "refused") continue;
         if (prior?.status === "failed") {
           const budgetChanged = prior.blockWindow !== this.reconcileBlockWindow();
           const due = prior.nextAt !== undefined && Date.now() >= prior.nextAt;
@@ -976,7 +1003,11 @@ export class AutoVerifier {
    * retried on a widening delay - or immediately when the budget that made it fail
    * has changed.
    */
-  private noteReconciledOutcome(job: VerificationJob, status: "handled" | "failed", reason?: string): void {
+  private noteReconciledOutcome(
+    job: VerificationJob,
+    status: "handled" | "failed" | "refused",
+    reason?: string
+  ): void {
     const key = job.reconcileKey;
     if (!key) return;
     const previous = this.reconciledRecords.get(key);
@@ -1130,6 +1161,18 @@ export class AutoVerifier {
       } else {
         console.error(`[AutoVerifier] Score: ${result.score}/100 (${result.verdict})`);
         console.error(`[AutoVerifier] No wallet configured — skipping auto-decision.`);
+      }
+
+      if (job.refusedSelf) {
+        // Terminal by policy, not by failure: the deliverable was scored and the
+        // verifier will not judge it. Recorded as refused so the reconciliation
+        // pass reports it instead of scoring it again.
+        job.status = "failed";
+        job.completedAt = Date.now();
+        this.noteReconciledOutcome(job, "refused", job.reason);
+        this.publishJobs();
+        console.error(`[AutoVerifier] Task ${job.taskId}: closed without a verdict. ${job.reason ?? ""}`);
+        return;
       }
 
       job.status = "completed";
@@ -1483,6 +1526,9 @@ export class AutoVerifier {
       const reason = e instanceof Error ? e.message : String(e);
       console.error(`[AutoVerifier] Task ${job.taskId}: refusing to sign. ${reason}`);
       job.reason = reason;
+      // Permanent, and marked as such: the caller closes the job instead of
+      // letting the reconciliation pass pay for the same score again.
+      job.refusedSelf = true;
       return false;
     }
 
@@ -1638,6 +1684,13 @@ export class AutoVerifier {
         // Neither a release nor a rejection can run without a verdict on chain,
         // so say that once and stop rather than attempting a call that reverts.
         console.error(`[AutoVerifier] Task ${job.taskId}: verdict not submitted, cannot act on the score.`);
+        if (job.refusedSelf) {
+          // Not a signing failure: the verifier declined on purpose, because the
+          // task's worker is an address it holds. Telling the client to wait for
+          // "the verifier address to sign" would blame the wrong thing.
+          notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (${result.verdict.toUpperCase()}) and the verifier refused to sign a verdict for it: the task's worker address is one of the verifier's own addresses, so signing would be the verifier passing its own work. That refusal is permanent; the verdict will not be signed and this task will not be retried.`, Number(job.taskId));
+          return;
+        }
         notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (${result.verdict.toUpperCase()}) but no on-chain verdict could be recorded, so the escrow cannot release or reject it. The escrow verifier address must sign the verdict.`, Number(job.taskId));
         return;
       }

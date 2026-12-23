@@ -63,6 +63,15 @@ export function verifierKeySet(
   return [...addresses];
 }
 
+/**
+ * The set as one line an operator can read at startup: how many addresses were
+ * read, and which. Addresses only; a private key is never printed.
+ */
+export function describeVerifierKeySet(keySet: readonly string[]): string {
+  const addresses = keySet.map((address) => address.toLowerCase());
+  return `${addresses.length} address(es): ${addresses.length ? addresses.join(", ") : "(none)"}`;
+}
+
 /** Throws when the task's worker is one of the verifier's own addresses. */
 export function assertWorkerOutsideKeySet(worker: string, keySet: readonly string[]): void {
   const needle = worker.toLowerCase();

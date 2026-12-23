@@ -17,15 +17,17 @@ import { test as nodeTest } from "node:test";
 import {
   VERIFIER_KEY_SET_ENV,
   assertWorkerOutsideKeySet,
+  describeVerifierKeySet,
   parseVerifierKeySet,
   verifierKeySet,
 } from "../src/lib/verifier-key-set.js";
+import { AutoVerifier } from "../src/auto-verifier.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-const test = (name: string, fn: () => void) => {
-  nodeTest(name, () => {
-    fn();
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
   });
 };
 
@@ -110,6 +112,73 @@ test("the auto-verifier calls the shared check before it signs", () => {
   const sign = src.indexOf("signTypedData", check);
   assert.ok(check > 0, "check present");
   assert.ok(sign > check, "the key-set check sits before the signature");
+});
+
+test("the startup line names the count and the addresses, never a key", () => {
+  assert.equal(describeVerifierKeySet(ownSet), `2 address(es): ${VERIFIER.toLowerCase()}, ${WORKER.toLowerCase()}`);
+  assert.equal(describeVerifierKeySet([]), "0 address(es): (none)");
+});
+
+// ── The auto-verifier's refusal, executed rather than only ordered ──
+
+/**
+ * The auto-verifier's signing method is private and takes a whole job, so the
+ * source-order test above is not proof it refuses. It is callable, and a refusal
+ * happens before the first read: this runs it with a wallet that throws if it is
+ * ever asked to sign, so a refusal that let the signer through would fail here
+ * rather than pass quietly.
+ */
+test("the auto-verifier's refusal runs: no read, no signature, job marked refused", async () => {
+  const previous = process.env[VERIFIER_KEY_SET_ENV];
+  process.env[VERIFIER_KEY_SET_ENV] = `${VERIFIER},${WORKER}`;
+  try {
+    const reads: string[] = [];
+    const verifier = new AutoVerifier({
+      publicClient: {
+        async readContract(args: { functionName: string }) {
+          reads.push(args.functionName);
+          throw new Error(`the refusal must happen before any read, and it read ${args.functionName}`);
+        },
+      },
+      privateKey: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    });
+    const wallet = {
+      account: { address: VERIFIER },
+      async signTypedData() {
+        throw new Error("the verifier signed a verdict for its own worker");
+      },
+      async writeContract() {
+        throw new Error("the verifier wrote a verdict for its own worker");
+      },
+    };
+    (verifier as unknown as { walletClient: unknown }).walletClient = wallet;
+
+    const job = {
+      taskId: 7n,
+      worker: WORKER,
+      deliverableHash: `0x${"ab".repeat(32)}`,
+      repoUrl: "https://example.invalid/covenant",
+      status: "running" as const,
+      attempts: 1,
+      reason: undefined as string | undefined,
+      refusedSelf: undefined as boolean | undefined,
+    };
+    const submit = (
+      verifier as unknown as {
+        submitVerdictForJob: (j: unknown, r: unknown) => Promise<boolean>;
+      }
+    ).submitVerdictForJob.bind(verifier);
+
+    const recorded = await submit(job, { score: 90, verdict: "pass" });
+
+    assert.equal(recorded, false, "the verdict must not be recorded");
+    assert.match(String(job.reason), /one of this verifier's own addresses/);
+    assert.equal(job.refusedSelf, true, "the job must be marked refused so it is not re-scored");
+    assert.deepEqual(reads, [], "the refusal must happen before the task is read");
+  } finally {
+    if (previous === undefined) delete process.env[VERIFIER_KEY_SET_ENV];
+    else process.env[VERIFIER_KEY_SET_ENV] = previous;
+  }
 });
 
 test("the key set is read from the environment variable the docs name", () => {
