@@ -37,7 +37,10 @@ const TRANSPORT_PATTERNS = [
 
 const REVERT_PATTERNS = [
   /reverted/i,
-  /ContractFunctionExecutionError/,
+  // Not /ContractFunctionExecutionError/: viem uses that name for the wrapper it
+  // puts around a transport failure inside a contract call too, so treating it as
+  // a revert made a 429 or a refused connection stop at the first attempt. A real
+  // revert always says "reverted" in the same dump.
   /ContractFunctionRevertedError/,
   /execution reverted/i,
   /InvalidVerdictSignature/,

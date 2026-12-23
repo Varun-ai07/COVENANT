@@ -1,5 +1,6 @@
 import { formatEther, parseEther } from "viem";
 import { ClientInputError, describeClientError } from "./clientErrors.js";
+import { unknownStateRefusal } from "./taskState.js";
 
 // ─── Response Types ───────────────────────────────────────────
 
@@ -120,8 +121,15 @@ export function parseContractError(err: unknown): ErrorResponse {
   if (msg.includes("NotClient")) {
     return { success: false, error: "Only the task's client can do this.", cause: "refundExpiredTask and completeTask are restricted to the address recorded as the task's client.", fix: "Connect the client wallet for this task.", retryable: false };
   }
+  // The escrow raises this for every status other than Submitted, so "there is no
+  // submission yet" is wrong for all of them but one: a completed task has a
+  // submission and has been paid for, and telling its worker to submit again sent
+  // a live run after work that already existed. Where the status is known the
+  // tool refuses before the call (lib/taskState.ts); this is the fallback for the
+  // revert itself, and it sends the caller to read the state rather than telling
+  // anyone to submit.
   if (msg.includes("NotSubmitted")) {
-    return { success: false, error: "The task has no submission yet.", cause: "A verdict can only be recorded for a Submitted task, and the worker can only claim one that is Submitted.", fix: "Have the worker submit first with corven_task({ action: 'submit' }).", retryable: false };
+    return { success: false, ...unknownStateRefusal() };
   }
   if (msg.includes("NotFunded")) {
     return { success: false, error: "The task has no escrow balance.", cause: "The action needs a funded task.", fix: "Fund it with corven_task({ action: 'fund' }) or create it with the payment attached.", retryable: false };

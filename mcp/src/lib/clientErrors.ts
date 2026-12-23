@@ -26,9 +26,27 @@ export interface ClientError {
 const ABI_MISSING = /not found on ABI|does not exist in the ABI|AbiFunctionNotFound|not a function in the ABI/i;
 // The contract answered and refused. This is not a connectivity problem: the
 // node is reachable, the call arrived, and the chain said no.
-const REVERT = /execution reverted|reverted with|reverted for|reverted: |ContractFunctionExecutionError|ContractFunctionRevertedError|revert [A-Z][A-Za-z]*\(/i;
+// A revert has to say it reverted. `ContractFunctionExecutionError` used to be in
+// this list, and viem names the wrapper that too for a transport failure inside a
+// contract call - a connection refusal came back as "the contract rejected this
+// call ... not a connectivity failure" with retryable false. The wrapper's own
+// revert messages always contain "reverted", so the wording is the signal.
+const REVERT = /execution reverted|reverted with|reverted for|reverted: |ContractFunctionRevertedError|revert [A-Z][A-Za-z]*\(/i;
 const NO_CONTRACT = /returned no data|is not a contract|ContractFunctionExecutionError: The contract function .* reverted with no data|code is "0x"|no code at/i;
-const CHAIN_MISMATCH = /chain.*(mismatch|does not match|id: )|ChainMismatchError|different chain/i;
+// viem names this error, so the name is the test. The pattern this replaced also
+// matched the message text ("chain...id: "), and viem hangs a line like
+// "Chain: Base Sepolia (id: 84532)" off almost every error it produces, so a
+// rate-limited write and a connection refusal were both reported as a chain
+// mismatch with retryable false: the caller was told not to retry a send that
+// never reached the chain, and the signed payload was abandoned.
+const CHAIN_MISMATCH_NAME = /ChainMismatchError/;
+// The wording viem uses for the mismatch itself. The pattern this replaced also
+// accepted "chain ... id: ", which is the header line viem prints on every
+// request dump, so it matched rate limits and connection refusals too.
+const CHAIN_MISMATCH_TEXT = /chain mismatch|does not match the target chain|different chain/i;
+// A throttled endpoint refused the request before it reached the chain. Nothing
+// was sent, so resending the same call is safe and is the fix.
+const RATE_LIMIT = /\b429\b|too many requests|rate[ -]?limit/i;
 const TIMEOUT = /timed out|timeout|ETIMEDOUT|AbortError|request took too long/i;
 const NETWORK = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|EHOSTUNREACH|fetch failed|socket hang up|Failed to fetch|network error|getaddrinfo/i;
 const BAD_NUMBER = /Cannot convert .* to a BigInt|not a valid BigInt|Invalid BigInt|SyntaxError.*BigInt/i;
@@ -90,12 +108,20 @@ export function describeClientError(error: unknown, context = ""): ClientError {
       retryable: false,
     };
   }
-  if (CHAIN_MISMATCH.test(raw)) {
+  if ((error instanceof Error && error.name === "ChainMismatchError") || CHAIN_MISMATCH_NAME.test(raw) || CHAIN_MISMATCH_TEXT.test(raw)) {
     return {
       error: `The wallet and the RPC are on different chains${where}.`,
       cause: `A write was signed for one chain id and sent to another. Raw error: ${detail}`,
       fix: "Point PRIVATE_KEY's wallet and RPC_URL at the same network, then retry.",
       retryable: false,
+    };
+  }
+  if (RATE_LIMIT.test(raw)) {
+    return {
+      error: `The RPC throttled the request${where}, so it was not sent.`,
+      cause: `The endpoint answered with a rate limit (HTTP 429 or the equivalent), which happens on the public Base Sepolia endpoint under load. Nothing reached the chain: no state changed, no nonce was consumed, and the same call can be sent again as it is. Raw error: ${detail}`,
+      fix: "Retry in a few seconds, and slow the loop down if it keeps happening or point RPC_URL at an endpoint with a higher limit. This is not a chain or wallet misconfiguration.",
+      retryable: true,
     };
   }
   if (TIMEOUT.test(raw)) {

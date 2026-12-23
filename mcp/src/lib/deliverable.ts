@@ -27,6 +27,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
+import { ClientInputError, type Parsed } from "./clientErrors.js";
 import { loadStore, saveStore } from "./store.js";
 
 /** 1 OpenPGP, 2 SSH. An EVM key cannot sign a git commit, so it is not a scheme. */
@@ -132,11 +133,56 @@ function hex(value: string | undefined, fallback: Hex): Hex {
   return (value.startsWith("0x") ? value : `0x${value}`) as Hex;
 }
 
+/** A git commit id: 40 hex characters, with or without the 0x prefix. */
+const COMMIT_HASH = /^(?:0x)?[0-9a-f]{40}$/i;
+
+/**
+ * A commit id, or the reason it is not one.
+ *
+ * The escrow stores the commit as bytes20, so a value of any other length is not
+ * a commit. This used to replace a malformed one with twenty zero bytes and send
+ * that on: the value the caller typed was gone, the struct was well-formed, and
+ * the escrow reverted InvalidAttestation with no field named and nothing decoded,
+ * so the tool reported "the contract function submitWork reverted" for what was
+ * really a typo in one argument. Refusing here names the field and what it
+ * expected, before any transaction is built.
+ */
+export function parseCommitHash(raw: unknown, field = "commit"): Parsed<string> {
+  const reject = (why: string): Parsed<string> => ({
+    ok: false,
+    error: {
+      error: `The ${field} is not a git commit id.`,
+      cause: `${why} A commit id is exactly 40 hexadecimal characters (20 bytes, a SHA-1 object name); the escrow stores it as bytes20 and refuses anything else.`,
+      fix: `Pass the full 40-character commit id, with or without a 0x prefix, for example corven_task({ action: 'submit', taskId: N, commit: '<40 hex>', confirm: true }). \`git rev-parse HEAD\` prints it for the commit you are delivering.`,
+      retryable: false,
+    },
+  });
+
+  if (typeof raw !== "string") return reject(`No commit id was supplied (got ${raw === null ? "null" : typeof raw}).`);
+  const text = raw.trim();
+  if (text === "") return reject("The commit id was empty.");
+  const bare = text.replace(/^0x/i, "");
+  if (!COMMIT_HASH.test(text)) {
+    const shown = text.length > 80 ? `${text.slice(0, 80)}...` : text;
+    return reject(`Received "${shown}", which is ${bare.length} character${bare.length === 1 ? "" : "s"} long${/^[0-9a-f]+$/i.test(bare) ? "" : " and not all hexadecimal"}.`);
+  }
+  return { ok: true, value: bare.toLowerCase() };
+}
+
+/** A commit id, or a ClientInputError naming the field and the expected shape. */
+export function requireCommitHash(raw: unknown, field = "commit"): string {
+  const parsed = parseCommitHash(raw, field);
+  if (parsed.ok === false) throw new ClientInputError(parsed.error);
+  return parsed.value;
+}
+
 function commitBytes(value: string | undefined): Hex {
+  // A record with no commit at all still hashes deterministically; that is a
+  // partial record, not a malformed one, and resolveAttestedDeliverable refuses
+  // it later. A commit that was supplied but is not a commit is refused here,
+  // because zeroing it is what let a wrong value reach the escrow.
   if (!value) return ZERO_COMMIT;
-  const bare = value.replace(/^0x/, "").toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(bare)) return ZERO_COMMIT;
-  return `0x${bare}` as Hex;
+  return `0x${requireCommitHash(value)}` as Hex;
 }
 
 /** The tree id of `commit:path`, as a string a stranger can recompute with git. */
