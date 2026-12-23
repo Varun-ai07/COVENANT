@@ -125,6 +125,16 @@ jobs:
       - name: MCP — tool and error-path suites
         run: npm test --workspace @varun-ai07/covenant-mcp
 
+      # The off-chain half of the two-address gap: the verifier refuses to sign a
+      # verdict for a worker it also holds, and still signs for anyone else from
+      # the same key set. It runs twice because the refusal is the thing being
+      # tested, and a refusal nobody has watched happen on a second run is not a
+      # gate. No RPC and no key: the harness stubs both clients.
+      - name: Verifier refuses to sign for a worker it also holds
+        run: |
+          npm run verify:self-verdict --workspace @varun-ai07/covenant-mcp
+          npm run verify:self-verdict --workspace @varun-ai07/covenant-mcp
+
       - name: Publish tarball check (npm pack --dry-run only)
         run: npm run check:pack
 
