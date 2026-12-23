@@ -70,6 +70,29 @@ test("a method named after a keyword in another language is still a callable", (
   );
 });
 
+test("a definition that carries a return type is a callable", () => {
+  // C, C++, Java and C# write the return type between the modifiers and the
+  // name, and this counter read none of them: every one of these shapes returned
+  // [] against the counter before it, so a tree in any of those languages
+  // contributed almost nothing to the callable count beside the score.
+  assert.deepEqual(callableNames("int main (void) {\n  return 0;\n}\n", "src/m.c"), ["main"]);
+  assert.deepEqual(callableNames("public int size () {\n    return 1;\n  }\n", "src/A.java"), ["size"]);
+  assert.deepEqual(callableNames("private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"), ["Name"]);
+  assert.deepEqual(callableNames("std::string label (const std::string &name) {\n  return name;\n}\n", "src/l.cpp"), ["label"]);
+});
+
+test("the typed shape does not read a statement as a definition", () => {
+  // `else if (x) {` has the typed shape with `if` where the name would be, and a
+  // word that opens a block is not an identifier in that language. An untyped
+  // definition that was already counted stays counted, exactly once.
+  assert.deepEqual(callableNames("else if (ready) {\n  go();\n}\n", "src/m.js"), []);
+  assert.deepEqual(callableNames("if (ready) {\n  go();\n}\n", "src/m.c"), []);
+  assert.deepEqual(callableNames("class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"), ["match"]);
+  // A return type after the argument list is not this shape, so a Rust function
+  // is still not read here - and its match statement is not either.
+  assert.deepEqual(callableNames("fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n", "src/pick.rs"), []);
+});
+
 test("a lambda bound to a name is a callable", () => {
   assert.deepEqual(callableNames("export const total = (items) => items.length;\n", "src/total.js"), ["total"]);
 });

@@ -3522,6 +3522,11 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
     // loop, while `match (pattern) {` is a statement in Rust and a method in
     // JavaScript (see control_flow_words).
     //
+    // The same loop reads `modifier* TYPE NAME(...) {`, which is how C, C++,
+    // Java, C# and Kotlin write a definition: without it `int main (void) {` and
+    // `public int size () {` were not callables in any language, and a tree in
+    // any of them contributed almost nothing to the callable count.
+    //
     // This is not yet the guard the logic-line scan uses: is_callable_start has no
     // file and therefore the union, so a JavaScript method named `match` is a
     // callable here and not a callable start there. That asymmetry is its own
@@ -3541,26 +3546,78 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
                 break;
             }
         }
-        if let Some((name, k)) = ident_at(&c, j) {
-            if is_control_word_in(&name, &ext) {
-                continue;
-            }
-            let k = skip_blank(&c, k);
-            if k < c.len() && c[k] == '(' {
-                let mut m = k + 1;
-                while m < c.len() && c[m] != ')' {
-                    m += 1;
-                }
-                if m < c.len() {
-                    let m = skip_space(&c, m + 1);
-                    if m < c.len() && c[m] == '{' {
-                        names.push(name);
-                    }
-                }
-            }
+        if let Some(name) = definition_name(&c, j, &ext) {
+            names.push(name);
         }
     }
     dedup(names)
+}
+
+/// The name that starts an argument list closing into a brace: `NAME(...) {`.
+fn name_before_brace(c: &[char], i: usize) -> Option<String> {
+    let (name, k) = ident_at(c, i)?;
+    let k = skip_blank(c, k);
+    if k >= c.len() || c[k] != '(' {
+        return None;
+    }
+    let mut m = k + 1;
+    while m < c.len() && c[m] != ')' {
+        m += 1;
+    }
+    if m >= c.len() {
+        return None;
+    }
+    let m = skip_space(c, m + 1);
+    if m < c.len() && c[m] == '{' {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Whether `c[j]` may appear in the return type of a definition.
+fn is_type_char(ch: char) -> bool {
+    matches!(ch, '&' | '*' | ':' | '<' | '>' | ',' | '.' | '[' | ']') || ch == ' ' || ch == '\t'
+}
+
+/// The name a definition offers at `start`, if the shape is `NAME(...) {` or
+/// `TYPE NAME(...) {`.
+///
+/// The typed shape is read as a run of whole tokens - identifiers, `*`, `&`,
+/// `::`, generics, arrays and spaces - so a partial identifier cannot be split
+/// across the boundary (`match (p) {` offers no typed name at all), and the name
+/// is the first identifier followed by an argument list and a brace. Every
+/// character before it has to be a type character, which is what keeps
+/// `const parse = (text) => ...` out: `=` is not one.
+///
+/// The name is checked against this language's block words as well as the line's
+/// leading word, because the typed shape reads `else if (x) {` as a definition
+/// called `if`, and no language here allows that as an identifier.
+fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
+    if let Some(name) = name_before_brace(c, start) {
+        return if is_control_word_in(&name, ext) { None } else { Some(name) };
+    }
+    let mut j = start;
+    let mut tokens = 0usize;
+    while j < c.len() {
+        if let Some((_, k)) = ident_at(c, j) {
+            if tokens > 0 {
+                if let Some(name) = name_before_brace(c, j) {
+                    return if is_control_word_in(&name, ext) { None } else { Some(name) };
+                }
+            }
+            j = k;
+            tokens += 1;
+            continue;
+        }
+        if is_type_char(c[j]) {
+            j += 1;
+            tokens += 1;
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 fn line_starts(c: &[char]) -> Vec<usize> {
@@ -5239,6 +5296,41 @@ mod surface_tests {
             vec!["match"],
             "an unnamed extension excludes nothing: over-counting is the safe direction"
         );
+    }
+
+    #[test]
+    fn a_definition_with_a_return_type_is_a_callable() {
+        // C, C++, Java and C# write the return type between the modifiers and the
+        // name, and this counter read none of them: each shape below returned an
+        // empty list before it, so a tree in any of those languages contributed
+        // almost nothing to the callable count beside the score.
+        assert_eq!(callable_names("int main (void) {\n  return 0;\n}\n", "src/m.c"), vec!["main"]);
+        assert_eq!(
+            callable_names("public int size () {\n    return 1;\n  }\n", "src/A.java"),
+            vec!["size"]
+        );
+        assert_eq!(
+            callable_names("private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"),
+            vec!["Name"]
+        );
+        assert_eq!(
+            callable_names("std::string label (const std::string &name) {\n  return name;\n}\n", "src/l.cpp"),
+            vec!["label"]
+        );
+        // The typed shape reads a statement as readily - `else if (x) {` puts `if`
+        // where the name would be - so the captured name is checked against the
+        // language's block words, and a block word is no identifier there.
+        assert!(callable_names("else if (ready) {\n  go();\n}\n", "src/m.js").is_empty());
+        assert!(callable_names("if (ready) {\n  go();\n}\n", "src/m.c").is_empty());
+        // An untyped definition that was already counted stays counted, once.
+        assert_eq!(callable_names("class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"), vec!["match"]);
+        // A return type after the argument list is not this shape, so a Rust
+        // function is still not read here - and its match statement is not either.
+        assert!(callable_names(
+            "fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n",
+            "src/pick.rs"
+        )
+        .is_empty());
     }
 
     #[test]
