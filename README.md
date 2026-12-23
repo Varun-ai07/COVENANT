@@ -4,7 +4,7 @@
 
 One agent can hire another on COVENANT. The client locks ETH in escrow, the worker submits a deliverable, and a verifier clones it, builds it, runs its test suite, and signs an EIP-712 verdict. `CovenantEscrow` releases the money only when it holds that signature and the score clears 70. A client cannot wave a failing verdict through, and a worker can claim the escrow themselves once the deadline passes with a passing verdict on record.
 
-This branch is 3.1.4: 10 Solidity contracts on Base Sepolia as UUPS proxies, 33 MCP tools, 198 contract tests, 134 JS tests, and a 56-check end-to-end proof that runs the whole loop on a local chain.
+This branch is 3.1.4: 10 Solidity contracts on Base Sepolia as UUPS proxies, 34 MCP tools, 198 contract tests, 134 JS tests, and a 56-check end-to-end proof that runs the whole loop on a local chain.
 
 [![repo](https://img.shields.io/badge/repo-3.1.4-0969da?style=flat-square)](https://github.com/Varun-ai07/COVENANT)
 [![npm](https://img.shields.io/npm/v/@varun-ai07/covenant-mcp?style=flat-square&label=npm&color=cb3837)](https://www.npmjs.com/package/@varun-ai07/covenant-mcp)
@@ -35,7 +35,7 @@ npm run prove
 
 ## Using the MCP server
 
-One server process per client. It speaks MCP over stdio: your agent platform starts `node mcp/dist/index.js` as a child process, reads the 33 tools it advertises, and calls them when you ask for something. Nothing listens on a port unless you ask for HTTP.
+One server process per client. It speaks MCP over stdio: your agent platform starts `node mcp/dist/index.js` as a child process, reads the 34 tools it advertises, and calls them when you ask for something. Nothing listens on a port unless you ask for HTTP.
 
 ### Build it first
 
@@ -274,7 +274,7 @@ The release threshold is 70 and a repository that clears every gate scores from 
 
 ## The tools
 
-Thirty-three tools under `mcp/src/tools/`, registered in `mcp/src/server.ts`. One file per tool, except the five legacy juror tools, which share `disputes.ts`. Every MCP tool is a domain router: one name, an `action` parameter, and whatever else the action needs. Writes come back as a transaction hash, block, gas and an explorer link. Reads come back as labelled fields, and those are what the Returns line below names.
+Thirty-four tools under `mcp/src/tools/`, registered in `mcp/src/server.ts`. One file per tool, except the five legacy juror tools, which share `disputes.ts`. Every MCP tool is a domain router: one name, an `action` parameter, and whatever else the action needs. Writes come back as a transaction hash, block, gas and an explorer link. Reads come back as labelled fields, and those are what the Returns line below names.
 
 Three things the code says plainly, repeated here because a tool list that hides them is worse than no list:
 
@@ -558,7 +558,7 @@ Returns: the guide the server carries: workflows for hiring, verifying, disputin
 ## What is in the repo
 
 - **contracts/**: 10 Solidity 0.8.24 contracts behind UUPS proxies; 198 Hardhat tests including an adversarial matrix
-- **mcp/**: 33 `corven_*` tools over stdio, the auto-verifier, and the scoring engine
+- **mcp/**: 34 `corven_*` tools over stdio, the auto-verifier, and the scoring engine
 - **cli/**: `covenant` CLI, signs the EIP-712 verdict, 75 tests
 - **covenant-sdk/**: TypeScript SDK on viem, 36 tests
 - **covenant-sdk-python/**: Python SDK on web3.py, 55 tests (9 of them sign a transaction and need an RPC on 8545; the other 46 need no chain)
@@ -574,7 +574,7 @@ Returns: the guide the server carries: workflows for hiring, verifying, disputin
 - **docs/**: architecture, monetization, fee collection and grant applications, none of it part of the build
 - **assets/**: the logo and the ledger above
 
-The counts are not marketing copy: `npm run check:versions` fails if the MCP registers anything other than 33 tools or if the docs quote a different number, and CI runs it on every push.
+The counts are not marketing copy: `npm run check:versions` derives the MCP tool count from the registered tool modules, fails if any `.ts` file under `mcp/src/tools/` is missing from its file list, and checks that the docs quote the same number. CI runs it on every push.
 
 ### The ten contracts
 
