@@ -12,6 +12,12 @@
  * bug. Adding words to one exclusion list hides a method actually called `match`
  * (a String method in JavaScript, a statement in Rust), so the exclusion is per
  * language and the second test is the one that fails if it stops being.
+ *
+ * The exclusion is read from the file by both counters. The logic-line scan used
+ * to read a union of every language's words, so a JavaScript method named `match`
+ * was a callable to `callableNames` and not a callable start to `callableScan`:
+ * its body lines were not logic and mutation had no line to draw from there. The
+ * last test in this file is that agreement, and it fails against the old scan.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -105,25 +111,60 @@ test("the same word is a statement where the language reserves it", () => {
 });
 
 test("both counters count the same six callables in this fixture", () => {
-  // Scoped to this fixture on purpose. The two counters agree here because it
-  // holds no method named after a keyword in another language; the next test is
-  // the shape where they do not.
+  // Scoped to this fixture on purpose: it holds no method named after a keyword
+  // in another language, so agreement here is the easy half. The shape where the
+  // two used to disagree has its own test below.
   const names = callableNames(SMALL_LIBRARY, "src/bytes.js");
   const scan = callableScan(SMALL_LIBRARY, "src/bytes.js");
   assert.equal(scan.starts.length, 6, "the scan finds five functions, a default export and a bound lambda");
   assert.equal(names.length, 6);
 });
 
-test("the scan and the name counter diverge on a method named match", () => {
-  // The known asymmetry, asserted rather than arranged away. The scan calls
-  // isCallableStart, which takes no file and so excludes the union: `match (p) {`
-  // is not a callable start to it, and its body lines are not counted as logic.
-  // The name counter reads the file's language, where `match` is no keyword, so
-  // the method is a callable. Closing this moves code_substance and is tracked
-  // separately; until then the divergence is a fact with a test, not a gap in one.
+test("the scan and the name counter agree on a method named match", () => {
+  // This is the assertion that fails against the old scan. `match` is not
+  // reserved in JavaScript, so the method is a callable, and the scan has to say
+  // so with the same file in hand: its definition line is the start mutation
+  // draws from and its body line is logic. Read the union instead and both go
+  // missing - a JavaScript method named `match`, `loop` or `foreach` was counted
+  // by the name counter and invisible to the logic-line scan.
   const matcher = "class M {\n  match (p) {\n    return p;\n  }\n}\n";
   assert.deepEqual(callableNames(matcher, "src/m.js"), ["match"]);
-  assert.equal(callableScan(matcher, "src/m.js").starts.length, 0, "the scan still uses the union");
+  const scan = callableScan(matcher, "src/m.js");
+  assert.deepEqual(scan.starts, [1], "the method named match is a callable start in JavaScript");
+  assert.deepEqual(scan.bodies, [2], "its body line is logic, and a place mutation may draw from");
+  assert.equal(scan.count, 2, "the definition and its body line, and nothing else");
+
+  // The same shape in Rust is a match statement, and neither counter counts it.
+  const rust = "fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n";
+  assert.ok(!callableNames(rust, "src/pick.rs").includes("match"));
+  assert.deepEqual(callableScan(rust, "src/pick.rs").starts, [0], "only the fn is a callable start");
+});
+
+test("every word in one language's list is still a callable in another", () => {
+  // The scan reads the file, so a word excluded for one language is counted for
+  // the next. Each of these is a legal method name where it is written, and each
+  // was invisible to the scan while it read the union.
+  for (const [word, file] of [
+    ["match", "src/m.js"],
+    ["loop", "src/m.js"],
+    ["foreach", "src/m.js"],
+    ["when", "src/m.js"],
+    ["until", "src/m.js"],
+  ]) {
+    const source = `class K {\n  ${word} (x) {\n    return x;\n  }\n}\n`;
+    assert.deepEqual(callableNames(source, file), [word], `${word} is a method name in ${file}`);
+    assert.deepEqual(callableScan(source, file).starts, [1], `${word} is a callable start to the scan too`);
+  }
+  // And the words that are statements everywhere read as statements on both sides.
+  for (const [word, file] of [
+    ["while", "src/m.js"],
+    ["switch", "src/m.js"],
+    ["if", "src/m.cs"],
+  ]) {
+    const source = `${word} (x) {\n  go();\n}\n`;
+    assert.ok(!callableNames(source, file).includes(word), `${word} is not a callable in ${file}`);
+    assert.deepEqual(callableScan(source, file).starts, [], `${word} is not a callable start in ${file}`);
+  }
 });
 
 test("a language with no entry excludes nothing", () => {
@@ -139,6 +180,9 @@ test("a language with no entry excludes nothing", () => {
   // An extension the table does not name is not guessed at either: over-counting
   // is the safe direction.
   assert.deepEqual(callableNames("match (p) {\n  return 1;\n}\n", "src/m.zz"), ["match"]);
+  // And the scan agrees there too, because an unnamed extension excludes nothing
+  // for it as well: `match` is a callable start, and its body line is logic.
+  assert.deepEqual(callableScan("match (p) {\n  return 1;\n}\n", "src/m.zz").starts, [0]);
 });
 
 test("a statement whose prefix is one bare word is not a definition", () => {

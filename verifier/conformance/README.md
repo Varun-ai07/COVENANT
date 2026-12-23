@@ -163,13 +163,15 @@ reviewer has to read.
 `node verifier/conformance/parity.mjs` against `engine-rs/target/release/covenant-verifier`:
 
 ```
-4 EV-MATCH, 15 MATCH, 2 NO-TREE   (21 cases at the last full run, 0 DIFF)
+1 N/A, 26 MATCH, 2 NO-TREE   (29 cases at the last full run, 0 DIFF)
 ```
 
-That split is from the last full run. The golden holds **29** cases, measured
-2026-12-23 (`jq '.cases|length' verifier/conformance/golden.json`); the four
-counts above are inherited from the 21-case run and need a parity run to be true
-of 29, so read the total as measured and the split as stale. The categories have
+That split is from the last full run, 2026-12-23, and it accounts for all **29**
+cases in the golden (`jq '.cases|length' verifier/conformance/golden.json`): one
+has no score or evidence to compare, 26 match, and two have no tree in this
+checkout. One further row is parity-only - `brief/refusal` reports REFUSAL,
+because the two engines must disagree on it and a golden entry would record that
+disagreement as a score. The categories have
 moved too: three of the four cases listed under N/A below now record a score
 (`build-exfiltrates-environment` 88/pass, `python-install-escape` 45/inconclusive,
 `aws-access-key` 39/fail), so only `adv:binding/wrong-deliverable` and
