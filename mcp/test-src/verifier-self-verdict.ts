@@ -93,7 +93,11 @@ if (!existsSync(BOT)) {
 } else {
   test("the bot calls the shared check before it signs", () => {
     const src = readFileSync(BOT, "utf-8");
-    assert.match(src, /import \{ assertWorkerOutsideKeySet, verifierKeySet \} from "\.\.\/\.\.\/mcp\/src\/lib\/verifier-key-set\.js"/);
+    // The statement, not the line: a third symbol made this import span four lines,
+    // and pinning the single-line form tested the formatter rather than the fact.
+    const botImport = src.match(/import\s*\{[^}]*\}\s*from\s*"\.\.\/\.\.\/mcp\/src\/lib\/verifier-key-set\.js"/)?.[0] ?? "";
+    assert.match(botImport, /\bassertWorkerOutsideKeySet\b/, "the key-set check is imported from the shared module");
+    assert.match(botImport, /\bverifierKeySet\b/, "the key set is imported from the shared module");
     assert.doesNotMatch(src, /function parseVerifierKeySet|const VERIFIER_KEY_SET_ENV/);
     const check = src.indexOf("assertWorkerOutsideKeySet(");
     const sign = src.indexOf("signTypedData", check);
@@ -106,7 +110,9 @@ if (!existsSync(BOT)) {
 
 test("the auto-verifier calls the shared check before it signs", () => {
   const src = readFileSync(AUTO, "utf-8");
-  assert.match(src, /import \{ assertWorkerOutsideKeySet, verifierKeySet \} from "\.\/lib\/verifier-key-set\.js"/);
+  const autoImport = src.match(/import\s*\{[^}]*\}\s*from\s*"\.\/lib\/verifier-key-set\.js"/)?.[0] ?? "";
+  assert.match(autoImport, /\bassertWorkerOutsideKeySet\b/, "the key-set check is imported from the shared module");
+  assert.match(autoImport, /\bverifierKeySet\b/, "the key set is imported from the shared module");
   assert.doesNotMatch(src, /function parseVerifierKeySet|const VERIFIER_KEY_SET_ENV/);
   const check = src.indexOf("assertWorkerOutsideKeySet(");
   const sign = src.indexOf("signTypedData", check);
