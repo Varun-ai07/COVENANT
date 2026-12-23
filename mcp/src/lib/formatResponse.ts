@@ -71,19 +71,19 @@ export function parseContractError(err: unknown): ErrorResponse {
   const msg = String(err);
 
   if (msg.includes("InsufficientStake")) {
-    return { success: false, error: "Registration failed: wallet does not have enough ETH for the stake deposit.", cause: "The wallet needs at least 0.001 ETH for the stake plus ~0.0002 ETH for gas.", fix: "Get free testnet ETH at https://app.optimism.io/faucet (select Base Sepolia). Then retry corven_register_agent.", retryable: true };
+    return { success: false, error: "Registration failed: wallet does not have enough ETH for the stake deposit.", cause: "The wallet needs at least 0.001 ETH for the stake plus ~0.0002 ETH for gas.", fix: "Get free testnet ETH at https://app.optimism.io/faucet (select Base Sepolia). Then retry corven_agent({ action: 'register' }).", retryable: true };
   }
   if (msg.includes("AlreadyRegistered")) {
-    return { success: false, error: "This wallet address is already registered as an agent.", cause: "corven_register_agent can only be called once per wallet address.", fix: "Use corven_get_agent with this wallet address to see the existing profile.", retryable: false };
+    return { success: false, error: "This wallet address is already registered as an agent.", cause: "corven_agent({ action: 'register' }) can only be called once per wallet address.", fix: "Use corven_agent({ action: 'get', address: '<wallet>' }) to see the existing profile.", retryable: false };
   }
   if (msg.includes("AgentNotActive") || msg.includes("NotRegistered")) {
-    return { success: false, error: "The specified agent address is not registered or has been deactivated.", cause: "Either the wallet has never called corven_register_agent, or the agent was deactivated.", fix: "Call corven_get_agent with the address to check status. If not registered, call corven_register_agent first.", retryable: false };
+    return { success: false, error: "The specified agent address is not registered or has been deactivated.", cause: "Either the wallet has never called corven_agent({ action: 'register' }), or the agent was deactivated.", fix: "Call corven_agent({ action: 'get', address }) to check status. If not registered, call corven_agent({ action: 'register' }) first.", retryable: false };
   }
   if (msg.includes("InvalidStatus")) {
-    return { success: false, error: "This operation cannot be performed on a task in its current status.", cause: "Each task function is only valid at specific lifecycle states.", fix: "Call corven_get_task to see the current status. Funded -> corven_submit_work. Submitted -> corven_verify_task or corven_dispute_task.", retryable: false };
+    return { success: false, error: "This operation cannot be performed on a task in its current status.", cause: "Each task function is only valid at specific lifecycle states.", fix: "Call corven_task({ action: 'get', taskId }) to see the current status. Funded -> corven_task({ action: 'submit' }). Submitted -> corven_task({ action: 'verify' }) or corven_task({ action: 'dispute' }).", retryable: false };
   }
   if (msg.includes("DeadlinePassed")) {
-    return { success: false, error: "The task deadline has already passed.", cause: "The Unix timestamp deadline set when the task was created has elapsed.", fix: "The task is now in Failed state. Call corven_get_task to confirm. If the worker submitted before deadline, call corven_dispute_task.", retryable: false };
+    return { success: false, error: "The task deadline has already passed.", cause: "The Unix timestamp deadline set when the task was created has elapsed.", fix: "A task past its deadline keeps the status it had: a Funded task is still Funded, and the client reclaims it with corven_task({ action: 'refund' }); a Submitted task still holds its submission. Read it with corven_task({ action: 'get', taskId }) before choosing, and if the worker submitted in time use corven_task({ action: 'claim' }) or corven_task({ action: 'verify' }).", retryable: false };
   }
   if (msg.includes("NotAuthorized") || msg.includes("OwnableUnauthorizedAccount") || msg.includes("Unauthorized")) {
     return { success: false, error: "Your wallet does not have permission to call this function.", cause: "Only the designated client, worker, or contract owner can call this function.", fix: "Ensure PRIVATE_KEY in your environment matches the client or worker address for this task.", retryable: false };
@@ -150,13 +150,13 @@ export function parseContractError(err: unknown): ErrorResponse {
     return { success: false, error: "Wallet does not have enough ETH to cover this transaction.", cause: "The total cost (payment amount + gas fee) exceeds the wallet balance.", fix: "Get free testnet ETH at https://app.optimism.io/faucet (select Base Sepolia). You need the payment amount plus approximately 0.0005 ETH for gas.", retryable: true };
   }
   if (msg.includes("SelfHire")) {
-    return { success: false, error: "You cannot hire yourself as the worker for your own task.", cause: "The client and worker wallet addresses must be different.", fix: "Ask the client for a different worker address: corven_find_workers no longer exists, and discovery is local, so list what this client has seen with corven_agent({ action: 'find', capability }).", retryable: false };
+    return { success: false, error: "You cannot hire yourself as the worker for your own task.", cause: "The client and worker wallet addresses must be different.", fix: "Ask the client for a different worker address. Discovery is local, so list what this client has seen with corven_agent({ action: 'find', capability }).", retryable: false };
   }
   if (msg.includes("TaskNotFound") || msg.includes("task not found")) {
-    return { success: false, error: "No task found with that ID.", cause: "The taskId does not exist on this contract.", fix: "Call corven_get_client_tasks or corven_get_worker_tasks with your wallet address to find valid task IDs.", retryable: false };
+    return { success: false, error: "No task found with that ID.", cause: "The taskId does not exist on this contract.", fix: "Read one id with corven_task({ action: 'get', taskId }), or list the ids assigned to a worker with corven_task({ action: 'list', worker: '<address>' }).", retryable: false };
   }
   if (msg.includes("BidAlreadySubmitted")) {
-    return { success: false, error: "You have already submitted a bid on this task.", cause: "Only one bid per worker per open task is allowed.", fix: "Call corven_get_bid to see your existing bid. To change your offer, call corven_withdraw_bid first, then resubmit.", retryable: false };
+    return { success: false, error: "You have already submitted a bid on this task.", cause: "Only one bid per worker per open task is allowed.", fix: "V5 assigns tasks directly at creation and has no bidding, so there is no bid to withdraw or replace: assign the worker with corven_task({ action: 'create', worker: '<address>' }).", retryable: false };
   }
   // Arbitration: a ruling is a proposal, not a payout, and the bond is what
   // makes it cost something. Each of these is a state a user reaches routinely
@@ -222,10 +222,10 @@ export async function validateWorkerRegistered(
   try {
     const worker = await registry.read.agents([workerAddress as `0x${string}`]);
     if (!worker.isActive) {
-      return { success: false, error: `Worker address ${workerAddress} is not registered or has been deactivated.`, cause: "The TaskEscrow contract will reject tasks for unregistered workers.", fix: "Discovery is local: corven_agent({ action: 'find', capability }) lists agents this client has seen. corven_find_workers does not exist.", retryable: false };
+      return { success: false, error: `Worker address ${workerAddress} is not registered or has been deactivated.`, cause: "The TaskEscrow contract will reject tasks for unregistered workers.", fix: "Discovery is local: corven_agent({ action: 'find', capability }) lists agents this client has seen.", retryable: false };
     }
   } catch {
-    return { success: false, error: `Could not verify worker ${workerAddress} -- address may not be registered.`, cause: "Registry lookup failed for this address.", fix: "Call corven_get_agent with the worker address to check registration.", retryable: false };
+    return { success: false, error: `Could not verify worker ${workerAddress} -- address may not be registered.`, cause: "Registry lookup failed for this address.", fix: "Call corven_agent({ action: 'get', address: '<worker>' }) to check registration.", retryable: false };
   }
   return null;
 }

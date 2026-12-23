@@ -28,7 +28,7 @@ export function registerStatusTool(server: McpServer): void {
         "    Set to 0xYOUR_PRIVATE_KEY_HERE for read-only mode (no spending)\n\n" +
         "  • SPENDING_LIMIT — Max ETH per transaction (default: 0.1)\n" +
         "    Lower for safety, raise for large tasks\n\n" +
-        "  • PINATA_API_KEY — For IPFS uploads via corven_upload_ipfs (optional)\n" +
+        "  • PINATA_API_KEY — For IPFS uploads via corven_ipfs (optional)\n" +
         "    Get free key at https://app.pinata.cloud/developers/api-keys\n\n" +
         "  • PINATA_SECRET_KEY — Paired with PINATA_API_KEY (optional)\n\n" +
         "How to update:\n" +

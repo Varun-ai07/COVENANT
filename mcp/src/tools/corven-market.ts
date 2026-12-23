@@ -16,7 +16,9 @@ async function waitAndFormat(hash: `0x${string}`): Promise<TxResult> {
 }
 
 const schema = z.object({
-  action: z.enum(["post", "bid", "select", "cancel", "get", "list"]),
+  // cancel is not here: corven_task({ action: 'cancel' }) owns it, and an action
+  // this handler has no branch for could only answer "Unknown action".
+  action: z.enum(["post", "bid", "select", "get", "list"]),
   taskId: z.number().optional(),
   worker: z.string().optional(),
   maxPayment: z.string().optional(),
@@ -30,17 +32,16 @@ export function registerMarketTools(server: McpServer): void {
     {
       title: "Market Manager",
       description:
-        "Open marketplace for competitive task bidding on COVENANT.\n\n" +
+        "Task marketplace for direct assignment. On V5 the escrow records one worker at creation and has no open bidding, so post is the only action here that writes: it creates the task and locks maxPayment for that worker. Every other action points at the tool that owns the work.\n\n" +
         "ACTIONS:\n" +
-        "  post — Post a task to the marketplace. REQUIRES worker, maxPayment and descriptionHash: there is no default amount, because a default would escrow money the caller never offered. Locks maxPayment in escrow for that worker; the V5 escrow has no open bidding, so bid/select only point at corven_task.\n" +
-        "  bid — Worker submits a bid with price and proposal\n" +
-        "  select — Client selects winning bidder\n" +
-        "  cancel — Cancel an open task\n" +
-        "  get — Get open task details with all bids\n" +
-        "  list — List open tasks\n\n" +
-        "WORKFLOW: post → workers bid → select winner → task starts\n\n" +
-        "WHEN TO USE: When you want workers to compete and bid on your task.\n\n" +
-        "NEXT STEP: Wait for bids, then select a winner with corven_market({ action: 'select' })\n\n" +
+        "  post — Create a task for a specific worker and lock maxPayment in escrow. REQUIRES worker, maxPayment and descriptionHash: there is no default amount, because a default would escrow money the caller never offered.\n" +
+        "  bid — Points at nothing on V5: there is no open bidding and no bid to submit, because the worker is named when the task is created.\n" +
+        "  select — Points at nothing on V5: with no bids there is no winner to select, and the worker is named when the task is created.\n" +
+        "  get — Points at corven_task({ action: 'get', taskId }) for task details.\n" +
+        "  list — Points at corven_task({ action: 'list' }) for the task list.\n\n" +
+        "WORKFLOW: corven_task({ action: 'create', worker }) → fund → submit → verify. There is no bid-then-select step on V5.\n\n" +
+        "WHEN TO USE: When you want a task with a named worker and the payment locked at creation.\n\n" +
+        "NEXT STEP: Create the task with corven_task({ action: 'create', worker, payment, descriptionHash })\n\n" +
         "CRITICAL SAFETY: The AI must NEVER auto-set confirm=true. ALWAYS present the cost summary to the user first and wait for explicit approval. This is real money. Violating this is unacceptable.\n\n" +
         "OUTPUT RULES:\n" +
         "- Present results as clean, readable text. Never show raw JSON.\n" +

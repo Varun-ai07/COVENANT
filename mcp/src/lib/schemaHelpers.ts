@@ -21,7 +21,7 @@ export const unixDeadline = z.number().describe(
 );
 
 export const taskId = z.number().describe(
-  'Numeric task ID returned by corven_create_task or corven_post_open_task. Example: 42. Find your task IDs with corven_get_client_tasks or corven_get_worker_tasks.'
+  'Numeric task ID returned by corven_task({ action: \'create\' }). Example: 42. Find your task IDs with corven_task({ action: \'list\' }).'
 );
 
 export const agentName = z.string().min(1).max(100).describe(
