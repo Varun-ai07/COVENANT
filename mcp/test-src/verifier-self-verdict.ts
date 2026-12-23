@@ -187,6 +187,66 @@ test("the auto-verifier's refusal runs: no read, no signature, job marked refuse
   }
 });
 
+/**
+ * The two failures must stay apart. An unreadable declaration is a service
+ * failure: it applies to every task, it is not a statement about the worker, and
+ * it must not be recorded as a refusal (which is terminal and tells the client
+ * its worker is the verifier's own address). The first version merged them, so
+ * one typo refused every task forever with a false accusation.
+ */
+test("an unreadable key set is a service failure, not a refusal of the task", async () => {
+  const previous = process.env[VERIFIER_KEY_SET_ENV];
+  process.env[VERIFIER_KEY_SET_ENV] = "0xnotanaddress";
+  try {
+    const reads: string[] = [];
+    const verifier = new AutoVerifier({
+      publicClient: {
+        async readContract(args: { functionName: string }) {
+          reads.push(args.functionName);
+          throw new Error(`no read should happen, and it read ${args.functionName}`);
+        },
+      },
+      privateKey: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    });
+    const wallet = {
+      account: { address: VERIFIER },
+      async signTypedData() {
+        throw new Error("the verifier signed while its key set was unreadable");
+      },
+    };
+    (verifier as unknown as { walletClient: unknown }).walletClient = wallet;
+
+    const job = {
+      taskId: 9n,
+      worker: OUTSIDER,
+      deliverableHash: `0x${"cd".repeat(32)}`,
+      repoUrl: "https://example.invalid/covenant",
+      status: "running" as const,
+      attempts: 1,
+      reason: undefined as string | undefined,
+      refusedSelf: undefined as boolean | undefined,
+      keySetUnreadable: undefined as boolean | undefined,
+    };
+    const submit = (
+      verifier as unknown as {
+        submitVerdictForJob: (j: unknown, r: unknown) => Promise<boolean>;
+      }
+    ).submitVerdictForJob.bind(verifier);
+
+    const recorded = await submit(job, { score: 90, verdict: "pass" });
+
+    assert.equal(recorded, false, "nothing may be signed");
+    assert.equal(job.keySetUnreadable, true, "the failure is the declaration, not the task");
+    assert.notEqual(job.refusedSelf, true, "an unreadable set must not be recorded as a refusal");
+    assert.doesNotMatch(String(job.reason), /one of this verifier's own addresses/);
+    assert.match(String(job.reason), /misconfigured/);
+    assert.deepEqual(reads, [], "no escrow read before the declaration is understood");
+  } finally {
+    if (previous === undefined) delete process.env[VERIFIER_KEY_SET_ENV];
+    else process.env[VERIFIER_KEY_SET_ENV] = previous;
+  }
+});
+
 test("the key set is read from the environment variable the docs name", () => {
   assert.equal(VERIFIER_KEY_SET_ENV, "VERIFIER_KEY_SET");
 });

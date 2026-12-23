@@ -23,6 +23,22 @@
 
 export const VERIFIER_KEY_SET_ENV = "VERIFIER_KEY_SET";
 
+/**
+ * The declaration itself cannot be read.
+ *
+ * Distinct from a refusal on purpose: a refusal is a statement about one task
+ * (its worker is an address the verifier holds), while this is a statement about
+ * the service (it has no usable key set, so it must not sign anything until the
+ * operator fixes it). Code that treats them the same tells every client its own
+ * worker is the verifier's, which is false.
+ */
+export class VerifierKeySetUnreadable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VerifierKeySetUnreadable";
+  }
+}
+
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 
 /**
@@ -40,7 +56,7 @@ export function parseVerifierKeySet(raw: string | undefined): string[] {
   const addresses = new Set<string>();
   for (const entry of entries) {
     if (!ADDRESS.test(entry)) {
-      throw new Error(
+      throw new VerifierKeySetUnreadable(
         `${VERIFIER_KEY_SET_ENV} holds something that is not an address: "${entry}". The verifier will not sign while its own key set is unreadable; fix the entry or remove it.`
       );
     }

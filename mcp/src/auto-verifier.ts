@@ -104,6 +104,13 @@ interface ReconciledRecord {
    * worker is one of the verifier's own addresses), which no retry can change.
    */
   status: "handled" | "failed" | "refused";
+  /**
+   * For a refusal, the key set it was made under, sorted and joined. A refusal
+   * stops being true when the operator changes the declaration, so the pass
+   * compares this to the current set before it skips the record: same set, still
+   * refused; different set, re-evaluate the task.
+   */
+  keySet?: string;
   /** Why the last attempt failed, in the verifier's words. */
   reason?: string;
   attempts?: number;
@@ -407,6 +414,13 @@ interface VerificationJob {
    * rather than re-scored.
    */
   refusedSelf?: boolean;
+  /**
+   * Set when the key set itself could not be read. That is a service failure, not
+   * a refusal about this task: nothing is signed, no client is told its worker is
+   * the verifier's, and the task is retried once the operator fixes the
+   * declaration.
+   */
+  keySetUnreadable?: boolean;
   /** When the next attempt is due, for a job waiting on a fixable precondition. */
   retryAt?: number;
   /** Set when the reconciliation pass queued this job, so its outcome is recorded. */
@@ -835,10 +849,21 @@ export class AutoVerifier {
         const submission = String(live[6]);
         const key = `${taskId}:${submission}`;
         const prior = this.reconciledRecords.get(key);
-        // A refusal is terminal for the same reason a handled job is: the worker is
-        // one of the verifier's own addresses, so every re-score would pay for a
-        // clone and a suite to reach the same refusal.
-        if (prior?.status === "handled" || prior?.status === "refused") continue;
+        // A refusal is terminal while the declaration that produced it stands: the
+        // worker is one of the verifier's own addresses, so a re-score would pay for
+        // a clone and a suite to reach the same refusal. It is not terminal forever:
+        // the one thing that makes a refusal stop being true is the operator fixing
+        // the key set, so a record made under a different set is re-evaluated here
+        // instead of skipped.
+        if (prior?.status === "handled") continue;
+        if (prior?.status === "refused") {
+          const current = this.currentKeySet();
+          if (current !== undefined && current === prior.keySet) continue;
+          console.error(
+            `[AutoVerifier] Reconciliation: task ${taskId} was refused under ${prior.keySet ?? "(unrecorded set)"}, ` +
+              `the declaration is now ${current ?? "(unreadable)"}; re-evaluating it.`
+          );
+        }
         if (prior?.status === "failed") {
           const budgetChanged = prior.blockWindow !== this.reconcileBlockWindow();
           const due = prior.nextAt !== undefined && Date.now() >= prior.nextAt;
@@ -982,10 +1007,12 @@ export class AutoVerifier {
       const store = loadStore<Record<string, ReconciledRecord>>(RECONCILE_STORE, {});
       for (const [key, record] of Object.entries(store)) this.reconciledRecords.set(key, record);
       const handled = Object.values(store).filter((r) => r.status === "handled").length;
-      const failed = Object.keys(store).length - handled;
+      const refused = Object.values(store).filter((r) => r.status === "refused").length;
+      const failed = Object.keys(store).length - handled - refused;
       if (Object.keys(store).length > 0) {
         console.error(
-          `[AutoVerifier] Reconciliation store: ${handled} record(s) handled, ${failed} failed and still being retried.`
+          `[AutoVerifier] Reconciliation store: ${handled} record(s) handled, ` +
+            `${refused} refused (not retried unless the key set changes), ${failed} failed and still being retried.`
         );
       }
     } catch (e) {
@@ -1019,6 +1046,7 @@ export class AutoVerifier {
       recordedThreshold: job.reconcileRecordedThreshold ?? previous?.recordedThreshold,
       status,
       reason,
+      ...(status === "refused" ? { keySet: this.currentKeySet() } : {}),
       attempts,
       score: job.result?.score,
       verdictTx: job.verdictTx,
@@ -1033,6 +1061,20 @@ export class AutoVerifier {
       saveStore(RECONCILE_STORE, store);
     } catch (e) {
       console.error("[AutoVerifier] Could not write the reconciliation store:", e instanceof Error ? e.message : e);
+    }
+  }
+
+  /**
+   * The declared key set as it stands now, sorted and joined, or undefined when it
+   * cannot be read. Compared against the set recorded with a refusal, so a fixed
+   * declaration re-opens the tasks the broken one closed.
+   */
+  private currentKeySet(): string | undefined {
+    try {
+      const address = this.walletClient?.account?.address as string | undefined;
+      return [...verifierKeySet(address)].sort().join(",");
+    } catch {
+      return undefined;
     }
   }
 
@@ -1165,13 +1207,33 @@ export class AutoVerifier {
 
       if (job.refusedSelf) {
         // Terminal by policy, not by failure: the deliverable was scored and the
-        // verifier will not judge it. Recorded as refused so the reconciliation
-        // pass reports it instead of scoring it again.
+        // verifier will not judge it. Recorded as refused, with the declaration it
+        // was refused under, so the pass reports it instead of scoring it again,
+        // and re-evaluates it if the declaration changes.
         job.status = "failed";
         job.completedAt = Date.now();
+        // A job the event poll created carries no reconciliation key, and the
+        // record is what stops the pass scoring this submission again. Synthesise
+        // the same key the pass uses: taskId + the submission hash a verdict binds.
+        if (!job.reconcileKey) job.reconcileKey = `${job.taskId}:${job.deliverableHash}`;
         this.noteReconciledOutcome(job, "refused", job.reason);
         this.publishJobs();
         console.error(`[AutoVerifier] Task ${job.taskId}: closed without a verdict. ${job.reason ?? ""}`);
+        return;
+      }
+
+      if (job.keySetUnreadable) {
+        // A service failure, not a refusal: the task is not at fault and its client
+        // is not told it is. Recorded as failed so the pass picks it up again on its
+        // backoff once the operator fixes the declaration.
+        job.status = "failed";
+        job.completedAt = Date.now();
+        if (!job.reconcileKey) job.reconcileKey = `${job.taskId}:${job.deliverableHash}`;
+        this.noteReconciledOutcome(job, "failed", job.reason);
+        this.publishJobs();
+        console.error(
+          `[AutoVerifier] Task ${job.taskId}: no verdict signed, the verifier's key set is unreadable. ${job.reason ?? ""}`
+        );
         return;
       }
 
@@ -1520,8 +1582,27 @@ export class AutoVerifier {
     // task.worker and task.client (CovenantEscrow.sol:661) and can see nothing
     // past that, so an operator with a verifier key and a worker address would
     // otherwise pass its own work. See mcp/src/lib/verifier-key-set.ts.
+    //
+    // Two different failures live here and they must not be merged. An unreadable
+    // declaration is the service's problem and applies to every task; a refusal is
+    // a statement about this one task. Merging them (as the first version did) let
+    // one typo in the env refuse every task permanently and tell every client its
+    // worker was the verifier's own address, which is false.
+    let keySet: string[];
     try {
-      assertWorkerOutsideKeySet(job.worker, verifierKeySet(walletAddr));
+      keySet = verifierKeySet(walletAddr);
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      console.error(
+        `[AutoVerifier] Task ${job.taskId}: VERIFIER_KEY_SET is unreadable, so no verdict can be signed: ${reason}`
+      );
+      job.reason = `verifier misconfigured: ${reason}`;
+      job.keySetUnreadable = true;
+      return false;
+    }
+
+    try {
+      assertWorkerOutsideKeySet(job.worker, keySet);
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       console.error(`[AutoVerifier] Task ${job.taskId}: refusing to sign. ${reason}`);
@@ -1684,6 +1765,12 @@ export class AutoVerifier {
         // Neither a release nor a rejection can run without a verdict on chain,
         // so say that once and stop rather than attempting a call that reverts.
         console.error(`[AutoVerifier] Task ${job.taskId}: verdict not submitted, cannot act on the score.`);
+        if (job.keySetUnreadable) {
+          // A service failure, said as one. It applies to every task this verifier
+          // sees, not to this submission, and it is not a judgement.
+          notifyAgent(taskClient, "verification_pending", `Task #${job.taskId} scored ${result.score}/100 (${result.verdict.toUpperCase()}) but the verifier cannot sign any verdict right now: its own key set (VERIFIER_KEY_SET) is unreadable, which is a verifier-side misconfiguration and not a judgement about this submission. Nothing has been recorded; the task stays in escrow until the operator fixes it.`, Number(job.taskId));
+          return;
+        }
         if (job.refusedSelf) {
           // Not a signing failure: the verifier declined on purpose, because the
           // task's worker is an address it holds. Telling the client to wait for
