@@ -309,7 +309,7 @@ Binary. A failed gate drops the repository into the fail band and its weight is 
 | `tests_execute` | 10 | the runner the verifier invoked reported executed tests on the verifier's pipe, and none failed | fail band |
 | `assertions` | 5 | real assertions at or above the floor and executed tests at or above the floor | fail band |
 | `code_substance` | 5 | logic lines and files at or above the floor | fail band |
-| `test_substance` | 4 | no empty suite, test cases at or above the floor, tests coupled to the repo's own code | fail band |
+| `test_substance` | 4 | no empty suite, test cases at or above the floor, tests coupled to the repo's own code, and three public callables named by the suite (or the whole surface, when it is smaller than three) | fail band |
 | `criteria_required` | 5 | every `required` criterion is `satisfied` with evidence | fail band |
 
 Weights sum to 39. That is deliberate and must stay true: no repository that failed a gate can reach the undetermined band, let alone the threshold.
