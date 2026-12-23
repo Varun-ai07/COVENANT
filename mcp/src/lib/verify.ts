@@ -3539,6 +3539,74 @@ function isControlFlowLine(line: string, file = ""): boolean {
   return word !== null && words.includes(word);
 }
 
+/**
+ * Whether a word opens a block in the file's language, and so is not an
+ * identifier there.
+ *
+ * The line-level guard above reads the line's leading word, which is enough for
+ * a shape whose name comes first. A shape that carries a return type puts the
+ * name further in, and there the statement `else if (x) {` reads as a definition
+ * called `if`. No language in the table allows that as an identifier, so the
+ * captured name is checked the same way the leading word is. An extension with
+ * no entry still excludes nothing.
+ */
+function isControlFlowWord(word: string, file: string): boolean {
+  return (CONTROL_FLOW[extname(file).toLowerCase()] ?? []).includes(word);
+}
+
+/**
+ * `TYPE NAME(...) {` - a definition that carries a return type.
+ *
+ * C, C++, Java, C#, Kotlin and Scala write the return type between the modifiers
+ * and the name, and without this shape `int main (void) {` and `public int size
+ * () {` were not callables in any language: a tree in any of them contributed
+ * almost nothing to the callable count.
+ *
+ * The type is read as a run of whole tokens - identifiers, `*`, `&`, `::`,
+ * generics, arrays, commas and spaces - so a partial identifier cannot be split
+ * across the boundary (`match (p) {` offers no typed name at all), and the name
+ * is the first identifier followed by an argument list and an opening brace.
+ * Every character before the name has to be one of those, which is what keeps
+ * `const parse = (text) => ...` out: `=` is not a type character.
+ */
+const TYPED_DEFINITION =
+  // A definition that carries a return type, with any leading annotation and any
+  // trailing qualifier: `int main (void) {`, `char * copy (const char *) {`,
+  // `void foo () const {`, `@Override public int size () {`.
+  //
+  // The lookahead is the part that keeps a statement out. A prefix that is one
+  // bare word is not evidence of a type, and `go func () {`, `defer func () {`,
+  // `return func () {` and `new Runnable () {` all read as definitions without
+  // it - four ordinary statements that would each add a phantom to the
+  // denominator, which is the `while` failure one shape over.
+  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
+
+/**
+ * The words that open a statement rather than name a type, per language, so a
+ * typed shape cannot begin with one.
+ *
+ * `new` is the reason this is per language rather than one list: in Java
+ * `new Runnable () {` is an anonymous class, and in C# `new public void Foo () {`
+ * is a real definition that hides a base member. One list would have to be wrong
+ * about one of them, and an exclusion that hides a definition is the failure this
+ * whole family of checks exists to prevent.
+ */
+function statementWords(ext: string): readonly string[] {
+  const common = ["return", "else", "case", "do", "try", "throw", "await", "yield", "goto", "break", "continue"];
+  switch (ext) {
+    case ".go":
+      return ["go", "defer", "range", "chan", ...common];
+    case ".java":
+    case ".kt":
+      return ["new", ...common];
+    case ".cs":
+      return common;
+    default:
+      return common;
+  }
+}
+
+
 function isCallableStart(line: string): boolean {
   if (isControlFlowLine(line)) return false;
   return CALLABLE_START.some((re) => re.test(line));
@@ -4192,13 +4260,17 @@ export function callableNames(content: string, file: string): string[] {
           /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/,
           /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/,
           /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/,
+          TYPED_DEFINITION,
         ];
   for (const raw of content.split("\n")) {
     const line = raw.trim();
     if (line === "" || isControlFlowLine(line, file)) continue;
+    const leading = leadingWord(line);
     for (const pattern of patterns) {
       const match = line.match(pattern);
-      if (match) names.push(match[1]);
+      if (!match) continue;
+      if (pattern === TYPED_DEFINITION && leading !== null && statementWords(ext).includes(leading)) continue;
+      if (!isControlFlowWord(match[1], file)) names.push(match[1]);
     }
   }
   return Array.from(new Set(names));

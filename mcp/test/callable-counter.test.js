@@ -55,6 +55,27 @@ test("a method named after a keyword in another language is still a callable", (
     const names = callableNames("class Matcher {\n  match (pattern) {\n    return 1;\n  }\n\n  filter (fn) {\n    return fn;\n  }\n\n  map (fn) {\n    return fn;\n  }\n}\n", "src/matcher.js");
     assert.deepEqual(names.slice().sort(), ["filter", "map", "match"], "JavaScript reserves none of these three, so each is a definition here");
 });
+test("a definition that carries a return type is a callable", () => {
+    // C, C++, Java and C# write the return type between the modifiers and the
+    // name, and this counter read none of them: every one of these shapes returned
+    // [] against the counter before it, so a tree in any of those languages
+    // contributed almost nothing to the callable count beside the score.
+    assert.deepEqual(callableNames("int main (void) {\n  return 0;\n}\n", "src/m.c"), ["main"]);
+    assert.deepEqual(callableNames("public int size () {\n    return 1;\n  }\n", "src/A.java"), ["size"]);
+    assert.deepEqual(callableNames("private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"), ["Name"]);
+    assert.deepEqual(callableNames("std::string label (const std::string &name) {\n  return name;\n}\n", "src/l.cpp"), ["label"]);
+});
+test("the typed shape does not read a statement as a definition", () => {
+    // `else if (x) {` has the typed shape with `if` where the name would be, and a
+    // word that opens a block is not an identifier in that language. An untyped
+    // definition that was already counted stays counted, exactly once.
+    assert.deepEqual(callableNames("else if (ready) {\n  go();\n}\n", "src/m.js"), []);
+    assert.deepEqual(callableNames("if (ready) {\n  go();\n}\n", "src/m.c"), []);
+    assert.deepEqual(callableNames("class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"), ["match"]);
+    // A return type after the argument list is not this shape, so a Rust function
+    // is still not read here - and its match statement is not either.
+    assert.deepEqual(callableNames("fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n", "src/pick.rs"), []);
+});
 test("a lambda bound to a name is a callable", () => {
     assert.deepEqual(callableNames("export const total = (items) => items.length;\n", "src/total.js"), ["total"]);
 });
@@ -94,4 +115,34 @@ test("a language with no entry excludes nothing", () => {
     // An extension the table does not name is not guessed at either: over-counting
     // is the safe direction.
     assert.deepEqual(callableNames("match (p) {\n  return 1;\n}\n", "src/m.zz"), ["match"]);
+});
+test("a statement whose prefix is one bare word is not a definition", () => {
+    // Measured, not imagined: each of these read as a definition before the
+    // lookahead, and each would have added a phantom to the denominator - the
+    // `while` failure one shape over. They are goroutine launch, defer, returning
+    // a closure, and an anonymous class.
+    assert.deepEqual(callableNames("go func () {\n}", "src/x.go"), [], "a goroutine launch is not a definition");
+    assert.deepEqual(callableNames("defer func () {\n}", "src/x.go"), [], "a defer is not a definition");
+    assert.deepEqual(callableNames("return func () {\n}", "src/x.go"), [], "returning a closure is not a definition");
+    assert.deepEqual(callableNames("new Runnable () {\n}", "src/X.java"), [], "an anonymous class is not a definition");
+});
+test("a definition with a trailing qualifier or a leading annotation is a callable", () => {
+    // Also measured: the shape wanted the brace straight after the parameter list,
+    // so every qualified C++ definition and every annotated Java one was missed.
+    assert.deepEqual(callableNames("void foo () const {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("void foo () override {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("void foo () noexcept {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("void foo () final {\n}", "src/x.cpp"), ["foo"]);
+    assert.deepEqual(callableNames("@Override public int size () {\n}", "src/X.java"), ["size"]);
+    assert.deepEqual(callableNames("void foo () const noexcept override {\n}", "src/x.cpp"), ["foo"]);
+});
+test("new is a modifier in C# and a statement word in Java", () => {
+    // One list cannot be right about both: `new public void Foo () {` is a real
+    // C# definition that hides a base member, and `new Runnable () {` is a Java
+    // anonymous class. The Go case runs in the same test so a repair that loosens
+    // the lookahead for every language cannot pass it.
+    assert.deepEqual(callableNames("new public void Foo () {\n}", "src/X.cs"), ["Foo"]);
+    assert.deepEqual(callableNames("public new void Foo () {\n}", "src/X.cs"), ["Foo"]);
+    assert.deepEqual(callableNames("new Runnable () {\n}", "src/X.java"), []);
+    assert.deepEqual(callableNames("go func () {\n}", "src/x.go"), []);
 });

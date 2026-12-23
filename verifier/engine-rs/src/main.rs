@@ -3522,6 +3522,11 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
     // loop, while `match (pattern) {` is a statement in Rust and a method in
     // JavaScript (see control_flow_words).
     //
+    // The same loop reads `modifier* TYPE NAME(...) {`, which is how C, C++,
+    // Java, C# and Kotlin write a definition: without it `int main (void) {` and
+    // `public int size () {` were not callables in any language, and a tree in
+    // any of them contributed almost nothing to the callable count.
+    //
     // This is not yet the guard the logic-line scan uses: is_callable_start has no
     // file and therefore the union, so a JavaScript method named `match` is a
     // callable here and not a callable start there. That asymmetry is its own
@@ -3541,26 +3546,164 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
                 break;
             }
         }
-        if let Some((name, k)) = ident_at(&c, j) {
-            if is_control_word_in(&name, &ext) {
-                continue;
-            }
-            let k = skip_blank(&c, k);
-            if k < c.len() && c[k] == '(' {
-                let mut m = k + 1;
-                while m < c.len() && c[m] != ')' {
-                    m += 1;
-                }
-                if m < c.len() {
-                    let m = skip_space(&c, m + 1);
-                    if m < c.len() && c[m] == '{' {
-                        names.push(name);
-                    }
-                }
-            }
+        if let Some(name) = definition_name(&c, j, &ext) {
+            names.push(name);
         }
     }
     dedup(names)
+}
+
+/// The name that starts an argument list closing into a brace: `NAME(...) {`.
+fn name_before_brace(c: &[char], i: usize) -> Option<String> {
+    let (name, k) = ident_at(c, i)?;
+    let k = skip_blank(c, k);
+    if k >= c.len() || c[k] != '(' {
+        return None;
+    }
+    let mut m = k + 1;
+    while m < c.len() && c[m] != ')' {
+        m += 1;
+    }
+    if m >= c.len() {
+        return None;
+    }
+    let mut m = skip_space(c, m + 1);
+    // A definition may carry qualifiers between its parameter list and its body,
+    // and in modern C++ and Java it usually does: `void foo () const {`,
+    // `void foo () override {`, `void foo () noexcept {`, `void foo () final {`,
+    // and Java's `throws IOException {`. Wanting the brace straight after the
+    // parenthesis missed every one of them.
+    let mut after_throws = false;
+    loop {
+        if m < c.len() && c[m] == '{' {
+            return Some(name);
+        }
+        if m < c.len() && c[m] == '&' {
+            m = skip_space(c, m + 1);
+            if m < c.len() && c[m] == '&' {
+                m = skip_space(c, m + 1);
+            }
+            continue;
+        }
+        let Some((word, k)) = ident_at(c, m) else { return None };
+        let qualifier = matches!(
+            word.as_str(),
+            "const" | "override" | "final" | "noexcept" | "volatile" | "throws"
+        );
+        if qualifier {
+            after_throws = word == "throws";
+            m = skip_space(c, k);
+            continue;
+        }
+        // The type a `throws` clause names, and only that.
+        if after_throws {
+            m = skip_space(c, k);
+            if m < c.len() && c[m] == '.' {
+                m = skip_space(c, m + 1);
+            }
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Whether `c[j]` may appear in the return type of a definition.
+fn is_type_char(ch: char) -> bool {
+    matches!(ch, '&' | '*' | ':' | '<' | '>' | ',' | '.' | '[' | ']') || ch == ' ' || ch == '\t'
+}
+
+/// The name a definition offers at `start`, if the shape is `NAME(...) {` or
+/// `TYPE NAME(...) {`.
+///
+/// The typed shape is read as a run of whole tokens - identifiers, `*`, `&`,
+/// `::`, generics, arrays and spaces - so a partial identifier cannot be split
+/// across the boundary (`match (p) {` offers no typed name at all), and the name
+/// is the first identifier followed by an argument list and a brace. Every
+/// character before it has to be a type character, which is what keeps
+/// `const parse = (text) => ...` out: `=` is not one.
+///
+/// The name is checked against this language's block words as well as the line's
+/// leading word, because the typed shape reads `else if (x) {` as a definition
+/// called `if`, and no language here allows that as an identifier.
+fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
+    if let Some(name) = name_before_brace(c, start) {
+        return if is_control_word_in(&name, ext) { None } else { Some(name) };
+    }
+    let mut j = start;
+    // A leading annotation is part of the definition, not a type: `@Override
+    // public int size () {`. Without this, every annotated Java method was
+    // missed, which in modern Java is most of them.
+    loop {
+        let a = skip_blank(c, j);
+        if a < c.len() && c[a] == '@' {
+            match ident_at(c, a + 1) {
+                Some((_, k)) => {
+                    j = skip_blank(c, k);
+                    if j < c.len() && c[j] == '.' {
+                        j += 1;
+                        continue;
+                    }
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        break;
+    }
+    let mut tokens = 0usize;
+    let mut previous: Option<String> = None;
+    while j < c.len() {
+        if let Some((word, k)) = ident_at(c, j) {
+            if tokens > 0 {
+                if let Some(name) = name_before_brace(c, j) {
+                    if is_control_word_in(&name, ext) {
+                        return None;
+                    }
+                    // A prefix that is one bare word is not evidence of a type.
+                    // `go func () {`, `defer func () {`, `return func () {` and
+                    // `new Runnable () {` are statements, and reading them as
+                    // definitions adds a phantom to the denominator - the same
+                    // failure as `while`, one shape over.
+                    if let Some(prev) = &previous {
+                        if is_statement_word_in(prev, ext) {
+                            return None;
+                        }
+                    }
+                    return Some(name);
+                }
+            }
+            previous = Some(word);
+            j = k;
+            tokens += 1;
+            continue;
+        }
+        if is_type_char(c[j]) {
+            j += 1;
+            tokens += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// A word that opens a statement rather than naming a type, so a definition
+/// shape cannot begin with it. `go func () {` is a goroutine launch, not a
+/// function returning `go`.
+///
+/// Per language, because `new` is the word where one list has to be wrong: in
+/// Java `new Runnable () {` is an anonymous class, and in C# `new public void
+/// Foo () {` is a real definition that hides a base member. An exclusion that
+/// hides a definition is the failure this whole family of checks exists to
+/// prevent, so `new` is a statement word in Java and Kotlin and a modifier in C#.
+fn is_statement_word_in(word: &str, ext: &str) -> bool {
+    match word {
+        "return" | "else" | "case" | "do" | "try" | "throw" | "await" | "yield" | "goto"
+        | "break" | "continue" => true,
+        "go" | "defer" | "range" | "chan" => ext == "go",
+        "new" => matches!(ext, "java" | "kt"),
+        _ => false,
+    }
 }
 
 fn line_starts(c: &[char]) -> Vec<usize> {
@@ -5183,6 +5326,49 @@ mod surface_tests {
         assert!(surface_ok(0, 0), "a tree with no recognised surface is not refused for having none");
     }
 
+    /// Measured, not imagined: each of these read as a definition before the
+    /// statement words were excluded, and each would add a phantom to the
+    /// denominator - the `while` failure one shape over.
+    #[test]
+    fn a_statement_whose_prefix_is_one_bare_word_is_not_a_definition() {
+        assert!(callable_names("go func () {\n}", "src/x.go").is_empty(), "a goroutine launch");
+        assert!(callable_names("defer func () {\n}", "src/x.go").is_empty(), "a defer");
+        assert!(callable_names("return func () {\n}", "src/x.go").is_empty(), "returning a closure");
+        assert!(callable_names("new Runnable () {\n}", "src/X.java").is_empty(), "an anonymous class");
+    }
+
+    /// `new` is a modifier in C# and a statement word in Java, and one list would
+    /// have to be wrong about one of them. The Go half runs in the same test so a
+    /// repair that loosens the lookahead everywhere cannot pass it.
+    #[test]
+    fn new_is_a_modifier_in_csharp_and_a_statement_in_java() {
+        assert_eq!(
+            callable_names("new public void Foo () {\n}", "src/X.cs"),
+            vec!["Foo".to_string()],
+            "hiding a base member with new is still a definition"
+        );
+        assert!(callable_names("go func () {\n}", "src/x.go").is_empty(), "the Go phantom must stay out");
+        assert!(callable_names("new Runnable () {\n}", "src/X.java").is_empty(), "the Java anonymous class must stay out");
+    }
+
+    /// Also measured: the shape wanted the brace straight after the parameter
+    /// list, so every qualified C++ definition and every annotated Java one was
+    /// missed, and in modern C++ and Java those are the common forms.
+    #[test]
+    fn a_qualified_or_annotated_definition_is_a_callable() {
+        let cases = [
+            ("void foo () const {\n}", "src/x.cpp", "foo"),
+            ("void foo () override {\n}", "src/x.cpp", "foo"),
+            ("void foo () noexcept {\n}", "src/x.cpp", "foo"),
+            ("void foo () final {\n}", "src/x.cpp", "foo"),
+            ("void foo () const noexcept override {\n}", "src/x.cpp", "foo"),
+            ("@Override public int size () {\n}", "src/X.java", "size"),
+        ];
+        for (src, ext, want) in cases {
+            assert_eq!(callable_names(src, ext), vec![want.to_string()], "{}", src);
+        }
+    }
+
     /// A control-flow line is not a callable, and a method whose name is a
     /// keyword elsewhere still is. The first half is the defect: on the
     /// small-library fixture the sentence read "drawn from 5 of 6 callables" for a
@@ -5239,6 +5425,41 @@ mod surface_tests {
             vec!["match"],
             "an unnamed extension excludes nothing: over-counting is the safe direction"
         );
+    }
+
+    #[test]
+    fn a_definition_with_a_return_type_is_a_callable() {
+        // C, C++, Java and C# write the return type between the modifiers and the
+        // name, and this counter read none of them: each shape below returned an
+        // empty list before it, so a tree in any of those languages contributed
+        // almost nothing to the callable count beside the score.
+        assert_eq!(callable_names("int main (void) {\n  return 0;\n}\n", "src/m.c"), vec!["main"]);
+        assert_eq!(
+            callable_names("public int size () {\n    return 1;\n  }\n", "src/A.java"),
+            vec!["size"]
+        );
+        assert_eq!(
+            callable_names("private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"),
+            vec!["Name"]
+        );
+        assert_eq!(
+            callable_names("std::string label (const std::string &name) {\n  return name;\n}\n", "src/l.cpp"),
+            vec!["label"]
+        );
+        // The typed shape reads a statement as readily - `else if (x) {` puts `if`
+        // where the name would be - so the captured name is checked against the
+        // language's block words, and a block word is no identifier there.
+        assert!(callable_names("else if (ready) {\n  go();\n}\n", "src/m.js").is_empty());
+        assert!(callable_names("if (ready) {\n  go();\n}\n", "src/m.c").is_empty());
+        // An untyped definition that was already counted stays counted, once.
+        assert_eq!(callable_names("class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"), vec!["match"]);
+        // A return type after the argument list is not this shape, so a Rust
+        // function is still not read here - and its match statement is not either.
+        assert!(callable_names(
+            "fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n",
+            "src/pick.rs"
+        )
+        .is_empty());
     }
 
     #[test]
