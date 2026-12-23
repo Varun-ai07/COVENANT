@@ -3528,11 +3528,16 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
     // any of them contributed almost nothing to the callable count.
     //
     // This is the same guard the logic-line scan uses: callable_scan calls
-    // is_callable_start with the same extension, so the two counters cannot
-    // disagree about what a callable is. They used to, because the scan read a
-    // union of every language's words while this one read the file's, and a
-    // JavaScript method named `match` was a callable here and not a callable
-    // start there.
+    // is_callable_start with the same extension, so the two counters share one
+    // control-flow rule. They used to not: the scan read a union of every
+    // language's words while this one read the file's, and a JavaScript method
+    // named `match` was a callable here and not a callable start there.
+    //
+    // Sharing the control-flow rule is not sharing the shape rule, and the
+    // sentence above used to overclaim it: the scan's own return-type pattern
+    // reads neither a leading annotation nor a trailing qualifier, so
+    // `@Override public int size () {` and `void foo () const {` are callables
+    // here and not callable starts there. The divergence moved; it did not close.
     for start in line_starts(&c) {
         let mut j = skip_blank(&c, start);
         loop {

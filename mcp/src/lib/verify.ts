@@ -4267,10 +4267,17 @@ async function mutationEvidence(
  * `loop`, `foreach`, `when` - is still a callable there.
  *
  * This is the same guard the logic-line scan uses: callableScan calls
- * isCallableStart with the same file, so the two counters cannot disagree about
- * what a callable is. They used to, because the scan read a union of every
- * language's words while this one read the file's, and a JavaScript method named
- * `match` was a callable here and not a callable start there.
+ * isCallableStart with the same file, so the two counters share one control-flow
+ * rule. They used to not: the scan read a union of every language's words while
+ * this one read the file's, and a JavaScript method named `match` was a callable
+ * here and not a callable start there.
+ *
+ * One thing that does not follow, and is worth saying because the sentence above
+ * used to overclaim it: sharing the control-flow rule is not sharing the shape
+ * rule. CALLABLE_START has its own return-type pattern, which reads neither a
+ * leading annotation nor a trailing qualifier, so `@Override public int size () {`
+ * and `void foo () const {` are callables here and not callable starts there. The
+ * divergence moved from the word list to the shape list; it did not close.
  */
 export function callableNames(content: string, file: string): string[] {
   const ext = extname(file).toLowerCase();
