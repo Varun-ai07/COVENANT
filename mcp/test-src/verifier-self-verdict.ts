@@ -17,15 +17,18 @@ import { test as nodeTest } from "node:test";
 import {
   VERIFIER_KEY_SET_ENV,
   assertWorkerOutsideKeySet,
+  declarationChanged,
+  describeVerifierKeySet,
   parseVerifierKeySet,
   verifierKeySet,
 } from "../src/lib/verifier-key-set.js";
+import { AutoVerifier } from "../src/auto-verifier.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-const test = (name: string, fn: () => void) => {
-  nodeTest(name, () => {
-    fn();
+const test = (name: string, fn: () => void | Promise<void>) => {
+  nodeTest(name, async () => {
+    await fn();
   });
 };
 
@@ -91,7 +94,11 @@ if (!existsSync(BOT)) {
 } else {
   test("the bot calls the shared check before it signs", () => {
     const src = readFileSync(BOT, "utf-8");
-    assert.match(src, /import \{ assertWorkerOutsideKeySet, verifierKeySet \} from "\.\.\/\.\.\/mcp\/src\/lib\/verifier-key-set\.js"/);
+    // The statement, not the line: a third symbol made this import span four lines,
+    // and pinning the single-line form tested the formatter rather than the fact.
+    const botImport = src.match(/import\s*\{[^}]*\}\s*from\s*"\.\.\/\.\.\/mcp\/src\/lib\/verifier-key-set\.js"/)?.[0] ?? "";
+    assert.match(botImport, /\bassertWorkerOutsideKeySet\b/, "the key-set check is imported from the shared module");
+    assert.match(botImport, /\bverifierKeySet\b/, "the key set is imported from the shared module");
     assert.doesNotMatch(src, /function parseVerifierKeySet|const VERIFIER_KEY_SET_ENV/);
     const check = src.indexOf("assertWorkerOutsideKeySet(");
     const sign = src.indexOf("signTypedData", check);
@@ -104,12 +111,158 @@ if (!existsSync(BOT)) {
 
 test("the auto-verifier calls the shared check before it signs", () => {
   const src = readFileSync(AUTO, "utf-8");
-  assert.match(src, /import \{ assertWorkerOutsideKeySet, verifierKeySet \} from "\.\/lib\/verifier-key-set\.js"/);
+  const autoImport = src.match(/import\s*\{[^}]*\}\s*from\s*"\.\/lib\/verifier-key-set\.js"/)?.[0] ?? "";
+  assert.match(autoImport, /\bassertWorkerOutsideKeySet\b/, "the key-set check is imported from the shared module");
+  assert.match(autoImport, /\bverifierKeySet\b/, "the key set is imported from the shared module");
   assert.doesNotMatch(src, /function parseVerifierKeySet|const VERIFIER_KEY_SET_ENV/);
   const check = src.indexOf("assertWorkerOutsideKeySet(");
   const sign = src.indexOf("signTypedData", check);
   assert.ok(check > 0, "check present");
   assert.ok(sign > check, "the key-set check sits before the signature");
+});
+
+test("the startup line names the count and the addresses, never a key", () => {
+  assert.equal(describeVerifierKeySet(ownSet), `2 address(es): ${VERIFIER.toLowerCase()}, ${WORKER.toLowerCase()}`);
+  assert.equal(describeVerifierKeySet([]), "0 address(es): (none)");
+});
+
+// ── The auto-verifier's refusal, executed rather than only ordered ──
+
+/**
+ * The auto-verifier's signing method is private and takes a whole job, so the
+ * source-order test above is not proof it refuses. It is callable, and a refusal
+ * happens before the first read: this runs it with a wallet that throws if it is
+ * ever asked to sign, so a refusal that let the signer through would fail here
+ * rather than pass quietly.
+ */
+test("the auto-verifier's refusal runs: no read, no signature, job marked refused", async () => {
+  const previous = process.env[VERIFIER_KEY_SET_ENV];
+  process.env[VERIFIER_KEY_SET_ENV] = `${VERIFIER},${WORKER}`;
+  try {
+    const reads: string[] = [];
+    const verifier = new AutoVerifier({
+      publicClient: {
+        async readContract(args: { functionName: string }) {
+          reads.push(args.functionName);
+          throw new Error(`the refusal must happen before any read, and it read ${args.functionName}`);
+        },
+      },
+      privateKey: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    });
+    const wallet = {
+      account: { address: VERIFIER },
+      async signTypedData() {
+        throw new Error("the verifier signed a verdict for its own worker");
+      },
+      async writeContract() {
+        throw new Error("the verifier wrote a verdict for its own worker");
+      },
+    };
+    (verifier as unknown as { walletClient: unknown }).walletClient = wallet;
+
+    const job = {
+      taskId: 7n,
+      worker: WORKER,
+      deliverableHash: `0x${"ab".repeat(32)}`,
+      repoUrl: "https://example.invalid/covenant",
+      status: "running" as const,
+      attempts: 1,
+      reason: undefined as string | undefined,
+      refusedSelf: undefined as boolean | undefined,
+    };
+    const submit = (
+      verifier as unknown as {
+        submitVerdictForJob: (j: unknown, r: unknown) => Promise<boolean>;
+      }
+    ).submitVerdictForJob.bind(verifier);
+
+    const recorded = await submit(job, { score: 90, verdict: "pass" });
+
+    assert.equal(recorded, false, "the verdict must not be recorded");
+    assert.match(String(job.reason), /one of this verifier's own addresses/);
+    assert.equal(job.refusedSelf, true, "the job must be marked refused so it is not re-scored");
+    assert.deepEqual(reads, [], "the refusal must happen before the task is read");
+  } finally {
+    if (previous === undefined) delete process.env[VERIFIER_KEY_SET_ENV];
+    else process.env[VERIFIER_KEY_SET_ENV] = previous;
+  }
+});
+
+/**
+ * The two failures must stay apart. An unreadable declaration is a service
+ * failure: it applies to every task, it is not a statement about the worker, and
+ * it must not be recorded as a refusal (which is terminal and tells the client
+ * its worker is the verifier's own address). The first version merged them, so
+ * one typo refused every task forever with a false accusation.
+ */
+test("an unreadable key set is a service failure, not a refusal of the task", async () => {
+  const previous = process.env[VERIFIER_KEY_SET_ENV];
+  process.env[VERIFIER_KEY_SET_ENV] = "0xnotanaddress";
+  try {
+    const reads: string[] = [];
+    const verifier = new AutoVerifier({
+      publicClient: {
+        async readContract(args: { functionName: string }) {
+          reads.push(args.functionName);
+          throw new Error(`no read should happen, and it read ${args.functionName}`);
+        },
+      },
+      privateKey: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    });
+    const wallet = {
+      account: { address: VERIFIER },
+      async signTypedData() {
+        throw new Error("the verifier signed while its key set was unreadable");
+      },
+    };
+    (verifier as unknown as { walletClient: unknown }).walletClient = wallet;
+
+    const job = {
+      taskId: 9n,
+      worker: OUTSIDER,
+      deliverableHash: `0x${"cd".repeat(32)}`,
+      repoUrl: "https://example.invalid/covenant",
+      status: "running" as const,
+      attempts: 1,
+      reason: undefined as string | undefined,
+      refusedSelf: undefined as boolean | undefined,
+      keySetUnreadable: undefined as boolean | undefined,
+    };
+    const submit = (
+      verifier as unknown as {
+        submitVerdictForJob: (j: unknown, r: unknown) => Promise<boolean>;
+      }
+    ).submitVerdictForJob.bind(verifier);
+
+    const recorded = await submit(job, { score: 90, verdict: "pass" });
+
+    assert.equal(recorded, false, "nothing may be signed");
+    assert.equal(job.keySetUnreadable, true, "the failure is the declaration, not the task");
+    assert.notEqual(job.refusedSelf, true, "an unreadable set must not be recorded as a refusal");
+    assert.doesNotMatch(String(job.reason), /one of this verifier's own addresses/);
+    assert.match(String(job.reason), /misconfigured/);
+    assert.deepEqual(reads, [], "no escrow read before the declaration is understood");
+  } finally {
+    if (previous === undefined) delete process.env[VERIFIER_KEY_SET_ENV];
+    else process.env[VERIFIER_KEY_SET_ENV] = previous;
+  }
+});
+
+/**
+ * The re-open rule, and the direction it must not bend in.
+ *
+ * A refused record is skipped while the declaration that produced it stands, and
+ * re-evaluated when the operator changes the declaration. An UNREADABLE current
+ * set is not a change: the operator has broken something, and treating that as a
+ * fix re-opens every refused record in the store, a clone and a suite each, to
+ * reach the same refusal. The inverted condition (re-open unless readable and
+ * equal) passes the two obvious cases and fails the first assertion here.
+ */
+test("an unreadable declaration does not re-open a refused record", () => {
+  assert.equal(declarationChanged("0xaa,0xbb", undefined), false, "an unreadable set is not a fix");
+  assert.equal(declarationChanged("0xaa,0xbb", "0xaa,0xbb"), false, "the same set keeps the refusal");
+  assert.equal(declarationChanged("0xaa,0xbb", "0xaa,0xcc"), true, "a changed set re-opens");
+  assert.equal(declarationChanged(undefined, "0xaa,0xbb"), true, "a record with no set re-opens once");
 });
 
 test("the key set is read from the environment variable the docs name", () => {

@@ -23,6 +23,22 @@
 
 export const VERIFIER_KEY_SET_ENV = "VERIFIER_KEY_SET";
 
+/**
+ * The declaration itself cannot be read.
+ *
+ * Distinct from a refusal on purpose: a refusal is a statement about one task
+ * (its worker is an address the verifier holds), while this is a statement about
+ * the service (it has no usable key set, so it must not sign anything until the
+ * operator fixes it). Code that treats them the same tells every client its own
+ * worker is the verifier's, which is false.
+ */
+export class VerifierKeySetUnreadable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VerifierKeySetUnreadable";
+  }
+}
+
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 
 /**
@@ -40,7 +56,7 @@ export function parseVerifierKeySet(raw: string | undefined): string[] {
   const addresses = new Set<string>();
   for (const entry of entries) {
     if (!ADDRESS.test(entry)) {
-      throw new Error(
+      throw new VerifierKeySetUnreadable(
         `${VERIFIER_KEY_SET_ENV} holds something that is not an address: "${entry}". The verifier will not sign while its own key set is unreadable; fix the entry or remove it.`
       );
     }
@@ -61,6 +77,29 @@ export function verifierKeySet(
   const addresses = new Set(parseVerifierKeySet(raw));
   if (signingAddress) addresses.add(signingAddress.toLowerCase());
   return [...addresses];
+}
+
+/**
+ * The set as one line an operator can read at startup: how many addresses were
+ * read, and which. Addresses only; a private key is never printed.
+ */
+export function describeVerifierKeySet(keySet: readonly string[]): string {
+  const addresses = keySet.map((address) => address.toLowerCase());
+  return `${addresses.length} address(es): ${addresses.length ? addresses.join(", ") : "(none)"}`;
+}
+
+/**
+ * Whether a refusal recorded under `recorded` should be re-evaluated now that the
+ * declaration reads `current`.
+ *
+ * Only a declaration that can be read, and differs from the one the refusal was
+ * made under, re-opens the task. An unreadable set is not a fix: the operator has
+ * broken something, and treating that as a change re-scores every refused task in
+ * the store, a clone and a suite each, to reach the same refusal.
+ */
+export function declarationChanged(recorded: string | undefined, current: string | undefined): boolean {
+  if (current === undefined) return false;
+  return current !== recorded;
 }
 
 /** Throws when the task's worker is one of the verifier's own addresses. */

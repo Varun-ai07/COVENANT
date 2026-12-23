@@ -44,7 +44,11 @@ import {
 import { baseSepolia } from "viem/chains";
 import { resolveEscrowAddress } from "../lib/escrow-config.js";
 import { assertWorkerRegistered } from "../../mcp/src/lib/worker-registration.js";
-import { assertWorkerOutsideKeySet, verifierKeySet } from "../../mcp/src/lib/verifier-key-set.js";
+import {
+  assertWorkerOutsideKeySet,
+  describeVerifierKeySet,
+  verifierKeySet,
+} from "../../mcp/src/lib/verifier-key-set.js";
 import { privateKeyToAccount } from "viem/accounts";
 
 // ─── Environment ─────────────────────────────────────────────
@@ -670,6 +674,21 @@ function has(args: string[], name: string): boolean {
 }
 
 async function main() {
+  // The declaration the refusal depends on, said once at startup. Without this
+  // line an operator cannot tell an empty key set from one that was never read,
+  // and the gate would look identical in both cases.
+  try {
+    const raw = (process.env.VERIFIER_PRIVATE_KEY ?? "").trim();
+    const signing = raw
+      ? privateKeyToAccount((raw.startsWith("0x") ? raw : `0x${raw}`) as Hex).address
+      : undefined;
+    console.error(`[verifier-bot] Verifier key set: ${describeVerifierKeySet(verifierKeySet(signing))}`);
+  } catch (err) {
+    console.error(
+      `[verifier-bot] Verifier key set unreadable, so no verdict will be signed: ${err instanceof Error ? err.message : err}`
+    );
+  }
+
   const [mode = "public", ...rest] = process.argv.slice(2);
   const repo = rest[0] && !rest[0].startsWith("--") && mode === "verify" ? rest[0] : flag(rest, "repo");
   const out = flag(rest, "out");
