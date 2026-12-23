@@ -90,7 +90,7 @@ export function registerMarketTools(server: McpServer): void {
               confirmationRequired: true,
               action: "Post open task to marketplace",
               cost: formatEther(payment) + " ETH",
-              reason: "Maximum payment locked in escrow for winning bidder",
+              reason: "Maximum payment locked in escrow for the worker named on the task",
               toProceed: "Call corven_market again with confirm: true",
             }, "CONFIRMATION REQUIRED");
           }
