@@ -330,7 +330,7 @@ fn run() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: covenant-verifier score < job.json | covenant-verifier conformance --case <id> --tree <dir> --out <file>");
+            eprintln!("usage: covenant-verifier score < job.json | covenant-verifier conformance --case <id> --tree <dir> --out <file> [--brief <uri> [--brief-hash <sha256>]] [--depth quick|standard|deep] [--install]");
             ExitCode::from(2)
         }
     }
@@ -363,6 +363,18 @@ fn conformance(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The corpus materialises trees, not job documents, so this is the only way
+    // to hand the binary a job that carries a brief - and a refusal nobody can
+    // construct is a refusal nobody can test. A hash is part of a brief rather
+    // than a brief, so asking for one without the other is a usage error.
+    let brief = match (flag("--brief"), flag("--brief-hash")) {
+        (Some(uri), hash) => Some(Brief { uri, doc_hash: hash.unwrap_or_default() }),
+        (None, Some(_)) => {
+            eprintln!("--brief-hash needs --brief <uri>: a hash is part of a brief, not a brief");
+            return ExitCode::from(2);
+        }
+        (None, None) => None,
+    };
     let job = Job {
         job_id: format!("conformance:{case}"),
         protocol: 1,
@@ -376,7 +388,7 @@ fn conformance(args: &[String]) -> ExitCode {
             deliverable_hash: String::new(),
         },
         submission: Submission { repo_url: format!("case:{case}"), commit: String::new() },
-        brief: None,
+        brief,
         depth: match flag("--depth").as_deref() {
             Some("quick") => Depth::Quick,
             Some("deep") => Depth::Deep,
@@ -411,6 +423,28 @@ fn conformance(args: &[String]) -> ExitCode {
 // ─── scoring ────────────────────────────────────────────────
 
 fn score(job: &Job) -> Result<Result_, String> {
+    // A brief is a job this engine cannot judge, and it says so before it reads
+    // anything. The criteria matcher is the TypeScript engine's
+    // (mcp/src/lib/brief-criteria.ts, wired into its verify.ts); porting it half
+    // way would refuse honest work over a criterion that failed to parse, which
+    // is a worse failure than declining to judge. So a job that carries one is
+    // refused by name: 45/inconclusive, no gates, so a caller can tell "not
+    // judged, because this engine cannot read a brief" from "judged and
+    // passed". Until this check existed the field was deserialised and never
+    // read, so a brief passed through here as a pass with the criteria gate
+    // silently absent, which is the one claim this verifier makes loudest.
+    if let Some(brief) = &job.brief {
+        return Ok(inconclusive(
+            job,
+            Path::new("."),
+            "brief_not_supported",
+            &format!(
+                "this job carries a brief ({}), and this engine has no criteria matcher, so it cannot judge the deliverable against what was asked for; it is not scored rather than scored with the brief ignored. The TypeScript engine judges briefs, and a caller that wants this job judged routes there.",
+                brief.uri
+            ),
+        ));
+    }
+
     // A job without a tree is a job to fetch. The deliverable is a repository at
     // a commit, and putting it on disk is the verifier's job, not the caller's.
     let mut fetched: Option<CloneGuard> = None;
@@ -4997,6 +5031,52 @@ mod tests {
         }
         let parsed: Job = serde_json::from_value(job).expect("job parses");
         assert_eq!(parsed.protocol, 1);
+    }
+
+    /// A job that carries a brief is refused by name, not scored with the brief
+    /// ignored.
+    ///
+    /// The field used to be deserialised and never read, so a caller who sent one
+    /// got a band for a tree whose criteria gate never ran, and could not tell
+    /// that pass from a pass against what was asked for. A caller has to be able
+    /// to tell the two apart in the three places it looks: the band, the score,
+    /// and the code in `refusals[]`.
+    #[test]
+    fn a_job_that_carries_a_brief_is_refused_not_scored() {
+        // A tree that clears every gate when it is scored on its own, so nothing
+        // about the tree can explain the refusal.
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../calibration/fixtures/failing-tests");
+        let job = Job {
+            job_id: "brief-refusal".into(),
+            protocol: 1,
+            task: TaskFacts {
+                id: "brief-refusal".into(),
+                chain_id: 84532,
+                escrow: "0x0000000000000000000000000000000000000000".into(),
+                client: "0x0000000000000000000000000000000000000000".into(),
+                worker: "0x0000000000000000000000000000000000000000".into(),
+                meta_hash: String::new(),
+                deliverable_hash: String::new(),
+            },
+            submission: Submission { repo_url: "case:brief-refusal".into(), commit: String::new() },
+            brief: Some(Brief { uri: "covenant://brief?v=1&name=conformance".into(), doc_hash: "0".repeat(64) }),
+            depth: Depth::Standard,
+            policy: "covenant-default".into(),
+            limits: Limits::default(),
+            tree: Some(tree),
+            install: false,
+        };
+        let result = score(&job).expect("a refusal is a result document, not an error");
+        assert_eq!(result.band, Band::Inconclusive, "a brief is not judged here, so it cannot pass");
+        assert_eq!(result.verdict.score, INCONCLUSIVE_SCORE);
+        assert!(!result.verdict.passed, "an unjudged job must not carry a passing verdict");
+        assert!(result.gates.is_empty(), "no gate was evaluated, so none may be reported");
+        assert_eq!(
+            result.refusals.iter().map(|r| r.code).collect::<Vec<_>>(),
+            vec!["brief_not_supported"],
+            "the code is what a caller routes on, so it is the contract"
+        );
+        assert!(result.evidence.tree_hash.is_empty(), "nothing was walked, so there is no tree hash to report");
     }
 }
 

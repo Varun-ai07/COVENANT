@@ -39,11 +39,13 @@ A job it will not fetch is refused with a code, not an exception:
 **Score a tree** (conformance only): `--tree <dir>` in the job, or
 
 ```
-covenant-verifier conformance --case <id> --tree <dir> --out <file> [--depth quick] [--install]
+covenant-verifier conformance --case <id> --tree <dir> --out <file> [--depth quick] [--install] [--brief <uri> [--brief-hash <sha256>]]
 ```
 
 `--install` allows dependency installation. It is off for conformance because
-the corpus records its cases without installation.
+the corpus records its cases without installation. `--brief` is how a job that
+carries a brief is expressed at all: the corpus materialises trees, not job
+documents, so without it the refusal below could not be tested.
 
 ## What it checks
 
@@ -82,7 +84,31 @@ gradle (node, python, make and go have plans); the verifier-owned test reporter
 for anything but node, so a go suite is tallied from the runner's own `-json`
 events but a rust or java suite would still be read off stdout; jest, mocha and
 vitest output families; the IPFS path, the review queue, verdict signing and the
-service surface; and the v4 brief/criteria gates.
+service surface; and the criteria gate for a brief, which is not implemented and
+is refused by name instead (see below).
+
+## A brief is refused, not ignored
+
+A job may carry a brief (`brief.uri`, `brief.doc_hash`), and a brief is the whole
+point of the product: work is judged against what was asked for. This engine has
+no criteria matcher. Until recently the field was deserialised and never read, so
+a job that carried one was scored as if there were none and came back pass at 88
+with the criteria gate silently absent - the caller could not tell that pass from
+a pass against the brief.
+
+It is refused instead: 45/inconclusive, `gates` empty, one refusal with the code
+`brief_not_supported`, before anything is fetched or run. The alternative -
+porting the matcher half way - would refuse honest work over a criterion that
+failed to parse, which is a worse failure than declining to judge. The TypeScript
+engine has the matcher (`mcp/src/lib/brief-criteria.ts`) and judges briefs; the
+code is what a caller routes on, so a caller that wants the job judged goes
+there.
+
+```
+echo '{"job_id":"j","protocol":1,...,"brief":{"uri":"covenant://brief?v=1&name=x","doc_hash":"..."}}' \
+  | covenant-verifier score
+{"band":"inconclusive","gates":[],"refusals":[{"code":"brief_not_supported",...}],"verdict":{"score":45,"passed":false,...}}
+```
 
 ## Ecosystems
 
