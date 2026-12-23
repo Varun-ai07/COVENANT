@@ -3525,6 +3525,7 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
         }
         return dedup(names);
     }
+    let ext = rel.rsplit('.').next().unwrap_or("").to_lowercase();
     let c: Vec<char> = text.chars().collect();
     // `function NAME (`
     for i in 0..c.len() {
@@ -3556,8 +3557,16 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             }
         }
     }
-    // `modifier* NAME(...) {` - a method, and also a control-flow line, which is
-    // the engine's blind spot and therefore this one's.
+    // `modifier* NAME(...) {` - a method, and also a control-flow line. The shape
+    // cannot tell the two apart on its own, so the leading word is checked
+    // against this language's control-flow words: `while (value >= 1024) {` is a
+    // loop, while `match (pattern) {` is a statement in Rust and a method in
+    // JavaScript (see control_flow_words).
+    //
+    // This is not yet the guard the logic-line scan uses: is_callable_start has no
+    // file and therefore the union, so a JavaScript method named `match` is a
+    // callable here and not a callable start there. That asymmetry is its own
+    // change, because closing it moves code_substance.
     for start in line_starts(&c) {
         let mut j = skip_blank(&c, start);
         loop {
@@ -3574,6 +3583,9 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             }
         }
         if let Some((name, k)) = ident_at(&c, j) {
+            if is_control_word_in(&name, &ext) {
+                continue;
+            }
             let k = skip_blank(&c, k);
             if k < c.len() && c[k] == '(' {
                 let mut m = k + 1;
@@ -4208,14 +4220,69 @@ fn strip_literals(line: &str) -> String {
     out
 }
 
-/// Control-flow keywords that open a block but are not callables.
-const NOT_CALLABLE: &[&str] = &[
+/// Control-flow keywords that open a block in a statement rather than a
+/// definition, per language.
+///
+/// The rule is reservedness, and that is the line this table is drawn on: a word
+/// is listed for a language only when that language cannot use it as an
+/// identifier, so excluding it can never hide a real definition. It is also why
+/// the list is per language instead of one list for all of them. `match (x) {` is
+/// a Rust `match` statement and an ordinary String method in JavaScript; `loop`,
+/// `when`, `until` and `foreach` are reserved in some languages read here and
+/// legal identifiers in others. One list for every language is what counted
+/// `while (value >= 1024) {` as a callable in a JavaScript module - the defect
+/// this fixes - and the naive repair, adding words to that list, excludes a
+/// method actually called `match`. A function called `filter` or `map` is in no
+/// list: neither is a keyword anywhere, and a lambda bound to a name is a
+/// definition.
+///
+/// An extension with no entry excludes nothing. Over-counting a callable is the
+/// safe direction: a wrong denominator in a sentence is a wrong number, while a
+/// wrong exclusion hides a definition, and a language this table cannot name may
+/// allow any word at all as an identifier. C and C++ are the cases that proved
+/// it: they are source files here, they allow `match`, `loop`, `foreach`, `when`
+/// and `until` as function names, and falling back to the union below stopped
+/// counting a C function called `match`.
+///
+/// The union is kept for the logic-line scan, which knows no language and has
+/// always used it (see `is_callable_start`).
+const CONTROL_FLOW_UNION: &[&str] = &[
     "if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "until",
     "when", "match", "loop", "foreach",
 ];
+const JS_CONTROL_FLOW: &[&str] = &["if", "for", "while", "switch", "catch", "with"];
+/// C reserves these and nothing else that opens a block with a head.
+const C_CONTROL_FLOW: &[&str] = &["if", "for", "while", "switch", "do"];
+/// C++ adds catch; `try` opens a block with no parenthesised head.
+const CPP_CONTROL_FLOW: &[&str] = &["if", "for", "while", "switch", "do", "catch"];
 
+fn control_flow_words(ext: &str) -> &'static [&'static str] {
+    match ext {
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => JS_CONTROL_FLOW,
+        "py" => &["if", "elif", "for", "while", "with", "except"],
+        "rs" => &["if", "for", "while", "match"],
+        "go" => &["if", "for", "switch", "select"],
+        "cs" => &["if", "for", "foreach", "while", "switch", "catch", "when", "using", "lock"],
+        "java" => &["if", "for", "while", "switch", "catch", "synchronized", "try"],
+        "kt" => &["if", "for", "while", "when", "catch"],
+        "sol" => &["if", "for", "while", "catch", "do"],
+        "rb" => &["if", "unless", "for", "while", "until", "when"],
+        "php" => &["if", "for", "foreach", "while", "switch", "catch"],
+        "c" | "h" => C_CONTROL_FLOW,
+        "cpp" => CPP_CONTROL_FLOW,
+        _ => &[],
+    }
+}
+
+/// The logic-line scan's own test: it knows no language and has always used the
+/// union, so it keeps it. See `is_control_word_in` for the name counter's.
 fn is_control_word(word: &str) -> bool {
-    NOT_CALLABLE.contains(&word)
+    CONTROL_FLOW_UNION.contains(&word)
+}
+
+/// Whether a word opens a statement rather than a definition in this language.
+fn is_control_word_in(word: &str, ext: &str) -> bool {
+    control_flow_words(ext).contains(&word)
 }
 
 /// The shapes a function or method definition takes in the languages this engine
@@ -5124,6 +5191,64 @@ mod surface_tests {
         assert!(!surface_ok(1, 2), "a package of two callables owes both of them");
         assert!(surface_ok(2, 2), "a package of two callables owes both, not three");
         assert!(surface_ok(0, 0), "a tree with no recognised surface is not refused for having none");
+    }
+
+    /// A control-flow line is not a callable, and a method whose name is a
+    /// keyword elsewhere still is. The first half is the defect: on the
+    /// small-library fixture the sentence read "drawn from 5 of 6 callables" for a
+    /// package of five functions, and the sixth was the fixture's own while loop.
+    #[test]
+    fn a_loop_is_not_a_callable_and_a_method_named_match_is() {
+        let js = concat!(
+            "const UNITS = [\"B\", \"KiB\"];\n",
+            "export function scaleOf(bytes) {\n",
+            "  let value = bytes;\n",
+            "  while (value >= 1024) {\n",
+            "    value = value / 1024;\n",
+            "  }\n",
+            "  return value;\n",
+            "}\n",
+            "export function toUnit(bytes, unit) {\n",
+            "  if (unit < 0) throw new RangeError(\"unknown unit\");\n",
+            "  return bytes;\n",
+            "}\n",
+            "export const parse = (text) => Number(text);\n",
+        );
+        let mut names = callable_names(js, "src/bytes.js");
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["parse", "scaleOf", "toUnit"],
+            "three definitions and two statements must not read as five callables"
+        );
+        // `match` is reserved in Rust and an ordinary method name in JavaScript,
+        // so the same shape is a statement in one file and a callable in the other.
+        assert_eq!(callable_names("class S {\n  match (pattern) {\n    return 1;\n  }\n}\n", "src/s.js"), vec!["match"]);
+        // The known asymmetry, asserted rather than left implicit: the scan calls
+        // is_callable_start, which takes no file and excludes the union, so the
+        // same method is not a callable start to it. Closing that moves
+        // code_substance and is tracked separately.
+        assert_eq!(
+            callable_scan("class S {\n  match (pattern) {\n    return 1;\n  }\n}\n", "src/s.js").2.len(),
+            0,
+            "the scan still uses the union"
+        );
+        assert!(
+            !callable_names("fn pick(x: u32) -> u32 {\n    match (x, 1) {\n        _ => 0,\n    }\n}\n", "src/pick.rs")
+                .contains(&"match".to_string()),
+            "a Rust match statement is not a callable"
+        );
+        // C and C++ allow `match` and `loop` as function names, so a language
+        // with no entry in the table excludes nothing - while a C while statement
+        // is still a statement.
+        assert_eq!(callable_names("match (int x) {\n  return x;\n}\n", "src/m.c"), vec!["match"]);
+        assert_eq!(callable_names("loop (int x) {\n  return x;\n}\n", "src/m.cpp"), vec!["loop"]);
+        assert!(!callable_names("while (x) {\n  x = x - 1;\n}\n", "src/m.c").contains(&"while".to_string()));
+        assert_eq!(
+            callable_names("match (p) {\n  return 1;\n}\n", "src/m.zz"),
+            vec!["match"],
+            "an unnamed extension excludes nothing: over-counting is the safe direction"
+        );
     }
 
     #[test]

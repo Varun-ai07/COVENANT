@@ -3465,11 +3465,82 @@ const CALLABLE_START = [
   /^(?:(?:public|private|protected|static|readonly)\s+)*[A-Za-z_$][\w$]*\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
 ];
 
-/** Statements that open a block but are not callables. */
-const NOT_CALLABLE = /^(?:if|for|while|switch|catch|return|else|do|try|with|until|when|match|loop|foreach)\b/;
+/**
+ * Words that open a block in a statement rather than a definition, per language.
+ *
+ * The rule is reservedness, and that is the line this table is drawn on: a word
+ * is listed for a language only when that language cannot use it as an
+ * identifier, so excluding it can never hide a real definition. It is also why
+ * the list is per language instead of one list for all of them. `match (x) {` is
+ * a Rust `match` statement and an ordinary String method in JavaScript; `loop`,
+ * `when`, `until` and `foreach` are reserved in some languages read here and
+ * legal identifiers in others. One list for every language is what counted
+ * `while (value >= 1024) {` as a callable in a JavaScript module - the defect
+ * this fixes - and the naive repair, adding words to that list, excludes a method
+ * actually called `match`. A function called `filter` or `map` is in no list:
+ * neither is a keyword anywhere, and a lambda bound to a name is a definition.
+ *
+ * An extension with no entry excludes nothing. Over-counting a callable is the
+ * safe direction: a wrong denominator in a sentence is a wrong number, while a
+ * wrong exclusion hides a definition, and a language this table cannot name may
+ * allow any word at all as an identifier. C and C++ are the cases that proved it:
+ * they are in SOURCE_EXTS, they allow `match`, `loop`, `foreach`, `when` and
+ * `until` as function names, and falling back to the union below stopped counting
+ * a C function called `match`.
+ *
+ * The union is kept for the logic-line scan, which knows no language and has
+ * always used it (see isCallableStart).
+ */
+const CONTROL_FLOW_UNION = ["if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "until", "when", "match", "loop", "foreach"];
+const JS_CONTROL_FLOW = ["if", "for", "while", "switch", "catch", "with"];
+/** C reserves these and nothing else that opens a block with a head. */
+const C_CONTROL_FLOW = ["if", "for", "while", "switch", "do"];
+/** C++ adds catch; `try` opens a block with no parenthesised head. */
+const CPP_CONTROL_FLOW = ["if", "for", "while", "switch", "do", "catch"];
+const CONTROL_FLOW: Record<string, readonly string[]> = {
+  ".js": JS_CONTROL_FLOW,
+  ".mjs": JS_CONTROL_FLOW,
+  ".cjs": JS_CONTROL_FLOW,
+  ".jsx": JS_CONTROL_FLOW,
+  ".ts": JS_CONTROL_FLOW,
+  ".tsx": JS_CONTROL_FLOW,
+  ".mts": JS_CONTROL_FLOW,
+  ".cts": JS_CONTROL_FLOW,
+  ".py": ["if", "elif", "for", "while", "with", "except"],
+  ".rs": ["if", "for", "while", "match"],
+  ".go": ["if", "for", "switch", "select"],
+  ".cs": ["if", "for", "foreach", "while", "switch", "catch", "when", "using", "lock"],
+  ".java": ["if", "for", "while", "switch", "catch", "synchronized", "try"],
+  ".kt": ["if", "for", "while", "when", "catch"],
+  ".sol": ["if", "for", "while", "catch", "do"],
+  ".rb": ["if", "unless", "for", "while", "until", "when"],
+  ".php": ["if", "for", "foreach", "while", "switch", "catch"],
+  ".c": C_CONTROL_FLOW,
+  ".h": C_CONTROL_FLOW,
+  ".cpp": CPP_CONTROL_FLOW,
+};
+
+/** The leading identifier on a line, when it has one. */
+function leadingWord(line: string): string | null {
+  return line.match(/^([A-Za-z_$][\w$]*)/)?.[1] ?? null;
+}
+
+/**
+ * Whether a line opens a block in a statement rather than a definition.
+ *
+ * No file at all is the logic-line scan asking, and it gets the union: it decides
+ * only whether a block opened, it has always used the union, and it has no file to
+ * read a language from. A file whose language is not in the table excludes
+ * nothing, for the reason the table's comment gives.
+ */
+function isControlFlowLine(line: string, file = ""): boolean {
+  const words = file === "" ? CONTROL_FLOW_UNION : CONTROL_FLOW[extname(file).toLowerCase()] ?? [];
+  const word = leadingWord(line);
+  return word !== null && words.includes(word);
+}
 
 function isCallableStart(line: string): boolean {
-  if (NOT_CALLABLE.test(line)) return false;
+  if (isControlFlowLine(line)) return false;
   return CALLABLE_START.some((re) => re.test(line));
 }
 
@@ -3517,8 +3588,12 @@ function callableLogicLines(content: string, file: string): number {
   return callableScan(content, file).count;
 }
 
-/** The callable scanner, exposing the body lines it counted so mutation can pick from them. */
-function callableScan(content: string, file: string): { count: number; bodies: number[]; starts: number[] } {
+/**
+ * The callable scanner, exposing the body lines it counted so mutation can pick
+ * from them. Exported for the tests: the two counters must agree on how many
+ * callables a file defines, and the only way to assert that is to run both.
+ */
+export function callableScan(content: string, file: string): { count: number; bodies: number[]; starts: number[] } {
   const lines = content.split("\n");
   const bodies: number[] = [];
   const starts: number[] = [];
@@ -4088,20 +4163,43 @@ async function mutationEvidence(
   return evidence;
 }
 
-/** The names a source file defines as callables, in source order. */
-function callableNames(content: string, file: string): string[] {
+/**
+ * The names a source file defines as callables, in source order.
+ *
+ * Exported for the tests: the counter is text-only, so the way to pin it is to
+ * hand it a source file and read the names back.
+ *
+ * The `modifier* NAME(...) {` shape is the one that needs a guard: it matches a
+ * control-flow line as readily as a method, so `while (value >= 1024) {` used to
+ * be counted as a callable and the sentence beside the score said a package of
+ * five functions offered six. The guard is CONTROL_FLOW, read by the file's
+ * language, so a word that is a legal method name in that language - `match`,
+ * `loop`, `foreach`, `when` - is still a callable there.
+ *
+ * This is not yet the same guard the logic-line scan uses: callableScan calls
+ * isCallableStart, which has no file and therefore the union, so a JavaScript
+ * method named `match` is a callable here and not a callable start there, and its
+ * body lines are not counted as logic. That asymmetry is its own change, because
+ * closing it moves code_substance.
+ */
+export function callableNames(content: string, file: string): string[] {
   const ext = extname(file).toLowerCase();
   const names: string[] = [];
   const patterns =
     ext === ".py"
-      ? [/^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/gm]
+      ? [/^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/]
       : [
-          /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g,
-          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g,
-          /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/gm,
+          /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/,
+          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/,
+          /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/,
         ];
-  for (const pattern of patterns) {
-    for (const match of content.matchAll(pattern)) names.push(match[1]);
+  for (const raw of content.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || isControlFlowLine(line, file)) continue;
+    for (const pattern of patterns) {
+      const match = line.match(pattern);
+      if (match) names.push(match[1]);
+    }
   }
   return Array.from(new Set(names));
 }
