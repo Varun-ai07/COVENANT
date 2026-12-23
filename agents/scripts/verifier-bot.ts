@@ -44,6 +44,7 @@ import {
 import { baseSepolia } from "viem/chains";
 import { resolveEscrowAddress } from "../lib/escrow-config.js";
 import { assertWorkerRegistered } from "../../mcp/src/lib/worker-registration.js";
+import { assertWorkerOutsideKeySet, verifierKeySet } from "../../mcp/src/lib/verifier-key-set.js";
 import { privateKeyToAccount } from "viem/accounts";
 
 // ─── Environment ─────────────────────────────────────────────
@@ -388,12 +389,32 @@ class VerifierBot {
       };
     }
 
+    // Past the wallet check the signing address is fixed, and it is the first
+    // entry of the key set below whether or not anyone declared it.
+    const signingAddress = this.account.address;
+
     const task = (await this.publicClient.readContract({
       address: CONFIG.escrow,
       abi: this.abi,
       functionName: "getTask",
       args: [taskId],
     })) as { worker: Address; metaHash: Hex; status: number | bigint };
+
+    // One operator can hold two addresses: the key that signs and the address
+    // that submitted. The escrow compares the signer to task.worker and
+    // task.client (CovenantEscrow.sol:661) and cannot see past that, so a worker
+    // in this verifier's own key set is the one self-judging case left to this
+    // software. Refuse it here, before anything is signed, and say what it is:
+    // a rule this verifier keeps, not a binding the chain enforces.
+    try {
+      assertWorkerOutsideKeySet(task.worker, verifierKeySet(signingAddress));
+    } catch (err) {
+      return {
+        status: "not_submitted",
+        reason: err instanceof Error ? err.message : String(err),
+        score: result.score,
+      };
+    }
 
     // The escrow pays any worker address; the stake is what makes a worker
     // accountable. The same check the auto-verifier applies, from the same

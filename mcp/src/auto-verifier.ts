@@ -47,6 +47,7 @@ import {
   type SubmissionStruct,
 } from "./lib/deliverable.js";
 import { assertWorkerRegistered } from "./lib/worker-registration.js";
+import { assertWorkerOutsideKeySet, verifierKeySet } from "./lib/verifier-key-set.js";
 import { verifyCommitSignature } from "./lib/commit-signature.js";
 import { resolveAttestedDeliverable } from "./lib/deliverable.js";
 import {
@@ -1470,6 +1471,20 @@ export class AutoVerifier {
   private async submitVerdictForJob(job: VerificationJob, result: VerificationResult): Promise<boolean> {
     if (!this.walletClient || !this.walletClient.account) return false;
     const walletAddr = (this.walletClient.account.address as Address).toLowerCase();
+
+    // The off-chain half of the two-address gap: this wallet must not sign a
+    // verdict for a worker it also holds. The escrow compares the signer to
+    // task.worker and task.client (CovenantEscrow.sol:661) and can see nothing
+    // past that, so an operator with a verifier key and a worker address would
+    // otherwise pass its own work. See mcp/src/lib/verifier-key-set.ts.
+    try {
+      assertWorkerOutsideKeySet(job.worker, verifierKeySet(walletAddr));
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      console.error(`[AutoVerifier] Task ${job.taskId}: refusing to sign. ${reason}`);
+      job.reason = reason;
+      return false;
+    }
 
     try {
       const verifierAddr = (await this.publicClient.readContract({
