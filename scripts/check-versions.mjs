@@ -5,7 +5,7 @@
 // manifest, the Python distribution and the Python package __version__ must
 // match it. Fails loudly instead of silently drifting.
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -57,31 +57,49 @@ if (!setupReadsVersion) {
   problems.push("covenant-sdk-python/setup.py: version is hard-coded; read it from covenant_sdk/__init__.py");
 }
 
-// MCP tool count: the server registers one tool per registerTool() call.
+// MCP tool count: count registerTool() calls across every source module. Keep the
+// list of expected files in sync with mcp/src/tools; the coverage assertion below
+// makes a newly added module fail this guard before its tools can be omitted from
+// the count. This avoids a hard-coded total that silently drifts.
 const toolFiles = [
   "corven-agent", "corven-attest", "corven-batch", "corven-bounty", "corven-collective",
-  "corven-encrypt", "corven-fiat", "corven-govern", "corven-grants", "corven-insurance",
-  "corven-ipfs", "corven-market", "corven-match", "corven-message", "corven-multi",
-  "corven-reputation", "corven-revision", "corven-router", "corven-stats", "corven-status",
-  "corven-stream", "corven-task", "corven-training", "corven-verify", "corven-version",
-  "corven-arbitration", "corven-wallet", "covenant-help", "disputes",
+  "corven-encrypt", "corven-events", "corven-fiat", "corven-govern", "corven-grants",
+  "corven-insurance", "corven-ipfs", "corven-market", "corven-match", "corven-message",
+  "corven-multi", "corven-reputation", "corven-revision", "corven-router", "corven-stats",
+  "corven-status", "corven-stream", "corven-task", "corven-training", "corven-verify",
+  "corven-version", "corven-arbitration", "corven-wallet", "covenant-help", "disputes",
 ];
+const toolsDirectory = join(root, "mcp/src/tools");
+const sourceToolFiles = readdirSync(toolsDirectory, { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
+  .map((entry) => entry.name.slice(0, -3))
+  .sort();
+const listedToolFiles = [...toolFiles].sort();
+const unlistedToolFiles = sourceToolFiles.filter((f) => !listedToolFiles.includes(f));
+const missingToolFiles = listedToolFiles.filter((f) => !sourceToolFiles.includes(f));
+if (unlistedToolFiles.length) {
+  problems.push(`mcp/src/tools has unlisted file(s): ${unlistedToolFiles.map((f) => `${f}.ts`).join(", ")}`);
+}
+if (missingToolFiles.length) {
+  problems.push(`tool file list contains missing file(s): ${missingToolFiles.map((f) => `${f}.ts`).join(", ")}`);
+}
+
 let toolCount = 0;
 for (const f of toolFiles) {
   const src = read(`mcp/src/tools/${f}.ts`);
   toolCount += (src.match(/server\.registerTool\(/g) ?? []).length;
 }
-const EXPECTED_TOOLS = 33;
-if (toolCount !== EXPECTED_TOOLS) {
-  problems.push(`mcp/src/tools registers ${toolCount} tools, expected ${EXPECTED_TOOLS}`);
-}
 
-// Documentation must quote the same tool count.
+// Documentation must quote the same count derived from the tool modules.
 for (const rel of ["README.md", "mcp/README.md", "CLAUDE.md"]) {
   const text = read(rel);
-  const stale = text.match(/\b(?:25|28|29|32)\b[^\n]{0,24}\btools?\b/gi);
-  if (stale) {
-    problems.push(`${rel}: stale tool count (${stale.join(", ")}); the server registers ${EXPECTED_TOOLS}`);
+  const claimedCounts = [
+    ...text.matchAll(/\b(\d+)\s+(?:(?:the|all|MCP|blockchain|COVENANT|`corven_\*`|`corven_`-prefixed)\s+)*tools?\b/gi),
+    ...text.matchAll(/\bTools-(\d+)\b/gi),
+  ].map((m) => Number(m[1]));
+  const staleCounts = claimedCounts.filter((count) => count !== toolCount);
+  if (staleCounts.length) {
+    problems.push(`${rel}: stale tool count(s) (${staleCounts.join(", ")}); the server registers ${toolCount}`);
   }
 }
 
