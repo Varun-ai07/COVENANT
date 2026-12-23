@@ -361,13 +361,16 @@ export interface ScoreOptions {
    */
   committedFiles?: string[];
   /**
-   * Refuse to judge the deliverable when the brief was not available to the
-   * verifier. Off by default: scoring a tree with no brief is how the
-   * calibration corpus and a bare `verify <repo>` work, and those runs are not
-   * claiming to have checked the task. A caller that knows a task has a brief
-   * (the auto-verifier does: the escrow holds its hash) turns this on, and a run
-   * that could not read the brief then comes back inconclusive with
-   * `brief_unbound` instead of a pass that reads as a pass on the task.
+   * Refuse to judge the deliverable unless the run compared it to the task.
+   *
+   * On, every outcome other than `checked` is a refusal: no brief, a task
+   * reference handed in as one, and a brief that names nothing resolvable all
+   * mean nothing was compared, and a caller that asked for the brief to be
+   * checked is not served by a scored run that never read it.
+   *
+   * Off by default: scoring a tree with no brief is how the calibration corpus
+   * and a bare `verify <repo>` work, and those runs are not claiming to have
+   * checked a task.
    */
   requireBrief?: boolean;
   /**
@@ -1373,10 +1376,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // nothing to check the deliverable against, and a pass that was never compared
   // to the task reads exactly like one that was: the design's rule for a brief
   // the verifier cannot bind is a refusal, not a verdict (§9, brief_unbound).
-  const briefUnbound =
-    options.requireBrief === true && (briefReview.reason === "no_brief" || briefReview.reason === "not_a_brief");
+  const briefUnbound = options.requireBrief === true && briefReview.reason !== "checked";
+  const briefRefusalCode = briefReview.reason === "names_nothing" ? "brief_unresolved" : "brief_unbound";
   const briefUnboundReason = briefUnbound
-    ? `the brief was not available to this verifier (${briefReview.note}), and this run requires one, so the deliverable was not judged against the task`
+    ? `nothing was compared to the task (${briefReview.note}), and this run requires the brief to be checked, so the deliverable was not judged`
     : null;
 
   let band: ScoreBand;
@@ -1451,7 +1454,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     secretFindings,
     briefReview,
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
-    ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: "brief_unbound" } : {}),
+    ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     timestamp: Date.now(),
   };
 }
@@ -1501,9 +1504,7 @@ function buildSummary(input: {
   // as a pass on the task. "Not checked" is a sentence a reader can act on;
   // silence reads as "checked and fine".
   const briefLine =
-    brief.reason === "checked"
-      ? `Brief: ${brief.note}.`
-      : `Brief: not checked, ${brief.note}.`;
+    brief.reason === "checked" ? `Brief: ${brief.note}.` : `Brief: not checked (${brief.reason}), ${brief.note}.`;
   const requirementsLine = requirements.trim() ? `Requirements: ${requirements.trim()}.` : "";
   return [head, gateLine, signalLine, briefLine, requirementsLine].filter(Boolean).join(" ");
 }

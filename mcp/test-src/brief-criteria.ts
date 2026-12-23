@@ -389,6 +389,7 @@ test("a span written as a call or a scoped path names the identifier a tree defi
 
   const scoped = extractCapability("Call `Interval::merge` to combine two windows.");
   assert.equal(scoped?.name, "merge");
+  assert.equal(scoped?.scope, "Interval");
   assert.equal(scoped?.rank, 1);
 });
 
@@ -421,20 +422,35 @@ test("no brief and a brief that names nothing are different outcomes", async () 
   });
 });
 
-test("a run that requires a brief refuses when it never read one, and still judges one that named nothing", async () => {
+test("requireBrief refuses every outcome that compared nothing to the task", async () => {
   const files = nodeTree();
   await withTree(files, async (dir) => {
-    const unbound = await scoreRepository(dir, { requirements: "task 3", requireBrief: true });
-    assert.equal(unbound.band, "inconclusive");
-    assert.equal(unbound.refusalCode, "brief_unbound");
-    assert.equal(unbound.verdict, "partial");
-    assert.match(unbound.inconclusiveReason ?? "", /not the brief/);
+    // A task reference handed in as a brief: the brief was never read.
+    const reference = await scoreRepository(dir, { requirements: "task 3", requireBrief: true });
+    assert.equal(reference.band, "inconclusive");
+    assert.equal(reference.refusalCode, "brief_unbound");
+    assert.equal(reference.verdict, "partial");
+    assert.match(reference.inconclusiveReason ?? "", /not the brief/);
 
-    // The same tree with a real brief that names nothing resolvable is still
-    // scored on its own gates: there was nothing to check against.
+    // No brief at all.
+    const none = await scoreRepository(dir, { requirements: "", requireBrief: true });
+    assert.equal(none.band, "inconclusive");
+    assert.equal(none.refusalCode, "brief_unbound");
+
+    // A brief that was read and named nothing resolvable. This one used to be
+    // scored: a caller that asked for the brief to be checked got a number for a
+    // run in which nothing was compared to the task.
     const named = await scoreRepository(dir, { requirements: "Make it good and ship it.", requireBrief: true });
-    assert.notEqual(named.refusalCode, "brief_unbound");
+    assert.equal(named.band, "inconclusive");
+    assert.equal(named.refusalCode, "brief_unresolved");
     assert.equal(named.briefReview?.reason, "names_nothing");
+
+    // Without the option, a tree with no brief is still scored on its own gates:
+    // the calibration corpus and a bare tree score are not claiming to have
+    // checked a task.
+    const scored = await scoreRepository(dir, { requirements: "" });
+    assert.notEqual(scored.refusalCode, "brief_unbound");
+    assert.equal(scored.briefReview?.reason, "no_brief");
   });
 });
 
@@ -442,7 +458,7 @@ test("every report says what happened to the brief, so a clean score cannot read
   const files = nodeTree();
   await withTree(files, async (dir) => {
     const withoutBrief = await scoreRepository(dir, { requirements: "" });
-    assert.match(withoutBrief.summary, /Brief: not checked/);
+    assert.match(withoutBrief.summary, /Brief: not checked \(no_brief\)/);
 
     const withBrief = await scoreRepository(dir, { requirements: "A function `computeFee` returns the fee." });
     assert.match(withBrief.summary, /Brief: computeFee is defined at/);
@@ -500,5 +516,91 @@ test("a type the brief names resolves to its struct, and a test that calls an as
     assert.equal(review.reason, "checked");
     assert.equal(review.capability?.name, "Interval");
     assert.deepEqual(review.findings, []);
+  });
+});
+
+// ─── a scoped span is one capability, not its last segment ──
+//
+// `Interval::merge` is not `merge`. Reducing the span to its last segment let a
+// tree that has never heard of `Interval` satisfy the criterion with any object
+// that happens to own a `merge`, and reported the absence of a symbol the brief
+// never named. Both directions are pinned here.
+
+test("a scoped span does not resolve to a method on some other type", async () => {
+  const files = {
+    "src/cache.js": `export class Cache {\n  merge(other) {\n    this.items = [...this.items, ...other.items];\n    return this;\n  }\n}\n`,
+    "test/cache.test.js": `import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { Cache } from "../src/cache.js";\n\ntest("merges", () => {\n  const a = new Cache();\n  const b = new Cache();\n  assert.equal(a.merge(b), a);\n});\n`,
+  };
+  await withTree(files, (dir) => {
+    const review = reviewBrief(dir, "Add `Interval::merge` to combine two intervals.", filesOf(files), ["test/cache.test.js"]);
+    assert.equal(review.reason, "checked");
+    assert.equal(review.capability?.name, "merge");
+    assert.equal(review.capability?.scope, "Interval");
+    // The tree has no Interval, so the criterion cannot pass on Cache.merge.
+    assert.equal(review.findings.length, 1);
+    assert.match(review.findings[0].message, /Interval::merge/);
+    // Absent, not "called but undefined": the call at test/cache.test.js is a
+    // merge on a Cache, and a receiver this check cannot type is not evidence.
+    assert.equal(review.findings[0].rule, "criteria/v0/absent");
+    assert.equal(review.findings[0].citations.length, 0);
+  });
+});
+
+test("a scoped span's absence is reported under the name the brief used", async () => {
+  const files = {
+    "src/parse.js": `export function parse(text) {\n  return { value: text };\n}\n`,
+    "test/parse.test.js": `import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { parse } from "../src/parse.js";\n\ntest("parses", () => {\n  assert.equal(parse("x").value, "x");\n});\n`,
+  };
+  await withTree(files, (dir) => {
+    const review = reviewBrief(dir, "Return a `Vec::new` from the parser.", filesOf(files), ["test/parse.test.js"]);
+    assert.equal(review.reason, "checked");
+    assert.equal(review.capability?.name, "new");
+    assert.equal(review.capability?.scope, "Vec");
+    assert.equal(review.findings.length, 1);
+    assert.match(review.findings[0].message, /Vec::new/);
+    assert.equal(review.findings[0].rule, "criteria/v0/absent");
+  });
+});
+
+// ─── a helper under #[cfg(test)] is the suite's, not the deliverable's ──
+
+const RUST_TEST_ONLY_HELPER = `pub fn real_work() -> u32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    fn parse_duration(text: &str) -> u32 {
+        text.len() as u32
+    }
+
+    #[test]
+    fn parses() {
+        assert!(parse_duration("1h") > 0);
+    }
+}
+`;
+
+test("a function defined only under #[cfg(test)] is not the deliverable's implementation", async () => {
+  const files = { "src/lib.rs": RUST_TEST_ONLY_HELPER };
+  await withTree(files, (dir) => {
+    const review = reviewBrief(dir, "Add `parse_duration`.", filesOf(files), ["src/lib.rs"]);
+    assert.equal(review.reason, "checked");
+    assert.equal(review.capability?.name, "parse_duration");
+    assert.equal(review.findings.length, 1);
+    assert.equal(review.findings[0].rule, "criteria/v0/undefined");
+    const callLine = RUST_TEST_ONLY_HELPER.split("\n").findIndex((l) => l.includes('parse_duration("1h")')) + 1;
+    assert.deepEqual(review.findings[0].citations, [{ path: "src/lib.rs", line_start: callLine, line_end: callLine }]);
+  });
+});
+
+test("the same function defined outside the attribute still resolves", async () => {
+  const source = `pub fn parse_duration(text: &str) -> u32 {\n    text.len() as u32\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn parses() {\n        assert!(parse_duration("1h") > 0);\n    }\n}\n`;
+  const files = { "src/lib.rs": source };
+  await withTree(files, (dir) => {
+    const review = reviewBrief(dir, "Add `parse_duration`.", filesOf(files), ["src/lib.rs"]);
+    assert.equal(review.reason, "checked");
+    assert.deepEqual(review.findings, []);
+    assert.match(review.note, /defined at src\/lib\.rs:1 /);
   });
 });
