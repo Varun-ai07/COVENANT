@@ -149,6 +149,24 @@
       "label": "bad",
       "kind": "fixture",
       "note": "seven functions of thirty-two constant assignments each, 238 logic lines inside functions, an unused import and a suite that asserts each returns its input. Above two hundred lines the gate used to skip mutation entirely and passed it at 88; the suite runs in a fifth of a second, so the sample was never the cost"
+    },
+    {
+      "id": "thin-coverage",
+      "label": "bad",
+      "kind": "fixture",
+      "note": "forty exported functions and a suite of eight tests and twenty-four real assertions that names two of them. Nothing about the suite is empty or trivial, so the assertion floor, the test-case floor and the coupling check all pass and the mutation sample kills the two mutants it draws from the two functions the tests assert on; the thirty-eight functions no test names are the defect"
+    },
+    {
+      "id": "small-library",
+      "label": "good",
+      "kind": "fixture",
+      "note": "one module, five exported functions, six tests and twenty-one real assertions, every public callable named by the suite. The small end, and the case a coverage fraction refuses for being small"
+    },
+    {
+      "id": "public-surface-thin-internals",
+      "label": "good",
+      "kind": "fixture",
+      "note": "four exported functions over thirty private helpers. The suite names all four exports and exercises the helpers through them. The tree-wide callable count weighs the thirty helpers against the four exports, which is why it cannot be the denominator for a coverage rule"
     }
   ]
 }

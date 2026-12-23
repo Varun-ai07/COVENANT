@@ -1,0 +1,10 @@
+{
+  "name": "small-library",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node --check src/bytes.js",
+    "test": "node --test"
+  }
+}

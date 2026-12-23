@@ -480,6 +480,29 @@ add(
   { install: true }
 );
 
+/**
+ * The three shapes that decide whether a coverage rule belongs in test_substance.
+ *
+ * The first is the tree the gate did not refuse: a suite with eight tests and
+ * twenty-four real assertions, all about two of forty exported functions. The
+ * second is a small library whose every callable is exercised, which a fraction
+ * refuses for being small. The third is a small public surface over a large
+ * internal one, which a denominator that counts every definition refuses and a
+ * denominator of the public surface passes. All three are committed fixtures, so
+ * the corpus and this matrix cannot drift apart.
+ */
+add("degenerate", "thin-coverage", "fail on test_substance: a substantial suite that names two of forty exports", (dir) => {
+  cpSync(join(FIXTURES, "thin-coverage"), dir, { recursive: true });
+}, mustFail("test_substance"));
+
+add("degenerate", "small-library", "pass: five exported functions, every one exercised", (dir) => {
+  cpSync(join(FIXTURES, "small-library"), dir, { recursive: true });
+}, mustPass);
+
+add("degenerate", "public-surface-thin-internals", "pass: four exports over thirty helpers, all four exercised", (dir) => {
+  cpSync(join(FIXTURES, "public-surface-thin-internals"), dir, { recursive: true });
+}, mustPass);
+
 add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
   tree(dir, {
     "package.json": JSON.stringify(

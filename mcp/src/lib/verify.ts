@@ -405,8 +405,16 @@ export interface ScoreOptions {
  * method bodies, and requires the suite to touch the code it is measuring. A
  * 60-line floor on any source line refused a small, complete module and passed a
  * large file of constants; the measure was size, not substance.
+ *
+ * 3.3.0 gives test_substance the public surface. A suite that names two callables
+ * of forty passed a gate whose whole job is test quality, and the tree-wide
+ * fraction code_substance states cannot carry that rule: it counts private helpers
+ * and control-flow keywords, it reads no Go or Rust definition, and the corpus's
+ * own good case `monorepo` names three of forty exports per package. The gate now
+ * requires three public callables named, or the whole surface when it is smaller
+ * than three.
  */
-export const ENGINE_VERSION = "covenant-verifier/3.2.0";
+export const ENGINE_VERSION = "covenant-verifier/3.3.0";
 
 const FAIL_BAND_MAX = 39;
 const INCONCLUSIVE_BAND_MIN = 40;
@@ -455,6 +463,27 @@ const GATE_WEIGHTS = {
 const ASSERTION_FLOOR = 12;
 const EXECUTED_TEST_FLOOR = 3;
 const REVIEWABLE_LOGIC_FLOOR = 20;
+/**
+ * PUBLIC_CALLABLE_FLOOR = 3, and never more than the surface itself.
+ *
+ * The rule is `exercised >= min(3, total)`: a suite must name three public
+ * callables, or every one of them when the package offers fewer than three. It is
+ * the same reasoning as EXECUTED_TEST_FLOOR - one is an accident, three is a suite -
+ * applied to the surface rather than to the test file.
+ *
+ * It is deliberately not a fraction. A fraction on this measure refuses a large
+ * package with thin coverage, which is a real defect, but it also refuses every
+ * small library with a wide API and two tested functions, which is the size
+ * threshold that code_substance's floor was rewritten to stop producing. The
+ * corpus makes the choice concrete: `monorepo` is a good case whose two packages
+ * name three of forty exports each, so any fraction above eight percent refuses a
+ * deliverable the corpus calls legitimate. Three absolute names refuses the
+ * suite that proves two callables of forty and passes three of forty, which is the
+ * line the corpus already draws. What it does not do is refuse a hundred-function
+ * package with three tested functions; that shape is named as a blind spot rather
+ * than bought with a rule that refuses honest small work.
+ */
+const PUBLIC_CALLABLE_FLOOR = 3;
 
 const CLONE_TIMEOUT_MS = 120_000;
 const INSTALL_TIMEOUT_MS = 240_000;
@@ -1228,6 +1257,15 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     metrics.mutation_killed = mutation.killed;
   }
 
+  // The surface the suite is about, measured once for the report and read by
+  // test_substance. Additive: the tree-wide fraction code_substance states is
+  // computed as it was and its gate is untouched.
+  const surface = publicSurface(dir, sourceFiles, testFiles);
+  metrics.public_callables = surface.total;
+  metrics.exercised_public_callables = surface.exercised;
+  const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
+  const publicOk = surface.exercised >= publicFloor;
+
   // No mutation at all means the suite did not pass, and tests_execute already
   // carries that: one fact, one failed gate. A sample that ran and came back weak
   // is this gate's own finding.
@@ -1300,9 +1338,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       testFiles.length > 0 &&
       emptyRatio <= 0.2 &&
       testCases >= EXECUTED_TEST_FLOOR &&
-      couplingRatio >= 0.5,
+      couplingRatio >= 0.5 &&
+      publicOk,
     weight: GATE_WEIGHTS.test_substance,
-    detail: `${testFiles.length} test files, ${emptyTestFiles} empty, ${testCases} test cases, ${coupledTestFiles} touch the repo's own code (${Math.round(couplingRatio * 100)}%)`,
+    detail: `${testFiles.length} test files, ${emptyTestFiles} empty, ${testCases} test cases, ${coupledTestFiles} touch the repo's own code (${Math.round(couplingRatio * 100)}%), ${surface.exercised} of ${surface.total} public callables named by the suite${surface.files === 0 ? " (no public surface recognised)" : ""}`,
     reason: (() => {
       if (testFiles.length === 0) return "no test files anywhere in the tree";
       if (emptyRatio > 0.2)
@@ -1310,6 +1349,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       if (testCases < EXECUTED_TEST_FLOOR) return `only ${testCases} test cases declared`;
       if (couplingRatio < 0.5)
         return `only ${coupledTestFiles} of ${testFiles.length} test files reference the repository's own code`;
+      if (!publicOk)
+        return `the suite names ${surface.exercised} of ${surface.total} public callables across ${surface.files} files; ${publicFloor} are required, so the deliverable is exercised in name only`;
       return undefined;
     })(),
   });
@@ -3788,13 +3829,14 @@ function packageBuild(dir: string, pkg: string): Command | null {
   }
 }
 
-/** Candidate mutants, grouped by the package whose suite would prove them. */
-function mutationGroups(
-  dir: string,
-  files: string[],
-  testFiles: string[],
-  fallback: Command
-): { groups: MutationGroup[]; exercisedCallables: number; treeCallables: number } {
+/**
+ * The source files a test file imports by resolved path.
+ *
+ * Shared by the mutation sample and the public-surface measure: both ask what the
+ * suite is about, and both must answer it the same way, or a file can count toward
+ * one number and not the other.
+ */
+function importedSourceFiles(dir: string, files: string[], testFiles: string[]): Set<string> {
   const known = new Set(files);
   const testSet = new Set(testFiles);
   const imported = new Set<string>();
@@ -3806,6 +3848,17 @@ function mutationGroups(
       if (target !== null && !testSet.has(target)) imported.add(target);
     }
   }
+  return imported;
+}
+
+/** Candidate mutants, grouped by the package whose suite would prove them. */
+function mutationGroups(
+  dir: string,
+  files: string[],
+  testFiles: string[],
+  fallback: Command
+): { groups: MutationGroup[]; exercisedCallables: number; treeCallables: number } {
+  const imported = importedSourceFiles(dir, files, testFiles);
   let exercisedCallables = 0;
   let treeCallables = 0;
   // What the suite exercises is the callables it names, not every callable in a
@@ -4051,6 +4104,166 @@ function callableNames(content: string, file: string): string[] {
     for (const match of content.matchAll(pattern)) names.push(match[1]);
   }
   return Array.from(new Set(names));
+}
+
+/**
+ * What a package offers, by the shape each language exports in.
+ *
+ * The tree-wide callable count beside this one answers a different question: it
+ * counts every definition, so thirty private helpers under ten exported functions
+ * weigh three times the surface a client can call. A number meant to ask whether
+ * the suite exercises the deliverable has to count the deliverable, which is the
+ * public surface, and every ecosystem spells that differently: `export` in ESM,
+ * `module.exports` in CommonJS, a name without a leading underscore in Python
+ * (honouring `__all__` when the module declares one), a capital letter in Go,
+ * `pub fn` in Rust, and `public`/`external` on a Solidity function.
+ *
+ * Recognition is by shape for the same reason the rest of this file is: there is
+ * no parser per language on the host. The cost of that choice is named where the
+ * measure is used, not hidden here.
+ */
+function publicCallables(content: string, file: string): string[] {
+  const ext = extname(file).toLowerCase();
+  const names: string[] = [];
+  if (ext === ".py") {
+    const declared = content.match(/__all__\s*=\s*\[([^\]]*)\]/);
+    if (declared) {
+      for (const m of declared[1].matchAll(/["']([A-Za-z_]\w*)["']/g)) names.push(m[1]);
+      return Array.from(new Set(names));
+    }
+    // Module-level definitions and classes, plus public methods of public
+    // classes: `Serializer.dumps` is API, `Serializer._loads` is not. A method is
+    // recorded as `Class.method` and matched by its bare name later, because a
+    // suite names `dumps`, never `Serializer.dumps`.
+    let classIndent: number | null = null;
+    let className: string | null = null;
+    for (const raw of content.split("\n")) {
+      if (raw.trim() === "") continue;
+      const indent = raw.length - raw.trimStart().length;
+      const line = raw.trim();
+      if (classIndent !== null && indent <= classIndent && !line.startsWith("class ")) {
+        classIndent = null;
+        className = null;
+      }
+      const cls = line.match(/^class\s+([A-Za-z_]\w*)/);
+      if (cls) {
+        classIndent = indent;
+        className = cls[1];
+        if (!cls[1].startsWith("_")) names.push(cls[1]);
+        continue;
+      }
+      const def = line.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)/);
+      if (!def) continue;
+      const isMethod = classIndent !== null && indent > classIndent;
+      if (isMethod) {
+        if (className !== null && !className.startsWith("_") && !def[1].startsWith("_")) {
+          names.push(`${className}.${def[1]}`);
+        }
+      } else if (!def[1].startsWith("_")) {
+        names.push(def[1]);
+      }
+    }
+    return Array.from(new Set(names));
+  }
+  if (ext === ".go") {
+    // Go's export rule is the capital letter. A receiver method is as public as a
+    // package function, so both shapes are read.
+    for (const m of content.matchAll(/^func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)\s*[<(]/gm)) names.push(m[1]);
+    return Array.from(new Set(names));
+  }
+  if (ext === ".rs") {
+    for (const m of content.matchAll(/^\s*pub\s+(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)/gm)) names.push(m[1]);
+    return Array.from(new Set(names));
+  }
+  if (ext === ".sol") {
+    for (const m of content.matchAll(/^\s*function\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*[^;{]*\b(?:external|public)\b/gm)) names.push(m[1]);
+    return Array.from(new Set(names));
+  }
+  // ESM: declarations, default exports, classes, and re-export lists.
+  for (const m of content.matchAll(/\bexport\s+(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g)) names.push(m[1]);
+  // An exported binding is only part of the surface when it is callable: a module
+  // of exported constants offers nothing to call, and counting those names would
+  // make the denominator a count of exports rather than of callables.
+  for (const m of content.matchAll(
+    /\bexport\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|function\b|class\b)/g
+  )) names.push(m[1]);
+  for (const m of content.matchAll(/\bexport\s+(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/g)) names.push(m[1]);
+  for (const m of content.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+    for (const part of m[1].split(",")) {
+      const alias = part.trim().split(/\s+as\s+/).pop()?.trim();
+      if (alias && /^[A-Za-z_$][\w$]*$/.test(alias)) names.push(alias);
+    }
+  }
+  // CommonJS: a library whose whole surface hangs off `module.exports` (express is
+  // one) has no `export` keyword at all, and reading only ESM shapes would call
+  // that package empty rather than measure it.
+  for (const m of content.matchAll(/\bmodule\.exports\s*=\s*(?:function\s+)?([A-Za-z_$][\w$]*)/g)) names.push(m[1]);
+  for (const m of content.matchAll(/\b(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g)) names.push(m[1]);
+  for (const m of content.matchAll(/\bmodule\.exports\s*=\s*\{([^}]*)\}/g)) {
+    for (const part of m[1].split(",")) {
+      const key = part.trim().split(":")[0]?.trim();
+      if (key && /^[A-Za-z_$][\w$]*$/.test(key)) names.push(key);
+    }
+  }
+  return Array.from(new Set(names));
+}
+
+/** Lines that are wholly a comment, dropped before a name is looked for in a suite. */
+function stripCommentLines(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => {
+      const t = line.trim();
+      return !(t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("--"));
+    })
+    .join("\n");
+}
+
+interface PublicSurface {
+  /** Public callables the suite names. */
+  exercised: number;
+  /** Public callables the tree offers, in the files the suite is about. */
+  total: number;
+  /** How many files the measure read, so a refusal can say where it looked. */
+  files: number;
+}
+
+/**
+ * The public surface, and how much of it the suite names.
+ *
+ * Only the files the suite imports by resolved path are measured when the tree has
+ * an import graph, for the reason the mutation sample gives: a demo or an example
+ * that no test touches is not part of what the suite is about, and counting it
+ * would let a tree dilute its own surface. A tree with no relative imports (Go,
+ * Python, Rust) keeps the whole tree, which is how those ecosystems' own test
+ * commands work.
+ */
+function publicSurface(dir: string, files: string[], testFiles: string[]): PublicSurface {
+  const imported = importedSourceFiles(dir, files, testFiles);
+  const considered = imported.size > 0 ? files.filter((f) => imported.has(f)) : files;
+  const testText = stripCommentLines(testFiles.map((t) => readText(join(dir, t)) ?? "").join("\n"));
+  let total = 0;
+  let exercised = 0;
+  let read = 0;
+  for (const file of considered) {
+    // `internal` is a convention the ecosystems agree on: Go refuses an import of
+    // it from outside the module, and a TypeScript `src/internal/` is not the
+    // package's API. Counting it would judge a package on code its clients cannot
+    // reach.
+    if (file.split("/").includes("internal")) continue;
+    const content = readText(join(dir, file));
+    if (content === null) continue;
+    const names = publicCallables(content, file);
+    if (names.length === 0) continue;
+    read += 1;
+    total += names.length;
+    for (const name of names) {
+      const bare = name.split(".").pop() ?? name;
+      const word = new RegExp(`\\b${bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      if (word.test(testText)) exercised += 1;
+    }
+  }
+  return { exercised, total, files: read };
 }
 
 function countCallableLines(dir: string, files: string[]): number {
