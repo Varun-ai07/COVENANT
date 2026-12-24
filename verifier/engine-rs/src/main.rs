@@ -4824,7 +4824,12 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
             }
         }
     }
-    false
+    // Then the counter's own decision, so a shape only it reads is still a start.
+    // The signature branch above cannot read a dotted name, and
+    // `fun String.slug (x: Int) {` is a Kotlin extension function: the counter
+    // names it, so the scan has to see the start or the two disagree about the
+    // denominator.
+    definition_name(&line_chars, 0, ext).is_some()
 }
 
 fn code_lines(text: &str) -> usize {

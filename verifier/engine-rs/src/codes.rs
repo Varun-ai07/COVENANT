@@ -135,6 +135,7 @@ const NOT_A_CODE: &[&str] = &[
     "co_yield",
     "catch",
     "use",
+    "text",
     "if",
     "loop",
     "match",
