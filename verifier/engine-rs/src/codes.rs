@@ -136,6 +136,13 @@ const NOT_A_CODE: &[&str] = &[
     "match",
     "try",
     "while",
+    // C++ and Rust keywords the docs use in backticks, beside the words they
+    // reserve: C++ reserves `co_yield`, not `yield`, and Rust reserves both
+    "co_yield",
+    "yield",
+    // definition keywords, named in the shape comments
+    "fn",
+    "func",
 ];
 
 #[cfg(test)]

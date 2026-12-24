@@ -3669,13 +3669,27 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
     // language's words while this one read the file's, and a JavaScript method
     // named `match` was a callable here and not a callable start there.
     //
-    // Sharing the control-flow rule is not sharing the shape rule, and the
-    // sentence above used to overclaim it: the scan's own return-type pattern
-    // reads neither a leading annotation nor a trailing qualifier, so
-    // `@Override public int size () {` and `void foo () const {` are callables
-    // here and not callable starts there. The divergence moved; it did not close.
+    // Sharing the control-flow rule is not sharing the shape rule, and this port
+    // used to say so as an open divergence: the TypeScript scan's own return-type
+    // pattern read neither a leading annotation nor a trailing qualifier, so
+    // `@Override public int size () {` and `void foo () const {` were callables to
+    // this counter and zero callable starts to that scan. This scan reads the name
+    // before the parameter list, so it always counted both; the engine now reads
+    // this counter's shapes too, and the two agree on the shape as well as the
+    // word. See DEFINITION_SHAPES in verify.ts.
     for start in line_starts(&c) {
         let mut j = skip_blank(&c, start);
+        // A line that opens with a statement word in this language is not a
+        // definition, whatever shape it takes. The typed shape reads `else if (x) {`
+        // as a definition called `if`, and the bare `NAME(...) {` shape reads
+        // `yield (int x) {` as one called `yield` - a definition in C++, a statement
+        // in Rust. The scan has always made this check; the counter did not, so the
+        // two disagreed about exactly the lines the statement table exists for.
+        if let Some((word, _)) = ident_at(&c, j) {
+            if is_statement_word_in(&word, &ext) {
+                continue;
+            }
+        }
         loop {
             let mut advanced = false;
             for kw in ["public", "private", "protected", "static", "async", "readonly"] {
@@ -3841,8 +3855,21 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
 /// prevent, so `new` is a statement word in Java and Kotlin and a modifier in C#.
 fn is_statement_word_in(word: &str, ext: &str) -> bool {
     match word {
-        "return" | "else" | "case" | "do" | "try" | "throw" | "await" | "yield" | "goto"
+        "return" | "else" | "case" | "do" | "try" | "throw" | "await" | "goto"
         | "break" | "continue" => true,
+        // `yield` is reserved in JavaScript, Python, Ruby and Rust, and a legal
+        // identifier in every other language read here: C and C++ reserve
+        // `co_yield` and not `yield`, so `yield (int x) {` is a constructor for a
+        // class called `yield`; Go, Kotlin and Solidity have no such keyword;
+        // Java's `yield` is a restricted identifier that may name a method, C#'s
+        // is contextual, and PHP 7 allows it as a method name. It used to be in
+        // the one list every language shared, which hid that C++ definition from
+        // the scan while the counter counted it - the exclusion #24's floor
+        // forbids, because the language does not reserve the word.
+        "yield" => matches!(
+            ext,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "py" | "rb" | "rs"
+        ),
         "go" | "defer" | "range" | "chan" => ext == "go",
         "new" => matches!(ext, "java" | "kt"),
         _ => false,
@@ -5575,6 +5602,72 @@ mod surface_tests {
         let unread_json = serde_json::to_string(&unread).unwrap();
         assert!(!read_json.contains("evaluated"), "a gate that was read must omit the field: {read_json}");
         assert!(unread_json.contains("\"evaluated\":false"), "an unread gate must say so: {unread_json}");
+    }
+
+    /// The scan reads every shape the counter reads. This port's scan has always
+    /// read the name before the parameter list, so it counted both of these while
+    /// the TypeScript scan did not; the assertion is here because parity compares
+    /// the two scans, and a shape one side reads is a false divergence on every
+    /// tree that carries it.
+    #[test]
+    fn the_scan_reads_every_shape_the_counter_reads() {
+        for (src, file, want) in [
+            ("@Override public int size () {\n    return 1;\n  }\n", "src/X.java", "size"),
+            ("void foo () const {\n  return;\n}\n", "src/x.cpp", "foo"),
+        ] {
+            assert_eq!(callable_names(src, file), vec![want.to_string()], "the counter reads {}", src);
+            assert_eq!(callable_scan(src, file).2, vec![0], "and so does the scan: {}", src);
+        }
+    }
+
+    /// C++ reserves `co_yield`, not `yield`, so `yield (int x) {` is a constructor
+    /// for a class called `yield`. The word sat in the one statement-word list
+    /// every language shared, which hid that definition from the scan while the
+    /// counter counted it - an exclusion hiding a definition in a language that
+    /// allows the word, which #24's floor forbids.
+    #[test]
+    fn yield_is_a_definition_where_the_language_does_not_reserve_it() {
+        let cpp = "yield (int x) {\n  return x;\n}\n";
+        assert_eq!(callable_names(cpp, "src/x.cpp"), vec!["yield".to_string()]);
+        assert_eq!(callable_scan(cpp, "src/x.cpp").2, vec![0], "the scan reads it too");
+        for file in ["src/x.rs", "src/x.py", "src/x.rb", "src/x.js"] {
+            assert!(callable_names(cpp, file).is_empty(), "yield is reserved in {}", file);
+            assert!(callable_scan(cpp, file).2.is_empty(), "yield is not a start in {}", file);
+        }
+        assert_eq!(callable_names(cpp, "src/x.go"), vec!["yield".to_string()], "Go reserves no such word");
+    }
+
+    /// The invariant, pinned rather than described: every shape the counter reads
+    /// is a callable start to the scan. The relation is one-way on purpose - the
+    /// scan reads the `fn`/`func` keyword shapes and a wrapped parameter list,
+    /// which the counter's typed shape cannot - so the Rust case at the end pins
+    /// the one-way part instead of a symmetry the code does not have.
+    #[test]
+    fn every_shape_the_counter_reads_is_a_callable_start() {
+        let shapes = [
+            ("export function scale (bytes) {\n  return bytes;\n}\n", "src/b.js"),
+            ("export const parse = (text) => Number(text);\n", "src/b.js"),
+            ("class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"),
+            ("@Override public int size () {\n  return 1;\n}\n", "src/X.java"),
+            ("void foo () const {\n  return;\n}\n", "src/x.cpp"),
+            ("yield (int x) {\n  return x;\n}\n", "src/x.cpp"),
+            ("int main (void) {\n  return 0;\n}\n", "src/m.c"),
+            ("private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"),
+            ("def scale (bytes):\n    return bytes\n", "src/b.py"),
+        ];
+        for (src, file) in shapes {
+            let names = callable_names(src, file);
+            assert!(!names.is_empty(), "the counter reads a callable in {}", file);
+            assert_eq!(
+                callable_scan(src, file).2.len(),
+                names.len(),
+                "the scan reads the same number of callable starts in {}",
+                file
+            );
+        }
+        let rust = "fn pick(x: u32) -> u32 {\n  return x;\n}\n";
+        assert!(callable_names(rust, "src/pick.rs").is_empty(), "the counter's typed shape cannot read it");
+        assert_eq!(callable_scan(rust, "src/pick.rs").2, vec![0], "the scan's keyword shape can");
     }
 
     /// `new` is a modifier in C# and a statement word in Java, and one list would

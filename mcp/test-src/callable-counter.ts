@@ -207,6 +207,81 @@ test("a definition with a trailing qualifier or a leading annotation is a callab
   assert.deepEqual(callableNames("void foo () const noexcept override {\n}", "src/x.cpp"), ["foo"]);
 });
 
+test("the scan reads every shape the counter reads", () => {
+  // #28 made both counters share the control-flow rule and left the shape rule
+  // split: the scan's own return-type pattern read neither a leading annotation
+  // nor a trailing qualifier, so both of these were callables to the counter and
+  // zero callable starts to the scan. No start line means no logic line and
+  // nothing for mutation to draw from - the word-list defect one layer down.
+  const annotated = "@Override public int size () {\n    return 1;\n  }\n";
+  const qualified = "void foo () const {\n  return;\n}\n";
+  for (const [source, file] of [
+    [annotated, "src/X.java"],
+    [qualified, "src/x.cpp"],
+  ] as [string, string][]) {
+    const names = callableNames(source, file);
+    assert.equal(names.length, 1, `the counter reads one callable in ${file}`);
+    const scan = callableScan(source, file);
+    assert.deepEqual(scan.starts, [0], `the scan reads the same definition in ${file}`);
+    assert.equal(scan.count, 2, "the definition and its body line are both logic");
+    assert.deepEqual(scan.bodies, [1], "and the body line is a place mutation may draw from");
+  }
+});
+
+test("every shape the counter reads is a callable start to the scan", () => {
+  // The invariant, pinned rather than described: a definition the counter counts
+  // is never zero callable starts to the scan. The other direction is open on
+  // purpose - the scan reads the `fn`/`func` keyword shapes and a wrapped
+  // parameter list, which the counter's typed shape cannot - so the relation is
+  // one-way and the Rust case at the end pins the one-way part instead of
+  // asserting a symmetry the code does not have.
+  const shapes: [string, string][] = [
+    ["export function scale (bytes) {\n  return bytes;\n}\n", "src/b.js"],
+    ["export const parse = (text) => Number(text);\n", "src/b.js"],
+    ["class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"],
+    ["@Override public int size () {\n  return 1;\n}\n", "src/X.java"],
+    ["void foo () const {\n  return;\n}\n", "src/x.cpp"],
+    ["yield (int x) {\n  return x;\n}\n", "src/x.cpp"],
+    ["int main (void) {\n  return 0;\n}\n", "src/m.c"],
+    ["private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"],
+    ["def scale (bytes):\n    return bytes\n", "src/b.py"],
+  ];
+  for (const [source, file] of shapes) {
+    const names = callableNames(source, file);
+    assert.ok(names.length > 0, `the counter reads a callable in ${file}`);
+    assert.equal(
+      callableScan(source, file).starts.length,
+      names.length,
+      `the scan reads the same number of callable starts in ${file}`
+    );
+  }
+  // And the one-way part: a Rust definition carries its return type after the
+  // parameter list, so the counter's typed shape cannot read it while the scan's
+  // keyword shape can. Pinned so a later symmetry fix cannot drop it from the
+  // scan, which is the denominator mutation draws from.
+  const rust = "fn pick(x: u32) -> u32 {\n  return x;\n}\n";
+  assert.deepEqual(callableNames(rust, "src/pick.rs"), [], "the counter's typed shape cannot read it");
+  assert.deepEqual(callableScan(rust, "src/pick.rs").starts, [0], "the scan's keyword shape can");
+});
+
+test("yield is a definition where the language does not reserve the word", () => {
+  // C++ reserves `co_yield`, not `yield`, so this is a constructor for a class
+  // called `yield`. `yield` sat in the one statement-word list every language
+  // shared, so the counter counted it and the scan did not - an exclusion hiding
+  // a definition in a language that allows the word, which #24's floor forbids.
+  const cpp = "yield (int x) {\n  return x;\n}\n";
+  assert.deepEqual(callableNames(cpp, "src/x.cpp"), ["yield"]);
+  assert.deepEqual(callableScan(cpp, "src/x.cpp").starts, [0], "the scan reads it too");
+  // Where the word is reserved it opens a statement, and a statement is not a
+  // definition there. Rust is in that list; C, Go, Java and C# are not.
+  for (const file of ["src/x.rs", "src/x.py", "src/x.rb", "src/x.js"]) {
+    assert.deepEqual(callableNames(cpp, file), [], `yield is reserved in ${file}`);
+    assert.deepEqual(callableScan(cpp, file).starts, [], `yield is not a callable start in ${file}`);
+  }
+  assert.deepEqual(callableNames(cpp, "src/x.go"), ["yield"], "Go reserves no such word");
+  assert.deepEqual(callableNames("int yield (int x) {\n  return x;\n}\n", "src/X.java"), ["yield"], "Java's yield may name a method");
+});
+
 test("new is a modifier in C# and a statement word in Java", () => {
   // One list cannot be right about both: `new public void Foo () {` is a real
   // C# definition that hides a base member, and `new Runnable () {` is a Java

@@ -3718,8 +3718,56 @@ export function testSubstanceOutcome(
  * about one of them, and an exclusion that hides a definition is the failure this
  * whole family of checks exists to prevent.
  */
+/**
+ * The words every language read here reserves, so none of them can name a
+ * definition in any of them.
+ */
+const STATEMENT_WORDS_EVERYWHERE = [
+  "return",
+  "else",
+  "case",
+  "do",
+  "try",
+  "throw",
+  "await",
+  "goto",
+  "break",
+  "continue",
+];
+
+/**
+ * The languages that reserve `yield` outright.
+ *
+ * JavaScript reserves it, Python and Ruby make it a keyword, and Rust keeps it
+ * in its reserved-for-future-use list. Every other language read here allows it
+ * as an identifier: C and C++ reserve `co_yield` and not `yield`, so
+ * `yield (int x) {` is a constructor for a class called `yield`; Go, Kotlin and
+ * Solidity have no such keyword at all; Java's `yield` is a restricted
+ * identifier that may name a method; C#'s is contextual; and PHP 7 allows it as
+ * a method name.
+ *
+ * `yield` used to sit in the one list every language shared, which hid exactly
+ * that C++ definition from the scan while the counter counted it - the exclusion
+ * #24's floor forbids, since the language does not reserve the word.
+ */
+const YIELD_RESERVED = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".jsx",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".py",
+  ".rb",
+  ".rs",
+]);
+
 function statementWords(ext: string): readonly string[] {
-  const common = ["return", "else", "case", "do", "try", "throw", "await", "yield", "goto", "break", "continue"];
+  const common = YIELD_RESERVED.has(ext)
+    ? [...STATEMENT_WORDS_EVERYWHERE, "yield"]
+    : STATEMENT_WORDS_EVERYWHERE;
   switch (ext) {
     case ".go":
       return ["go", "defer", "range", "chan", ...common];
@@ -3756,7 +3804,14 @@ function isCallableStart(line: string, file: string): boolean {
   // language. Without this the per-language change would have counted them.
   const leading = leadingWord(line);
   if (leading !== null && statementWords(ext).includes(leading)) return false;
-  return CALLABLE_START.some((re) => re.test(line));
+  if (CALLABLE_START.some((re) => re.test(line))) return true;
+  // Then the counter's own shapes, through the counter's own decision. A shape
+  // only the counter knows is a definition with no start line here: its body
+  // lines are not logic, and mutation has nothing to draw from there. The typed
+  // shape was exactly that - `@Override public int size () {` and
+  // `void foo () const {` were callables to the counter and zero callable starts
+  // to the scan - so the scan asks the counter what a line defines.
+  return definitionName(line, file) !== null;
 }
 
 /** A line that carries code: not blank, not a comment, not punctuation alone. */
@@ -4379,6 +4434,67 @@ async function mutationEvidence(
 }
 
 /**
+ * The shapes a definition takes, as one list both counters read.
+ *
+ * These are the four shapes the name counter reads: `function NAME (`, a lambda
+ * bound to a name, `modifier* NAME(...) {`, and the typed shape. They live here
+ * rather than inside the counter because the logic-line scan reads this same list
+ * through `definitionName`: a shape only the counter knows is a definition with
+ * no start line to the scan, so its body lines are not logic and mutation has
+ * nothing to draw from there. The typed shape was exactly that until now.
+ *
+ * The scan reads more than this list - the keyword shapes (`fn`, `func`) and a
+ * wrapped parameter list are in CALLABLE_START and not here - because a Rust or
+ * Go definition puts its return type after the parameter list, which the typed
+ * shape cannot read. The relation is one-way on purpose: every shape the counter
+ * reads is a callable start, and the extra shapes only ever add to the scan.
+ */
+const DEFINITION_SHAPES = [
+  /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/,
+  /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/,
+  /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/,
+  TYPED_DEFINITION,
+];
+
+/** Python's one definition shape: its blocks are indented, so no brace shape applies. */
+const PY_DEFINITION = /^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/;
+
+/** The shapes a file of this language may define, by its extension. */
+function definitionShapes(ext: string): readonly RegExp[] {
+  return ext === ".py" ? [PY_DEFINITION] : DEFINITION_SHAPES;
+}
+
+/**
+ * The name a line defines, by the shapes this language's files use.
+ *
+ * One decision, read by both counters: `callableNames` collects the name and
+ * `isCallableStart` asks only whether there is one, so the two cannot disagree
+ * about a line they both read. The guards are the counter's own, and each has a
+ * failure behind it:
+ *
+ * - a control-flow line is not a definition (`while (value >= 1024) {`);
+ * - a line that opens with a statement word in this language is not one, whatever
+ *   shape it takes: the typed shape reads `else if (x) {` as a definition called
+ *   `if`, and the bare `NAME(...) {` shape reads `yield (int x) {` as one called
+ *   `yield`, which is a definition in C++ and a statement in Rust;
+ * - and the name the typed shape captures is checked the same way, because the
+ *   name sits past the first word and the leading-word check cannot see it.
+ */
+function definitionName(line: string, file: string): string | null {
+  const ext = extname(file).toLowerCase();
+  if (line === "" || isControlFlowLine(line, file)) return null;
+  const leading = leadingWord(line);
+  if (leading !== null && statementWords(ext).includes(leading)) return null;
+  for (const pattern of definitionShapes(ext)) {
+    const match = line.match(pattern);
+    if (match === null) continue;
+    if (isControlFlowWord(match[1], file)) continue;
+    return match[1];
+  }
+  return null;
+}
+
+/**
  * The names a source file defines as callables, in source order.
  *
  * Exported for the tests: the counter is text-only, so the way to pin it is to
@@ -4397,35 +4513,19 @@ async function mutationEvidence(
  * this one read the file's, and a JavaScript method named `match` was a callable
  * here and not a callable start there.
  *
- * One thing that does not follow, and is worth saying because the sentence above
- * used to overclaim it: sharing the control-flow rule is not sharing the shape
- * rule. CALLABLE_START has its own return-type pattern, which reads neither a
- * leading annotation nor a trailing qualifier, so `@Override public int size () {`
- * and `void foo () const {` are callables here and not callable starts there. The
- * divergence moved from the word list to the shape list; it did not close.
+ * They also share one shape rule, which they used to not: the scan read
+ * CALLABLE_START, whose return-type pattern reads neither a leading annotation
+ * nor a trailing qualifier, so `@Override public int size () {` and
+ * `void foo () const {` were callables here and zero callable starts there - the
+ * same defect as the word list, one layer down. Both now read DEFINITION_SHAPES
+ * through `definitionName`, so a definition this function names is always a
+ * callable start to the scan.
  */
 export function callableNames(content: string, file: string): string[] {
-  const ext = extname(file).toLowerCase();
   const names: string[] = [];
-  const patterns =
-    ext === ".py"
-      ? [/^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/]
-      : [
-          /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/,
-          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/,
-          /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/,
-          TYPED_DEFINITION,
-        ];
   for (const raw of content.split("\n")) {
-    const line = raw.trim();
-    if (line === "" || isControlFlowLine(line, file)) continue;
-    const leading = leadingWord(line);
-    for (const pattern of patterns) {
-      const match = line.match(pattern);
-      if (!match) continue;
-      if (pattern === TYPED_DEFINITION && leading !== null && statementWords(ext).includes(leading)) continue;
-      if (!isControlFlowWord(match[1], file)) names.push(match[1]);
-    }
+    const name = definitionName(raw.trim(), file);
+    if (name !== null) names.push(name);
   }
   return Array.from(new Set(names));
 }
