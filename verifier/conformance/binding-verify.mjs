@@ -5,7 +5,9 @@
  * to a task must be refused rather than scored.
  *
  * Builds an honest pair and a forged pair from this checkout, then asserts the
- * refusal each one gets.
+ * refusal each one gets. A refusal is a result document, not an error: the cases
+ * whose answer is one are checked for the band, the score and the empty gate list
+ * as well as the code, because a caller routes on all of them.
  *
  *   node verifier/conformance/binding-verify.mjs [--bin PATH]
  */
@@ -72,13 +74,34 @@ const CASES = [
   ["wrong task", { op: "verify", attestation: honest, expect: { ...expect, taskId: "43" }, repoPath: ROOT }, "task"],
 ];
 
+// The cases whose answer is a refusal document rather than an error: band
+// inconclusive, 45, no gates, one refusal carrying the code. A caller that gets an
+// error instead cannot tell "this binary does not judge that" from "the verifier
+// broke", and retries or gives up where it should route to another engine.
+const REFUSALS = new Set(["signer_recovery_not_supported"]);
+
 let ok = true;
 for (const [name, request, want] of CASES) {
   const answer = call(request);
-  const got = answer.ok ? "ok" : String(answer.error ?? answer.refusal);
-  const pass = want === "task" ? /names task 42, not 43/.test(got) : got.startsWith(want);
+  const got = answer.ok ? "ok" : String(answer.refusals?.[0]?.code ?? answer.error ?? answer.refusal);
+  let pass = want === "task" ? /names task 42, not 43/.test(got) : got.startsWith(want);
+  let note = "";
+  if (REFUSALS.has(want)) {
+    const shape =
+      answer.band === "inconclusive" &&
+      answer.verdict?.score === 45 &&
+      answer.verdict?.passed === false &&
+      Array.isArray(answer.gates) &&
+      answer.gates.length === 0 &&
+      answer.refusals?.length === 1 &&
+      answer.error === undefined;
+    if (!shape) {
+      pass = false;
+      note = ` (not a refusal document: band ${answer.band}, score ${answer.verdict?.score}, gates ${JSON.stringify(answer.gates)}, error ${JSON.stringify(answer.error)})`;
+    }
+  }
   ok = ok && pass;
-  console.log(`${name.padEnd(36)} ${pass ? "ok  " : "FAIL"} ${got.slice(0, 90)}`);
+  console.log(`${name.padEnd(36)} ${pass ? "ok  " : "FAIL"} ${got.slice(0, 90)}${note}`);
 }
 console.log("");
 console.log(ok ? "every binding refusal behaves" : "MISMATCH");

@@ -23,12 +23,14 @@
 //!      reason code. A refusal is a result, not an absence: a criterion or a
 //!      guard that could not be checked is named, so it cannot pass silently.
 //!
-//! Status: skeleton. The gates that need no sandbox are implemented; the ones
-//! that execute worker code are declared and refuse with `not_implemented`
-//! rather than pretending. Parity with the TypeScript engine is therefore not
-//! green yet, and `conformance/parity.mjs` reports exactly which cases differ.
+//! Status: the gates that need no sandbox are implemented, and the ones that run
+//! worker code run it in a namespace; a host with no namespace refuses by name
+//! rather than scoring. Parity with the TypeScript engine is measured rather than
+//! asserted, and `conformance/parity.mjs` reports exactly which cases differ.
 
 mod binding;
+#[cfg(test)]
+mod codes;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1090,6 +1092,80 @@ fn finish(
     refusals: Vec<Refusal>,
     metrics: BTreeMap<String, serde_json::Value>,
 ) -> Result_ {
+    let deliverable_hash = if job.task.deliverable_hash.is_empty() {
+        tree_hash.to_string()
+    } else {
+        job.task.deliverable_hash.clone()
+    };
+    document(
+        &job.job_id,
+        &job.policy,
+        &job.task.id,
+        &job.task.worker,
+        &deliverable_hash,
+        tree_hash,
+        band,
+        score,
+        gates,
+        signals,
+        refusals,
+        metrics,
+    )
+}
+
+/// The document a caller gets when the answer is "not judged": band
+/// inconclusive, the inconclusive score, no gates, and the code in `refusals[]`.
+///
+/// `score()` reaches it through `finish`. A mode with no `Job` of its own calls it
+/// directly - `binding` is handed an attestation, not a job - so a refusal is the
+/// same document whichever mode produced it. An error string is not a verdict: a
+/// caller that reads one cannot tell "this engine does not judge that" from "the
+/// verifier broke", and retries or gives up where it should route to an engine
+/// that can judge it.
+pub(crate) fn refusal_document(
+    job_id: &str,
+    policy: &str,
+    task_id: &str,
+    worker: &str,
+    deliverable_hash: &str,
+    code: &'static str,
+    detail: &str,
+) -> serde_json::Value {
+    let result = document(
+        job_id,
+        policy,
+        task_id,
+        worker,
+        deliverable_hash,
+        // Nothing was walked, so there is no tree hash to report.
+        "",
+        Band::Inconclusive,
+        INCONCLUSIVE_SCORE,
+        Vec::new(),
+        Vec::new(),
+        vec![Refusal { code, detail: detail.to_string(), path: None, line: None }],
+        BTreeMap::new(),
+    );
+    serde_json::to_value(result).expect("a result document serialises")
+}
+
+/// The one place a result document is assembled, so every refusal in every mode
+/// is the same shape.
+#[allow(clippy::too_many_arguments)]
+fn document(
+    job_id: &str,
+    policy: &str,
+    task_id: &str,
+    worker: &str,
+    deliverable_hash: &str,
+    tree_hash: &str,
+    band: Band,
+    score: u16,
+    gates: Vec<Gate>,
+    signals: Vec<Signal>,
+    refusals: Vec<Refusal>,
+    metrics: BTreeMap<String, serde_json::Value>,
+) -> Result_ {
     // The number and the verdict must never disagree with the on-chain threshold.
     let passed = match band {
         Band::Pass => true,
@@ -1099,20 +1175,16 @@ fn finish(
     debug_assert_eq!(passed, score >= VERDICT_THRESHOLD);
 
     let mut result = Result_ {
-        job_id: job.job_id.clone(),
+        job_id: job_id.to_string(),
         engine: EngineInfo {
             version: ENGINE_VERSION.into(),
-            policy: job.policy.clone(),
+            policy: policy.to_string(),
             manifest_hash: manifest_hash(),
         },
         verdict: Verdict {
-            task_id: job.task.id.clone(),
-            worker: job.task.worker.clone(),
-            deliverable_hash: if job.task.deliverable_hash.is_empty() {
-                tree_hash.to_string()
-            } else {
-                job.task.deliverable_hash.clone()
-            },
+            task_id: task_id.to_string(),
+            worker: worker.to_string(),
+            deliverable_hash: deliverable_hash.to_string(),
             score,
             nonce: 0,
             issued_at: now_secs(),

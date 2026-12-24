@@ -478,8 +478,36 @@ fn tree_id_of(repo: &Path, commit: &str, path: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// What the checks add up to.
+///
+/// `Err` from `verify` is a record that fails a check: something about the record
+/// is wrong. This is the other answer - every check a keyless binary can make
+/// passed, and the last one is a capability this binary does not carry. That is
+/// not a fault in the record and it is not a pass, so it is named rather than
+/// returned as an error: a caller reading an error cannot tell the two apart, and
+/// retries or gives up where it should route to an engine that can do the work.
+pub enum Outcome {
+    /// Every check this binary can make passed.
+    ///
+    /// Nothing constructs this today: the last check is the one this binary
+    /// cannot make, so a sound record comes back `NotJudged` until signer
+    /// recovery lands. It is named now so the third answer has a shape then,
+    /// and so a caller reads three answers rather than two.
+    #[allow(dead_code)]
+    Verified,
+    /// Not judged. Carries the code a caller routes on, and the record's identity
+    /// so the refusal document can name what it refused.
+    NotJudged {
+        code: &'static str,
+        detail: String,
+        task_id: String,
+        worker: String,
+        deliverable_hash: String,
+    },
+}
+
 /// Every check a stranger can make without recovering a signature.
-pub fn verify(attestation: &str, expect: &Expect, waiver: &Waiver, repo: Option<&Path>) -> Result<(), String> {
+pub fn verify(attestation: &str, expect: &Expect, waiver: &Waiver, repo: Option<&Path>) -> Result<Outcome, String> {
     let a = decode(attestation).map_err(|e| e.to_string())?;
     // Fail closed. An attestation that is not bound to a task is exactly the hole
     // this module exists to close, so no expectation is a refusal, not a default.
@@ -540,8 +568,20 @@ pub fn verify(attestation: &str, expect: &Expect, waiver: &Waiver, repo: Option<
             a.s.artifact_hash
         ));
     }
-    // Recovering the signer needs secp256k1, which this binary does not carry.
-    Err("signer_recovery_not_supported: the fields and the tree check out, but this binary cannot recover an ECDSA signer".into())
+    // Recovering the signer needs secp256k1, which this binary does not carry. The
+    // record is sound as far as this binary can see, so this is "not judged" and
+    // not a fault in it: a caller that needs the signer recovered routes to an
+    // engine that can recover one, instead of retrying this one or giving up.
+    Ok(Outcome::NotJudged {
+        code: "signer_recovery_not_supported",
+        detail: format!(
+            "every field and the tree check out for task {}, but this binary cannot recover an ECDSA signer, so authorship is not judged here; the escrow recovers it on chain, in CovenantEscrow._validateAttestation",
+            a.s.task_id
+        ),
+        task_id: a.s.task_id.clone(),
+        worker: a.s.worker.clone(),
+        deliverable_hash: a.attestation_hash.clone(),
+    })
 }
 
 /// The `binding` mode: one JSON request on stdin, one JSON answer on stdout.
@@ -590,7 +630,15 @@ pub fn run(request: &Value) -> Value {
             let waiver: Waiver = serde_json::from_value(request.get("waiver").cloned().unwrap_or(Value::Null)).unwrap_or_default();
             let repo = request.get("repoPath").and_then(|v| v.as_str()).map(Path::new);
             match verify(attestation, &expect, &waiver, repo) {
-                Ok(()) => serde_json::json!({ "ok": true }),
+                Ok(Outcome::Verified) => serde_json::json!({ "ok": true }),
+                // A refusal is a result document, not an error: band, score, gates
+                // and the code a caller routes on, in the shape a scored refusal
+                // returns. A binding request names no job and no policy, so both
+                // are empty; the record's own hash is what the escrow stores, and
+                // it is in the verdict.
+                Ok(Outcome::NotJudged { code, detail, task_id, worker, deliverable_hash }) => {
+                    crate::refusal_document("", "", &task_id, &worker, &deliverable_hash, code, &detail)
+                }
                 Err(e) => serde_json::json!({ "ok": false, "error": e }),
             }
         }
@@ -601,6 +649,79 @@ pub fn run(request: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::INCONCLUSIVE_SCORE;
+
+    fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A record whose fields and tree check out is refused as "not judged", not
+    /// reported as an error.
+    ///
+    /// The caller used to get `{"ok":false,"error":"signer_recovery_not_supported: ..."}`,
+    /// which cannot be told apart from the verifier breaking: a caller reading it
+    /// retries or gives up where it should route to an engine that can recover a
+    /// signer. It now gets the document every other refusal returns - the band,
+    /// the score, the empty gate list and the code in `refusals[]` - so the three
+    /// answers (passed, not judged, this record is wrong) are told apart by shape.
+    #[test]
+    fn signer_recovery_is_a_refusal_document_not_an_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let head = match git(&root, &["rev-parse", "HEAD"]) {
+            Ok(head) => head,
+            Err(e) => {
+                eprintln!("no git checkout here ({e}); the tree-id check needs one, so there is nothing to prove");
+                return;
+            }
+        };
+        let tree = git(&root, &["rev-parse", "HEAD^{tree}"]).expect("HEAD has a tree");
+        let (task_id, chain_id, escrow) = ("42", 84532, "0x1111111111111111111111111111111111111111");
+        let attestation = encode(&DeliverableInput {
+            repo_url: "https://github.com/Varun-ai07/COVENANT".into(),
+            commit: head,
+            task_id: Some(task_id.into()),
+            chain_id: Some(chain_id),
+            escrow: Some(escrow.into()),
+            worker: Some("0x2222222222222222222222222222222222222222".into()),
+            path: Some(String::new()),
+            artifact_hash: Some(hex_of(&keccak(tree.to_lowercase().as_bytes()))),
+            key_material: Some("0x04deadbeef".into()),
+            key_scheme: Some(2),
+            issued_at: Some("1797784008".into()),
+            worker_signature: Some("0x1234".into()),
+        });
+        let answer = run(&serde_json::json!({
+            "op": "verify",
+            "attestation": attestation,
+            "expect": { "taskId": task_id, "chainId": chain_id, "escrow": escrow },
+            "repoPath": root.to_string_lossy(),
+        }));
+        assert!(answer.get("error").is_none(), "a refusal is not an error: {answer}");
+        assert!(
+            answer.get("ok").is_none(),
+            "the answer is the verdict document itself, not an envelope around one: {answer}"
+        );
+        assert_eq!(answer["band"], "inconclusive", "a capability this binary lacks is not judged: {answer}");
+        assert_eq!(answer["verdict"]["score"], INCONCLUSIVE_SCORE);
+        assert_eq!(answer["verdict"]["passed"], false, "an unjudged record must not carry a passing verdict");
+        assert_eq!(answer["gates"].as_array().map(Vec::len), Some(0), "no gate was evaluated, so none may be reported");
+        assert_eq!(
+            answer["refusals"]
+                .as_array()
+                .map(|r| r.iter().map(|x| x["code"].as_str().unwrap_or("")).collect::<Vec<_>>()),
+            Some(vec!["signer_recovery_not_supported"]),
+            "the code is what a caller routes on, so it is the contract: {answer}"
+        );
+    }
 
     #[test]
     fn keccak_matches_the_known_vector() {
