@@ -102,11 +102,15 @@ test("a C tree of forty functions with two named is not reported as passing the 
         const result = await scoreRepository(dir, { repoUrl: "case:c-surface", install: false });
         const gate = result.gates.find((g) => g.id === "test_substance");
         assert.ok(gate, "the report carries a test_substance gate");
-        assert.equal(gate.evaluated, false, `the surface clause was not evaluated: ${gate.detail}`);
-        assert.equal(gate.passed, false, "a gate that could not be evaluated is not a pass");
+        // This tree fails a clause the gate can read - no test file touches the C it
+        // is testing - so the gate was evaluated and it failed. It must keep that
+        // finding rather than being upgraded to "could not be evaluated"; the tree
+        // whose readable clauses all pass is the next test.
+        assert.equal(gate.evaluated, undefined, `the gate was read and failed: ${gate.detail}`);
+        assert.equal(gate.passed, false, "a gate that failed a clause it could read is not a pass");
         assert.match(gate.detail, /public surface not measured: \.c/);
         assert.ok((result.refusals ?? []).some((r) => r.code === "public_surface_not_measured"), `the run carries the refusal code: ${JSON.stringify(result.refusals)}`);
-        assert.notEqual(result.band, "pass", "a tree whose surface was not measured is not passed");
+        assert.equal(result.band, "fail", "it failed a clause that was read, so the band is fail, not inconclusive");
         // Nothing that was judged is thrown away: the build compiled, the suite ran,
         // and the assertions were real.
         for (const id of ["build", "tests_execute", "assertions"]) {
@@ -115,6 +119,64 @@ test("a C tree of forty functions with two named is not reported as passing the 
         }
         assert.equal(result.metrics.public_callables, 0);
         assert.equal(result.metrics.public_surface_unread, ".c");
+    }
+    finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+test("an unread surface does not upgrade a gate that failed on something it could read", async () => {
+    // The defect this pins: marking the whole gate unevaluated because one clause
+    // went unread turned "1 of 2 test files contain no code" - a finding the client
+    // can act on - into "the gate could not be evaluated". The gate measured that
+    // clause; it has to keep counting it. Only a tree whose readable clauses all
+    // pass gets the third answer.
+    const dir = mkdtempSync(join(tmpdir(), "covenant-c-surface-empty-"));
+    try {
+        const functions = [];
+        for (let i = 0; i < 40; i += 1)
+            functions.push(`int f${i}(int x) { return x + ${i}; }`);
+        tree(dir, {
+            "README.md": "# calc\n\nForty C functions, a suite that names two, and one empty test file.\n",
+            "src/calc.c": `#include <stddef.h>\n\n${functions.join("\n")}\n`,
+            Makefile: ["build:", "\tcc -c -o calc.o src/calc.c", "", "test: build", "\tcc -o calc_test test/calc_test.c calc.o", "\t./calc_test", ""].join("\n"),
+            "test/empty.c": "",
+            "test/calc_test.c": [
+                "#include <assert.h>",
+                "#include <stdio.h>",
+                "",
+                "extern int f1(int x);",
+                "extern int f2(int x);",
+                "",
+                "static void adds(void) {",
+                "  assert(f1(1) == 2);",
+                "  assert(f2(1) == 3);",
+                "}",
+                "",
+                "static int count = 0;",
+                "",
+                "static void test(const char *name, void (*fn)(void)) {",
+                "  count += 1;",
+                "  fn();",
+                '  printf("ok %d - %s\\n", count, name);',
+                "}",
+                "",
+                "int main(void) {",
+                '  test("adds", adds);',
+                '  printf("# pass %d\\n", count);',
+                '  printf("# fail 0\\n");',
+                "  return 0;",
+                "}",
+                "",
+            ].join("\n"),
+        });
+        const result = await scoreRepository(dir, { repoUrl: "case:c-surface-empty", install: false });
+        const gate = result.gates.find((g) => g.id === "test_substance");
+        assert.ok(gate, "the report carries a test_substance gate");
+        assert.equal(gate.evaluated, undefined, "the gate was read on a clause that failed, so it is not unevaluated");
+        assert.equal(gate.passed, false, "a gate that failed a clause it could read is not a pass");
+        assert.match(gate.detail, /public surface not measured: \.c/, "the unread language is still named in the detail");
+        assert.equal(result.band, "fail", "a tree that failed a readable clause keeps its fail band");
+        assert.ok(result.score > 0, "and its partial credit");
     }
     finally {
         rmSync(dir, { recursive: true, force: true });

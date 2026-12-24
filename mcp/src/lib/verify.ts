@@ -1371,20 +1371,25 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // the fraud. The ratio is what the gate reads, and empty files never count
   // toward the assertion floor in the first place.
   const emptyRatio = testFiles.length > 0 ? emptyTestFiles / testFiles.length : 1;
+  // The clauses this gate can actually read, computed once. An unread surface
+  // must not upgrade a gate that failed on something it could read: turning
+  // "1 of 2 test files contain no code" into "could not be evaluated" is the
+  // third answer used as an excuse, and it loses the finding the client needs.
+  // Only when every readable clause passes does the unread one decide the band.
+  const restOk =
+    testFiles.length > 0 &&
+    emptyRatio <= 0.2 &&
+    testCases >= EXECUTED_TEST_FLOOR &&
+    couplingRatio >= 0.5;
   gates.push({
     id: "test_substance",
-    // `evaluated: false` is the honest third answer. A gate whose public-surface
-    // clause could not be read is not a pass and not a failure: it says which
-    // language went unread, keeps every number it did measure, and the run refuses
-    // to call the result a pass.
-    evaluated: !surfaceUnmeasured,
-    passed:
-      !surfaceUnmeasured &&
-      testFiles.length > 0 &&
-      emptyRatio <= 0.2 &&
-      testCases >= EXECUTED_TEST_FLOOR &&
-      couplingRatio >= 0.5 &&
-      publicOk,
+    // `evaluated: false` is the honest third answer, and it is omitted when the
+    // gate was read so both engines describe a run the same way. A gate whose
+    // public-surface clause could not be read is not a pass and not a failure: it
+    // says which language went unread, keeps every number it did measure, and the
+    // run refuses to call the result a pass.
+    ...(surfaceUnmeasured && restOk ? { evaluated: false } : {}),
+    passed: restOk && publicOk,
     weight: GATE_WEIGHTS.test_substance,
     detail: `${testFiles.length} test files, ${emptyTestFiles} empty, ${testCases} test cases, ${coupledTestFiles} touch the repo's own code (${Math.round(couplingRatio * 100)}%), ${surface.exercised} of ${surface.total} public callables named by the suite${
       surfaceUnmeasured

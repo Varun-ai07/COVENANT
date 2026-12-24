@@ -161,10 +161,20 @@ struct Gate {
     /// opposed to being evaluated and failed. The engine then refuses to call the
     /// run a pass without discarding the gates it did read. Omitted from JSON when
     /// every clause was read.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ///
+    /// The predicate is `is_true`, not `Not::not`: `skip_serializing_if` skips when
+    /// the predicate returns true, so `Not::not` skipped the field exactly when it
+    /// was FALSE and emitted `evaluated: true` on every gate that was read. A
+    /// consumer routing on `evaluated === false` then saw a plain failed gate.
+    #[serde(skip_serializing_if = "is_true")]
     evaluated: bool,
     weight: u8,
     detail: String,
+}
+
+/// The serde predicate for a field that is omitted only when it is true.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Serialize)]
@@ -963,19 +973,24 @@ fn score(job: &Job) -> Result<Result_, String> {
     });
     let empty_ratio = if test_files == 0 { 1.0 } else { empty_files as f64 / test_files as f64 };
     let coupling = if test_files == 0 { 0.0 } else { coupled_files as f64 / test_files as f64 };
+    // The clauses this gate can read, computed once. An unread surface must not
+    // upgrade a gate that failed on something it could read: "1 of 2 test files
+    // contain no code" turning into "could not be evaluated" loses the finding.
+    let rest_ok = test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5;
     gates.push(Gate {
-        // `evaluated: false` is the honest third answer: a gate whose public-surface
-        // clause could not be read is not a pass and not a failure. It says which
-        // language went unread, keeps every number it did measure, and the run
-        // refuses to call the result a pass.
-        evaluated: !surface_unmeasured,
+        // `evaluated: false` is the honest third answer, and it is only reached when
+        // every readable clause passed: a gate whose public-surface clause could not
+        // be read is not a pass and not a failure. It says which language went
+        // unread, keeps every number it did measure, and the run refuses to call the
+        // result a pass.
+        evaluated: !(surface_unmeasured && rest_ok),
         id: "test_substance",
         // The public surface is part of what this gate is for. A suite that names
         // two callables of forty is exercised in name only, and this gate is where
         // that is refused; the tree-wide fraction code_substance states cannot
         // carry the rule, because it counts private helpers and control-flow
         // keywords and so cannot fall as low as a thin surface should.
-        passed: !surface_unmeasured && test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5 && public_ok,
+        passed: rest_ok && public_ok,
         weight: weight("test_substance"),
         detail: test_substance_detail(test_files, empty_files, test_cases, coupled_files, &surface),
     });
@@ -5471,6 +5486,22 @@ mod surface_tests {
         assert!(callable_names("defer func () {\n}", "src/x.go").is_empty(), "a defer");
         assert!(callable_names("return func () {\n}", "src/x.go").is_empty(), "returning a closure");
         assert!(callable_names("new Runnable () {\n}", "src/X.java").is_empty(), "an anonymous class");
+    }
+
+    /// The serde predicate was `Not::not`, which skips the field when it is FALSE -
+    /// so the binary emitted `evaluated: true` on every gate it read and dropped the
+    /// field exactly on the unread clause, the inverse of what the field means and of
+    /// the TypeScript shape. Nothing in the tree serialized a Gate, and parity only
+    /// compares failed gate ids and detail strings, so a round trip is the only thing
+    /// that catches it.
+    #[test]
+    fn an_evaluated_gate_omits_the_field_and_an_unread_one_states_it() {
+        let read = Gate { id: "test_substance", passed: true, evaluated: true, weight: 0, detail: "read".into() };
+        let unread = Gate { id: "test_substance", passed: false, evaluated: false, weight: 0, detail: "unread".into() };
+        let read_json = serde_json::to_string(&read).unwrap();
+        let unread_json = serde_json::to_string(&unread).unwrap();
+        assert!(!read_json.contains("evaluated"), "a gate that was read must omit the field: {read_json}");
+        assert!(unread_json.contains("\"evaluated\":false"), "an unread gate must say so: {unread_json}");
     }
 
     /// `new` is a modifier in C# and a statement word in Java, and one list would
