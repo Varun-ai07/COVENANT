@@ -134,6 +134,7 @@ const NOT_A_CODE: &[&str] = &[
     // statement-word docs name
     "co_yield",
     "catch",
+    "use",
     "if",
     "loop",
     "match",

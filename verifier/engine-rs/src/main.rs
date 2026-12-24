@@ -4722,6 +4722,13 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     if l.is_empty() {
         return false;
     }
+    // A call whose argument list holds a function literal has the same shape as a
+    // method, and this scan reads that shape from more than the counter's list:
+    // `hash({ password: pass }, function (err, pass) {` is a call, not a start.
+    let line_chars: Vec<char> = l.chars().collect();
+    if name_before_brace(&line_chars, 0).is_some() && bare_params_hold_a_function(&line_chars, 0) {
+        return false;
+    }
     let first: String = l
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
