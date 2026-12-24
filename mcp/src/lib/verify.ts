@@ -1610,12 +1610,21 @@ function buildSummary(input: {
   brief: BriefReview;
 }): string {
   const { score, band, gates, signals, requirements, executed, assertions, brief } = input;
-  const failed = gates.filter((g) => !g.passed);
+  const failed = gates.filter((g) => !g.passed && g.evaluated !== false);
+  const unmeasured = gates.filter((g) => g.evaluated === false);
   const head = `Score: ${score}/100 (${band}). ${executed} tests executed, ${assertions} real assertions.`;
+  // An unevaluated gate is not a failed one, and the summary is where a reader
+  // decides whether the worker has work to do: saying "failed" about a clause the
+  // verifier could not read would blame the deliverable for the measure's gap.
   const gateLine =
-    failed.length === 0
+    failed.length === 0 && unmeasured.length === 0
       ? `All ${gates.length} gates passed.`
-      : `${failed.length}/${gates.length} gates failed: ${failed.map((g) => `${g.id} (${g.reason ?? "failed"})`).join("; ")}.`;
+      : [
+          failed.length === 0 ? "" : `${failed.length}/${gates.length} gates failed: ${failed.map((g) => `${g.id} (${g.reason ?? "failed"})`).join("; ")}.`,
+          unmeasured.length === 0 ? "" : `${unmeasured.length} gate(s) not evaluated: ${unmeasured.map((g) => `${g.id} (${g.reason ?? "not evaluated"})`).join("; ")}.`,
+        ]
+          .filter(Boolean)
+          .join(" ");
   const signalLine =
     band === "pass"
       ? `Ranked ${signals.reduce((s, x) => s + x.points, 0).toFixed(1)}/20 on quality signals.`
@@ -1632,6 +1641,12 @@ function buildSummary(input: {
 function buildRecommendations(gates: GateReport[], signals: SignalReport[], issues: string[]): string[] {
   const recs: string[] = [];
   for (const gate of gates) {
+    // A clause the verifier could not read is not the worker's to fix; the run
+    // says so instead of handing back a task that cannot be done.
+    if (gate.evaluated === false) {
+      recs.push(`The ${gate.id} gate could not be evaluated: ${gate.reason ?? "not evaluated"}`);
+      continue;
+    }
     if (!gate.passed) recs.push(`Fix the ${gate.id} gate: ${gate.reason ?? "failed"}`);
   }
   for (const issue of issues.slice(0, 2)) recs.push(issue);
