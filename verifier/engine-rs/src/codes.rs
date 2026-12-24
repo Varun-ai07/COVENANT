@@ -136,6 +136,7 @@ const NOT_A_CODE: &[&str] = &[
     "catch",
     "use",
     "text",
+    "function",
     "if",
     "loop",
     "match",
