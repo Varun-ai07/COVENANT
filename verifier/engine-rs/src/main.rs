@@ -3779,7 +3779,13 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
 /// definition. A shape that captures one has read a keyword as a name, which is
 /// what `html: function () {` produces: the typed shape sees `html:` as a type and
 /// the keyword as the name.
-fn is_reserved_name(word: &str) -> bool {
+fn is_reserved_name(word: &str, ext: &str) -> bool {
+    // PHP 7 reserves nothing this reads as a name, and `public function delete
+    // ($id) {` is one of the commonest methods in a PHP tree. A union of every
+    // language's keywords kills it.
+    if ext == "php" {
+        return false;
+    }
     matches!(
         word,
         "function"
@@ -3810,6 +3816,37 @@ fn is_reserved_name(word: &str) -> bool {
     )
 }
 
+/// The languages whose definitions may be written through a dot: Kotlin extension
+/// functions and C# explicit interface implementations.
+fn dot_qualified_definition_ext(ext: &str) -> bool {
+    matches!(ext, "kt" | "cs")
+}
+
+/// Whether `text` holds a function literal, which is `function` followed by an
+/// optional space and `(`.
+///
+/// The word alone is not enough: `Foo (std::function cb) {` has a parameter type
+/// named std::function, and `set (functionName) {` has a name that starts with it,
+/// and both are definitions. Only a literal makes the line a call.
+fn holds_function_literal(text: &str) -> bool {
+    let bytes: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = "function".chars().collect();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()] == needle[..] {
+            let mut j = i + needle.len();
+            while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == '(' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether the first argument list from `start` holds a function literal.
 ///
 /// `hash({ password: pass }, function (err, pass) {` is a call whose last argument
@@ -3836,7 +3873,7 @@ fn bare_params_hold_a_function(c: &[char], start: usize) -> bool {
         text.push(c[j]);
         j += 1;
     }
-    text.contains("function") || text.contains("=>")
+    holds_function_literal(&text) || text.contains("=>")
 }
 
 /// Whether `c[j]` may appear in the return type of a definition.
@@ -3903,10 +3940,15 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     // definition called `use` put a call in the denominator and in
                     // the mutation draw. `::` stays, because `ns::name (` is a real
                     // C++ definition.
-                    if j > 0 && c[j - 1] == '.' {
+                    // Kotlin extension functions and C# explicit interface
+                    // implementations name a definition with a dot in it, so the
+                    // member-access rule is exempt there rather than guessed at by
+                    // case: `fun String.slug (x: Int) {` and
+                    // `void IDisposable.Dispose (int x) {` are definitions.
+                    if j > 0 && c[j - 1] == '.' && !dot_qualified_definition_ext(ext) {
                         return None;
                     }
-                    if is_control_word_in(&name, ext) || is_reserved_name(&name) {
+                    if is_control_word_in(&name, ext) || is_reserved_name(&name, ext) {
                         return None;
                     }
                     // A prefix that is one bare word is not evidence of a type.
@@ -5829,6 +5871,23 @@ mod surface_tests {
         assert_eq!(callable_names("std::string name () {\n}", "src/x.cpp"), vec!["name".to_string()]);
         // And a method whose name is a plain word still counts.
         assert_eq!(callable_names("class S {\n  match (p) {\n  }\n}\n", "src/s.js"), vec!["match".to_string()]);
+    }
+
+    /// The dotted rule exempts the languages whose definitions carry a dot, and the
+    /// function-literal test fires on a literal rather than on the word.
+    #[test]
+    fn the_dot_and_literal_rules_do_not_overshoot() {
+        assert_eq!(callable_names("fun String.slug (x: Int) {\n}", "src/S.kt"), vec!["slug".to_string()]);
+        assert_eq!(callable_scan("fun String.slug (x: Int) {\n}", "src/S.kt").2, vec![0]);
+        assert_eq!(callable_names("void IDisposable.Dispose (int x) {\n}", "src/A.cs"), vec!["Dispose".to_string()]);
+        assert_eq!(callable_names("public void IFoo.Bar (int x) {\n}", "src/A.cs"), vec!["Bar".to_string()]);
+        assert_eq!(callable_names("Foo (std::function cb) {\n}", "src/x.cpp"), vec!["Foo".to_string()]);
+        assert_eq!(callable_scan("Foo (std::function cb) {\n}", "src/x.cpp").2, vec![0]);
+        assert_eq!(callable_names("set (functionName) {\n}", "src/x.js"), vec!["set".to_string()]);
+        assert_eq!(callable_names("public function delete ($id) {\n}", "src/x.php"), vec!["delete".to_string()]);
+        assert_eq!(callable_names("public function list ($id) {\n}", "src/x.php"), vec!["list".to_string()]);
+        // A literal still makes the line a call, and a call is not a definition.
+        assert!(callable_names("hash({ password: pass }, function (err, pass) {\n});\n", "src/x.js").is_empty());
     }
 
     /// C++ reserves `co_yield`, and C does not: the word excludes the bare shape in

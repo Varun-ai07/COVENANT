@@ -360,3 +360,36 @@ test("a dotted call is not a definition", () => {
   assert.deepEqual(callableNames("class S {\n  match (p) {\n  }\n}\n", "src/s.js"), ["match"]);
   assert.deepEqual(callableNames("class M {\n  get (key) {\n  }\n}\n", "src/m.js"), ["get"]);
 });
+
+test("the dotted rule exempts the languages whose definitions carry a dot", () => {
+  // Kotlin extension functions and C# explicit interface implementations name a
+  // definition with a dot in it. Applying the member-access rule there drops a
+  // whole file of definitions out of the count, and Kotlin trees are scored: the
+  // logic-line floor can fail a good tree on it.
+  assert.deepEqual(callableNames("fun String.slug (x: Int) {\n}", "src/S.kt"), ["slug"]);
+  assert.deepEqual(callableScan("fun String.slug (x: Int) {\n}", "src/S.kt").starts, [0]);
+  assert.deepEqual(callableNames("void IDisposable.Dispose (int x) {\n}", "src/A.cs"), ["Dispose"]);
+  assert.deepEqual(callableNames("public void IFoo.Bar (int x) {\n}", "src/A.cs"), ["Bar"]);
+  // And the rule still holds where it applies.
+  assert.deepEqual(callableNames("app.use(function(req, res, next){\n});\n", "examples/auth/index.js"), []);
+});
+
+test("only a function literal makes a line a call", () => {
+  // The word alone is not evidence: a parameter type named std::function and a
+  // parameter named functionName both appear in real definitions.
+  assert.deepEqual(callableNames("Foo (std::function cb) {\n}", "src/x.cpp"), ["Foo"]);
+  assert.deepEqual(callableScan("Foo (std::function cb) {\n}", "src/x.cpp").starts, [0]);
+  assert.deepEqual(callableNames("set (functionName) {\n}", "src/x.js"), ["set"]);
+  // A literal still does.
+  assert.deepEqual(callableNames("hash({ password: pass }, function (err, pass) {\n});\n", "src/x.js"), []);
+  assert.deepEqual(callableNames("app.use((req, res) => {\n});\n", "src/x.js"), []);
+});
+
+test("the reserved words are the language's, not a union", () => {
+  // PHP 7 reserves nothing this reads as a name, and `delete` is one of the
+  // commonest method names in a PHP tree.
+  assert.deepEqual(callableNames("public function delete ($id) {\n}", "src/x.php"), ["delete"]);
+  assert.deepEqual(callableNames("public function list ($id) {\n}", "src/x.php"), ["list"]);
+  // Where a language does reserve the word, a keyword is still not a name.
+  assert.deepEqual(callableNames("html: function () {\n}", "src/x.js"), []);
+});

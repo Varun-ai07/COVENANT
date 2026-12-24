@@ -3676,7 +3676,7 @@ const TYPED_DEFINITION =
   // `return func () {` and `new Runnable () {` all read as definitions without
   // it - four ordinary statements that would each add a phantom to the
   // denominator, which is the `while` failure one shape over.
-  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?(?<!\.)([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
+  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
 
 /**
  * The third answer, as one pure decision.
@@ -4465,7 +4465,7 @@ type DefinitionShape = { pattern: RegExp; bare: boolean };
 const DEFINITION_SHAPES: readonly DefinitionShape[] = [
   { pattern: /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/, bare: false },
   { pattern: /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/, bare: false },
-  { pattern: /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\((?![^)]*(?:function|=>))[^)]*\)\s*\{/, bare: true },
+  { pattern: /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\((?![^)]*(?:function\s*\(|=>))[^)]*\)\s*\{/, bare: true },
   { pattern: TYPED_DEFINITION, bare: false },
 ];
 
@@ -4481,14 +4481,16 @@ function definitionShapes(ext: string): readonly DefinitionShape[] {
 }
 
 /**
- * Words that are keywords in every language read here, so none of them can be the
- * name of a definition.
+ * The words that cannot name a typed, function or arrow definition in the
+ * languages that reserve them.
  *
  * A shape that captures one has read a keyword as a name, which is what
  * `html: function () {` produces: the typed shape sees `html:` as a type and the
- * keyword as the name. Nothing is defined under any of these words.
+ * keyword as the name. It is not a union across every language read here - PHP
+ * gets none, see `reservedNames` - because a word one language reserves is an
+ * ordinary method name in another.
  */
-const RESERVED_NAMES = new Set([
+const RESERVED_NAMES_COMMON: readonly string[] = [
   "function",
   "class",
   "const",
@@ -4514,7 +4516,28 @@ const RESERVED_NAMES = new Set([
   "readonly",
   "final",
   "override",
-]);
+];
+
+/**
+ * The languages whose definitions may be written through a dot: Kotlin extension
+ * functions (`fun String.slug (x: Int) {`) and C# explicit interface
+ * implementations (`void IDisposable.Dispose (int x) {`) both name a definition
+ * with a dot in it, so the member-access rule must not apply there. An exemption
+ * rather than an uppercase/lowercase guess, because a lowercase type name would
+ * break that guess silently.
+ */
+const DOT_QUALIFIED_DEFINITION_EXTS = new Set([".kt", ".cs"]);
+
+/**
+ * The reserved words that cannot name a definition in this language.
+ *
+ * Per language, because a union is wrong somewhere: PHP 7 reserves nothing that
+ * this reads as a name, and `public function delete ($id) {` is one of the
+ * commonest methods in a PHP tree.
+ */
+function reservedNames(ext: string): readonly string[] {
+  return ext === ".php" ? [] : RESERVED_NAMES_COMMON;
+}
 
 /** The extensions whose bare method names may be any IdentifierName. */
 const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]);
@@ -4572,8 +4595,17 @@ function definitionName(line: string, file: string): string | null {
     // definition called `function` - a call-site false positive of exactly the
     // kind that moved express's mutation draw into code its suite never runs.
     // Only where the name is an identifier: the bare shape is a method name, and
-    // a property name may be a keyword (`new (x) {}` is a Kotlin method).
-    if (!shape.bare && RESERVED_NAMES.has(match[1])) continue;
+    // a property name may be a keyword (`new (x) {}` is a Kotlin method). The list
+    // is the language's own, because a union of them kills PHP methods.
+    if (!shape.bare && reservedNames(ext).includes(match[1])) continue;
+    // A name immediately preceded by `.` is a member access, not a definition:
+    // `app.use(function (req, res, next) {` is a call. Kotlin extension functions
+    // and C# explicit interface implementations name a definition with a dot in
+    // it, so those two languages are exempt rather than guessed at by case.
+    if (!shape.bare && !DOT_QUALIFIED_DEFINITION_EXTS.has(ext)) {
+      const at = match[0].lastIndexOf(match[1]);
+      if (at > 0 && match[0][at - 1] === ".") continue;
+    }
     return match[1];
   }
   return null;
