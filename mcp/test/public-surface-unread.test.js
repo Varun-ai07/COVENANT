@@ -23,7 +23,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { publicCallables, scoreRepository } from "../src/lib/verify.js";
+import { publicCallables, scoreRepository, testSubstanceOutcome } from "../src/lib/verify.js";
 const test = (name, fn) => nodeTest(name, async () => { await fn(); });
 function tree(dir, files) {
     for (const [rel, content] of Object.entries(files)) {
@@ -180,5 +180,27 @@ test("an unread surface does not upgrade a gate that failed on something it coul
     }
     finally {
         rmSync(dir, { recursive: true, force: true });
+    }
+});
+test("the third answer is one decision, and every row of it is pinned", () => {
+    // The rule as a table, because the defect it replaces was a condition that was
+    // right for one tree and wrong for three others. surfaceUnmeasured, restOk,
+    // publicOk -> evaluated / passed.
+    const rows = [
+        [false, true, true, undefined, true, "every clause read and passed: a plain pass"],
+        [false, true, false, undefined, false, "every clause read, the surface failed: a plain fail"],
+        [false, false, true, undefined, false, "a readable clause failed: a plain fail"],
+        [false, false, false, undefined, false, "a readable clause and the surface failed: a plain fail"],
+        [true, true, true, false, false, "unread surface is the only blocker: the third answer"],
+        [true, true, false, undefined, false, "the surface failed on what it could read: decided, so a fail"],
+        [true, false, true, undefined, false, "a readable clause failed: a fail, not a shrug"],
+        [true, false, false, undefined, false, "readable clauses and the surface failed: a fail"],
+    ];
+    for (const [unread, restOk, publicOk, evaluated, passed, why] of rows) {
+        const got = testSubstanceOutcome(unread, restOk, publicOk);
+        assert.equal(got.evaluated, evaluated, `${why} (evaluated)`);
+        assert.equal(got.passed, passed, `${why} (passed)`);
+        if (got.evaluated === false)
+            assert.equal(got.passed, false, "an unevaluated gate is never also a pass");
     }
 });

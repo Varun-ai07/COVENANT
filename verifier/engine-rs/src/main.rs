@@ -977,20 +977,21 @@ fn score(job: &Job) -> Result<Result_, String> {
     // upgrade a gate that failed on something it could read: "1 of 2 test files
     // contain no code" turning into "could not be evaluated" loses the finding.
     let rest_ok = test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5;
+    // The third answer is only honest when the unread clause is the only thing
+    // between the tree and a pass: `surface_unmeasured && rest_ok && public_ok`.
+    // A readable clause that failed keeps its finding, and so does the surface
+    // clause itself - adding the unread file's callables can only raise the
+    // denominator, so a fraction already below the floor is decided, not ambiguous.
+    let unread_only_blocker = surface_unmeasured && rest_ok && public_ok;
     gates.push(Gate {
-        // `evaluated: false` is the honest third answer, and it is only reached when
-        // every readable clause passed: a gate whose public-surface clause could not
-        // be read is not a pass and not a failure. It says which language went
-        // unread, keeps every number it did measure, and the run refuses to call the
-        // result a pass.
-        evaluated: !(surface_unmeasured && rest_ok),
+        evaluated: !unread_only_blocker,
         id: "test_substance",
         // The public surface is part of what this gate is for. A suite that names
         // two callables of forty is exercised in name only, and this gate is where
         // that is refused; the tree-wide fraction code_substance states cannot
         // carry the rule, because it counts private helpers and control-flow
         // keywords and so cannot fall as low as a thin surface should.
-        passed: rest_ok && public_ok,
+        passed: rest_ok && public_ok && !unread_only_blocker,
         weight: weight("test_substance"),
         detail: test_substance_detail(test_files, empty_files, test_cases, coupled_files, &surface),
     });

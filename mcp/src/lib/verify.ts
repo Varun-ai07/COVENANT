@@ -1381,15 +1381,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     emptyRatio <= 0.2 &&
     testCases >= EXECUTED_TEST_FLOOR &&
     couplingRatio >= 0.5;
+  const substance = testSubstanceOutcome(surfaceUnmeasured, restOk, publicOk);
   gates.push({
     id: "test_substance",
-    // `evaluated: false` is the honest third answer, and it is omitted when the
-    // gate was read so both engines describe a run the same way. A gate whose
-    // public-surface clause could not be read is not a pass and not a failure: it
-    // says which language went unread, keeps every number it did measure, and the
-    // run refuses to call the result a pass.
-    ...(surfaceUnmeasured && restOk ? { evaluated: false } : {}),
-    passed: restOk && publicOk,
+    ...(substance.evaluated === false ? { evaluated: false } : {}),
+    passed: substance.passed,
     weight: GATE_WEIGHTS.test_substance,
     detail: `${testFiles.length} test files, ${emptyTestFiles} empty, ${testCases} test cases, ${coupledTestFiles} touch the repo's own code (${Math.round(couplingRatio * 100)}%), ${surface.exercised} of ${surface.total} public callables named by the suite${
       surfaceUnmeasured
@@ -1399,7 +1395,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : ""
     }`,
     reason: (() => {
-      if (surfaceUnmeasured)
+      if (substance.evaluated === false)
         return `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the clause is not evaluated (public_surface_not_measured)`;
       if (testFiles.length === 0) return "no test files anywhere in the tree";
       if (emptyRatio > 0.2)
@@ -3681,6 +3677,36 @@ const TYPED_DEFINITION =
   // it - four ordinary statements that would each add a phantom to the
   // denominator, which is the `while` failure one shape over.
   /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
+
+/**
+ * The third answer, as one pure decision.
+ *
+ * `evaluated: false` is only honest when the unread clause is the only thing
+ * standing between the tree and a pass. Three cases must not reach it:
+ *
+ * - a clause that could be read failed, because the gate measured that and the
+ *   client needs the finding ("1 of 2 test files contain no code"), not a shrug;
+ * - the surface clause itself failed on what it could read, because adding the
+ *   unread file's callables can only raise the denominator, so the fraction falls
+ *   and no content in that file could have made it pass - the failure is decided,
+ *   not ambiguous;
+ * - the gate passed, in which case there is nothing to refuse.
+ *
+ * So the third answer is exactly `surfaceUnmeasured && restOk && publicOk`, and a
+ * gate that carries it is never also a pass. Kept as a function rather than
+ * inline because it is the whole rule and a table can pin every row of it.
+ */
+export function testSubstanceOutcome(
+  surfaceUnmeasured: boolean,
+  restOk: boolean,
+  publicOk: boolean
+): { evaluated: false | undefined; passed: boolean } {
+  const unreadOnlyBlocker = surfaceUnmeasured && restOk && publicOk;
+  return {
+    evaluated: unreadOnlyBlocker ? false : undefined,
+    passed: restOk && publicOk && !unreadOnlyBlocker,
+  };
+}
 
 /**
  * The words that open a statement rather than name a type, per language, so a
