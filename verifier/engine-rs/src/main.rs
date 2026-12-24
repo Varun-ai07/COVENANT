@@ -155,8 +155,15 @@ struct EngineInfo {
 
 #[derive(Debug, Serialize)]
 struct Gate {
+        evaluated: true,
     id: &'static str,
     passed: bool,
+    /// False when a clause this gate is made of could not be evaluated at all, as
+    /// opposed to being evaluated and failed. The engine then refuses to call the
+    /// run a pass without discarding the gates it did read. Omitted from JSON when
+    /// every clause was read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    evaluated: bool,
     weight: u8,
     detail: String,
 }
@@ -208,7 +215,7 @@ enum Band {
 
 // ─── policy ─────────────────────────────────────────────────
 
-const ENGINE_VERSION: &str = "covenant-verifier-rs/0.1.0";
+const ENGINE_VERSION: &str = "covenant-verifier-rs/0.1.1";
 const FAIL_BAND_MAX: u16 = 39;
 const INCONCLUSIVE_SCORE: u16 = 45;
 const PASS_BAND_MIN: u16 = 80;
@@ -485,7 +492,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     if job.depth == Depth::Quick {
         let gates = ["build", "tests_execute", "assertions"]
             .iter()
-            .map(|id| Gate { id, passed: false, weight: weight(id), detail: "not run at quick depth".into() })
+            .map(|id| Gate { evaluated: true, id, passed: false, weight: weight(id), detail: "not run at quick depth".into() })
             .collect();
         let mut metrics = BTreeMap::new();
         if let Some(commit) = &resolved {
@@ -523,7 +530,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             &tree_hash,
             "sandbox",
             "bubblewrap is not available on this host, so nothing was executed",
-            vec![Gate { id: "sandbox", passed: false, weight: 0, detail: "bwrap probe failed".into() }],
+            vec![Gate { evaluated: true, id: "sandbox", passed: false, weight: 0, detail: "bwrap probe failed".into() }],
         ));
     }
     let mut metrics: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -543,7 +550,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             &tree_hash,
             "vendored_tree",
             &format!("the tree ships {}", shipped.join(", ")),
-            vec![Gate { id: "tree", passed: false, weight: 0, detail: format!("ships {}", shipped.join(", ")) }],
+            vec![Gate { evaluated: true, id: "tree", passed: false, weight: 0, detail: format!("ships {}", shipped.join(", ")) }],
         ));
     }
 
@@ -555,7 +562,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             &tree_hash,
             "vendored_runner",
             &format!("the tree resolves {name} from {spec}"),
-            vec![Gate { id: "runner", passed: false, weight: 0, detail: format!("{name} from {spec}") }],
+            vec![Gate { evaluated: true, id: "runner", passed: false, weight: 0, detail: format!("{name} from {spec}") }],
         ));
     }
 
@@ -627,6 +634,7 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     // ── the build, and the proof that it built something ─────
     let mut build_gate = Gate {
+        evaluated: true,
         id: "build",
         passed: false,
         weight: weight("build"),
@@ -741,6 +749,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 metrics.insert("evidence_events".into(), executed.into());
                 let passed = ok && failed_tests == 0 && executed > 0 && any_events;
                 tests_gate = Some(Gate {
+        evaluated: true,
                     id: "tests_execute",
                     passed,
                     weight: weight("tests_execute"),
@@ -815,7 +824,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                         )
                     };
                     let passed = run.ok && t.failed == 0 && t.build_failed.is_empty() && executed > 0;
-                    Gate { id: "tests_execute", passed, weight: weight("tests_execute"), detail }
+                    Gate { evaluated: true, id: "tests_execute", passed, weight: weight("tests_execute"), detail }
                 } else {
                     let (ex, fa) = tally(&run.stdout, plan.family);
                     executed = ex;
@@ -836,6 +845,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                         String::new()
                     };
                     Gate {
+        evaluated: true,
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
@@ -844,6 +854,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 }
             }
             None => Gate {
+        evaluated: true,
                 id: "tests_execute",
                 passed: false,
                 weight: weight("tests_execute"),
@@ -868,6 +879,26 @@ fn score(job: &Job) -> Result<Result_, String> {
     let surface = public_surface(&tree, &files, &test_files_v);
     let (exercised_callables, tree_callables) = callable_surface(&tree, &files, &test_files_v);
     let public_ok = surface_ok(surface.exercised, surface.total);
+    // A file in a language this measure does not read makes the count a partial
+    // one. The clause is then not evaluated, rather than passing on a denominator
+    // that left those files out: a C tree of forty functions used to read as 0 of
+    // 0 and satisfy a gate whose whole job is to ask whether the suite exercises
+    // the code.
+    let surface_unmeasured = !surface.unread.is_empty();
+    if surface_unmeasured {
+        metrics.insert("public_surface_unread".into(), surface.unread.join(",").into());
+        refusals.push(Refusal {
+            code: "public_surface_not_measured",
+            detail: format!(
+                "the public surface was not measured: {} is a language this measure does not read, so the {} of {} it did count is a partial surface",
+                surface.unread.join(", "),
+                surface.exercised,
+                surface.total
+            ),
+            path: None,
+            line: None,
+        });
+    }
     metrics.insert("public_callables".into(), surface.total.into());
     metrics.insert("exercised_public_callables".into(), surface.exercised.into());
     metrics.insert("executed_tests".into(), executed.into());
@@ -878,6 +909,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     metrics.insert("reviewable_loc".into(), reviewable_loc.into());
 
     gates.push(Gate {
+        evaluated: true,
         id: "assertions",
         passed: real_assertions >= ASSERTION_FLOOR && executed >= EXECUTED_TEST_FLOOR,
         weight: weight("assertions"),
@@ -919,6 +951,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     };
     let mutation_detail = mutation_detail(&mutation, exercised_callables, tree_callables);
     gates.push(Gate {
+        evaluated: true,
         id: "code_substance",
         // Substance is the logic inside functions and methods, and for a small
         // tree it is the logic the suite proves: a line count measured size,
@@ -932,18 +965,24 @@ fn score(job: &Job) -> Result<Result_, String> {
     let empty_ratio = if test_files == 0 { 1.0 } else { empty_files as f64 / test_files as f64 };
     let coupling = if test_files == 0 { 0.0 } else { coupled_files as f64 / test_files as f64 };
     gates.push(Gate {
+        // `evaluated: false` is the honest third answer: a gate whose public-surface
+        // clause could not be read is not a pass and not a failure. It says which
+        // language went unread, keeps every number it did measure, and the run
+        // refuses to call the result a pass.
+        evaluated: !surface_unmeasured,
         id: "test_substance",
         // The public surface is part of what this gate is for. A suite that names
         // two callables of forty is exercised in name only, and this gate is where
         // that is refused; the tree-wide fraction code_substance states cannot
         // carry the rule, because it counts private helpers and control-flow
         // keywords and so cannot fall as low as a thin surface should.
-        passed: test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5 && public_ok,
+        passed: !surface_unmeasured && test_files > 0 && empty_ratio <= 0.2 && test_cases >= EXECUTED_TEST_FLOOR && coupling >= 0.5 && public_ok,
         weight: weight("test_substance"),
         detail: test_substance_detail(test_files, empty_files, test_cases, coupled_files, &surface),
     });
     // A live credential is disqualifying, not a quality deduction.
     gates.push(Gate {
+        evaluated: true,
         id: "secrets",
         passed: secrets.is_empty(),
         weight: 0,
@@ -982,8 +1021,18 @@ fn score(job: &Job) -> Result<Result_, String> {
     metrics.insert("signal_points".into(), signal_total.into());
 
     let all_passed = gates.iter().all(|g| g.passed);
+    // A clause that could not be evaluated is the third answer: not a pass, and
+    // not a failure of the deliverable either. It only decides the band when
+    // nothing that was judged failed - a tree that already failed a gate keeps its
+    // fail band and its real partial credit, because the unread clause did not
+    // change that outcome and discarding the verdict would throw away what was
+    // measured.
+    let unevaluated = gates.iter().any(|g| !g.evaluated);
+    let judged_all_pass = gates.iter().filter(|g| g.evaluated).all(|g| g.passed);
     let (band, score) = if let Some(reason) = &environment_error {
         metrics.insert("environment_error".into(), reason.clone().into());
+        (Band::Inconclusive, INCONCLUSIVE_SCORE)
+    } else if unevaluated && judged_all_pass {
         (Band::Inconclusive, INCONCLUSIVE_SCORE)
     } else if all_passed {
         (Band::Pass, (PASS_BAND_MIN as f64 + signal_total.round()).min(100.0) as u16)
@@ -3731,7 +3780,7 @@ fn line_starts(c: &[char]) -> Vec<usize> {
 /// ESM, `module.exports` in CommonJS, a name without a leading underscore in
 /// Python (honouring `__all__`), a capital letter in Go, `pub fn` in Rust, and
 /// `public`/`external` on a Solidity function.
-fn public_callables(text: &str, rel: &str) -> Vec<String> {
+fn public_callables(text: &str, rel: &str) -> Option<Vec<String>> {
     let ext = rel.rsplit('.').next().unwrap_or("").to_lowercase();
     let mut names: Vec<String> = Vec::new();
     match ext.as_str() {
@@ -3882,12 +3931,17 @@ fn public_callables(text: &str, rel: &str) -> Vec<String> {
                 }
             }
         }
-        _ => {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
             let c: Vec<char> = text.chars().collect();
             names.extend(js_public_callables(&c));
         }
+        // A language this measure does not read. That is a different fact from a
+        // language it read and found no public callables in, and the caller has to
+        // be able to tell them apart: the first makes the clause unevaluated, the
+        // second is a legitimate 0-of-0 pass.
+        _ => return None,
     }
-    dedup(names)
+    Some(dedup(names))
 }
 
 /// ESM and CommonJS exports, by shape.
@@ -4053,8 +4107,12 @@ struct PublicSurface {
     exercised: usize,
     /// Public callables the tree offers, in the files the suite is about.
     total: usize,
-    /// How many files the measure read, so a refusal can say where it looked.
+    /// How many files offered a surface at all, so the detail can say where it looked.
     files: usize,
+    /// Extensions of the considered files whose language this measure does not
+    /// read. Non-empty means the surface is a partial count and the clause is not
+    /// evaluated rather than passed.
+    unread: Vec<String>,
 }
 
 /// Only the files the suite imports by resolved path are measured when the tree
@@ -4076,7 +4134,7 @@ fn public_surface(root: &Path, files: &[String], test_files: &[String]) -> Publi
             .collect::<Vec<String>>()
             .join("\n"),
     );
-    let mut surface = PublicSurface { exercised: 0, total: 0, files: 0 };
+    let mut surface = PublicSurface { exercised: 0, total: 0, files: 0, unread: Vec::new() };
     for file in considered {
         // `internal` is a convention the ecosystems agree on: Go refuses an import
         // of it from outside the module, and a TypeScript `src/internal/` is not
@@ -4085,7 +4143,15 @@ fn public_surface(root: &Path, files: &[String], test_files: &[String]) -> Publi
             continue;
         }
         let Some(content) = read_text(&root.join(file)) else { continue };
-        let names = public_callables(&content, file);
+        let Some(names) = public_callables(&content, file) else {
+            // Recorded by extension, not by file: the sentence a reader needs is
+            // "java is not read here", not every .java path in the tree.
+            let ext = format!(".{}", file.rsplit('.').next().unwrap_or("").to_lowercase());
+            if !surface.unread.contains(&ext) {
+                surface.unread.push(ext);
+            }
+            continue;
+        };
         if names.is_empty() {
             continue;
         }
@@ -4133,12 +4199,14 @@ fn surface_ok(exercised: usize, total: usize) -> bool {
 
 /// The clause's own words in the gate's detail, identical to the engine's.
 fn surface_detail(surface: &PublicSurface) -> String {
-    format!(
-        ", {} of {} public callables named by the suite{}",
-        surface.exercised,
-        surface.total,
-        if surface.files == 0 { " (no public surface recognised)" } else { "" }
-    )
+    let note = if !surface.unread.is_empty() {
+        format!(" (public surface not measured: {} not read by this measure)", surface.unread.join(", "))
+    } else if surface.files == 0 {
+        " (no public surface recognised)".to_string()
+    } else {
+        String::new()
+    };
+    format!(", {} of {} public callables named by the suite{}", surface.exercised, surface.total, note)
 }
 
 fn test_substance_detail(test_files: usize, empty_files: usize, test_cases: usize, coupled_files: usize, surface: &PublicSurface) -> String {

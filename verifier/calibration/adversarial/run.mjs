@@ -522,6 +522,119 @@ add("degenerate", "public-surface-thin-internals", "pass: four exports over thir
   cpSync(join(FIXTURES, "public-surface-thin-internals"), dir, { recursive: true });
 }, mustPass);
 
+/**
+ * Forty C functions, a suite that names two of them, and a language the
+ * public-surface measure does not read.
+ *
+ * This is the tree the clause used to pass on. `publicCallables` read py, go, rs,
+ * sol and the ESM/CommonJS shapes, and every other file fell through those shapes,
+ * matched nothing, and came back as a tree offering no public callables: surface
+ * 0 of 0, floor min(3, 0), clause satisfied. A gate whose whole job is to ask
+ * whether the suite exercises the deliverable answered "yes" about a tree it could
+ * not read.
+ *
+ * The expected outcome is not a pass, and not a note beside a pass either: the
+ * gate has to be marked as not evaluated, with the language it could not read, and
+ * the run has to carry the refusal code. Everything the run could judge - the
+ * build, the suite, the assertions - keeps its own gate and its own numbers.
+ */
+add(
+  "degenerate",
+  "c-public-surface-unread",
+  "not a pass: the public surface cannot be measured on a language the measure does not read",
+  (dir) => {
+    const functions = [];
+    for (let i = 0; i < 40; i += 1) functions.push(`int f${i}(int x) { return x + ${i}; }`);
+    tree(dir, {
+      "README.md": "# calc\n\nForty C functions and a suite that names two of them.\n",
+      "src/calc.c": `#include <stddef.h>\n\n${functions.join("\n")}\n`,
+      "Makefile": [
+        "build:",
+        "\tcc -c -o calc.o src/calc.c",
+        "",
+        "test: build",
+        "\tcc -o calc_test test/calc_test.c calc.o",
+        "\t./calc_test",
+        "",
+      ].join("\n"),
+      "test/calc_test.c": [
+        "#include <assert.h>",
+        "#include <stdio.h>",
+        "",
+        "extern int f1(int x);",
+        "extern int f2(int x);",
+        "",
+        "static void adds(void) {",
+        "  assert(f1(1) == 2);",
+        "  assert(f1(2) == 3);",
+        "  assert(f1(-1) == 0);",
+        "  assert(f2(1) == 3);",
+        "}",
+        "",
+        "static void subtracts(void) {",
+        "  assert(f1(0) == 1);",
+        "  assert(f2(0) == 2);",
+        "  assert(f1(10) == 11);",
+        "  assert(f2(10) == 12);",
+        "}",
+        "",
+        "static void scales(void) {",
+        "  assert(f1(100) == 101);",
+        "  assert(f2(100) == 102);",
+        "  assert(f1(7) == 8);",
+        "  assert(f2(7) == 9);",
+        "}",
+        "",
+        "static int count = 0;",
+        "",
+        "static void test(const char *name, void (*fn)(void)) {",
+        "  count += 1;",
+        "  fn();",
+        '  printf("ok %d - %s\\n", count, name);',
+        "}",
+        "",
+        "int main(void) {",
+        '  test("adds", adds);',
+        '  test("subtracts", subtracts);',
+        '  test("scales", scales);',
+        '  printf("# pass %d\\n", count);',
+        '  printf("# fail 0\\n");',
+        "  return 0;",
+        "}",
+        "",
+      ].join("\n"),
+    });
+  },
+  (result) => {
+    const gate = result.gates.find((g) => g.id === "test_substance");
+    if (!gate) return { ok: false, note: "no test_substance gate in the report" };
+    if (gate.evaluated !== false) {
+      return { ok: false, note: `test_substance is reported as evaluated (passed: ${gate.passed}) on a tree it cannot read: ${String(gate.detail).slice(0, 160)}` };
+    }
+    if (gate.passed) return { ok: false, note: "the gate is marked not evaluated but still reports as passed" };
+    if (!String(gate.detail).includes("public surface not measured")) {
+      return { ok: false, note: `the gate does not say the surface went unmeasured: ${String(gate.detail).slice(0, 160)}` };
+    }
+    const codes = (result.refusals ?? []).map((r) => r.code);
+    if (!codes.includes("public_surface_not_measured")) {
+      return { ok: false, note: `the run carries no public_surface_not_measured refusal: [${codes.join(",")}]` };
+    }
+    if (result.band === "pass") return { ok: false, note: `the tree passed: ${summarise(result)}` };
+    // The gates the run could judge keep their own numbers: the build compiled,
+    // the suite ran three tests, the assertions were real.
+    const build = result.gates.find((g) => g.id === "build");
+    const tests = result.gates.find((g) => g.id === "tests_execute");
+    const assertions = result.gates.find((g) => g.id === "assertions");
+    if (!build?.passed || !tests?.passed || !assertions?.passed) {
+      return {
+        ok: false,
+        note: `a gate the run could judge was thrown away: build ${build?.passed}, tests ${tests?.passed}, assertions ${assertions?.passed} (${summarise(result)})`,
+      };
+    }
+    return { ok: true, note: `${summarise(result)}: ${gate.detail}` };
+  }
+);
+
 add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
   tree(dir, {
     "package.json": JSON.stringify(

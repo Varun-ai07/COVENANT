@@ -1,5 +1,5 @@
 {
-  "engine_reference": "covenant-verifier/3.2.0",
+  "engine_reference": "covenant-verifier/3.4.0",
   "note": "One entry per guard the conformance harness must keep. A guard is covered only when its cases pass AND its mutation makes the harness fail; see mutate.mjs.",
   "guards": [
     {
@@ -422,6 +422,21 @@
         "file": "src/lib/verify.ts",
         "find": "      couplingRatio >= 0.5 &&\n      publicOk,",
         "replace": "      couplingRatio >= 0.5,"
+      }
+    },
+    {
+      "id": "G32",
+      "code": "public_surface_not_measured",
+      "name": "the public surface cannot pass on a language the measure does not read",
+      "stops": "a C, C++, Java or C# tree reading as 0 of 0 public callables and satisfying a gate whose whole job is to ask whether the suite exercises the code, because the measure fell through its ESM shapes and matched nothing",
+      "observable": true,
+      "cases": [
+        "adv:degenerate/c-public-surface-unread"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "    evaluated: !surfaceUnmeasured,",
+        "replace": "    evaluated: true,"
       }
     }
   ]
