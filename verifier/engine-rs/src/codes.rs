@@ -149,6 +149,29 @@ const NOT_A_CODE: &[&str] = &[
     // definition keywords, named in the shape comments
     "fn",
     "func",
+    // Language keywords the reserved-name docs name in backticks: C#'s contextual
+    // `async`, Kotlin's soft `override`, and the rest of the per-language lists.
+    // A keyword is not a refusal code, and no row in CODES can promise it.
+    "async",
+    "class",
+    "const",
+    "def",
+    "delete",
+    "extends",
+    "final",
+    "implements",
+    "import",
+    "instanceof",
+    "interface",
+    "let",
+    "override",
+    "package",
+    "private",
+    "protected",
+    "readonly",
+    "static",
+    "typeof",
+    "var",
 ];
 
 #[cfg(test)]

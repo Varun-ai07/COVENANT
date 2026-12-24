@@ -385,6 +385,35 @@ test("only a function literal makes a line a call", () => {
   assert.deepEqual(callableNames("app.use((req, res) => {\n});\n", "src/x.js"), []);
 });
 
+test("a generator argument is a function literal, not a definition", () => {
+  // `co(function* () {` is the express false positive one token over: the same
+  // shape as `app.use(function (req, res, next) {`, a call whose last argument is
+  // a generator, read as a definition named after its callee in both a .js and a
+  // .ts file. Because the scan asks the counter, it was a logic line and a
+  // mutation candidate too.
+  for (const file of ["src/x.js", "src/x.ts"]) {
+    for (const src of ["co(function* () {", "it('works', function* () {", "run(function* main() {"]) {
+      assert.deepEqual(callableNames(src, file), [], `${file}: ${src} names nothing`);
+      assert.deepEqual(callableScan(src, file).starts, [], `${file}: ${src} is not a start`);
+    }
+    // A definition that is a generator is still a definition.
+    assert.deepEqual(callableNames("function* main() {", file), ["main"]);
+    assert.deepEqual(callableScan("function* main() {", file).starts, [0]);
+  }
+  // The forms that were already read as literals still are, and the word alone is
+  // still not one.
+  for (const src of [
+    "app.use(function (req, res) {",
+    "app.use(function(req, res){",
+    "app.use(async function (req, res) {",
+    "app.use((req, res) => {",
+  ]) {
+    assert.deepEqual(callableNames(src, "src/x.js"), [], src);
+  }
+  assert.deepEqual(callableNames("set (functionName) {", "src/x.js"), ["set"]);
+  assert.deepEqual(callableNames("Foo (std::function cb) {", "src/x.cpp"), ["Foo"]);
+});
+
 test("the reserved words are the language's, not a union", () => {
   // PHP 7 reserves nothing this reads as a name, and `delete` is one of the
   // commonest method names in a PHP tree.
@@ -392,4 +421,22 @@ test("the reserved words are the language's, not a union", () => {
   assert.deepEqual(callableNames("public function list ($id) {\n}", "src/x.php"), ["list"]);
   // Where a language does reserve the word, a keyword is still not a name.
   assert.deepEqual(callableNames("html: function () {\n}", "src/x.js"), []);
+  // And where the language allows it, the word is a name. `async` is contextual
+  // in C# and `override` is a soft keyword in Kotlin, so the union this replaced
+  // excluded two definitions the languages allow - from both counters.
+  assert.deepEqual(callableNames("public void async (int x) {\n}", "src/A.cs"), ["async"]);
+  assert.deepEqual(callableScan("public void async (int x) {\n}", "src/A.cs").starts, [0]);
+  assert.deepEqual(callableNames("fun override (x: Int) {\n}", "src/x.kt"), ["override"]);
+  assert.deepEqual(callableScan("fun override (x: Int) {\n}", "src/x.kt").starts, [0]);
+  // The same in the other direction: `function` is an ordinary method name in Java
+  // and in C#, and a keyword only in the languages that list it.
+  assert.deepEqual(callableNames("void function (int x) {\n}", "src/X.java"), ["function"]);
+  assert.deepEqual(callableNames("void function (int x) {\n}", "src/x.cs"), ["function"]);
+  // C++ and C reserve neither `override` nor `class`; Rust and C# reserve both.
+  assert.deepEqual(callableNames("void override (int x) {\n}", "src/x.cpp"), ["override"]);
+  assert.deepEqual(callableNames("void class (int x) {\n}", "src/x.c"), ["class"]);
+  assert.deepEqual(callableNames("void typeof (int x) {\n}", "src/x.rs"), []);
+  assert.deepEqual(callableNames("void class (int x) {\n}", "src/x.cpp"), []);
+  assert.deepEqual(callableNames("void async (int x) {\n}", "src/x.rs"), []);
+  assert.deepEqual(callableNames("void override (int x) {\n}", "src/x.cs"), []);
 });
