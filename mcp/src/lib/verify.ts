@@ -255,6 +255,8 @@ export interface CheckResult {
   details: string;
   issues: string[];
   passed: boolean;
+  /** False when the check's clause could not be evaluated, so `passed: false` is not a failure. */
+  evaluated?: boolean;
 }
 
 /** 0-39 fail, 40-69 undetermined, 80-100 pass. See the file header. */
@@ -263,6 +265,14 @@ export type ScoreBand = "fail" | "inconclusive" | "pass";
 export interface GateReport {
   id: string;
   passed: boolean;
+  /**
+   * False when a clause this gate is made of could not be evaluated at all, as
+   * opposed to being evaluated and failed. A gate that cannot read the language
+   * it was asked about is not evidence that the deliverable is bad, and it is not
+   * evidence that it is good either: the run says which clause went unmeasured
+   * and refuses to call the result a pass. Omitted when every clause was read.
+   */
+  evaluated?: boolean;
   /** Partial credit this gate contributes to the fail band. Never above FAIL_BAND_MAX in total. */
   weight: number;
   detail: string;
@@ -339,6 +349,17 @@ export interface VerificationResult {
    * deliverable failed".
    */
   refusalCode?: string;
+  /**
+   * Everything this run declined to judge, by the code a caller routes on.
+   *
+   * The same shape the Rust binary emits on every run. A refusal that empties the
+   * report (an unsupported ecosystem, a missing toolchain) is also carried in
+   * `refusalCode`, because there is nothing else to read. A clause that could not
+   * be measured inside a run that still judged everything else is listed here and
+   * leaves its gate marked `evaluated: false`, so the run is honest about the gap
+   * without throwing away the gates it did read.
+   */
+  refusals?: { code: string; detail: string }[];
   timestamp: number;
 }
 
@@ -406,6 +427,18 @@ export interface ScoreOptions {
  * 60-line floor on any source line refused a small, complete module and passed a
  * large file of constants; the measure was size, not substance.
  *
+ * 3.4.0 stops the public surface from passing on a language it cannot read. The
+ * measure read py, go, rs, sol and the ESM/CommonJS shapes, and every other file
+ * fell through to those shapes, matched nothing and counted as a tree offering no
+ * public callables: for a C, C++, Java or C# tree the surface was 0 of 0, the
+ * floor was min(3, 0), and test_substance's public-surface clause passed
+ * unconditionally on exactly the trees it could not judge. Those files are now
+ * named as unread, the gate reports `evaluated: false` with the language that went
+ * unread, the run carries a `public_surface_not_measured` refusal, and the band is
+ * inconclusive when that gap is the only thing between the tree and a pass. A
+ * recognised language with zero public callables - a module of exported constants
+ * - is still a legitimate 0-of-0 pass.
+ *
  * 3.3.0 gives test_substance the public surface. A suite that names two callables
  * of forty passed a gate whose whole job is test quality, and the tree-wide
  * fraction code_substance states cannot carry that rule: it counts private helpers
@@ -414,7 +447,7 @@ export interface ScoreOptions {
  * requires three public callables named, or the whole surface when it is smaller
  * than three.
  */
-export const ENGINE_VERSION = "covenant-verifier/3.3.0";
+export const ENGINE_VERSION = "covenant-verifier/3.4.0";
 
 const FAIL_BAND_MAX = 39;
 const INCONCLUSIVE_BAND_MIN = 40;
@@ -1263,6 +1296,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   const surface = publicSurface(dir, sourceFiles, testFiles);
   metrics.public_callables = surface.total;
   metrics.exercised_public_callables = surface.exercised;
+  // A file in a language this measure does not read makes the count a partial one.
+  // The clause is then not evaluated, rather than passing on a denominator that
+  // left those files out: a C tree of forty functions used to read as 0 of 0 and
+  // satisfy a gate whose whole job is to ask whether the suite exercises the code.
+  const surfaceUnmeasured = surface.unread.length > 0;
+  if (surfaceUnmeasured) metrics.public_surface_unread = surface.unread.join(",");
   const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
   const publicOk = surface.exercised >= publicFloor;
 
@@ -1332,17 +1371,32 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // the fraud. The ratio is what the gate reads, and empty files never count
   // toward the assertion floor in the first place.
   const emptyRatio = testFiles.length > 0 ? emptyTestFiles / testFiles.length : 1;
+  // The clauses this gate can actually read, computed once. An unread surface
+  // must not upgrade a gate that failed on something it could read: turning
+  // "1 of 2 test files contain no code" into "could not be evaluated" is the
+  // third answer used as an excuse, and it loses the finding the client needs.
+  // Only when every readable clause passes does the unread one decide the band.
+  const restOk =
+    testFiles.length > 0 &&
+    emptyRatio <= 0.2 &&
+    testCases >= EXECUTED_TEST_FLOOR &&
+    couplingRatio >= 0.5;
+  const substance = testSubstanceOutcome(surfaceUnmeasured, restOk, publicOk);
   gates.push({
     id: "test_substance",
-    passed:
-      testFiles.length > 0 &&
-      emptyRatio <= 0.2 &&
-      testCases >= EXECUTED_TEST_FLOOR &&
-      couplingRatio >= 0.5 &&
-      publicOk,
+    ...(substance.evaluated === false ? { evaluated: false } : {}),
+    passed: substance.passed,
     weight: GATE_WEIGHTS.test_substance,
-    detail: `${testFiles.length} test files, ${emptyTestFiles} empty, ${testCases} test cases, ${coupledTestFiles} touch the repo's own code (${Math.round(couplingRatio * 100)}%), ${surface.exercised} of ${surface.total} public callables named by the suite${surface.files === 0 ? " (no public surface recognised)" : ""}`,
+    detail: `${testFiles.length} test files, ${emptyTestFiles} empty, ${testCases} test cases, ${coupledTestFiles} touch the repo's own code (${Math.round(couplingRatio * 100)}%), ${surface.exercised} of ${surface.total} public callables named by the suite${
+      surfaceUnmeasured
+        ? ` (public surface not measured: ${surface.unread.join(", ")} not read by this measure)`
+        : surface.files === 0
+          ? " (no public surface recognised)"
+          : ""
+    }`,
     reason: (() => {
+      if (substance.evaluated === false)
+        return `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the clause is not evaluated (public_surface_not_measured)`;
       if (testFiles.length === 0) return "no test files anywhere in the tree";
       if (emptyRatio > 0.2)
         return `${emptyTestFiles} of ${testFiles.length} test files contain no code`;
@@ -1423,12 +1477,26 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     ? `nothing was compared to the task (${briefReview.note}), and this run requires the brief to be checked, so the deliverable was not judged`
     : null;
 
+  // A clause that could not be evaluated is the third answer: not a pass, and not
+  // a failure of the deliverable either. It only decides the band when nothing
+  // that was judged failed - a tree that already failed a gate keeps its fail
+  // band and its real partial credit, because the unread clause did not change
+  // that outcome and discarding the verdict would throw away what was measured.
+  const unevaluated = gates.filter((g) => g.evaluated === false);
+  const unmeasuredRefusal =
+    surfaceUnmeasured && unevaluated.length > 0 && gates.filter((g) => g.evaluated !== false).every((g) => g.passed)
+      ? `the public surface could not be measured (${surface.unread.join(", ")} is not a language this measure reads), so the test_substance gate's public-surface clause was not evaluated and the deliverable is not passed`
+      : null;
+
   let band: ScoreBand;
   let score: number;
   if (environmentError) {
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
   } else if (briefUnboundReason) {
+    band = "inconclusive";
+    score = INCONCLUSIVE_SCORE;
+  } else if (unmeasuredRefusal) {
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
   } else if (gatesPassed) {
@@ -1496,6 +1564,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     briefReview,
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
+    ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
+    ...(surfaceUnmeasured
+      ? {
+          refusals: [
+            {
+              code: "public_surface_not_measured",
+              detail: `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the ${surface.exercised} of ${surface.total} it did count is a partial surface`,
+            },
+          ],
+        }
+      : {}),
     timestamp: Date.now(),
   };
 }
@@ -1509,6 +1588,7 @@ function toChecks(gates: GateReport[], signals: SignalReport[]): CheckResult[] {
     details: g.detail,
     issues: g.reason ? [g.reason] : [],
     passed: g.passed,
+    ...(g.evaluated === false ? { evaluated: false } : {}),
   }));
   const signalChecks: CheckResult[] = signals.map((s) => ({
     dimension: s.id,
@@ -1531,12 +1611,21 @@ function buildSummary(input: {
   brief: BriefReview;
 }): string {
   const { score, band, gates, signals, requirements, executed, assertions, brief } = input;
-  const failed = gates.filter((g) => !g.passed);
+  const failed = gates.filter((g) => !g.passed && g.evaluated !== false);
+  const unmeasured = gates.filter((g) => g.evaluated === false);
   const head = `Score: ${score}/100 (${band}). ${executed} tests executed, ${assertions} real assertions.`;
+  // An unevaluated gate is not a failed one, and the summary is where a reader
+  // decides whether the worker has work to do: saying "failed" about a clause the
+  // verifier could not read would blame the deliverable for the measure's gap.
   const gateLine =
-    failed.length === 0
+    failed.length === 0 && unmeasured.length === 0
       ? `All ${gates.length} gates passed.`
-      : `${failed.length}/${gates.length} gates failed: ${failed.map((g) => `${g.id} (${g.reason ?? "failed"})`).join("; ")}.`;
+      : [
+          failed.length === 0 ? "" : `${failed.length}/${gates.length} gates failed: ${failed.map((g) => `${g.id} (${g.reason ?? "failed"})`).join("; ")}.`,
+          unmeasured.length === 0 ? "" : `${unmeasured.length} gate(s) not evaluated: ${unmeasured.map((g) => `${g.id} (${g.reason ?? "not evaluated"})`).join("; ")}.`,
+        ]
+          .filter(Boolean)
+          .join(" ");
   const signalLine =
     band === "pass"
       ? `Ranked ${signals.reduce((s, x) => s + x.points, 0).toFixed(1)}/20 on quality signals.`
@@ -1553,6 +1642,12 @@ function buildSummary(input: {
 function buildRecommendations(gates: GateReport[], signals: SignalReport[], issues: string[]): string[] {
   const recs: string[] = [];
   for (const gate of gates) {
+    // A clause the verifier could not read is not the worker's to fix; the run
+    // says so instead of handing back a task that cannot be done.
+    if (gate.evaluated === false) {
+      recs.push(`The ${gate.id} gate could not be evaluated: ${gate.reason ?? "not evaluated"}`);
+      continue;
+    }
     if (!gate.passed) recs.push(`Fix the ${gate.id} gate: ${gate.reason ?? "failed"}`);
   }
   for (const issue of issues.slice(0, 2)) recs.push(issue);
@@ -3584,6 +3679,36 @@ const TYPED_DEFINITION =
   /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
 
 /**
+ * The third answer, as one pure decision.
+ *
+ * `evaluated: false` is only honest when the unread clause is the only thing
+ * standing between the tree and a pass. Three cases must not reach it:
+ *
+ * - a clause that could be read failed, because the gate measured that and the
+ *   client needs the finding ("1 of 2 test files contain no code"), not a shrug;
+ * - the surface clause itself failed on what it could read, because adding the
+ *   unread file's callables can only raise the denominator, so the fraction falls
+ *   and no content in that file could have made it pass - the failure is decided,
+ *   not ambiguous;
+ * - the gate passed, in which case there is nothing to refuse.
+ *
+ * So the third answer is exactly `surfaceUnmeasured && restOk && publicOk`, and a
+ * gate that carries it is never also a pass. Kept as a function rather than
+ * inline because it is the whole rule and a table can pin every row of it.
+ */
+export function testSubstanceOutcome(
+  surfaceUnmeasured: boolean,
+  restOk: boolean,
+  publicOk: boolean
+): { evaluated: false | undefined; passed: boolean } {
+  const unreadOnlyBlocker = surfaceUnmeasured && restOk && publicOk;
+  return {
+    evaluated: unreadOnlyBlocker ? false : undefined,
+    passed: restOk && publicOk && !unreadOnlyBlocker,
+  };
+}
+
+/**
  * The words that open a statement rather than name a type, per language, so a
  * typed shape cannot begin with one.
  *
@@ -4306,6 +4431,14 @@ export function callableNames(content: string, file: string): string[] {
 }
 
 /**
+ * The extensions whose public surface this measure reads: the ESM/CommonJS
+ * family, plus the four languages with their own branch below. Anything else a
+ * tree carries is a language the measure cannot read, and `publicCallables`
+ * returns null for it rather than an empty list.
+ */
+const JS_SURFACE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
+
+/**
  * What a package offers, by the shape each language exports in.
  *
  * The tree-wide callable count beside this one answers a different question: it
@@ -4320,8 +4453,14 @@ export function callableNames(content: string, file: string): string[] {
  * Recognition is by shape for the same reason the rest of this file is: there is
  * no parser per language on the host. The cost of that choice is named where the
  * measure is used, not hidden here.
+ *
+ * Null, not an empty list, for a language this measure does not read. The two
+ * answers are different facts and the caller has to tell them apart: a module of
+ * exported constants genuinely offers nothing to call, and a C tree was never
+ * read at all. Exported for the tests, so the distinction is pinned by a unit
+ * test rather than only by a scored tree.
  */
-function publicCallables(content: string, file: string): string[] {
+export function publicCallables(content: string, file: string): string[] | null {
   const ext = extname(file).toLowerCase();
   const names: string[] = [];
   if (ext === ".py") {
@@ -4378,6 +4517,13 @@ function publicCallables(content: string, file: string): string[] {
     for (const m of content.matchAll(/^\s*function\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*[^;{]*\b(?:external|public)\b/gm)) names.push(m[1]);
     return Array.from(new Set(names));
   }
+  // Every other language is one this measure does not read, and saying so is the
+  // point: a C, C++, Java, C# (or Kotlin, Ruby, PHP) tree used to fall through to
+  // the ESM shapes below, match nothing, and come back as a tree that offers no
+  // public callables. That is a different fact from "this language is unread", and
+  // conflating them let the public-surface clause pass on exactly the trees it
+  // could not judge.
+  if (!JS_SURFACE_EXTS.has(ext)) return null;
   // ESM: declarations, default exports, classes, and re-export lists.
   for (const m of content.matchAll(/\bexport\s+(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g)) names.push(m[1]);
   // An exported binding is only part of the surface when it is callable: a module
@@ -4423,8 +4569,14 @@ interface PublicSurface {
   exercised: number;
   /** Public callables the tree offers, in the files the suite is about. */
   total: number;
-  /** How many files the measure read, so a refusal can say where it looked. */
+  /** How many files offered a surface at all, so the detail can say where it looked. */
   files: number;
+  /**
+   * Extensions of the considered files whose language this measure does not read.
+   * Empty means every file was measured; non-empty means the surface is a partial
+   * count and the clause is not evaluated rather than passed.
+   */
+  unread: string[];
 }
 
 /**
@@ -4443,7 +4595,8 @@ function publicSurface(dir: string, files: string[], testFiles: string[]): Publi
   const testText = stripCommentLines(testFiles.map((t) => readText(join(dir, t)) ?? "").join("\n"));
   let total = 0;
   let exercised = 0;
-  let read = 0;
+  let offered = 0;
+  const unread: string[] = [];
   for (const file of considered) {
     // `internal` is a convention the ecosystems agree on: Go refuses an import of
     // it from outside the module, and a TypeScript `src/internal/` is not the
@@ -4453,8 +4606,16 @@ function publicSurface(dir: string, files: string[], testFiles: string[]): Publi
     const content = readText(join(dir, file));
     if (content === null) continue;
     const names = publicCallables(content, file);
+    if (names === null) {
+      // A language this measure does not read. Recorded by extension, not by
+      // file: the sentence a reader needs is "java is not read here", and a list
+      // of every .java path would bury it.
+      const ext = extname(file).toLowerCase();
+      if (!unread.includes(ext)) unread.push(ext);
+      continue;
+    }
     if (names.length === 0) continue;
-    read += 1;
+    offered += 1;
     total += names.length;
     for (const name of names) {
       const bare = name.split(".").pop() ?? name;
@@ -4462,7 +4623,7 @@ function publicSurface(dir: string, files: string[], testFiles: string[]): Publi
       if (word.test(testText)) exercised += 1;
     }
   }
-  return { exercised, total, files: read };
+  return { exercised, total, files: offered, unread };
 }
 
 function countCallableLines(dir: string, files: string[]): number {

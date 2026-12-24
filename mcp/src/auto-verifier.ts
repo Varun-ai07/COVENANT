@@ -1556,7 +1556,9 @@ export class AutoVerifier {
         summary: report.summary,
         evidenceHash: report.evidenceHash,
         band: report.band,
-        failedGates: report.gates.filter((g) => !g.passed).map((g) => g.id),
+        // A gate that could not be evaluated is not a gate that failed: listing it
+        // here would tell the client its deliverable failed something nobody judged.
+        failedGates: report.gates.filter((g) => !g.passed && g.evaluated !== false).map((g) => g.id),
         ...(report.briefReview
           ? { brief: { status: report.briefReview.status, reason: report.briefReview.reason, note: report.briefReview.note } }
           : {}),

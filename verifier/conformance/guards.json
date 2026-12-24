@@ -1,5 +1,5 @@
 {
-  "engine_reference": "covenant-verifier/3.2.0",
+  "engine_reference": "covenant-verifier/3.4.0",
   "note": "One entry per guard the conformance harness must keep. A guard is covered only when its cases pass AND its mutation makes the harness fail; see mutate.mjs.",
   "guards": [
     {
@@ -423,6 +423,15 @@
         "find": "      couplingRatio >= 0.5 &&\n      publicOk,",
         "replace": "      couplingRatio >= 0.5,"
       }
+    },
+    {
+      "id": "G32",
+      "code": "public_surface_not_measured",
+      "name": "the public surface cannot pass on a language the measure does not read",
+      "stops": "a C, C++, Java or C# tree reading as 0 of 0 public callables and satisfying a gate whose whole job is to ask whether the suite exercises the code, because the measure fell through its ESM shapes and matched nothing",
+      "observable": false,
+      "cases": [],
+      "why_not": "a C tree is judged differently by the two engines before this clause is reached - the binary refuses a `make test` command it has no runner for, and has no plan for a tree with no manifest - so no tree the corpus can hand both engines exercises this guard. The behaviour is pinned by mcp/test-src/public-surface-unread.ts (a C tree of forty functions with two named comes back with the gate evaluated:false and not a pass) and by the adversarial case adv:degenerate/c-public-surface-unread."
     }
   ]
 }
