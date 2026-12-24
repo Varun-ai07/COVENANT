@@ -17,7 +17,7 @@
 //!
 //!   1. No type in this crate can carry a secret. `Job` and `Config` are the
 //!      only inputs, and neither has a field for a key, a mnemonic or an RPC URL.
-//!   2. A verdict is only produced for a tree this process hashed. `score_tree`
+//!   2. A verdict is only produced for a tree this process hashed. `hash_tree`
 //!      takes the tree it walked, never a hash someone else supplied.
 //!   3. Anything the verifier declines to judge is a `Refusal` with a stable
 //!      reason code. A refusal is a result, not an absence: a criterion or a
@@ -3801,16 +3801,33 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
 /// is one of the commonest methods in a PHP tree - and Ruby parses a reserved word
 /// as a method name, so `def class; end` defines `class`.
 ///
-/// JavaScript lists only the words a sloppy script reserves as well as a module.
+/// JavaScript lists only the words a sloppy script reserves as well as a module:
 /// `let`, `package`, `public`, `private`, `protected`, `static`, `implements` and
 /// `interface` are strict-mode words, and `function public() {}` is a legal
 /// function in a sloppy script.
+///
+/// That is a trade, and it is deliberate. `function public () {` is a SyntaxError
+/// in a strict file and in an ES module, so the counter reads a name in a line that
+/// cannot exist there and the count is one too high. A line that cannot exist costs
+/// a sentence; listing the strict-mode words would hide the definitions a sloppy
+/// script may write, and that costs a definition. The over-count is the side this
+/// table takes.
 const JS_RESERVED_NAMES: &[&str] = &[
     "function", "class", "const", "var", "delete", "typeof", "instanceof", "import", "export",
     "extends",
 ];
 
-/// C reserves these two and nothing else this reads as a name.
+/// C reserves `const` and `static`, and both are listed: a definition cannot be
+/// named either, so the exclusion hides nothing.
+///
+/// That is not all of what C reserves, and the list does not claim it is.
+/// `volatile`, `inline`, `register`, `auto`, `signed` and `unsigned` are reserved
+/// too, and this shape reads any of them as the name: `int volatile (int x) {` is
+/// counted as a definition called `volatile`, a line no C compiler accepts. Leaving
+/// those words out over-counts a line that cannot exist; listing them would exclude
+/// nothing C allows, so neither choice can hide a real definition. The over-count is
+/// the side this table takes: a wrong name is a wrong denominator in a sentence,
+/// while a wrong exclusion is a missing definition.
 const C_RESERVED_NAMES: &[&str] = &["const", "static"];
 
 /// C++ adds the class words. `final` and `override` are contextual identifiers

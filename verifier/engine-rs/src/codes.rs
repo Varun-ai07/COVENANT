@@ -18,7 +18,11 @@
 //!     table, which is the shape the `not_implemented` bug came back in. The
 //!     scanner reads two shapes - a snake_case word anywhere in the line, and a
 //!     backticked token of lowercase letters, digits and underscores - so a
-//!     one-word code is caught too.
+//!     one-word code is caught too;
+//!   * every word excused from that scan is checked in the way its kind allows: an
+//!     identifier has to be named by this crate's source, a keyword has to be in one
+//!     of the crate's word tables, and an entry no doc comment names is not allowed
+//!     to stay, so the list cannot outlive the sentences that needed it.
 //!
 //! Scope: the `code` field of a `Refusal`, and the refusal answers the `binding`
 //! mode returns. The criterion reasons in `docs/verifier-v4-design.md`
@@ -94,89 +98,123 @@ pub const CODES: &[Code] = &[
     },
 ];
 
-/// Code-shaped words that are not refusal codes: identifiers this crate's own
-/// docs use in prose. Anything else that reads like a code and appears in a doc
-/// comment has to be a row in `CODES`, or it is a promise nothing keeps.
-const NOT_A_CODE: &[&str] = &[
-    // module and type names
-    "serde_json",
-    "score_tree",
-    "command_path",
-    "callable_names",
-    // serde attributes and predicates
-    "skip_serializing_if",
-    "is_true",
-    // a gate id, not a refusal code
-    "test_substance",
-    // prose
-    "node_modules",
-    // function, field and example names the docs put in backticks
+/// Identifiers this crate's docs put in backticks: the functions, modules,
+/// parameters, fixtures and literals its own source names, plus the one dependency
+/// crate a sentence mentions.
+///
+/// Checked rather than asserted: every word here has to appear in a file under
+/// `src/` outside a comment, so a rename cannot leave an entry behind that the docs
+/// no longer explain. The flat list this replaced held `score_tree`, which the
+/// module docs named and no function of this crate has.
+const NOT_A_CODE_IDENTIFIERS: &[&str] = &[
+    // functions, modules and fields of this crate
     "binding",
-    "export",
-    "external",
-    "filter",
+    "callable_names",
+    "command_path",
     "finish",
-    "foreach",
-    "go",
+    "hash_tree",
+    "is_true",
+    "test_substance",
+    "verify",
+    // parameters and locals a doc sentence quotes by name
     "hay",
     "i",
-    "map",
-    "monorepo",
     "name",
-    "new",
-    "public",
     "start",
-    "until",
-    "verify",
-    "when",
-    "word",
-    // Rust keywords the docs use in backticks, and the C++ coroutine keyword the
-    // statement-word docs name
-    "co_yield",
-    "catch",
-    "use",
     "text",
-    "function",
-    "if",
-    "loop",
-    "match",
-    "try",
-    "while",
-    // C++ and Rust keywords the docs use in backticks, beside the words they
-    // reserve: C++ reserves `co_yield`, not `yield`, and Rust reserves both
-    "co_yield",
-    "yield",
-    // definition keywords, named in the shape comments
-    "fn",
-    "func",
-    // Language keywords the reserved-name docs name in backticks: C#'s contextual
-    // `async`, Kotlin's soft `override`, and the rest of the per-language lists.
-    // A keyword is not a refusal code, and no row in CODES can promise it.
+    "word",
+    // a Solidity visibility word the surface counter looks for as a literal: no
+    // reserved table here lists it, so the literal in the counter is the only thing
+    // that can confirm the sentence still has a subject
+    "external",
+    // a dependency, the attribute it reads, and names of things in a tree
+    "monorepo",
+    "node_modules",
+    "serde_json",
+    "skip_serializing_if",
+];
+
+/// Language keywords the docs name in backticks, beside the tables that list them.
+///
+/// Checked: every word here is in one of the crate's three word tables -
+/// `is_statement_word_in`, `control_flow_words` or `reserved_names` - for at least
+/// one language this engine reads, so a word that leaves every table has to leave
+/// this list with it.
+const NOT_A_CODE_KEYWORDS: &[&str] = &[
     "async",
+    "catch",
     "class",
+    "co_yield",
     "const",
-    "def",
-    "delete",
-    "extends",
+    "export",
     "final",
+    "fn",
+    "foreach",
+    "func",
+    "function",
+    "go",
+    "if",
     "implements",
-    "import",
-    "instanceof",
     "interface",
     "let",
+    "match",
+    "new",
     "override",
     "package",
     "private",
     "protected",
-    "readonly",
+    "public",
     "static",
-    "typeof",
-    "var",
+    "try",
+    "until",
+    "when",
+    "while",
+    "yield",
+];
+
+/// Prose: backticked words that are neither a name in this crate nor a word any of
+/// its tables lists, so nothing in the crate can check them beyond the sentence that
+/// needs them. Each is listed with the sentence, and when the sentence goes the
+/// entry goes with it: an entry no doc comment names fails
+/// `every_entry_is_named_by_a_doc_comment`.
+const NOT_A_CODE_PROSE: &[&str] = &[
+    // C's other reserved words, named by the C table's comment as the ones it leaves
+    // out. They are keywords of a language this engine reads and no table here lists
+    // them, which is exactly what that comment says.
+    "auto",
+    "inline",
+    "register",
+    "signed",
+    "unsigned",
+    "volatile",
+    // "A function called `filter` or `map` is in no list: neither is a keyword
+    // anywhere" - the examples that make the point.
+    "filter",
+    "map",
+    // "`loop`, `when`, `until` and `foreach` are reserved in some languages read
+    // here": `loop` is Rust's, and a Rust `loop` takes no head, so no table lists it.
+    "loop",
+    // "`app.use(function (req, res, next) {` is a call whose last argument is a
+    // function" - the member-access example the dot rule was written for.
+    "use",
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three lists with their names, so a failure says which one to edit.
+    fn not_a_code_lists() -> [(&'static str, &'static [&'static str]); 3] {
+        [
+            ("NOT_A_CODE_IDENTIFIERS", NOT_A_CODE_IDENTIFIERS),
+            ("NOT_A_CODE_KEYWORDS", NOT_A_CODE_KEYWORDS),
+            ("NOT_A_CODE_PROSE", NOT_A_CODE_PROSE),
+        ]
+    }
+
+    fn is_not_a_code(word: &str) -> bool {
+        not_a_code_lists().iter().any(|(_, words)| words.contains(&word))
+    }
 
     const ENGINE_README: &str = include_str!("../README.md");
     const CONFORMANCE_README: &str = include_str!("../../conformance/README.md");
@@ -280,7 +318,7 @@ mod tests {
                     continue;
                 }
                 for word in code_words(trimmed) {
-                    if NOT_A_CODE.contains(&word.as_str()) {
+                    if is_not_a_code(&word) {
                         continue;
                     }
                     match CODES.iter().find(|row| row.code == word) {
@@ -289,10 +327,143 @@ mod tests {
                             "`{word}` is named in {file}'s docs but raised by {site}, not here: a doc comment is not an emitter"
                         ),
                         None => panic!(
-                            "`{word}` reads like a refusal code in {file}'s docs, but no row in CODES names it: either it is not a code (add it to NOT_A_CODE) or it is a promise nothing keeps"
+                            "`{word}` reads like a refusal code in {file}'s docs, but no row in CODES names it: either it is not a code (add it to one of the three NOT_A_CODE lists) or it is a promise nothing keeps"
                         ),
                     }
                 }
+            }
+        }
+    }
+
+    /// The gap the split closes: nothing used to check that an entry is not a
+    /// refusal code, so a code could be excused from the doc scan by being declared
+    /// not a code at all.
+    #[test]
+    fn no_entry_is_a_refusal_code() {
+        let sources: Vec<String> = module_files().iter().map(|file| source_of(file)).collect();
+        for (list, words) in not_a_code_lists() {
+            for word in words {
+                assert!(
+                    !CODES.iter().any(|row| row.code == *word),
+                    "`{word}` is in {list} and is a row in CODES: a refusal code is never a word to excuse"
+                );
+                // "Not a code" is stronger than "not a registered code". An entry
+                // raised in a refusal position and never added to CODES would pass
+                // the check above, because the raise site is a string literal
+                // outside a comment and a doc line naming it satisfies the doc test
+                // - which is the shape of the bug this file exists to catch. So an
+                // entry cannot appear where a refusal code is delivered.
+                for source in &sources {
+                    for position in [
+                        format!("code: \"{word}\""),
+                        format!("Err(\"{word}:"),
+                        format!("Err(format!(\"{word}:"),
+                    ] {
+                        assert!(
+                            !source.contains(&position),
+                            "`{word}` is in {list} and is raised as a refusal at `{position}`: an excused word is not a code at all"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One list, one entry: the flat list this replaced held `co_yield` twice.
+    #[test]
+    fn no_word_is_listed_twice() {
+        let mut seen: Vec<&str> = Vec::new();
+        for (list, words) in not_a_code_lists() {
+            for word in words {
+                assert!(!seen.contains(word), "`{word}` is listed twice, the second time in {list}");
+                seen.push(word);
+            }
+        }
+    }
+
+    /// An identifier the docs name has to be one this crate has: a name that
+    /// survives only in a doc comment is the stale-identifier bug, and `score_tree`
+    /// is the entry this check was written for.
+    #[test]
+    fn every_identifier_is_named_by_the_crate_source() {
+        for word in NOT_A_CODE_IDENTIFIERS {
+            assert!(
+                module_files().iter().any(|file| names_outside_comments(&source_of(file), word)),
+                "`{word}` is listed as an identifier, and no file under src/ names it outside a comment"
+            );
+        }
+    }
+
+    /// Whether `source` names `word` anywhere but in a comment. A name the code no
+    /// longer has, and only a sentence still uses, is what this refuses to count.
+    fn names_outside_comments(source: &str, word: &str) -> bool {
+        source.lines().any(|line| {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                return false;
+            }
+            let bytes = code.as_bytes();
+            let mut from = 0usize;
+            while let Some(at) = code[from..].find(word) {
+                let start = from + at;
+                let end = start + word.len();
+                let before = start == 0 || !ident_byte(bytes[start - 1]);
+                let after = end == bytes.len() || !ident_byte(bytes[end]);
+                if before && after {
+                    return true;
+                }
+                from = end;
+            }
+            false
+        })
+    }
+
+    fn ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// The languages this engine reads, so a keyword has one to be asked about.
+    const LANGS: &[&str] = &[
+        "c", "h", "cpp", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "java", "kt",
+        "cs", "go", "rs", "py", "rb", "php", "sol",
+    ];
+
+    /// A keyword the docs name has to be one a table lists, for some language here:
+    /// the statement words, the control-flow words, or the reserved names. A word
+    /// that leaves every table is prose, and belongs in the list that says so.
+    #[test]
+    fn every_keyword_is_in_a_table() {
+        for word in NOT_A_CODE_KEYWORDS {
+            assert!(
+                LANGS.iter().any(|ext| {
+                    crate::is_statement_word_in(word, ext)
+                        || crate::is_control_word_in(word, ext)
+                        || crate::is_reserved_name(word, ext)
+                }),
+                "`{word}` is listed as a keyword, and no table in this crate lists it for a language it reads"
+            );
+        }
+    }
+
+    /// No entry without a sentence. A word no doc comment names is a claim nothing
+    /// checks, which is what the flat list had grown into.
+    #[test]
+    fn every_entry_is_named_by_a_doc_comment() {
+        let mut named: Vec<String> = Vec::new();
+        for file in module_files() {
+            for line in source_of(&file).lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//!") || trimmed.starts_with("///") {
+                    named.extend(code_words(trimmed));
+                }
+            }
+        }
+        for (list, words) in not_a_code_lists() {
+            for word in words {
+                assert!(
+                    named.iter().any(|found| found == word),
+                    "`{word}` is in {list}, and no doc comment in this crate names it: an entry no sentence needs is a claim nothing checks"
+                );
             }
         }
     }
