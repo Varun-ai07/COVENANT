@@ -3686,7 +3686,18 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
         // in Rust. The scan has always made this check; the counter did not, so the
         // two disagreed about exactly the lines the statement table exists for.
         if let Some((word, _)) = ident_at(&c, j) {
-            if is_statement_word_in(&word, &ext) {
+            // Which words can exclude the line depends on the shape: the bare
+            // `NAME(...) {` shape is a method name, and in JavaScript and
+            // TypeScript a property name may be any IdentifierName, so `do (t) {`
+            // and `try (f) {` are definitions there. A typed or function shape
+            // captures an identifier, where the reserved words do apply.
+            let bare = matches!(name_before_brace(&c, j), Some(name) if name == word);
+            let excluded = if bare {
+                is_bare_statement_word_in(&word, &ext)
+            } else {
+                is_statement_word_in(&word, &ext)
+            };
+            if excluded {
                 continue;
             }
         }
