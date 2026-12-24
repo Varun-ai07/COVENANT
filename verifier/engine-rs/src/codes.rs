@@ -130,12 +130,25 @@ const NOT_A_CODE: &[&str] = &[
     "verify",
     "when",
     "word",
-    // Rust keywords the docs use in backticks
+    // Rust keywords the docs use in backticks, and the C++ coroutine keyword the
+    // statement-word docs name
+    "co_yield",
+    "catch",
+    "use",
+    "text",
+    "function",
     "if",
     "loop",
     "match",
     "try",
     "while",
+    // C++ and Rust keywords the docs use in backticks, beside the words they
+    // reserve: C++ reserves `co_yield`, not `yield`, and Rust reserves both
+    "co_yield",
+    "yield",
+    // definition keywords, named in the shape comments
+    "fn",
+    "func",
 ];
 
 #[cfg(test)]

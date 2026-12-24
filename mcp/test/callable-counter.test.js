@@ -178,6 +178,77 @@ test("a definition with a trailing qualifier or a leading annotation is a callab
     assert.deepEqual(callableNames("@Override public int size () {\n}", "src/X.java"), ["size"]);
     assert.deepEqual(callableNames("void foo () const noexcept override {\n}", "src/x.cpp"), ["foo"]);
 });
+test("the scan reads every shape the counter reads", () => {
+    // #28 made both counters share the control-flow rule and left the shape rule
+    // split: the scan's own return-type pattern read neither a leading annotation
+    // nor a trailing qualifier, so both of these were callables to the counter and
+    // zero callable starts to the scan. No start line means no logic line and
+    // nothing for mutation to draw from - the word-list defect one layer down.
+    const annotated = "@Override public int size () {\n    return 1;\n  }\n";
+    const qualified = "void foo () const {\n  return;\n}\n";
+    for (const [source, file] of [
+        [annotated, "src/X.java"],
+        [qualified, "src/x.cpp"],
+    ]) {
+        const names = callableNames(source, file);
+        assert.equal(names.length, 1, `the counter reads one callable in ${file}`);
+        const scan = callableScan(source, file);
+        assert.deepEqual(scan.starts, [0], `the scan reads the same definition in ${file}`);
+        assert.equal(scan.count, 2, "the definition and its body line are both logic");
+        assert.deepEqual(scan.bodies, [1], "and the body line is a place mutation may draw from");
+    }
+});
+test("every shape the counter reads is a callable start to the scan", () => {
+    // The invariant, pinned rather than described: a definition the counter counts
+    // is never zero callable starts to the scan. The other direction is open on
+    // purpose - the scan reads the `fn`/`func` keyword shapes and a wrapped
+    // parameter list, which the counter's typed shape cannot - so the relation is
+    // one-way and the Rust case at the end pins the one-way part instead of
+    // asserting a symmetry the code does not have.
+    const shapes = [
+        ["export function scale (bytes) {\n  return bytes;\n}\n", "src/b.js"],
+        ["export const parse = (text) => Number(text);\n", "src/b.js"],
+        ["class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"],
+        ["@Override public int size () {\n  return 1;\n}\n", "src/X.java"],
+        ["void foo () const {\n  return;\n}\n", "src/x.cpp"],
+        ["yield (int x) {\n  return x;\n}\n", "src/x.cpp"],
+        ["int main (void) {\n  return 0;\n}\n", "src/m.c"],
+        ["private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"],
+        ["def scale (bytes):\n    return bytes\n", "src/b.py"],
+    ];
+    for (const [source, file] of shapes) {
+        const names = callableNames(source, file);
+        assert.ok(names.length > 0, `the counter reads a callable in ${file}`);
+        assert.equal(callableScan(source, file).starts.length, names.length, `the scan reads the same number of callable starts in ${file}`);
+    }
+    // And the one-way part: a Rust definition carries its return type after the
+    // parameter list, so the counter's typed shape cannot read it while the scan's
+    // keyword shape can. Pinned so a later symmetry fix cannot drop it from the
+    // scan, which is the denominator mutation draws from.
+    const rust = "fn pick(x: u32) -> u32 {\n  return x;\n}\n";
+    assert.deepEqual(callableNames(rust, "src/pick.rs"), [], "the counter's typed shape cannot read it");
+    assert.deepEqual(callableScan(rust, "src/pick.rs").starts, [0], "the scan's keyword shape can");
+});
+test("yield is a definition where the language does not reserve the word", () => {
+    // C++ reserves `co_yield`, not `yield`, so this is a constructor for a class
+    // called `yield`. `yield` sat in the one statement-word list every language
+    // shared, so the counter counted it and the scan did not - an exclusion hiding
+    // a definition in a language that allows the word, which #24's floor forbids.
+    const cpp = "yield (int x) {\n  return x;\n}\n";
+    assert.deepEqual(callableNames(cpp, "src/x.cpp"), ["yield"]);
+    assert.deepEqual(callableScan(cpp, "src/x.cpp").starts, [0], "the scan reads it too");
+    // Where the word is reserved it opens a statement, and a statement is not a
+    // definition there. Rust is in that list; C, Go, Java and C# are not.
+    for (const file of ["src/x.rs", "src/x.py", "src/x.rb"]) {
+        assert.deepEqual(callableNames(cpp, file), [], `yield is reserved in ${file}`);
+        assert.deepEqual(callableScan(cpp, file).starts, [], `yield is not a callable start in ${file}`);
+    }
+    // JavaScript reserves `yield` as an identifier and not as a property name, so
+    // the bare method shape counts there: `class R { yield (x) {} }` is a method.
+    assert.deepEqual(callableNames(cpp, "src/x.js"), ["yield"], "a JS method may be named yield");
+    assert.deepEqual(callableNames(cpp, "src/x.go"), ["yield"], "Go reserves no such word");
+    assert.deepEqual(callableNames("int yield (int x) {\n  return x;\n}\n", "src/X.java"), ["yield"], "Java's yield may name a method");
+});
 test("new is a modifier in C# and a statement word in Java", () => {
     // One list cannot be right about both: `new public void Foo () {` is a real
     // C# definition that hides a base member, and `new Runnable () {` is a Java
@@ -187,4 +258,95 @@ test("new is a modifier in C# and a statement word in Java", () => {
     assert.deepEqual(callableNames("public new void Foo () {\n}", "src/X.cs"), ["Foo"]);
     assert.deepEqual(callableNames("new Runnable () {\n}", "src/X.java"), []);
     assert.deepEqual(callableNames("go func () {\n}", "src/x.go"), []);
+});
+test("a bare method name may be any IdentifierName in JavaScript and TypeScript", () => {
+    // `do`, `catch`, `try` and `await` are reserved as identifiers and legal as
+    // property names, and the bare `NAME (args) {` shape is the method shape this
+    // counter already reads - `match (p) {` is pinned as a definition above. The
+    // statement-word guard was applied to the bare shape as though it captured an
+    // identifier, which took every one of these methods out of the count.
+    const words = "class B {\n  do (t) {}\n  catch (e) {}\n  try (f) {}\n  await (p) {}\n}\n";
+    for (const file of ["src/b.js", "src/b.ts"]) {
+        assert.deepEqual(callableNames(words, file), ["do", "try", "await"], `the statement words count again in ${file}`);
+        assert.deepEqual(callableScan(words, file).starts.length, 3, `and they are callable starts in ${file}`);
+    }
+    // `catch (e) {` is still excluded, by the control-flow rule rather than by the
+    // statement-word guard: at statement position it opens a block, and this
+    // counter reads text with no parse, so it cannot tell a class body from a
+    // statement. The four words above are the ones the shape guard was hiding.`catch` is a control-flow word in JavaScript for that reason and stays one.
+    const reserved = "class Rows {\n  constructor (i) {}\n  yield (x) {}\n  return (x) {}\n  match (p) {}\n}\n";
+    assert.deepEqual(callableNames(reserved, "src/rows.js"), ["constructor", "yield", "return", "match"]);
+    // A statement that opens a block is still not a definition: the words are
+    // excluded where they open one, which is a different question from whether
+    // they may name a method.
+    assert.deepEqual(callableNames("return (x) {\n}", "src/x.rs"), []);
+    assert.deepEqual(callableNames("yield (x) {\n}", "src/x.rs"), []);
+});
+test("co_yield is the word C++ reserves, not yield", () => {
+    // The bare shape reads `co_yield (int x) {` as a definition called `co_yield`,
+    // and C++ reserves it, so it opens a statement there. `yield` stays a legal
+    // constructor name, and neither word is in the list for C.
+    assert.deepEqual(callableNames("co_yield (int x) {\n}", "src/x.cpp"), []);
+    assert.deepEqual(callableNames("co_yield (int x) {\n}", "src/x.h"), []);
+    assert.deepEqual(callableNames("co_yield (int x) {\n}", "src/x.c"), ["co_yield"], "C reserves neither word");
+    assert.deepEqual(callableNames("yield (int x) {\n}", "src/x.cpp"), ["yield"]);
+});
+test("Kotlin does not reserve new, so it cannot name a bare method", () => {
+    // The entry was wrong: Kotlin has no `new` keyword, so the bare shape counting
+    // `new (int x) {` as nothing was an exclusion with no reservation behind it.
+    // No valid Kotlin definition takes that shape, which is why it had no measured
+    // effect - but the entry goes rather than staying wrong.
+    assert.deepEqual(callableNames("new (int x) {\n}", "src/x.kt"), ["new"]);
+    assert.deepEqual(callableNames("fun new (b: Int) {\n}", "src/x.kt"), ["new"]);
+});
+test("a dotted call is not a definition", () => {
+    // `app.use(function (req, res, next) {` is a call whose argument is a function,
+    // and the typed shape read it as `app.` + `use(...)` + `{`. Harmless while only
+    // the counter saw it; not harmless once the scan asked the counter, because a
+    // call became a logic line and a mutant candidate - on express it moved the
+    // draw into test code and examples the suite does not run.
+    for (const src of [
+        "app.use(function(req, res, next){\n});\n",
+        "req.session.regenerate(function(){\n});\n",
+        "hash({ password: pass }, function (err, pass, salt, hash) {\n});\n",
+    ]) {
+        assert.deepEqual(callableNames(src, "examples/auth/index.js"), [], `names nothing: ${src}`);
+        assert.deepEqual(callableScan(src, "examples/auth/index.js").starts, [], `and is not a start: ${src}`);
+    }
+    // A qualified name is a definition, and `::` is not `.`.
+    assert.deepEqual(callableNames("ns::name (int x) {\n}", "src/x.cpp"), ["name"]);
+    assert.deepEqual(callableNames("std::string name () {\n}", "src/x.cpp"), ["name"]);
+    // A method whose name is a plain word still counts.
+    assert.deepEqual(callableNames("class S {\n  match (p) {\n  }\n}\n", "src/s.js"), ["match"]);
+    assert.deepEqual(callableNames("class M {\n  get (key) {\n  }\n}\n", "src/m.js"), ["get"]);
+});
+test("the dotted rule exempts the languages whose definitions carry a dot", () => {
+    // Kotlin extension functions and C# explicit interface implementations name a
+    // definition with a dot in it. Applying the member-access rule there drops a
+    // whole file of definitions out of the count, and Kotlin trees are scored: the
+    // logic-line floor can fail a good tree on it.
+    assert.deepEqual(callableNames("fun String.slug (x: Int) {\n}", "src/S.kt"), ["slug"]);
+    assert.deepEqual(callableScan("fun String.slug (x: Int) {\n}", "src/S.kt").starts, [0]);
+    assert.deepEqual(callableNames("void IDisposable.Dispose (int x) {\n}", "src/A.cs"), ["Dispose"]);
+    assert.deepEqual(callableNames("public void IFoo.Bar (int x) {\n}", "src/A.cs"), ["Bar"]);
+    // And the rule still holds where it applies.
+    assert.deepEqual(callableNames("app.use(function(req, res, next){\n});\n", "examples/auth/index.js"), []);
+});
+test("only a function literal makes a line a call", () => {
+    // The word alone is not evidence: a parameter type named std::function and a
+    // parameter named functionName both appear in real definitions.
+    assert.deepEqual(callableNames("Foo (std::function cb) {\n}", "src/x.cpp"), ["Foo"]);
+    assert.deepEqual(callableScan("Foo (std::function cb) {\n}", "src/x.cpp").starts, [0]);
+    assert.deepEqual(callableNames("set (functionName) {\n}", "src/x.js"), ["set"]);
+    // A literal still does.
+    assert.deepEqual(callableNames("hash({ password: pass }, function (err, pass) {\n});\n", "src/x.js"), []);
+    assert.deepEqual(callableNames("app.use((req, res) => {\n});\n", "src/x.js"), []);
+});
+test("the reserved words are the language's, not a union", () => {
+    // PHP 7 reserves nothing this reads as a name, and `delete` is one of the
+    // commonest method names in a PHP tree.
+    assert.deepEqual(callableNames("public function delete ($id) {\n}", "src/x.php"), ["delete"]);
+    assert.deepEqual(callableNames("public function list ($id) {\n}", "src/x.php"), ["list"]);
+    // Where a language does reserve the word, a keyword is still not a name.
+    assert.deepEqual(callableNames("html: function () {\n}", "src/x.js"), []);
 });

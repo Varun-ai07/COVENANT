@@ -3669,13 +3669,38 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
     // language's words while this one read the file's, and a JavaScript method
     // named `match` was a callable here and not a callable start there.
     //
-    // Sharing the control-flow rule is not sharing the shape rule, and the
-    // sentence above used to overclaim it: the scan's own return-type pattern
-    // reads neither a leading annotation nor a trailing qualifier, so
-    // `@Override public int size () {` and `void foo () const {` are callables
-    // here and not callable starts there. The divergence moved; it did not close.
+    // Sharing the control-flow rule is not sharing the shape rule, and this port
+    // used to say so as an open divergence: the TypeScript scan's own return-type
+    // pattern read neither a leading annotation nor a trailing qualifier, so
+    // `@Override public int size () {` and `void foo () const {` were callables to
+    // this counter and zero callable starts to that scan. This scan reads the name
+    // before the parameter list, so it always counted both; the engine now reads
+    // this counter's shapes too, and the two agree on the shape as well as the
+    // word. See DEFINITION_SHAPES in verify.ts.
     for start in line_starts(&c) {
         let mut j = skip_blank(&c, start);
+        // A line that opens with a statement word in this language is not a
+        // definition, whatever shape it takes. The typed shape reads `else if (x) {`
+        // as a definition called `if`, and the bare `NAME(...) {` shape reads
+        // `yield (int x) {` as one called `yield` - a definition in C++, a statement
+        // in Rust. The scan has always made this check; the counter did not, so the
+        // two disagreed about exactly the lines the statement table exists for.
+        if let Some((word, _)) = ident_at(&c, j) {
+            // Which words can exclude the line depends on the shape: the bare
+            // `NAME(...) {` shape is a method name, and in JavaScript and
+            // TypeScript a property name may be any IdentifierName, so `do (t) {`
+            // and `try (f) {` are definitions there. A typed or function shape
+            // captures an identifier, where the reserved words do apply.
+            let bare = matches!(name_before_brace(&c, j), Some(name) if name == word);
+            let excluded = if bare {
+                is_bare_statement_word_in(&word, &ext)
+            } else {
+                is_statement_word_in(&word, &ext)
+            };
+            if excluded {
+                continue;
+            }
+        }
         loop {
             let mut advanced = false;
             for kw in ["public", "private", "protected", "static", "async", "readonly"] {
@@ -3750,6 +3775,107 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
     }
 }
 
+/// Words that are keywords in every language read here, so none can name a
+/// definition. A shape that captures one has read a keyword as a name, which is
+/// what `html: function () {` produces: the typed shape sees `html:` as a type and
+/// the keyword as the name.
+fn is_reserved_name(word: &str, ext: &str) -> bool {
+    // PHP 7 reserves nothing this reads as a name, and `public function delete
+    // ($id) {` is one of the commonest methods in a PHP tree. A union of every
+    // language's keywords kills it.
+    if ext == "php" {
+        return false;
+    }
+    matches!(
+        word,
+        "function"
+            | "class"
+            | "const"
+            | "let"
+            | "var"
+            | "def"
+            | "fn"
+            | "func"
+            | "delete"
+            | "typeof"
+            | "instanceof"
+            | "import"
+            | "export"
+            | "package"
+            | "extends"
+            | "implements"
+            | "interface"
+            | "public"
+            | "private"
+            | "protected"
+            | "static"
+            | "async"
+            | "readonly"
+            | "final"
+            | "override"
+    )
+}
+
+/// The languages whose definitions may be written through a dot: Kotlin extension
+/// functions and C# explicit interface implementations.
+fn dot_qualified_definition_ext(ext: &str) -> bool {
+    matches!(ext, "kt" | "cs")
+}
+
+/// Whether `text` holds a function literal, which is `function` followed by an
+/// optional space and `(`.
+///
+/// The word alone is not enough: `Foo (std::function cb) {` has a parameter type
+/// named std::function, and `set (functionName) {` has a name that starts with it,
+/// and both are definitions. Only a literal makes the line a call.
+fn holds_function_literal(text: &str) -> bool {
+    let bytes: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = "function".chars().collect();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()] == needle[..] {
+            let mut j = i + needle.len();
+            while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == '(' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the first argument list from `start` holds a function literal.
+///
+/// `hash({ password: pass }, function (err, pass) {` is a call whose last argument
+/// is a function, and the bare `NAME(...) {` shape cannot tell it from a method
+/// declaration without looking inside the parentheses.
+fn bare_params_hold_a_function(c: &[char], start: usize) -> bool {
+    let mut i = start;
+    while i < c.len() && c[i] != '(' {
+        i += 1;
+    }
+    if i >= c.len() {
+        return false;
+    }
+    let mut j = i + 1;
+    let mut depth = 0i32;
+    let mut text = String::new();
+    while j < c.len() {
+        match c[j] {
+            '(' | '{' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' | '}' => depth -= 1,
+            _ => {}
+        }
+        text.push(c[j]);
+        j += 1;
+    }
+    holds_function_literal(&text) || text.contains("=>")
+}
+
 /// Whether `c[j]` may appear in the return type of a definition.
 fn is_type_char(ch: char) -> bool {
     matches!(ch, '&' | '*' | ':' | '<' | '>' | ',' | '.' | '[' | ']') || ch == ' ' || ch == '\t'
@@ -3770,7 +3896,16 @@ fn is_type_char(ch: char) -> bool {
 /// called `if`, and no language here allows that as an identifier.
 fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
     if let Some(name) = name_before_brace(c, start) {
-        return if is_control_word_in(&name, ext) { None } else { Some(name) };
+        // A call whose argument is a function literal has the same shape as a
+        // method: `hash({ password: pass }, function (err, pass) {`. The literal
+        // in the argument list is what tells them apart, and it is a false
+        // negative to treat a default value that is a function as a call, which is
+        // the right way round for a denominator.
+        if bare_params_hold_a_function(c, start) {
+            return None;
+        }
+        let excluded = is_control_word_in(&name, ext) || is_bare_statement_word_in(&name, ext);
+        return if excluded { None } else { Some(name) };
     }
     let mut j = start;
     // A leading annotation is part of the definition, not a type: `@Override
@@ -3799,7 +3934,21 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
         if let Some((word, k)) = ident_at(c, j) {
             if tokens > 0 {
                 if let Some(name) = name_before_brace(c, j) {
-                    if is_control_word_in(&name, ext) {
+                    // A name immediately preceded by `.` is a member access, not a
+                    // definition: `app.use(function (req, res, next) {` is a call
+                    // whose argument happens to be a function, and reading it as a
+                    // definition called `use` put a call in the denominator and in
+                    // the mutation draw. `::` stays, because `ns::name (` is a real
+                    // C++ definition.
+                    // Kotlin extension functions and C# explicit interface
+                    // implementations name a definition with a dot in it, so the
+                    // member-access rule is exempt there rather than guessed at by
+                    // case: `fun String.slug (x: Int) {` and
+                    // `void IDisposable.Dispose (int x) {` are definitions.
+                    if j > 0 && c[j - 1] == '.' && !dot_qualified_definition_ext(ext) {
+                        return None;
+                    }
+                    if is_control_word_in(&name, ext) || is_reserved_name(&name, ext) {
                         return None;
                     }
                     // A prefix that is one bare word is not evidence of a type.
@@ -3841,12 +3990,57 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
 /// prevent, so `new` is a statement word in Java and Kotlin and a modifier in C#.
 fn is_statement_word_in(word: &str, ext: &str) -> bool {
     match word {
-        "return" | "else" | "case" | "do" | "try" | "throw" | "await" | "yield" | "goto"
+        "return" | "else" | "case" | "do" | "try" | "throw" | "await" | "goto"
         | "break" | "continue" => true,
+        // `yield` is reserved in JavaScript, Python, Ruby and Rust, and a legal
+        // identifier in every other language read here: C and C++ reserve
+        // `co_yield` and not `yield`, so `yield (int x) {` is a constructor for a
+        // class called `yield`; Go, Kotlin and Solidity have no such keyword;
+        // Java's `yield` is a restricted identifier that may name a method, C#'s
+        // is contextual, and PHP 7 allows it as a method name. It used to be in
+        // the one list every language shared, which hid that C++ definition from
+        // the scan while the counter counted it - the exclusion #24's floor
+        // forbids, because the language does not reserve the word.
+        "yield" => matches!(
+            ext,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "py" | "rb" | "rs"
+        ),
         "go" | "defer" | "range" | "chan" => ext == "go",
         "new" => matches!(ext, "java" | "kt"),
+        // C and C++ reserve `co_yield`, and only the C++ files are read as C++:
+        // a `.c` file is C, where the word means nothing.
+        "co_yield" => matches!(ext, "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx" | "hh" | "h"),
         _ => false,
     }
+}
+
+/// The extensions whose bare method names may be any IdentifierName.
+fn is_js_method_name_ext(ext: &str) -> bool {
+    matches!(ext, "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts")
+}
+
+/// Whether a word excludes the bare `NAME(...) {` shape in this language.
+///
+/// That shape captures a method name, and in JavaScript and TypeScript a property
+/// name may be any IdentifierName - `class B { do (t) {} catch (e) {} }` runs - so
+/// no word is excluded there. Everywhere else the reserved words do apply, with
+/// one correction: Kotlin has no `new` keyword, so it cannot exclude a Kotlin
+/// method even though no valid Kotlin definition takes that shape.
+fn is_bare_statement_word_in(word: &str, ext: &str) -> bool {
+    if is_js_method_name_ext(ext) {
+        return false;
+    }
+    if word == "new" && ext == "kt" {
+        return false;
+    }
+    is_statement_word_in(word, ext)
+}
+
+/// Whether the line's own shape is the bare `NAME(...) {` one, which is a method
+/// name rather than an identifier.
+fn is_bare_method_shape(line: &str, first: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    matches!(name_before_brace(&chars, 0), Some(name) if name == first)
 }
 
 fn line_starts(c: &[char]) -> Vec<usize> {
@@ -4570,6 +4764,13 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     if l.is_empty() {
         return false;
     }
+    // A call whose argument list holds a function literal has the same shape as a
+    // method, and this scan reads that shape from more than the counter's list:
+    // `hash({ password: pass }, function (err, pass) {` is a call, not a start.
+    let line_chars: Vec<char> = l.chars().collect();
+    if name_before_brace(&line_chars, 0).is_some() && bare_params_hold_a_function(&line_chars, 0) {
+        return false;
+    }
     let first: String = l
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -4585,8 +4786,15 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     // same words are checked here from the table that says which of them open a
     // statement in this language. Without this the per-language change would have
     // counted them.
-    if !first.is_empty() && is_statement_word_in(&first, ext) {
-        return false;
+    if !first.is_empty() {
+        let excluded = if is_bare_method_shape(l, &first) {
+            is_bare_statement_word_in(&first, ext)
+        } else {
+            is_statement_word_in(&first, ext)
+        };
+        if excluded {
+            return false;
+        }
     }
     for kw in ["function ", "function*", "fn ", "func ", "def "] {
         if l.contains(kw) {
@@ -4616,7 +4824,12 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
             }
         }
     }
-    false
+    // Then the counter's own decision, so a shape only it reads is still a start.
+    // The signature branch above cannot read a dotted name, and
+    // `fun String.slug (x: Int) {` is a Kotlin extension function: the counter
+    // names it, so the scan has to see the start or the two disagree about the
+    // denominator.
+    definition_name(&line_chars, 0, ext).is_some()
 }
 
 fn code_lines(text: &str) -> usize {
@@ -5575,6 +5788,160 @@ mod surface_tests {
         let unread_json = serde_json::to_string(&unread).unwrap();
         assert!(!read_json.contains("evaluated"), "a gate that was read must omit the field: {read_json}");
         assert!(unread_json.contains("\"evaluated\":false"), "an unread gate must say so: {unread_json}");
+    }
+
+    /// The scan reads every shape the counter reads. This port's scan has always
+    /// read the name before the parameter list, so it counted both of these while
+    /// the TypeScript scan did not; the assertion is here because parity compares
+    /// the two scans, and a shape one side reads is a false divergence on every
+    /// tree that carries it.
+    #[test]
+    fn the_scan_reads_every_shape_the_counter_reads() {
+        for (src, file, want) in [
+            ("@Override public int size () {\n    return 1;\n  }\n", "src/X.java", "size"),
+            ("void foo () const {\n  return;\n}\n", "src/x.cpp", "foo"),
+        ] {
+            assert_eq!(callable_names(src, file), vec![want.to_string()], "the counter reads {}", src);
+            assert_eq!(callable_scan(src, file).2, vec![0], "and so does the scan: {}", src);
+        }
+    }
+
+    /// C++ reserves `co_yield`, not `yield`, so `yield (int x) {` is a constructor
+    /// for a class called `yield`. The word sat in the one statement-word list
+    /// every language shared, which hid that definition from the scan while the
+    /// counter counted it - an exclusion hiding a definition in a language that
+    /// allows the word, which #24's floor forbids.
+    #[test]
+    fn yield_is_a_definition_where_the_language_does_not_reserve_it() {
+        let cpp = "yield (int x) {\n  return x;\n}\n";
+        assert_eq!(callable_names(cpp, "src/x.cpp"), vec!["yield".to_string()]);
+        assert_eq!(callable_scan(cpp, "src/x.cpp").2, vec![0], "the scan reads it too");
+        for file in ["src/x.rs", "src/x.py", "src/x.rb"] {
+            assert!(callable_names(cpp, file).is_empty(), "yield is reserved in {}", file);
+            assert!(callable_scan(cpp, file).2.is_empty(), "yield is not a start in {}", file);
+        }
+        // JavaScript reserves `yield` as an identifier and not as a property name,
+        // so the bare method shape counts there: `class R { yield (x) {} }` is a
+        // method.
+        assert_eq!(callable_names(cpp, "src/x.js"), vec!["yield".to_string()], "a JS method may be named yield");
+        assert_eq!(callable_names(cpp, "src/x.go"), vec!["yield".to_string()], "Go reserves no such word");
+    }
+
+    /// The bare `NAME(...) {` shape is a method name, and in JavaScript and
+    /// TypeScript a property name may be any IdentifierName, so the statement-word
+    /// guard cannot be applied to it there. `catch` is the exception, and it comes
+    /// from the control-flow rule rather than from this guard: at statement
+    /// position it opens a block, and the counter has no parse to tell a class body
+    /// from a statement.
+    #[test]
+    fn a_bare_method_name_may_be_any_identifier_name_in_js_and_ts() {
+        let class = "class B {\n  do (t) {}\n  catch (e) {}\n  try (f) {}\n  await (p) {}\n}\n";
+        for file in ["src/b.js", "src/b.ts"] {
+            assert_eq!(
+                callable_names(class, file),
+                vec!["do".to_string(), "try".to_string(), "await".to_string()],
+                "the statement words count again in {}",
+                file
+            );
+        }
+        let reserved = "class Rows {\n  constructor (i) {}\n  yield (x) {}\n  return (x) {}\n  match (p) {}\n}\n";
+        assert_eq!(
+            callable_names(reserved, "src/rows.js"),
+            vec!["constructor".to_string(), "yield".to_string(), "return".to_string(), "match".to_string()]
+        );
+        // Where the word opens a statement it is still not a definition.
+        assert!(callable_names("return (x) {\n}", "src/x.rs").is_empty());
+        assert!(callable_names("yield (x) {\n}", "src/x.rs").is_empty());
+    }
+
+    /// A dotted name is a member access, not a definition.
+    ///
+    /// This is the false positive the scan change made consequential: reading
+    /// `app.use(function (req, res, next) {` as a definition called `use` was
+    /// harmless while only the counter saw it, and stopped being harmless when the
+    /// scan started asking the counter - on express it moved the mutation draw into
+    /// test code and examples the suite does not execute.
+    #[test]
+    fn a_dotted_call_is_not_a_definition() {
+        for src in [
+            "app.use(function(req, res, next){\n});\n",
+            "req.session.regenerate(function(){\n});\n",
+            "hash({ password: pass }, function (err, pass, salt, hash) {\n});\n",
+        ] {
+            assert!(callable_names(src, "examples/auth/index.js").is_empty(), "names nothing: {}", src);
+            assert!(callable_scan(src, "examples/auth/index.js").2.is_empty(), "and is not a start: {}", src);
+        }
+        // A qualified name is a definition, and `::` is not `.`.
+        assert_eq!(callable_names("ns::name (int x) {\n}", "src/x.cpp"), vec!["name".to_string()]);
+        assert_eq!(callable_names("std::string name () {\n}", "src/x.cpp"), vec!["name".to_string()]);
+        // And a method whose name is a plain word still counts.
+        assert_eq!(callable_names("class S {\n  match (p) {\n  }\n}\n", "src/s.js"), vec!["match".to_string()]);
+    }
+
+    /// The dotted rule exempts the languages whose definitions carry a dot, and the
+    /// function-literal test fires on a literal rather than on the word.
+    #[test]
+    fn the_dot_and_literal_rules_do_not_overshoot() {
+        assert_eq!(callable_names("fun String.slug (x: Int) {\n}", "src/S.kt"), vec!["slug".to_string()]);
+        assert_eq!(callable_scan("fun String.slug (x: Int) {\n}", "src/S.kt").2, vec![0]);
+        assert_eq!(callable_names("void IDisposable.Dispose (int x) {\n}", "src/A.cs"), vec!["Dispose".to_string()]);
+        assert_eq!(callable_names("public void IFoo.Bar (int x) {\n}", "src/A.cs"), vec!["Bar".to_string()]);
+        assert_eq!(callable_names("Foo (std::function cb) {\n}", "src/x.cpp"), vec!["Foo".to_string()]);
+        assert_eq!(callable_scan("Foo (std::function cb) {\n}", "src/x.cpp").2, vec![0]);
+        assert_eq!(callable_names("set (functionName) {\n}", "src/x.js"), vec!["set".to_string()]);
+        assert_eq!(callable_names("public function delete ($id) {\n}", "src/x.php"), vec!["delete".to_string()]);
+        assert_eq!(callable_names("public function list ($id) {\n}", "src/x.php"), vec!["list".to_string()]);
+        // A literal still makes the line a call, and a call is not a definition.
+        assert!(callable_names("hash({ password: pass }, function (err, pass) {\n});\n", "src/x.js").is_empty());
+    }
+
+    /// C++ reserves `co_yield`, and C does not: the word excludes the bare shape in
+    /// a C++ file and means nothing in a `.c` file. Kotlin has no `new` keyword, so
+    /// it cannot exclude a Kotlin method.
+    #[test]
+    fn co_yield_is_reserved_in_cpp_and_new_is_not_reserved_in_kotlin() {
+        assert!(callable_names("co_yield (int x) {\n}", "src/x.cpp").is_empty());
+        assert!(callable_names("co_yield (int x) {\n}", "src/x.h").is_empty());
+        assert_eq!(
+            callable_names("co_yield (int x) {\n}", "src/x.c"),
+            vec!["co_yield".to_string()],
+            "C reserves neither word"
+        );
+        assert_eq!(callable_names("new (int x) {\n}", "src/x.kt"), vec!["new".to_string()]);
+        assert_eq!(callable_names("fun new (b: Int) {\n}", "src/x.kt"), vec!["new".to_string()]);
+    }
+
+    /// The invariant, pinned rather than described: every shape the counter reads
+    /// is a callable start to the scan. The relation is one-way on purpose - the
+    /// scan reads the `fn`/`func` keyword shapes and a wrapped parameter list,
+    /// which the counter's typed shape cannot - so the Rust case at the end pins
+    /// the one-way part instead of a symmetry the code does not have.
+    #[test]
+    fn every_shape_the_counter_reads_is_a_callable_start() {
+        let shapes = [
+            ("export function scale (bytes) {\n  return bytes;\n}\n", "src/b.js"),
+            ("export const parse = (text) => Number(text);\n", "src/b.js"),
+            ("class S {\n  match (p) {\n    return p;\n  }\n}\n", "src/m.js"),
+            ("@Override public int size () {\n  return 1;\n}\n", "src/X.java"),
+            ("void foo () const {\n  return;\n}\n", "src/x.cpp"),
+            ("yield (int x) {\n  return x;\n}\n", "src/x.cpp"),
+            ("int main (void) {\n  return 0;\n}\n", "src/m.c"),
+            ("private static string Name (int x) {\n  return \"\";\n}\n", "src/A.cs"),
+            ("def scale (bytes):\n    return bytes\n", "src/b.py"),
+        ];
+        for (src, file) in shapes {
+            let names = callable_names(src, file);
+            assert!(!names.is_empty(), "the counter reads a callable in {}", file);
+            assert_eq!(
+                callable_scan(src, file).2.len(),
+                names.len(),
+                "the scan reads the same number of callable starts in {}",
+                file
+            );
+        }
+        let rust = "fn pick(x: u32) -> u32 {\n  return x;\n}\n";
+        assert!(callable_names(rust, "src/pick.rs").is_empty(), "the counter's typed shape cannot read it");
+        assert_eq!(callable_scan(rust, "src/pick.rs").2, vec![0], "the scan's keyword shape can");
     }
 
     /// `new` is a modifier in C# and a statement word in Java, and one list would
