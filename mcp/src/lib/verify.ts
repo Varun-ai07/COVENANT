@@ -3783,6 +3783,40 @@ function statementWords(ext: string): readonly string[] {
 
 
 /**
+ * Whether the line is a `NAME(...) {` call whose argument list holds a function
+ * literal.
+ *
+ * This is the rule the bare shape's lookahead applies, read from the argument
+ * list itself. The scan needs it in its own right: the signature rules in
+ * CALLABLE_START read a name, an argument list and a brace in
+ * `co(function* () {` and in `run(function* main() {`, and neither can see
+ * inside the parentheses. Rust's `is_callable_start` has carried the same guard
+ * since the express false positive.
+ */
+function bareCallHoldsFunctionLiteral(line: string): boolean {
+  const head = /^\s*(?:public|private|protected|static|async|readonly|\s)*[A-Za-z_$][\w$]*\s*\(/.exec(line);
+  if (head === null) return false;
+  const open = head[0].length - 1;
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < line.length; i += 1) {
+    if (line[i] === "(") depth += 1;
+    else if (line[i] === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+    }
+  }
+  // A line whose argument list is not closed on this line - the body's `{` is
+  // the last character - is read to the end, which is what Rust's
+  // bare_params_hold_a_function does.
+  const args = close < 0 ? line.slice(open + 1) : line.slice(open + 1, close);
+  return FUNCTION_LITERAL_IN_ARGS.test(args);
+}
+
+/**
  * Whether a line starts a definition, in the file's own language.
  *
  * The file is not optional. This is the guard the name counter applies too, and
@@ -3811,6 +3845,12 @@ function isCallableStart(line: string, file: string): boolean {
   // `void foo () const {` were callables to the counter and zero callable starts
   // to the scan.
   if (definitionName(line, file) !== null) return true;
+  // A call whose last argument is a function literal is a call, whatever shape
+  // the rest of the line has: `co(function* () {` is not the definition of `co`,
+  // and reading it as a start put a call in the logic-line count and in the
+  // mutation draw. The counter reads this rule in the bare shape's lookahead; the
+  // scan reads it here, so the two cannot disagree about the same line.
+  if (bareCallHoldsFunctionLiteral(line)) return false;
   const leading = leadingWord(line);
   if (leading !== null && statementWords(ext).includes(leading)) return false;
   return CALLABLE_START.some((re) => re.test(line));
@@ -4462,10 +4502,36 @@ async function mutationEvidence(
  */
 type DefinitionShape = { pattern: RegExp; bare: boolean };
 
+/**
+ * What makes an argument list a call rather than a parameter list: a function
+ * literal in it.
+ *
+ * `function (`, `function(`, `async function (` and `function* (` are the
+ * anonymous forms, `function* main(` a named generator, and `=>` an arrow. The
+ * `\b` after `function` is load-bearing: without it the word matches the head of
+ * `functionName`, and `set (functionName) {` stops being the definition it is.
+ */
+const FUNCTION_LITERAL_IN_ARGS = /function\b\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\(|=>/;
+
+/**
+ * `NAME(...) {` - a method signature, unless its argument list holds a function
+ * literal.
+ *
+ * `app.use(function (req, res, next) {` is a call whose last argument is a
+ * function. `co(function* () {` is the same shape one token over - a call whose
+ * last argument is a generator - and the lookahead used to read it as a
+ * definition named `co` in both a .js and a .ts file.
+ */
+const BARE_METHOD_DEFINITION = new RegExp(
+  String.raw`^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\(` +
+    `(?![^)]*(?:${FUNCTION_LITERAL_IN_ARGS.source}))` +
+    String.raw`[^)]*\)\s*\{`
+);
+
 const DEFINITION_SHAPES: readonly DefinitionShape[] = [
   { pattern: /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/, bare: false },
   { pattern: /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/, bare: false },
-  { pattern: /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\((?![^)]*(?:function\s*\(|=>))[^)]*\)\s*\{/, bare: true },
+  { pattern: BARE_METHOD_DEFINITION, bare: true },
   { pattern: TYPED_DEFINITION, bare: false },
 ];
 
@@ -4481,42 +4547,137 @@ function definitionShapes(ext: string): readonly DefinitionShape[] {
 }
 
 /**
- * The words that cannot name a typed, function or arrow definition in the
- * languages that reserve them.
+ * The words that cannot name a typed, function or arrow definition, per
+ * language.
  *
  * A shape that captures one has read a keyword as a name, which is what
  * `html: function () {` produces: the typed shape sees `html:` as a type and the
- * keyword as the name. It is not a union across every language read here - PHP
- * gets none, see `reservedNames` - because a word one language reserves is an
- * ordinary method name in another.
+ * keyword as the name.
+ *
+ * The rule is reservedness, and that is the line this table is drawn on: a word
+ * is listed for a language only when that language cannot use it as an
+ * identifier, so excluding it can never hide a definition. That is the same rule
+ * the control-flow table above is drawn on, and it is why the list is per
+ * language rather than one list for all of them. A union is wrong in both
+ * directions. `public void async (int x) {` is a C# method, because `async` is
+ * contextual there, and `fun override (x: Int) {` is a Kotlin function, because
+ * `override` is a soft keyword; the union this replaced excluded both and hid two
+ * definitions the languages allow. In the other direction `function` is an
+ * ordinary method name in Java and in C#, and only the languages that reserve it
+ * list it.
+ *
+ * An extension with no entry excludes nothing, which is the safe direction: a
+ * word read as a name is a wrong denominator in a sentence, while a wrong
+ * exclusion hides a definition. Ruby and PHP get nothing, for different reasons:
+ * PHP 7 reserves nothing this reads as a name - `public function delete ($id) {`
+ * is one of the commonest methods in a PHP tree - and Ruby parses a reserved word
+ * as a method name, so `def class; end` defines `class`.
+ *
+ * JavaScript lists only the words a sloppy script reserves as well as a module.
+ * `let`, `package`, `public`, `private`, `protected`, `static`, `implements` and
+ * `interface` are strict-mode words, and `function public() {}` is a legal
+ * function in a sloppy script.
  */
-const RESERVED_NAMES_COMMON: readonly string[] = [
+const JS_RESERVED_NAMES: readonly string[] = [
   "function",
   "class",
   "const",
-  "let",
   "var",
-  "def",
-  "fn",
-  "func",
   "delete",
   "typeof",
   "instanceof",
   "import",
   "export",
-  "package",
   "extends",
-  "implements",
-  "interface",
+];
+
+/** C reserves these two and nothing else this reads as a name. */
+const C_RESERVED_NAMES: readonly string[] = ["const", "static"];
+
+/**
+ * C++ adds the class words. `final` and `override` are contextual identifiers
+ * there - `void override (int x) {` is a method - so neither is listed, and
+ * neither is `interface`, which is not a standard keyword.
+ */
+const CPP_RESERVED_NAMES: readonly string[] = [
+  "const",
+  "static",
+  "class",
+  "delete",
   "public",
   "private",
   "protected",
-  "static",
-  "async",
-  "readonly",
-  "final",
-  "override",
 ];
+
+const RESERVED_NAMES: Record<string, readonly string[]> = {
+  ".js": JS_RESERVED_NAMES,
+  ".mjs": JS_RESERVED_NAMES,
+  ".cjs": JS_RESERVED_NAMES,
+  ".jsx": JS_RESERVED_NAMES,
+  ".ts": JS_RESERVED_NAMES,
+  ".tsx": JS_RESERVED_NAMES,
+  ".mts": JS_RESERVED_NAMES,
+  ".cts": JS_RESERVED_NAMES,
+  ".c": C_RESERVED_NAMES,
+  ".h": CPP_RESERVED_NAMES,
+  ".cpp": CPP_RESERVED_NAMES,
+  ".java": [
+    "class",
+    "const",
+    "import",
+    "package",
+    "extends",
+    "implements",
+    "interface",
+    "public",
+    "private",
+    "protected",
+    "static",
+    "final",
+    "instanceof",
+  ],
+  // `override` and `final` are modifier keywords and `public`, `private` and
+  // `protected` are too: all five are identifiers outside the modifier position.
+  // `typeof` is reserved outright.
+  ".kt": ["package", "import", "class", "interface", "var", "typeof"],
+  ".cs": [
+    "class",
+    "const",
+    "interface",
+    "public",
+    "private",
+    "protected",
+    "static",
+    "readonly",
+    "override",
+    "typeof",
+  ],
+  ".go": ["func", "package", "import", "interface", "const", "var"],
+  ".rs": ["fn", "const", "let", "static", "async", "final", "override", "typeof"],
+  ".py": ["def", "class", "import", "async"],
+  ".sol": [
+    "function",
+    "delete",
+    "import",
+    "interface",
+    "public",
+    "private",
+    "override",
+    "final",
+    "implements",
+    "let",
+    "static",
+    "typeof",
+    "var",
+  ],
+  ".rb": [],
+  ".php": [],
+};
+
+/** The reserved words that cannot name a definition in this language. */
+function reservedNames(ext: string): readonly string[] {
+  return RESERVED_NAMES[ext] ?? [];
+}
 
 /**
  * The languages whose definitions may be written through a dot: Kotlin extension
@@ -4528,16 +4689,7 @@ const RESERVED_NAMES_COMMON: readonly string[] = [
  */
 const DOT_QUALIFIED_DEFINITION_EXTS = new Set([".kt", ".cs"]);
 
-/**
- * The reserved words that cannot name a definition in this language.
- *
- * Per language, because a union is wrong somewhere: PHP 7 reserves nothing that
- * this reads as a name, and `public function delete ($id) {` is one of the
- * commonest methods in a PHP tree.
- */
-function reservedNames(ext: string): readonly string[] {
-  return ext === ".php" ? [] : RESERVED_NAMES_COMMON;
-}
+
 
 /** The extensions whose bare method names may be any IdentifierName. */
 const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]);

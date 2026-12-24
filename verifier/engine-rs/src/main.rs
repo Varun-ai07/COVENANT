@@ -3775,45 +3775,80 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
     }
 }
 
-/// Words that are keywords in every language read here, so none can name a
-/// definition. A shape that captures one has read a keyword as a name, which is
-/// what `html: function () {` produces: the typed shape sees `html:` as a type and
-/// the keyword as the name.
-fn is_reserved_name(word: &str, ext: &str) -> bool {
-    // PHP 7 reserves nothing this reads as a name, and `public function delete
-    // ($id) {` is one of the commonest methods in a PHP tree. A union of every
-    // language's keywords kills it.
-    if ext == "php" {
-        return false;
+/// The words that cannot name a typed, function or arrow definition, per
+/// language.
+///
+/// A shape that captures one has read a keyword as a name, which is what
+/// `html: function () {` produces: the typed shape sees `html:` as a type and the
+/// keyword as the name.
+///
+/// The rule is reservedness, and that is the line this table is drawn on: a word
+/// is listed for a language only when that language cannot use it as an
+/// identifier, so excluding it can never hide a definition. That is the same rule
+/// the control-flow table is drawn on, and it is why the list is per language
+/// rather than one list for all of them. A union is wrong in both directions.
+/// `public void async (int x) {` is a C# method, because `async` is contextual
+/// there, and `fun override (x: Int) {` is a Kotlin function, because `override`
+/// is a soft keyword; the union this replaced excluded both and hid two
+/// definitions the languages allow. In the other direction `function` is an
+/// ordinary method name in Java and in C#, and only the languages that reserve it
+/// list it.
+///
+/// An extension with no entry excludes nothing, which is the safe direction: a
+/// word read as a name is a wrong denominator in a sentence, while a wrong
+/// exclusion hides a definition. Ruby and PHP get nothing, for different reasons:
+/// PHP 7 reserves nothing this reads as a name - `public function delete ($id) {`
+/// is one of the commonest methods in a PHP tree - and Ruby parses a reserved word
+/// as a method name, so `def class; end` defines `class`.
+///
+/// JavaScript lists only the words a sloppy script reserves as well as a module.
+/// `let`, `package`, `public`, `private`, `protected`, `static`, `implements` and
+/// `interface` are strict-mode words, and `function public() {}` is a legal
+/// function in a sloppy script.
+const JS_RESERVED_NAMES: &[&str] = &[
+    "function", "class", "const", "var", "delete", "typeof", "instanceof", "import", "export",
+    "extends",
+];
+
+/// C reserves these two and nothing else this reads as a name.
+const C_RESERVED_NAMES: &[&str] = &["const", "static"];
+
+/// C++ adds the class words. `final` and `override` are contextual identifiers
+/// there - `void override (int x) {` is a method - so neither is listed, and
+/// neither is `interface`, which is not a standard keyword.
+const CPP_RESERVED_NAMES: &[&str] =
+    &["const", "static", "class", "delete", "public", "private", "protected"];
+
+fn reserved_names(ext: &str) -> &'static [&'static str] {
+    match ext {
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => JS_RESERVED_NAMES,
+        "c" => C_RESERVED_NAMES,
+        "h" | "cpp" => CPP_RESERVED_NAMES,
+        "java" => &[
+            "class", "const", "import", "package", "extends", "implements", "interface", "public",
+            "private", "protected", "static", "final", "instanceof",
+        ],
+        // `override` and `final` are modifier keywords and `public`, `private` and
+        // `protected` are too: all five are identifiers outside the modifier
+        // position. `typeof` is reserved outright.
+        "kt" => &["package", "import", "class", "interface", "var", "typeof"],
+        "cs" => &[
+            "class", "const", "interface", "public", "private", "protected", "static", "readonly",
+            "override", "typeof",
+        ],
+        "go" => &["func", "package", "import", "interface", "const", "var"],
+        "rs" => &["fn", "const", "let", "static", "async", "final", "override", "typeof"],
+        "py" => &["def", "class", "import", "async"],
+        "sol" => &[
+            "function", "delete", "import", "interface", "public", "private", "override", "final",
+            "implements", "let", "static", "typeof", "var",
+        ],
+        _ => &[],
     }
-    matches!(
-        word,
-        "function"
-            | "class"
-            | "const"
-            | "let"
-            | "var"
-            | "def"
-            | "fn"
-            | "func"
-            | "delete"
-            | "typeof"
-            | "instanceof"
-            | "import"
-            | "export"
-            | "package"
-            | "extends"
-            | "implements"
-            | "interface"
-            | "public"
-            | "private"
-            | "protected"
-            | "static"
-            | "async"
-            | "readonly"
-            | "final"
-            | "override"
-    )
+}
+
+fn is_reserved_name(word: &str, ext: &str) -> bool {
+    reserved_names(ext).contains(&word)
 }
 
 /// The languages whose definitions may be written through a dot: Kotlin extension
@@ -3822,12 +3857,19 @@ fn dot_qualified_definition_ext(ext: &str) -> bool {
     matches!(ext, "kt" | "cs")
 }
 
-/// Whether `text` holds a function literal, which is `function` followed by an
-/// optional space and `(`.
+/// Whether `text` holds a function literal: `function`, an optional `*`, an
+/// optional name, then `(`.
 ///
 /// The word alone is not enough: `Foo (std::function cb) {` has a parameter type
 /// named std::function, and `set (functionName) {` has a name that starts with it,
 /// and both are definitions. Only a literal makes the line a call.
+///
+/// The `*` is a generator and the name is a named function expression:
+/// `co(function* () {` and `run(function* main() {` are calls whose last argument
+/// is a generator, and reading either as a definition named after its callee was
+/// the express false positive one token over. The boundary after the word is what
+/// keeps `functionName` a name; without it the prefix matches the head of it and
+/// `set (functionName) {` stops being the definition it is.
 fn holds_function_literal(text: &str) -> bool {
     let bytes: Vec<char> = text.chars().collect();
     let needle: Vec<char> = "function".chars().collect();
@@ -3835,11 +3877,29 @@ fn holds_function_literal(text: &str) -> bool {
     while i + needle.len() <= bytes.len() {
         if bytes[i..i + needle.len()] == needle[..] {
             let mut j = i + needle.len();
-            while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == '(' {
-                return true;
+            // The word has to end here: `functionName` is a name that starts with
+            // it, not a literal.
+            if j == bytes.len() || !c_ident(bytes[j]) {
+                while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
+                    j += 1;
+                }
+                // A generator puts `*` between the word and the parameter list.
+                if j < bytes.len() && bytes[j] == '*' {
+                    j += 1;
+                    while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
+                        j += 1;
+                    }
+                }
+                // A named function expression carries a name: `function* main(`.
+                while j < bytes.len() && c_ident(bytes[j]) {
+                    j += 1;
+                }
+                while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == '(' {
+                    return true;
+                }
             }
         }
         i += 1;
@@ -5825,6 +5885,64 @@ mod surface_tests {
         // method.
         assert_eq!(callable_names(cpp, "src/x.js"), vec!["yield".to_string()], "a JS method may be named yield");
         assert_eq!(callable_names(cpp, "src/x.go"), vec!["yield".to_string()], "Go reserves no such word");
+    }
+
+    /// A generator is a function literal, so a call whose last argument is one is
+    /// a call. `co(function* () {` is the express false positive one token over:
+    /// the same call shape as `app.use(function (req, res, next) {`, read as a
+    /// definition named after its callee in both a .js and a .ts file, and
+    /// therefore a logic line and a mutation candidate as well as a phantom in the
+    /// denominator.
+    #[test]
+    fn a_generator_argument_is_a_function_literal() {
+        for file in ["src/x.js", "src/x.ts"] {
+            for src in [
+                "co(function* () {\n",
+                "it('works', function* () {\n",
+                "run(function* main() {\n",
+            ] {
+                assert!(callable_names(src, file).is_empty(), "names nothing: {} {}", file, src);
+                assert!(callable_scan(src, file).2.is_empty(), "and is not a start: {} {}", file, src);
+            }
+            // A definition that is a generator is still a definition.
+            assert_eq!(callable_names("function* main() {\n", file), vec!["main".to_string()]);
+            assert_eq!(callable_scan("function* main() {\n", file).2, vec![0]);
+        }
+        // The forms that were already read as literals still are, and the word
+        // alone is still not one.
+        for src in [
+            "app.use(function (req, res) {\n",
+            "app.use(function(req, res){\n",
+            "app.use(async function (req, res) {\n",
+            "app.use((req, res) => {\n",
+        ] {
+            assert!(callable_names(src, "src/x.js").is_empty(), "names nothing: {}", src);
+        }
+        assert_eq!(callable_names("set (functionName) {\n", "src/x.js"), vec!["set".to_string()]);
+        assert_eq!(callable_names("Foo (std::function cb) {\n}", "src/x.cpp"), vec!["Foo".to_string()]);
+    }
+
+    /// The reserved list is the language's, not a union. `async` is contextual in
+    /// C# and `override` is a soft keyword in Kotlin, so each names a method in its
+    /// own language; the union this replaced excluded both and hid the definition
+    /// from both counters. `function` runs the other way: it is an ordinary method
+    /// name in Java and C#, and a keyword only where the language reserves it.
+    #[test]
+    fn the_reserved_list_is_the_languages() {
+        assert_eq!(callable_names("public void async (int x) {\n}", "src/A.cs"), vec!["async".to_string()]);
+        assert_eq!(callable_scan("public void async (int x) {\n}", "src/A.cs").2, vec![0]);
+        assert_eq!(callable_names("fun override (x: Int) {\n}", "src/x.kt"), vec!["override".to_string()]);
+        assert_eq!(callable_scan("fun override (x: Int) {\n}", "src/x.kt").2, vec![0]);
+        assert_eq!(callable_names("void function (int x) {\n}", "src/X.java"), vec!["function".to_string()]);
+        assert_eq!(callable_names("void function (int x) {\n}", "src/x.cs"), vec!["function".to_string()]);
+        // C++ does not reserve `override`, and C does not reserve `class`.
+        assert_eq!(callable_names("void override (int x) {\n}", "src/x.cpp"), vec!["override".to_string()]);
+        assert_eq!(callable_names("void class (int x) {\n}", "src/x.c"), vec!["class".to_string()]);
+        // Where the word is reserved it is still not a name.
+        assert!(callable_names("void typeof (int x) {\n}", "src/x.rs").is_empty());
+        assert!(callable_names("void class (int x) {\n}", "src/x.cpp").is_empty());
+        assert!(callable_names("void async (int x) {\n}", "src/x.rs").is_empty());
+        assert!(callable_names("void override (int x) {\n}", "src/x.cs").is_empty());
     }
 
     /// The bare `NAME(...) {` shape is a method name, and in JavaScript and
