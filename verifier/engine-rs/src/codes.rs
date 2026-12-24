@@ -130,7 +130,9 @@ const NOT_A_CODE: &[&str] = &[
     "verify",
     "when",
     "word",
-    // Rust keywords the docs use in backticks
+    // Rust keywords the docs use in backticks, and the C++ coroutine keyword the
+    // statement-word docs name
+    "co_yield",
     "if",
     "loop",
     "match",

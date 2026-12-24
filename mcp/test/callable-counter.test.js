@@ -239,10 +239,13 @@ test("yield is a definition where the language does not reserve the word", () =>
     assert.deepEqual(callableScan(cpp, "src/x.cpp").starts, [0], "the scan reads it too");
     // Where the word is reserved it opens a statement, and a statement is not a
     // definition there. Rust is in that list; C, Go, Java and C# are not.
-    for (const file of ["src/x.rs", "src/x.py", "src/x.rb", "src/x.js"]) {
+    for (const file of ["src/x.rs", "src/x.py", "src/x.rb"]) {
         assert.deepEqual(callableNames(cpp, file), [], `yield is reserved in ${file}`);
         assert.deepEqual(callableScan(cpp, file).starts, [], `yield is not a callable start in ${file}`);
     }
+    // JavaScript reserves `yield` as an identifier and not as a property name, so
+    // the bare method shape counts there: `class R { yield (x) {} }` is a method.
+    assert.deepEqual(callableNames(cpp, "src/x.js"), ["yield"], "a JS method may be named yield");
     assert.deepEqual(callableNames(cpp, "src/x.go"), ["yield"], "Go reserves no such word");
     assert.deepEqual(callableNames("int yield (int x) {\n  return x;\n}\n", "src/X.java"), ["yield"], "Java's yield may name a method");
 });
@@ -255,4 +258,44 @@ test("new is a modifier in C# and a statement word in Java", () => {
     assert.deepEqual(callableNames("public new void Foo () {\n}", "src/X.cs"), ["Foo"]);
     assert.deepEqual(callableNames("new Runnable () {\n}", "src/X.java"), []);
     assert.deepEqual(callableNames("go func () {\n}", "src/x.go"), []);
+});
+test("a bare method name may be any IdentifierName in JavaScript and TypeScript", () => {
+    // `do`, `catch`, `try` and `await` are reserved as identifiers and legal as
+    // property names, and the bare `NAME (args) {` shape is the method shape this
+    // counter already reads - `match (p) {` is pinned as a definition above. The
+    // statement-word guard was applied to the bare shape as though it captured an
+    // identifier, which took every one of these methods out of the count.
+    const words = "class B {\n  do (t) {}\n  catch (e) {}\n  try (f) {}\n  await (p) {}\n}\n";
+    for (const file of ["src/b.js", "src/b.ts"]) {
+        assert.deepEqual(callableNames(words, file), ["do", "try", "await"], `the statement words count again in ${file}`);
+        assert.deepEqual(callableScan(words, file).starts.length, 3, `and they are callable starts in ${file}`);
+    }
+    // `catch (e) {` is still excluded, by the control-flow rule rather than by the
+    // statement-word guard: at statement position it opens a block, and this
+    // counter reads text with no parse, so it cannot tell a class body from a
+    // statement. The four words above are the ones the shape guard was hiding.`catch` is a control-flow word in JavaScript for that reason and stays one.
+    const reserved = "class Rows {\n  constructor (i) {}\n  yield (x) {}\n  return (x) {}\n  match (p) {}\n}\n";
+    assert.deepEqual(callableNames(reserved, "src/rows.js"), ["constructor", "yield", "return", "match"]);
+    // A statement that opens a block is still not a definition: the words are
+    // excluded where they open one, which is a different question from whether
+    // they may name a method.
+    assert.deepEqual(callableNames("return (x) {\n}", "src/x.rs"), []);
+    assert.deepEqual(callableNames("yield (x) {\n}", "src/x.rs"), []);
+});
+test("co_yield is the word C++ reserves, not yield", () => {
+    // The bare shape reads `co_yield (int x) {` as a definition called `co_yield`,
+    // and C++ reserves it, so it opens a statement there. `yield` stays a legal
+    // constructor name, and neither word is in the list for C.
+    assert.deepEqual(callableNames("co_yield (int x) {\n}", "src/x.cpp"), []);
+    assert.deepEqual(callableNames("co_yield (int x) {\n}", "src/x.h"), []);
+    assert.deepEqual(callableNames("co_yield (int x) {\n}", "src/x.c"), ["co_yield"], "C reserves neither word");
+    assert.deepEqual(callableNames("yield (int x) {\n}", "src/x.cpp"), ["yield"]);
+});
+test("Kotlin does not reserve new, so it cannot name a bare method", () => {
+    // The entry was wrong: Kotlin has no `new` keyword, so the bare shape counting
+    // `new (int x) {` as nothing was an exclusion with no reservation behind it.
+    // No valid Kotlin definition takes that shape, which is why it had no measured
+    // effect - but the entry goes rather than staying wrong.
+    assert.deepEqual(callableNames("new (int x) {\n}", "src/x.kt"), ["new"]);
+    assert.deepEqual(callableNames("fun new (b: Int) {\n}", "src/x.kt"), ["new"]);
 });

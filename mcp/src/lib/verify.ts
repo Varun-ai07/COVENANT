@@ -3802,16 +3802,18 @@ function isCallableStart(line: string, file: string): boolean {
   // `do` and `try` are no longer in the list it reads, so the same words are
   // checked here from the table that says which of them open a statement in this
   // language. Without this the per-language change would have counted them.
+  // The counter's own decision first, because it is the authority on the shapes
+  // they share: a JavaScript method named `do` is a definition there, so it is a
+  // start here, and the statement-word check below is for the shapes only this
+  // scan reads. A shape only the counter knows is a definition with no start line
+  // here: its body lines are not logic, and mutation has nothing to draw from
+  // there. The typed shape was exactly that - `@Override public int size () {` and
+  // `void foo () const {` were callables to the counter and zero callable starts
+  // to the scan.
+  if (definitionName(line, file) !== null) return true;
   const leading = leadingWord(line);
   if (leading !== null && statementWords(ext).includes(leading)) return false;
-  if (CALLABLE_START.some((re) => re.test(line))) return true;
-  // Then the counter's own shapes, through the counter's own decision. A shape
-  // only the counter knows is a definition with no start line here: its body
-  // lines are not logic, and mutation has nothing to draw from there. The typed
-  // shape was exactly that - `@Override public int size () {` and
-  // `void foo () const {` were callables to the counter and zero callable starts
-  // to the scan - so the scan asks the counter what a line defines.
-  return definitionName(line, file) !== null;
+  return CALLABLE_START.some((re) => re.test(line));
 }
 
 /** A line that carries code: not blank, not a comment, not punctuation alone. */
@@ -4449,19 +4451,56 @@ async function mutationEvidence(
  * shape cannot read. The relation is one-way on purpose: every shape the counter
  * reads is a callable start, and the extra shapes only ever add to the scan.
  */
-const DEFINITION_SHAPES = [
-  /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/,
-  /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/,
-  /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/,
-  TYPED_DEFINITION,
+/**
+ * One shape, and whether the name it captures is a bare method name.
+ *
+ * The distinction decides which words can exclude it. A typed, function or arrow
+ * shape captures an identifier, so the language's reserved words apply. The bare
+ * `NAME(...) {` shape captures a method name, and in JavaScript and TypeScript a
+ * property name may be any IdentifierName - `class B { do (t) {} catch (e) {} }`
+ * runs - so no word is excluded there.
+ */
+type DefinitionShape = { pattern: RegExp; bare: boolean };
+
+const DEFINITION_SHAPES: readonly DefinitionShape[] = [
+  { pattern: /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/, bare: false },
+  { pattern: /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/, bare: false },
+  { pattern: /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/, bare: true },
+  { pattern: TYPED_DEFINITION, bare: false },
 ];
 
 /** Python's one definition shape: its blocks are indented, so no brace shape applies. */
-const PY_DEFINITION = /^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/;
+const PY_DEFINITION: DefinitionShape = {
+  pattern: /^\s*(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/,
+  bare: false,
+};
 
 /** The shapes a file of this language may define, by its extension. */
-function definitionShapes(ext: string): readonly RegExp[] {
+function definitionShapes(ext: string): readonly DefinitionShape[] {
   return ext === ".py" ? [PY_DEFINITION] : DEFINITION_SHAPES;
+}
+
+/** The extensions whose bare method names may be any IdentifierName. */
+const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]);
+
+/** The C and C++ extensions that reserve `co_yield`. */
+const CPP_EXTS = new Set([".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hxx", ".hh", ".h"]);
+
+/**
+ * The words that cannot name a bare method in this language.
+ *
+ * Empty for JavaScript and TypeScript, where a property name may be any
+ * IdentifierName: those words are reserved as identifiers, which is not the shape
+ * being excluded. Everywhere else the reserved words do apply to a method name,
+ * with two corrections the review measured - C++ reserves `co_yield`, not
+ * `yield`, so `co_yield (int x) {` is not a definition in a C++ file; and Kotlin
+ * does not reserve `new`, so it has no business in this list even though no
+ * valid Kotlin definition takes that shape.
+ */
+function bareStatementWords(ext: string): readonly string[] {
+  if (JS_METHOD_NAME_EXTS.has(ext)) return [];
+  const words = statementWords(ext).filter((word) => !(ext === ".kt" && word === "new"));
+  return CPP_EXTS.has(ext) ? [...words, "co_yield"] : words;
 }
 
 /**
@@ -4484,10 +4523,13 @@ function definitionName(line: string, file: string): string | null {
   const ext = extname(file).toLowerCase();
   if (line === "" || isControlFlowLine(line, file)) return null;
   const leading = leadingWord(line);
-  if (leading !== null && statementWords(ext).includes(leading)) return null;
-  for (const pattern of definitionShapes(ext)) {
-    const match = line.match(pattern);
+  for (const shape of definitionShapes(ext)) {
+    const match = line.match(shape.pattern);
     if (match === null) continue;
+    // Which words can exclude this line depends on the shape: a bare method name
+    // in JavaScript may be any IdentifierName, so `do (t) {` is a definition.
+    const words = shape.bare ? bareStatementWords(ext) : statementWords(ext);
+    if (leading !== null && words.includes(leading)) return null;
     if (isControlFlowWord(match[1], file)) continue;
     return match[1];
   }

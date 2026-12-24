@@ -3784,7 +3784,8 @@ fn is_type_char(ch: char) -> bool {
 /// called `if`, and no language here allows that as an identifier.
 fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
     if let Some(name) = name_before_brace(c, start) {
-        return if is_control_word_in(&name, ext) { None } else { Some(name) };
+        let excluded = is_control_word_in(&name, ext) || is_bare_statement_word_in(&name, ext);
+        return if excluded { None } else { Some(name) };
     }
     let mut j = start;
     // A leading annotation is part of the definition, not a type: `@Override
@@ -3872,8 +3873,40 @@ fn is_statement_word_in(word: &str, ext: &str) -> bool {
         ),
         "go" | "defer" | "range" | "chan" => ext == "go",
         "new" => matches!(ext, "java" | "kt"),
+        // C and C++ reserve `co_yield`, and only the C++ files are read as C++:
+        // a `.c` file is C, where the word means nothing.
+        "co_yield" => matches!(ext, "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx" | "hh" | "h"),
         _ => false,
     }
+}
+
+/// The extensions whose bare method names may be any IdentifierName.
+fn is_js_method_name_ext(ext: &str) -> bool {
+    matches!(ext, "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts")
+}
+
+/// Whether a word excludes the bare `NAME(...) {` shape in this language.
+///
+/// That shape captures a method name, and in JavaScript and TypeScript a property
+/// name may be any IdentifierName - `class B { do (t) {} catch (e) {} }` runs - so
+/// no word is excluded there. Everywhere else the reserved words do apply, with
+/// one correction: Kotlin has no `new` keyword, so it cannot exclude a Kotlin
+/// method even though no valid Kotlin definition takes that shape.
+fn is_bare_statement_word_in(word: &str, ext: &str) -> bool {
+    if is_js_method_name_ext(ext) {
+        return false;
+    }
+    if word == "new" && ext == "kt" {
+        return false;
+    }
+    is_statement_word_in(word, ext)
+}
+
+/// Whether the line's own shape is the bare `NAME(...) {` one, which is a method
+/// name rather than an identifier.
+fn is_bare_method_shape(line: &str, first: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    matches!(name_before_brace(&chars, 0), Some(name) if name == first)
 }
 
 fn line_starts(c: &[char]) -> Vec<usize> {
@@ -4612,8 +4645,15 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     // same words are checked here from the table that says which of them open a
     // statement in this language. Without this the per-language change would have
     // counted them.
-    if !first.is_empty() && is_statement_word_in(&first, ext) {
-        return false;
+    if !first.is_empty() {
+        let excluded = if is_bare_method_shape(l, &first) {
+            is_bare_statement_word_in(&first, ext)
+        } else {
+            is_statement_word_in(&first, ext)
+        };
+        if excluded {
+            return false;
+        }
     }
     for kw in ["function ", "function*", "fn ", "func ", "def "] {
         if l.contains(kw) {
@@ -5630,11 +5670,58 @@ mod surface_tests {
         let cpp = "yield (int x) {\n  return x;\n}\n";
         assert_eq!(callable_names(cpp, "src/x.cpp"), vec!["yield".to_string()]);
         assert_eq!(callable_scan(cpp, "src/x.cpp").2, vec![0], "the scan reads it too");
-        for file in ["src/x.rs", "src/x.py", "src/x.rb", "src/x.js"] {
+        for file in ["src/x.rs", "src/x.py", "src/x.rb"] {
             assert!(callable_names(cpp, file).is_empty(), "yield is reserved in {}", file);
             assert!(callable_scan(cpp, file).2.is_empty(), "yield is not a start in {}", file);
         }
+        // JavaScript reserves `yield` as an identifier and not as a property name,
+        // so the bare method shape counts there: `class R { yield (x) {} }` is a
+        // method.
+        assert_eq!(callable_names(cpp, "src/x.js"), vec!["yield".to_string()], "a JS method may be named yield");
         assert_eq!(callable_names(cpp, "src/x.go"), vec!["yield".to_string()], "Go reserves no such word");
+    }
+
+    /// The bare `NAME(...) {` shape is a method name, and in JavaScript and
+    /// TypeScript a property name may be any IdentifierName, so the statement-word
+    /// guard cannot be applied to it there. `catch` is the exception, and it comes
+    /// from the control-flow rule rather than from this guard: at statement
+    /// position it opens a block, and the counter has no parse to tell a class body
+    /// from a statement.
+    #[test]
+    fn a_bare_method_name_may_be_any_identifier_name_in_js_and_ts() {
+        let class = "class B {\n  do (t) {}\n  catch (e) {}\n  try (f) {}\n  await (p) {}\n}\n";
+        for file in ["src/b.js", "src/b.ts"] {
+            assert_eq!(
+                callable_names(class, file),
+                vec!["do".to_string(), "try".to_string(), "await".to_string()],
+                "the statement words count again in {}",
+                file
+            );
+        }
+        let reserved = "class Rows {\n  constructor (i) {}\n  yield (x) {}\n  return (x) {}\n  match (p) {}\n}\n";
+        assert_eq!(
+            callable_names(reserved, "src/rows.js"),
+            vec!["constructor".to_string(), "yield".to_string(), "return".to_string(), "match".to_string()]
+        );
+        // Where the word opens a statement it is still not a definition.
+        assert!(callable_names("return (x) {\n}", "src/x.rs").is_empty());
+        assert!(callable_names("yield (x) {\n}", "src/x.rs").is_empty());
+    }
+
+    /// C++ reserves `co_yield`, and C does not: the word excludes the bare shape in
+    /// a C++ file and means nothing in a `.c` file. Kotlin has no `new` keyword, so
+    /// it cannot exclude a Kotlin method.
+    #[test]
+    fn co_yield_is_reserved_in_cpp_and_new_is_not_reserved_in_kotlin() {
+        assert!(callable_names("co_yield (int x) {\n}", "src/x.cpp").is_empty());
+        assert!(callable_names("co_yield (int x) {\n}", "src/x.h").is_empty());
+        assert_eq!(
+            callable_names("co_yield (int x) {\n}", "src/x.c"),
+            vec!["co_yield".to_string()],
+            "C reserves neither word"
+        );
+        assert_eq!(callable_names("new (int x) {\n}", "src/x.kt"), vec!["new".to_string()]);
+        assert_eq!(callable_names("fun new (b: Int) {\n}", "src/x.kt"), vec!["new".to_string()]);
     }
 
     /// The invariant, pinned rather than described: every shape the counter reads
