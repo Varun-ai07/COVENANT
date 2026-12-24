@@ -155,7 +155,6 @@ struct EngineInfo {
 
 #[derive(Debug, Serialize)]
 struct Gate {
-        evaluated: true,
     id: &'static str,
     passed: bool,
     /// False when a clause this gate is made of could not be evaluated at all, as
@@ -3797,7 +3796,7 @@ fn public_callables(text: &str, rel: &str) -> Option<Vec<String>> {
                                     names.push(p.to_string());
                                 }
                             }
-                            return dedup(names);
+                            return Some(dedup(names));
                         }
                     }
                 }
@@ -4145,10 +4144,14 @@ fn public_surface(root: &Path, files: &[String], test_files: &[String]) -> Publi
         let Some(content) = read_text(&root.join(file)) else { continue };
         let Some(names) = public_callables(&content, file) else {
             // Recorded by extension, not by file: the sentence a reader needs is
-            // "java is not read here", not every .java path in the tree.
-            let ext = format!(".{}", file.rsplit('.').next().unwrap_or("").to_lowercase());
-            if !surface.unread.contains(&ext) {
-                surface.unread.push(ext);
+            // "java is not read here", not every .java path in the tree. Only a
+            // source file counts: this walk sees every file in the tree, and a
+            // README or a Makefile is not a language the measure was asked to read.
+            if is_source(file) {
+                let ext = format!(".{}", file.rsplit('.').next().unwrap_or("").to_lowercase());
+                if !surface.unread.contains(&ext) {
+                    surface.unread.push(ext);
+                }
             }
             continue;
         };
@@ -5411,6 +5414,43 @@ mod surface_tests {
         let (surface, _) = measure("monorepo");
         assert_eq!((surface.exercised, surface.total), (6, 80));
         assert!(surface_ok(surface.exercised, surface.total));
+    }
+
+    /// A language the measure does not read is null, not an empty surface, and the
+    /// clause it feeds is not evaluated rather than passed. The C tree is the one
+    /// the clause used to pass on: forty functions, two named, surface 0 of 0.
+    #[test]
+    fn a_language_the_measure_does_not_read_is_not_a_pass() {
+        assert!(public_callables("int f0(int x) { return x + 0; }\n", "src/calc.c").is_none());
+        assert!(public_callables("public int size() { return 1; }\n", "src/Box.java").is_none());
+        assert!(public_callables("void Foo() { }\n", "src/Box.cs").is_none());
+        // A recognised language with nothing callable is an empty surface, and that
+        // is a legitimate 0-of-0 pass: a module of exported constants offers nothing
+        // to call, and refusing it would refuse an honest tree.
+        assert_eq!(public_callables("export const LIMIT = 3;\n", "src/consts.js"), Some(Vec::new()));
+        assert_eq!(public_callables("VERSION = '1'\n", "src/consts.py"), Some(Vec::new()));
+
+        let root = std::env::temp_dir().join(format!("covenant-unread-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("test")).unwrap();
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!("int f{i}(int x) {{ return x + {i}; }}\n"));
+        }
+        fs::write(root.join("src/calc.c"), body).unwrap();
+        fs::write(root.join("test/calc_test.c"), "int main(void) { return 0; }\n").unwrap();
+        let files = walk(&root);
+        let test_files: Vec<String> = files.iter().filter(|f| is_test(f)).cloned().collect();
+        let surface = public_surface(&root, &files, &test_files);
+        assert_eq!(surface.unread, vec![".c".to_string()], "the language is named, not silently dropped");
+        assert_eq!((surface.exercised, surface.total), (0, 0));
+        assert_eq!(
+            test_substance_detail(1, 0, 3, 0, &surface),
+            "1 test files, 0 empty, 3 test cases, 0 touch the repo's own code (0%), 0 of 0 public callables named by the suite (public surface not measured: .c not read by this measure)",
+            "the gate states the gap in the engine's own words"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
