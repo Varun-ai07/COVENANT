@@ -225,7 +225,8 @@ What it does not cover:
   carrying `signer_recovery_not_supported` - rather than an error string, so a
   caller can tell "not judged here" from "this record is wrong" and route to an
   engine that can recover a signer. `verifier/conformance/binding-verify.mjs`
-  asserts the document, not only the code.
+  can be run by hand to check the document rather than only the code; no workflow
+  runs it yet, so the Rust unit test is what guards this shape in CI.
 
   This is a division of labour, not a hole. Authorship is proven on chain, where
   `CovenantEscrow._validateAttestation` already checks the version, task, chain,
