@@ -340,12 +340,31 @@ mod tests {
     /// not a code at all.
     #[test]
     fn no_entry_is_a_refusal_code() {
+        let sources: Vec<String> = module_files().iter().map(|file| source_of(file)).collect();
         for (list, words) in not_a_code_lists() {
             for word in words {
                 assert!(
                     !CODES.iter().any(|row| row.code == *word),
                     "`{word}` is in {list} and is a row in CODES: a refusal code is never a word to excuse"
                 );
+                // "Not a code" is stronger than "not a registered code". An entry
+                // raised in a refusal position and never added to CODES would pass
+                // the check above, because the raise site is a string literal
+                // outside a comment and a doc line naming it satisfies the doc test
+                // - which is the shape of the bug this file exists to catch. So an
+                // entry cannot appear where a refusal code is delivered.
+                for source in &sources {
+                    for position in [
+                        format!("code: \"{word}\""),
+                        format!("Err(\"{word}:"),
+                        format!("Err(format!(\"{word}:"),
+                    ] {
+                        assert!(
+                            !source.contains(&position),
+                            "`{word}` is in {list} and is raised as a refusal at `{position}`: an excused word is not a code at all"
+                        );
+                    }
+                }
             }
         }
     }
