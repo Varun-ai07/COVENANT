@@ -3775,6 +3775,70 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
     }
 }
 
+/// Words that are keywords in every language read here, so none can name a
+/// definition. A shape that captures one has read a keyword as a name, which is
+/// what `html: function () {` produces: the typed shape sees `html:` as a type and
+/// the keyword as the name.
+fn is_reserved_name(word: &str) -> bool {
+    matches!(
+        word,
+        "function"
+            | "class"
+            | "const"
+            | "let"
+            | "var"
+            | "def"
+            | "fn"
+            | "func"
+            | "delete"
+            | "typeof"
+            | "instanceof"
+            | "import"
+            | "export"
+            | "package"
+            | "extends"
+            | "implements"
+            | "interface"
+            | "public"
+            | "private"
+            | "protected"
+            | "static"
+            | "async"
+            | "readonly"
+            | "final"
+            | "override"
+    )
+}
+
+/// Whether the first argument list from `start` holds a function literal.
+///
+/// `hash({ password: pass }, function (err, pass) {` is a call whose last argument
+/// is a function, and the bare `NAME(...) {` shape cannot tell it from a method
+/// declaration without looking inside the parentheses.
+fn bare_params_hold_a_function(c: &[char], start: usize) -> bool {
+    let mut i = start;
+    while i < c.len() && c[i] != '(' {
+        i += 1;
+    }
+    if i >= c.len() {
+        return false;
+    }
+    let mut j = i + 1;
+    let mut depth = 0i32;
+    let mut text = String::new();
+    while j < c.len() {
+        match c[j] {
+            '(' | '{' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' | '}' => depth -= 1,
+            _ => {}
+        }
+        text.push(c[j]);
+        j += 1;
+    }
+    text.contains("function") || text.contains("=>")
+}
+
 /// Whether `c[j]` may appear in the return type of a definition.
 fn is_type_char(ch: char) -> bool {
     matches!(ch, '&' | '*' | ':' | '<' | '>' | ',' | '.' | '[' | ']') || ch == ' ' || ch == '\t'
@@ -3795,6 +3859,14 @@ fn is_type_char(ch: char) -> bool {
 /// called `if`, and no language here allows that as an identifier.
 fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
     if let Some(name) = name_before_brace(c, start) {
+        // A call whose argument is a function literal has the same shape as a
+        // method: `hash({ password: pass }, function (err, pass) {`. The literal
+        // in the argument list is what tells them apart, and it is a false
+        // negative to treat a default value that is a function as a call, which is
+        // the right way round for a denominator.
+        if bare_params_hold_a_function(c, start) {
+            return None;
+        }
         let excluded = is_control_word_in(&name, ext) || is_bare_statement_word_in(&name, ext);
         return if excluded { None } else { Some(name) };
     }
@@ -3825,7 +3897,16 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
         if let Some((word, k)) = ident_at(c, j) {
             if tokens > 0 {
                 if let Some(name) = name_before_brace(c, j) {
-                    if is_control_word_in(&name, ext) {
+                    // A name immediately preceded by `.` is a member access, not a
+                    // definition: `app.use(function (req, res, next) {` is a call
+                    // whose argument happens to be a function, and reading it as a
+                    // definition called `use` put a call in the denominator and in
+                    // the mutation draw. `::` stays, because `ns::name (` is a real
+                    // C++ definition.
+                    if j > 0 && c[j - 1] == '.' {
+                        return None;
+                    }
+                    if is_control_word_in(&name, ext) || is_reserved_name(&name) {
                         return None;
                     }
                     // A prefix that is one bare word is not evidence of a type.
@@ -5717,6 +5798,30 @@ mod surface_tests {
         // Where the word opens a statement it is still not a definition.
         assert!(callable_names("return (x) {\n}", "src/x.rs").is_empty());
         assert!(callable_names("yield (x) {\n}", "src/x.rs").is_empty());
+    }
+
+    /// A dotted name is a member access, not a definition.
+    ///
+    /// This is the false positive the scan change made consequential: reading
+    /// `app.use(function (req, res, next) {` as a definition called `use` was
+    /// harmless while only the counter saw it, and stopped being harmless when the
+    /// scan started asking the counter - on express it moved the mutation draw into
+    /// test code and examples the suite does not execute.
+    #[test]
+    fn a_dotted_call_is_not_a_definition() {
+        for src in [
+            "app.use(function(req, res, next){\n});\n",
+            "req.session.regenerate(function(){\n});\n",
+            "hash({ password: pass }, function (err, pass, salt, hash) {\n});\n",
+        ] {
+            assert!(callable_names(src, "examples/auth/index.js").is_empty(), "names nothing: {}", src);
+            assert!(callable_scan(src, "examples/auth/index.js").2.is_empty(), "and is not a start: {}", src);
+        }
+        // A qualified name is a definition, and `::` is not `.`.
+        assert_eq!(callable_names("ns::name (int x) {\n}", "src/x.cpp"), vec!["name".to_string()]);
+        assert_eq!(callable_names("std::string name () {\n}", "src/x.cpp"), vec!["name".to_string()]);
+        // And a method whose name is a plain word still counts.
+        assert_eq!(callable_names("class S {\n  match (p) {\n  }\n}\n", "src/s.js"), vec!["match".to_string()]);
     }
 
     /// C++ reserves `co_yield`, and C does not: the word excludes the bare shape in

@@ -3676,7 +3676,7 @@ const TYPED_DEFINITION =
   // `return func () {` and `new Runnable () {` all read as definitions without
   // it - four ordinary statements that would each add a phantom to the
   // denominator, which is the `while` failure one shape over.
-  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
+  /^(?:@[A-Za-z_$][\w$.]*\s*)*(?:[A-Za-z_$][\w$]*(?![A-Za-z0-9_$])|[&*:<>,.\[\]]|\s)+?(?<!\.)([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?:(?:const|override|final|noexcept|volatile|&&?)\s*)*(?:throws\s+[^;{]*?)?\{/;
 
 /**
  * The third answer, as one pure decision.
@@ -4465,7 +4465,7 @@ type DefinitionShape = { pattern: RegExp; bare: boolean };
 const DEFINITION_SHAPES: readonly DefinitionShape[] = [
   { pattern: /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/, bare: false },
   { pattern: /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/, bare: false },
-  { pattern: /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/, bare: true },
+  { pattern: /^\s*(?:public|private|protected|static|async|readonly|\s)*([A-Za-z_$][\w$]*)\s*\((?![^)]*(?:function|=>))[^)]*\)\s*\{/, bare: true },
   { pattern: TYPED_DEFINITION, bare: false },
 ];
 
@@ -4479,6 +4479,42 @@ const PY_DEFINITION: DefinitionShape = {
 function definitionShapes(ext: string): readonly DefinitionShape[] {
   return ext === ".py" ? [PY_DEFINITION] : DEFINITION_SHAPES;
 }
+
+/**
+ * Words that are keywords in every language read here, so none of them can be the
+ * name of a definition.
+ *
+ * A shape that captures one has read a keyword as a name, which is what
+ * `html: function () {` produces: the typed shape sees `html:` as a type and the
+ * keyword as the name. Nothing is defined under any of these words.
+ */
+const RESERVED_NAMES = new Set([
+  "function",
+  "class",
+  "const",
+  "let",
+  "var",
+  "def",
+  "fn",
+  "func",
+  "delete",
+  "typeof",
+  "instanceof",
+  "import",
+  "export",
+  "package",
+  "extends",
+  "implements",
+  "interface",
+  "public",
+  "private",
+  "protected",
+  "static",
+  "async",
+  "readonly",
+  "final",
+  "override",
+]);
 
 /** The extensions whose bare method names may be any IdentifierName. */
 const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]);
@@ -4531,6 +4567,13 @@ function definitionName(line: string, file: string): string | null {
     const words = shape.bare ? bareStatementWords(ext) : statementWords(ext);
     if (leading !== null && words.includes(leading)) return null;
     if (isControlFlowWord(match[1], file)) continue;
+    // A keyword is not a name. `html: function () {` is an object property whose
+    // value is a function, and the typed shape reads it as `html:` plus a
+    // definition called `function` - a call-site false positive of exactly the
+    // kind that moved express's mutation draw into code its suite never runs.
+    // Only where the name is an identifier: the bare shape is a method name, and
+    // a property name may be a keyword (`new (x) {}` is a Kotlin method).
+    if (!shape.bare && RESERVED_NAMES.has(match[1])) continue;
     return match[1];
   }
   return null;

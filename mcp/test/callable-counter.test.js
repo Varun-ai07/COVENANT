@@ -299,3 +299,24 @@ test("Kotlin does not reserve new, so it cannot name a bare method", () => {
     assert.deepEqual(callableNames("new (int x) {\n}", "src/x.kt"), ["new"]);
     assert.deepEqual(callableNames("fun new (b: Int) {\n}", "src/x.kt"), ["new"]);
 });
+test("a dotted call is not a definition", () => {
+    // `app.use(function (req, res, next) {` is a call whose argument is a function,
+    // and the typed shape read it as `app.` + `use(...)` + `{`. Harmless while only
+    // the counter saw it; not harmless once the scan asked the counter, because a
+    // call became a logic line and a mutant candidate - on express it moved the
+    // draw into test code and examples the suite does not run.
+    for (const src of [
+        "app.use(function(req, res, next){\n});\n",
+        "req.session.regenerate(function(){\n});\n",
+        "hash({ password: pass }, function (err, pass, salt, hash) {\n});\n",
+    ]) {
+        assert.deepEqual(callableNames(src, "examples/auth/index.js"), [], `names nothing: ${src}`);
+        assert.deepEqual(callableScan(src, "examples/auth/index.js").starts, [], `and is not a start: ${src}`);
+    }
+    // A qualified name is a definition, and `::` is not `.`.
+    assert.deepEqual(callableNames("ns::name (int x) {\n}", "src/x.cpp"), ["name"]);
+    assert.deepEqual(callableNames("std::string name () {\n}", "src/x.cpp"), ["name"]);
+    // A method whose name is a plain word still counts.
+    assert.deepEqual(callableNames("class S {\n  match (p) {\n  }\n}\n", "src/s.js"), ["match"]);
+    assert.deepEqual(callableNames("class M {\n  get (key) {\n  }\n}\n", "src/m.js"), ["get"]);
+});
