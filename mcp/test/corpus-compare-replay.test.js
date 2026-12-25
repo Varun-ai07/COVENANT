@@ -75,3 +75,26 @@ test("--fresh measures the case again and says every row is from this run", () =
         rmSync(home, { recursive: true, force: true });
     }
 });
+test("a replayed row with no recorded commit says so, not \"a different commit\"", () => {
+    // The summary is the line a person pastes into a PR body, so it must not disagree with
+    // the row above it: the row's own column says `@?` when the commit is unknown, and the
+    // summary has to say the same thing rather than calling it a different commit.
+    const home = mkdtempSync(join(tmpdir(), "covenant-replay-"));
+    try {
+        const work = join(home, ".covenant-conformance", "corpus");
+        mkdirSync(work, { recursive: true });
+        writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
+            case: "c-public-surface-unread",
+            same: false,
+            engine: { score: 30, band: "fail", failed: [] },
+            binary: { score: 0, band: "fail", failed: ["build"] },
+            recordedAt: "2026-12-20T10:00:00.000Z",
+        }) + "\n");
+        const out = run(home, ["--only", "c-public-surface-unread"]);
+        assert.match(out, /1 has no recorded commit/, "a row without a commit is counted as unknown, not as a different commit");
+        assert.doesNotMatch(out, /recorded at a different commit/, "and is not described as a different commit");
+    }
+    finally {
+        rmSync(home, { recursive: true, force: true });
+    }
+});

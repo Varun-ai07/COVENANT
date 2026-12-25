@@ -132,7 +132,12 @@ for (const r of rows) {
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);
-const replayedOther = replayed.filter((r) => r.head !== head);
+// A row with no recorded commit is not "recorded at a different commit": the truth is
+// that its commit is unknown, and the row's own column already says `@?`. Counting the
+// two together would make the summary - the line a person pastes into a PR body -
+// disagree with the row it summarises.
+const replayedUnknown = replayed.filter((r) => !r.head);
+const replayedOther = replayed.filter((r) => r.head && r.head !== head);
 console.log("");
 console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${rows.length} cases)`);
 if (replayed.length === 0) {
@@ -142,6 +147,9 @@ if (replayed.length === 0) {
   console.log(
     `${replayed.length} of ${rows.length} rows came from the checkpoint, not from this run` +
       (when.length ? ` (recorded ${when[0]} to ${when[when.length - 1]})` : "") +
+      (replayedUnknown.length
+        ? `; ${replayedUnknown.length} ${replayedUnknown.length === 1 ? "has" : "have"} no recorded commit`
+        : "") +
       (replayedOther.length
         ? `; ${replayedOther.length} ${replayedOther.length === 1 ? "was" : "were"} recorded at a different commit and ${replayedOther.length === 1 ? "is" : "are"} not evidence about ${head}`
         : ""),
