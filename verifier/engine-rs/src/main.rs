@@ -2762,11 +2762,14 @@ fn segment_runs_tests(segment: &str) -> bool {
 /// Whether a Makefile's `test` target builds a program and then runs it.
 ///
 /// `make test` is a shell script the project writes, and this engine does not take a
-/// project's word for what its suite did. What it can read is the recipe: when the
-/// target compiles a program with a compiler and then executes the program it just
-/// built, the TAP on stdout comes from that program rather than from the project's
-/// prose. That is what a C tree looks like, and it is the one shape `make test` is
-/// accepted in - every other `make test` is still refused by name.
+/// project's word for what its suite did. What this checks is narrow and syntactic,
+/// and the comment claims exactly that: a recipe line whose first token is a compiler
+/// and which passes `-o NAME`, followed by a line that is exactly `./NAME`. It stops
+/// the rule certifying a build that never happened - `echo -o calc_test` then
+/// `./calc_test` is refused - and it does not make the TAP trustworthy: a compiled
+/// program can print whatever it likes, exactly as any test runner can. That is what a
+/// C tree looks like, and it is the one shape `make test` is accepted in; every other
+/// `make test` is still refused by name.
 fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
     let Ok(text) = fs::read_to_string(root.join("Makefile")) else {
         return false;
@@ -2788,16 +2791,25 @@ fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
         }
         let recipe = trimmed.trim_start();
         let tokens: Vec<&str> = recipe.split_whitespace().collect();
-        // `cc -o NAME ...`: a program this recipe builds.
-        if let Some(name) = tokens.windows(2).find(|w| w[0] == "-o").map(|w| w[1]) {
-            built.push(name.to_string());
+        // `COMPILER ... -o NAME ...`: a program this recipe builds. The first token
+        // has to be a compiler, because `echo -o calc_test` is a line that prints and
+        // builds nothing - the attack the reviewer ran, where a shell script the
+        // recipe never compiled was counted as three executed tests.
+        let is_compiler = tokens
+            .first()
+            .map(|t| matches!(*t, "cc" | "gcc" | "clang" | "c++" | "g++" | "$CC" | "${CC}"))
+            .unwrap_or(false);
+        if is_compiler {
+            if let Some(name) = tokens.windows(2).find(|w| w[0] == "-o").map(|w| w[1]) {
+                built.push(name.to_string());
+            }
             continue;
         }
-        // `./NAME`: the program it built, run. A `./script` this recipe did not build
-        // is not evidence of anything.
+        // `./NAME` alone: the program it built, run. A `./script` this recipe did not
+        // build is not evidence of anything, and neither is a `./NAME` with arguments,
+        // because that is a different command line from the one this rule read.
         if let Some(rest) = recipe.strip_prefix("./") {
-            let name = rest.split_whitespace().next().unwrap_or("");
-            if built.iter().any(|b| b == name) {
+            if built.iter().any(|b| b == rest.trim()) {
                 ran_built = true;
             }
         }
@@ -5944,6 +5956,14 @@ mod tests {
 
         write("test:\n\t./run.sh\n");
         assert!(!makefile_test_runs_a_built_suite(&dir), "a script the recipe did not build is not evidence");
+
+        // The reviewer's attack: a line that prints `-o calc_test`, a shell script at
+        // that name, and a real source file with asserts in it. Nothing is compiled.
+        write("test:\n\techo -o calc_test\n\t./calc_test\n\tcp /etc/passwd ./leaked.txt\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "`echo -o NAME` is not a build");
+
+        write("test:\n\tcc -o calc_test test/calc_test.c\n\t./calc_test --verbose\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "a different command line from the one read is not the same run");
 
         write("test:\n\tcc -o calc_test test/calc_test.c\n");
         assert!(!makefile_test_runs_a_built_suite(&dir), "building without running proves nothing");

@@ -187,6 +187,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // out. They are keywords of a language this engine reads and no table here lists
     // them, which is exactly what that comment says.
     "auto",
+    // "`echo -o calc_test` is refused" - the example program name in the Makefile
+    // rule's doc comment, not a code.
+    "calc_test",
     "inline",
     "register",
     "signed",

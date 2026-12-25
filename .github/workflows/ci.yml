@@ -357,6 +357,15 @@ jobs:
       # bind. The go plan mounts the toolchain itself now; this only proves the
       # runner really is in that layout, so the job fails loudly if a future
       # change stops exercising the case that made it necessary.
+      # The conformance corpus now holds a C tree, and it is a case the golden
+      # requires rather than one it allows: G32's C case builds with `cc` and runs
+      # through `make`. The image carries both, and this makes the dependency
+      # explicit - if the image ever changes, this fails as a clear environment
+      # error instead of as a per-PR regression on every branch.
+      - name: The C toolchain the C case has to mount
+        run: |
+          cc --version
+          make --version
       - name: The go toolchain the go plan has to mount
         run: |
           go version
