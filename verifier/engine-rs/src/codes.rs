@@ -191,6 +191,12 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // modifier lists refuse to treat as modifiers. No table in this crate lists
     // `default`, because no language it reads reserves it as a name.
     "default",
+    // "`echo -o calc_test` is refused" - the example program name in the Makefile
+    // rule's doc comment, not a code.
+    "calc_test",
+    // "its own `cc` script satisfies this rule with no compiler at all" - the
+    // compiler name in the Makefile rule's residual, not a code.
+    "cc",
     "inline",
     "register",
     "signed",
@@ -203,6 +209,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // subject of the helper, which is a word of prose rather than a name here.
     "line",
     "map",
+    // "A `make test` target is accepted only when its recipe builds a program and
+    // then runs it" - `test` here is a Makefile target, not a code.
+    "test",
     // "`loop`, `when`, `until` and `foreach` are reserved in some languages read
     // here": `loop` is Rust's, and a Rust `loop` takes no head, so no table lists it.
     "loop",

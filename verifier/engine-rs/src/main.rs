@@ -2040,7 +2040,22 @@ fn sandbox_args(
         // unshared namespace, but it still does not get the host's files.
         args.push("--share-net".into());
     }
-    for dir in ["/lib64", "/usr/local", "/etc/ssl", "/etc/passwd", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf"] {
+    // `/etc/alternatives` is not decoration: `/usr/bin/cc` is a symlink through it
+    // to the real compiler, and a namespace that binds /usr but not /etc leaves the
+    // link dangling - `make: cc: No such file or directory`, which read as a broken
+    // C tree rather than as a sandbox that could not see the toolchain. The
+    // TypeScript sandbox binds it and its comment names this exact failure.
+    for dir in [
+        "/lib64",
+        "/usr/local",
+        "/etc/alternatives",
+        "/etc/ssl",
+        "/etc/passwd",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/etc/nsswitch.conf",
+        "/etc/ld.so.cache",
+    ] {
         if Path::new(dir).exists() {
             args.extend(["--ro-bind".into(), dir.into(), dir.into()]);
         }
@@ -2744,6 +2759,85 @@ fn segment_runs_tests(segment: &str) -> bool {
     false
 }
 
+/// Whether a Makefile's `test` target builds a program and then runs it.
+///
+/// `make test` is a shell script the project writes, and this engine does not take a
+/// project's word for what its suite did. What this checks is narrow and syntactic,
+/// and the comment claims exactly that: a recipe line whose first token is a compiler
+/// and which passes `-o NAME`, and a line that runs `./NAME` for a name this recipe
+/// built - on its own line, or after the build on the same one.
+///
+/// Two limitations, in one place, because neither of them is a boundary:
+///
+/// - the TAP is not trustworthy. A compiled program can print whatever it likes,
+///   exactly as any test runner can. This stops the rule certifying a build that never
+///   happened (`echo -o calc_test` then `./calc_test` is refused); it says nothing
+///   about what the program printed.
+/// - the compiler is a name, and the tree controls PATH. A Makefile with
+///   `export PATH := .:$(PATH)` and its own `cc` script satisfies this rule with no
+///   compiler at all. The sandbox is the boundary here, not this check.
+fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join("Makefile")) else {
+        return false;
+    };
+    let mut in_test = false;
+    let mut built: Vec<String> = Vec::new();
+    let mut ran_built = false;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if !trimmed.starts_with('\t') {
+            if in_test {
+                break;
+            }
+            in_test = trimmed.starts_with("test:");
+            continue;
+        }
+        if !in_test {
+            continue;
+        }
+        let recipe = trimmed.trim_start();
+        let tokens: Vec<&str> = recipe.split_whitespace().collect();
+        // `COMPILER ... -o NAME ...`: a program this recipe builds. The first token
+        // has to be a compiler, because `echo -o calc_test` is a line that prints and
+        // builds nothing - the attack the reviewer ran, where a shell script the
+        // recipe never compiled was counted as three executed tests.
+        let is_compiler = tokens
+            .first()
+            .map(|t| {
+                matches!(
+                    *t,
+                    "cc" | "gcc" | "clang" | "c++" | "g++" | "$CC" | "${CC}" | "$(CC)" | "$CXX"
+                        | "${CXX}" | "$(CXX)"
+                )
+            })
+            .unwrap_or(false);
+        if is_compiler {
+            if let Some(at) = tokens.windows(2).position(|w| w[0] == "-o") {
+                let name = tokens[at + 1].to_string();
+                // `cc -o NAME ... && ./NAME`: a Makefile that builds and runs its suite
+                // on one line is honest and not rare, so the rest of the line is read
+                // for the program this line just built.
+                if tokens[at + 2..].iter().any(|t| t.strip_prefix("./") == Some(name.as_str())) {
+                    ran_built = true;
+                }
+                built.push(name);
+            }
+            continue;
+        }
+        // `./NAME ...`: the program it built, run. Anything after the name belongs to
+        // that program - `./calc_test --verbose`, `./calc_test 2>&1 | tee out` - and the
+        // property is that the built program ran, not that the line is bare. A
+        // `./script` this recipe did not build is not evidence of anything.
+        if let Some(rest) = recipe.strip_prefix("./") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if built.iter().any(|b| b == name) {
+                ran_built = true;
+            }
+        }
+    }
+    ran_built
+}
+
 /// A chain is fine when every command in it runs a suite. What is refused is a
 /// chain with a segment that is not a suite run, because then the numbers could
 /// be the project's own.
@@ -2758,7 +2852,10 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     if segments.is_empty() {
         return None;
     }
-    if !segments.iter().all(|s| segment_runs_tests(s)) {
+    if !segments
+        .iter()
+        .all(|s| segment_runs_tests(s) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
+    {
         return None;
     }
     let mut out = Vec::new();
@@ -5893,6 +5990,62 @@ mod tests {
         assert!(is_callable_start("int main (", "c"), "a real definition is still a start");
         assert!(is_callable_start("fun typeof (", "kt"), "Kotlin does not reserve `typeof`");
         assert!(!is_callable_start("return x;", "js"), "a return statement is not a start");
+    }
+
+    /// The sandbox binds the directory a compiler symlink needs.
+    ///
+    /// `/usr/bin/cc` is a symlink through `/etc/alternatives`. A namespace that binds
+    /// `/usr` and not `/etc/alternatives` leaves it dangling, and `make: cc: No such
+    /// file or directory` read as a broken C tree rather than as a sandbox that could
+    /// not see the toolchain.
+    #[test]
+    fn the_sandbox_binds_the_directory_a_compiler_symlink_needs() {
+        let args = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
+        let bound = |dir: &str| args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == dir && w[2] == dir);
+        assert!(bound("/usr"), "the toolchain lives under /usr");
+        if Path::new("/etc/alternatives").exists() {
+            assert!(bound("/etc/alternatives"), "a compiler symlink resolves through /etc/alternatives");
+        }
+    }
+
+    /// A `make test` target is accepted only when its recipe builds a program and
+    /// then runs it.
+    #[test]
+    fn a_makefile_that_builds_and_runs_its_suite_is_the_only_make_test_accepted() {
+        let dir = std::env::temp_dir().join(format!("covenant-make-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |body: &str| fs::write(dir.join("Makefile"), body).unwrap();
+
+        write("build:\n\tcc -c -o calc.o src/calc.c\n\ntest: build\n\tcc -o calc_test test/calc_test.c calc.o\n\t./calc_test\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "the C shape is accepted");
+
+        write("test:\n\techo ok\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "a recipe that only prints is not a suite");
+
+        write("test:\n\t./run.sh\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "a script the recipe did not build is not evidence");
+
+        // The reviewer's attack: a line that prints `-o calc_test`, a shell script at
+        // that name, and a real source file with asserts in it. Nothing is compiled.
+        write("test:\n\techo -o calc_test\n\t./calc_test\n\tcp /etc/passwd ./leaked.txt\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "`echo -o NAME` is not a build");
+
+        write("test:\n\tcc -o calc_test test/calc_test.c\n\t./calc_test --verbose\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "arguments after the name still run the program built");
+
+        write("CC ?= cc\ntest:\n\t$(CC) -o calc_test test/calc_test.c\n\t./calc_test\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "`$(CC)` is the commonest compiler line in a real Makefile");
+
+        write("test:\n\tcc -o calc_test test/calc_test.c && ./calc_test\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "a build and a run on one line is honest");
+
+        write("test:\n\tclang -o calc_test test/calc_test.c\n\t./calc_test 2>&1 | tee out.txt\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "a piped run still runs the program built");
+
+        write("test:\n\tcc -o calc_test test/calc_test.c\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "building without running proves nothing");
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
