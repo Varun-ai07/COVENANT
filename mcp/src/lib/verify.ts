@@ -3831,8 +3831,16 @@ function bareCallHoldsFunctionLiteral(line: string): boolean {
  * that the shapes cannot: whether a wrapped parameter list belongs to a bare method
  * name or to a name after a return type. `static class (` is a method whose name is
  * `class`; `int volatile (` is not a name at all.
+ *
+ * `export` and `default` are deliberately not here. They are module and declaration
+ * keywords, never a modifier in front of a method name, so no definition this reads
+ * has them before its name. `export default class (` is not valid JavaScript at all -
+ * a class declaration takes a name or a `{` after `class`, and a method in a class
+ * body cannot carry `export` - so the line is refused rather than counted, and the
+ * regex below is not widened to reach it. That keeps this list and CALLABLE_START
+ * agreeing about the shape instead of one anticipating what the other cannot reach.
  */
-const LEADING_MODIFIERS = /^(?:(?:public|private|protected|static|async|readonly|export|default|abstract|final|virtual|override|inline|extern|synchronized|native)\s+)*/;
+const LEADING_MODIFIERS = /^(?:(?:public|private|protected|static|async|readonly|abstract|final|virtual|override|inline|extern|synchronized|native)\s+)*/;
 
 function isCallableStart(line: string, file: string): boolean {
   const ext = extname(file).toLowerCase();

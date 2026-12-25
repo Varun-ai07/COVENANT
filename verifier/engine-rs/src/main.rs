@@ -3897,12 +3897,18 @@ enum NamePosition {
 /// that the shapes cannot: whether a wrapped parameter list belongs to a bare method
 /// name or to a name after a return type. `static class (` is a method whose name is
 /// `class`; `int volatile (` is not a name at all.
+///
+/// `export` and `default` are deliberately not here, and not in the keyword branch
+/// below either. They are module and declaration keywords, never a modifier in front
+/// of a method name, so no definition this reads has them before its name.
+/// `export default class (` is not valid JavaScript at all, so the line is refused
+/// rather than counted, and the signature branch is not widened to reach it - which
+/// is what kept this list anticipating a shape the TypeScript regex could not.
 fn is_definition_modifier(word: &str) -> bool {
     matches!(
         word,
-        "public" | "private" | "protected" | "static" | "async" | "readonly" | "export"
-            | "default" | "abstract" | "final" | "virtual" | "override" | "inline" | "extern"
-            | "synchronized" | "native"
+        "public" | "private" | "protected" | "static" | "async" | "readonly" | "abstract"
+            | "final" | "virtual" | "override" | "inline" | "extern" | "synchronized" | "native"
     )
 }
 
@@ -4960,8 +4966,8 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
                 .map(|prev| {
                     matches!(
                         prev,
-                        "export" | "default" | "async" | "static" | "public" | "private"
-                            | "protected" | "abstract" | "final" | "override" | "declare"
+                        "async" | "static" | "public" | "private" | "protected" | "abstract"
+                            | "final" | "override" | "declare"
                     )
                 })
                 .unwrap_or(false);
@@ -5831,6 +5837,25 @@ mod tests {
         assert_eq!(count, 12, "logic lines: starts {starts:?}");
         assert_eq!(starts, vec![1, 3, 7, 12, 14, 18], "the phantom starts are the widening, and they cost no logic lines");
         assert_eq!(callable_names(text, "src/guard.js"), vec!["check".to_string(), "audit".to_string()]);
+    }
+
+    /// A module keyword is not a definition modifier, measured on both sides.
+    ///
+    /// `export class (` and `export function (` are refused, and the two lines that
+    /// must keep working - an exported function with a name, and a wrapped method
+    /// behind a real modifier - still name and start.
+    #[test]
+    fn a_module_keyword_does_not_make_a_wrapped_line_a_definition() {
+        assert!(!is_callable_start("export class (", "js"));
+        assert!(!is_callable_start("export function (", "js"));
+        assert!(!is_callable_start("export default class (", "js"));
+        assert!(is_callable_start("export function foo () {", "js"));
+        assert_eq!(callable_names("export function foo () {\n}", "src/x.js"), vec!["foo".to_string()]);
+        assert!(is_callable_start("export default function foo () {", "js"));
+        assert!(is_callable_start("export async function foo () {", "js"));
+        assert!(is_callable_start("static class (", "js"));
+        assert!(is_callable_start("static (t) {", "js"));
+        assert!(is_callable_start("export const f = () => {", "js"));
     }
 
     /// The scan's own decision, measured rather than read: a wrapped method name is a

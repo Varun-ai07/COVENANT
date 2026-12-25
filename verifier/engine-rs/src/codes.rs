@@ -187,6 +187,10 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // out. They are keywords of a language this engine reads and no table here lists
     // them, which is exactly what that comment says.
     "auto",
+    // "`export` and `default` are deliberately not here" - the module keywords the
+    // modifier lists refuse to treat as modifiers. No table in this crate lists
+    // `default`, because no language it reads reserves it as a name.
+    "default",
     "inline",
     "register",
     "signed",
