@@ -7,7 +7,17 @@
  * Results are appended to .work/corpus-compare.jsonl, so a run that hits a tool
  * timeout continues where it stopped instead of starting over.
  *
- *   node verifier/conformance/corpus-compare.mjs [--bin PATH] [--only id,id]
+ * A resumed row is not this run's evidence, and the report says so: every row is
+ * written with the time and the commit it was recorded at, and a replayed row is
+ * marked with both. That is not decoration. A hand run after the C-tree fix replayed a
+ * row from the day before, written when the binary could not run a C tree at all, and
+ * reported DIFF - the opposite of the truth - until the checkpoint was deleted. The CI
+ * gate deletes the file first and was never wrong; a person is not that careful.
+ *
+ *   node verifier/conformance/corpus-compare.mjs [--bin PATH] [--only id,id] [--fresh]
+ *
+ *   --fresh   ignore the checkpoint and measure every case again (the checkpoint is
+ *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, appendFileSync } from "node:fs";
@@ -31,12 +41,22 @@ const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
 const OUT = join(WORK, "corpus-compare.jsonl");
 
-const done = new Set();
-if (existsSync(OUT)) {
+const fresh = argv.includes("--fresh");
+const head = (() => {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: ROOT, encoding: "utf-8" }).trim();
+  } catch {
+    return "unknown";
+  }
+})();
+/** The last recorded row per case, and nothing else: a case measured twice is one row. */
+const checkpoint = new Map();
+if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
     if (!line.trim()) continue;
     try {
-      done.add(JSON.parse(line).case);
+      const row = JSON.parse(line);
+      if (row && typeof row.case === "string") checkpoint.set(row.case, row);
     } catch {
       /* a half-written line from a killed run */
     }
@@ -46,8 +66,9 @@ if (existsSync(OUT)) {
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
-  if (done.has(id)) {
-    rows.push(JSON.parse(readFileSync(OUT, "utf-8").split("\n").find((l) => l.includes(`"case":"${id}"`))));
+  const resumed = checkpoint.get(id);
+  if (resumed) {
+    rows.push({ ...resumed, fromCheckpoint: true });
     continue;
   }
   // Two trees: a build leaves artefacts behind, and a tree that has already been
@@ -91,18 +112,39 @@ for (const id of cases) {
     engineRow.score === binRow.score &&
     engineRow.band === binRow.band &&
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed);
-  const row = { case: id, same, engine: engineRow, binary: binRow };
+  const row = { case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
 
 const pad = (s, n) => String(s ?? "").padEnd(n).slice(0, n);
-console.log(`${pad("case", 32)} ${pad("status", 7)} engine / binary`);
-console.log("-".repeat(110));
+const source = (r) => {
+  if (!r.fromCheckpoint) return "fresh";
+  const when = r.recordedAt ? r.recordedAt.slice(0, 16).replace("T", " ") : "undated";
+  const at = r.head ? (r.head === head ? `${r.head} (same commit)` : `${r.head} (different commit)`) : "unrecorded commit";
+  return `REPLAY ${when} @${r.head ?? "?"} ${r.head === head ? "(same commit)" : "(other commit)"}`;
+};
+console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
+console.log("-".repeat(150));
 for (const r of rows) {
   const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
-  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
+const replayed = rows.filter((r) => r.fromCheckpoint);
+const replayedOther = replayed.filter((r) => r.head !== head);
 console.log("");
 console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${rows.length} cases)`);
+if (replayed.length === 0) {
+  console.log(`every row was measured in this run, at ${head}`);
+} else {
+  const when = replayed.map((r) => (r.recordedAt ?? "").slice(0, 10)).filter(Boolean).sort();
+  console.log(
+    `${replayed.length} of ${rows.length} rows came from the checkpoint, not from this run` +
+      (when.length ? ` (recorded ${when[0]} to ${when[when.length - 1]})` : "") +
+      (replayedOther.length
+        ? `; ${replayedOther.length} ${replayedOther.length === 1 ? "was" : "were"} recorded at a different commit and ${replayedOther.length === 1 ? "is" : "are"} not evidence about ${head}`
+        : ""),
+  );
+  console.log("delete ~/.covenant-conformance/corpus/corpus-compare.jsonl, or pass --fresh, to measure them again");
+}
