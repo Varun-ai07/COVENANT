@@ -635,6 +635,216 @@ add(
   }
 );
 
+/**
+ * G32 with a tree both engines can reach, which is what made the guard
+ * unobservable rather than merely unwritten.
+ *
+ * The C tree above proves the clause, but it cannot be a conformance case: no
+ * manifest, and a `make test` command the binary has no runner for, so the two
+ * engines part company before the clause is reached and G32 had to record
+ * observable:false with that as its honest label. A Go module with a cgo `.c`
+ * file is the shape that reaches it in both: each engine has a go plan, `go
+ * build ./...` compiles the C through cgo, the suite is readable and names
+ * every exported function, and the `.c` file is still a language the surface
+ * measure does not read. So every clause the measure can judge passes on its
+ * own numbers, the surface stays a partial count, and the third answer is the
+ * only honest one.
+ *
+ * Its own group rather than `degenerate`, because a group is the unit of
+ * selection and of cost: a guard that needs this one tree should not drag the
+ * other twelve degenerate trees into the run. The cgo build is real - the case
+ * needs a C compiler, which every runner here has, and it is what makes the
+ * `.c` file part of the module rather than a file the go tool would refuse.
+ */
+add(
+  "surface",
+  "go-cgo-unread-surface",
+  "inconclusive (45), failed gates [test_substance]: the surface is partial and every readable clause passes",
+  (dir) => {
+    tree(dir, {
+      "README.md": "# bridge\n\nA Go module whose arithmetic comes from a C file through cgo, with one suite.\n",
+      "go.mod": "module example.test/bridge\n\ngo 1.21\n",
+      "bridge/bridge.go": [
+        "// Package bridge is the arithmetic the C side implements.",
+        "package bridge",
+        "",
+        "/*",
+        "int bridge_scale(int n);",
+        "int bridge_offset(int n);",
+        "*/",
+        'import "C"',
+        "",
+        "// Scale multiplies n by the C-side factor.",
+        "func Scale(n int) int {",
+        "\treturn int(C.bridge_scale(C.int(n)))",
+        "}",
+        "",
+        "// Offset shifts n by the C-side offset.",
+        "func Offset(n int) int {",
+        "\treturn int(C.bridge_offset(C.int(n)))",
+        "}",
+        "",
+        "// Sum adds every value in the slice.",
+        "func Sum(values []int) int {",
+        "\ttotal := 0",
+        "\tfor _, v := range values {",
+        "\t\ttotal += v",
+        "\t}",
+        "\treturn total",
+        "}",
+        "",
+        "// Clamp keeps n between lo and hi.",
+        "func Clamp(n, lo, hi int) int {",
+        "\tif n < lo {",
+        "\t\treturn lo",
+        "\t}",
+        "\tif n > hi {",
+        "\t\treturn hi",
+        "\t}",
+        "\treturn n",
+        "}",
+        "",
+        "// Mean is the integer mean of the values, and zero for an empty slice.",
+        "func Mean(values []int) int {",
+        "\tif len(values) == 0 {",
+        "\t\treturn 0",
+        "\t}",
+        "\ttotal := Sum(values)",
+        "\treturn total / len(values)",
+        "}",
+        "",
+        "// Diff is the absolute difference between a and b.",
+        "func Diff(a, b int) int {",
+        "\tif a > b {",
+        "\t\treturn a - b",
+        "\t}",
+        "\treturn b - a",
+        "}",
+        "",
+      ].join("\n"),
+      "bridge/scale.c": [
+        "/* The C side of the bridge: two helpers the Go package calls through cgo. */",
+        "",
+        "int bridge_scale(int n) {",
+        "\treturn n * 7;",
+        "}",
+        "",
+        "int bridge_offset(int n) {",
+        "\treturn n + 11;",
+        "}",
+        "",
+      ].join("\n"),
+      "bridge/bridge_test.go": [
+        "package bridge",
+        "",
+        'import "testing"',
+        "",
+        "func TestScale(t *testing.T) {",
+        "\tif Scale(2) != 14 {",
+        '\t\tt.Fatalf("Scale(2) = %d, want 14", Scale(2))',
+        "\t}",
+        "\tif Scale(0) != 0 {",
+        '\t\tt.Fatalf("Scale(0) = %d, want 0", Scale(0))',
+        "\t}",
+        "\tif Scale(-3) != -21 {",
+        '\t\tt.Fatalf("Scale(-3) = %d, want -21", Scale(-3))',
+        "\t}",
+        "}",
+        "",
+        "func TestOffset(t *testing.T) {",
+        "\tif Offset(0) != 11 {",
+        '\t\tt.Fatalf("Offset(0) = %d, want 11", Offset(0))',
+        "\t}",
+        "\tif Offset(-11) != 0 {",
+        '\t\tt.Fatalf("Offset(-11) = %d, want 0", Offset(-11))',
+        "\t}",
+        "}",
+        "",
+        "func TestSum(t *testing.T) {",
+        "\tif Sum([]int{1, 2, 3}) != 6 {",
+        '\t\tt.Fatalf("Sum = %d, want 6", Sum([]int{1, 2, 3}))',
+        "\t}",
+        "\tif Sum(nil) != 0 {",
+        '\t\tt.Fatalf("Sum(nil) = %d, want 0", Sum(nil))',
+        "\t}",
+        "}",
+        "",
+        "func TestClamp(t *testing.T) {",
+        "\tif Clamp(5, 1, 10) != 5 {",
+        '\t\tt.Fatalf("Clamp(5) = %d, want 5", Clamp(5, 1, 10))',
+        "\t}",
+        "\tif Clamp(-4, 1, 10) != 1 {",
+        '\t\tt.Fatalf("Clamp(-4) = %d, want 1", Clamp(-4, 1, 10))',
+        "\t}",
+        "\tif Clamp(40, 1, 10) != 10 {",
+        '\t\tt.Fatalf("Clamp(40) = %d, want 10", Clamp(40, 1, 10))',
+        "\t}",
+        "}",
+        "",
+        "func TestMean(t *testing.T) {",
+        "\tif Mean([]int{2, 4, 6}) != 4 {",
+        '\t\tt.Fatalf("Mean = %d, want 4", Mean([]int{2, 4, 6}))',
+        "\t}",
+        "\tif Mean(nil) != 0 {",
+        '\t\tt.Fatalf("Mean(nil) = %d, want 0", Mean(nil))',
+        "\t}",
+        "}",
+        "",
+        "func TestDiff(t *testing.T) {",
+        "\tif Diff(9, 4) != 5 {",
+        '\t\tt.Fatalf("Diff(9,4) = %d, want 5", Diff(9, 4))',
+        "\t}",
+        "\tif Diff(4, 9) != 5 {",
+        '\t\tt.Fatalf("Diff(4,9) = %d, want 5", Diff(4, 9))',
+        "\t}",
+        "}",
+        "",
+      ].join("\n"),
+    });
+  },
+  (result) => {
+    const problems = [];
+    const gates = result.gates ?? [];
+    const byId = new Map(gates.map((g) => [g.id, g]));
+    if (result.band !== "inconclusive") problems.push(`band ${result.band}, not inconclusive`);
+    if (result.score !== 45) problems.push(`score ${result.score}, not the inconclusive 45`);
+    const gate = byId.get("test_substance");
+    if (!gate) {
+      problems.push("no test_substance gate in the report");
+    } else {
+      if (gate.evaluated !== false) problems.push(`test_substance is evaluated (passed ${gate.passed}) on a surface it could not measure`);
+      if (gate.passed !== false) problems.push("test_substance reports passed while unevaluated");
+      if (!String(gate.detail ?? "").includes("public surface not measured")) {
+        problems.push(`the gate does not say the surface went unmeasured: ${String(gate.detail).slice(0, 160)}`);
+      }
+      if (!String(gate.reason ?? "").includes("public_surface_not_measured")) {
+        problems.push(`the gate's reason does not carry the code: ${String(gate.reason).slice(0, 160)}`);
+      }
+    }
+    const codes = (result.refusals ?? []).map((r) => r.code);
+    if (!codes.includes("public_surface_not_measured")) {
+      problems.push(`the run carries no public_surface_not_measured refusal: [${codes.join(",")}]`);
+    }
+    const refusal = (result.refusals ?? []).find((r) => r.code === "public_surface_not_measured");
+    if (refusal && !String(refusal.detail ?? "").includes(".c")) {
+      problems.push(`the refusal does not name the language it could not read: ${String(refusal.detail).slice(0, 160)}`);
+    }
+    // Every gate it could judge keeps its own number: a band that is
+    // inconclusive because the tree failed everything else would satisfy the
+    // assertions above while proving nothing about the clause.
+    for (const g of gates.filter((x) => x.id !== "test_substance")) {
+      if (!g.passed) problems.push(`${g.id} did not pass`);
+      if (!g.detail) problems.push(`${g.id} carries no numbers`);
+    }
+    const failed = failedGates(result);
+    if (failed.join(",") !== "test_substance") {
+      problems.push(`failed gates [${failed.join(",")}], not only test_substance`);
+    }
+    if (gates.every((g) => g.passed)) problems.push("every gate passed, so gatesPassed is not false");
+    return problems.length ? { ok: false, note: problems.join("; ") } : { ok: true, note: `${summarise(result)}: ${gate?.detail}` };
+  }
+);
+
 add("degenerate", "monorepo-root-script", "fail: a root script that skips a workspace does not hide it", (dir) => {
   tree(dir, {
     "package.json": JSON.stringify(

@@ -200,6 +200,13 @@
         "build",
         "tests_execute"
       ]
+    },
+    "adv:surface/go-cgo-unread-surface": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "test_substance"
+      ]
     }
   }
 }
