@@ -146,6 +146,7 @@ const NOT_A_CODE_KEYWORDS: &[&str] = &[
     "class",
     "co_yield",
     "const",
+    "else",
     "export",
     "final",
     "fn",
@@ -164,6 +165,9 @@ const NOT_A_CODE_KEYWORDS: &[&str] = &[
     "private",
     "protected",
     "public",
+    // `return` is named by the statement tables' comment in main.rs: the word a line
+    // opens with, which is what the leading position asks about.
+    "return",
     "static",
     "try",
     "until",

@@ -3692,12 +3692,8 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             // and `try (f) {` are definitions there. A typed or function shape
             // captures an identifier, where the reserved words do apply.
             let bare = matches!(name_before_brace(&c, j), Some(name) if name == word);
-            let excluded = if bare {
-                is_bare_statement_word_in(&word, &ext)
-            } else {
-                is_statement_word_in(&word, &ext)
-            };
-            if excluded {
+            let position = if bare { NamePosition::Method } else { NamePosition::Leading };
+            if !may_name_definition(&word, &ext, position) {
                 continue;
             }
         }
@@ -3829,14 +3825,23 @@ const C_RESERVED_NAMES: &[&str] = &[
 /// C++ adds the class words. `final` and `override` are contextual identifiers
 /// there - `void override (int x) {` is a method - so neither is listed, and
 /// neither is `interface`, which is not a standard keyword.
-const CPP_RESERVED_NAMES: &[&str] =
-    &["const", "static", "class", "delete", "public", "private", "protected"];
+const CPP_RESERVED_NAMES: &[&str] = &[
+    "const", "static", "class", "delete", "public", "private", "protected",
+    // C++ inherits C's reserved words, so these cannot name a definition there
+    // either. `final` and `override` stay out: both are contextual identifiers.
+    "volatile", "inline", "register", "auto", "signed", "unsigned",
+];
 
 fn reserved_names(ext: &str) -> &'static [&'static str] {
     match ext {
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => JS_RESERVED_NAMES,
-        "c" => C_RESERVED_NAMES,
-        "h" | "cpp" => CPP_RESERVED_NAMES,
+        // The C family, by extension rather than by language: every extension that is
+        // compiled as C or C++ gets that language's list, and an extension with no
+        // entry gets none rather than inheriting C's rule. Objective-C is a superset
+        // of C, so its two extensions take the C list; `int volatile (int x) {` in a
+        // `.m` file used to be counted because nothing answered for it.
+        "c" | "m" => C_RESERVED_NAMES,
+        "h" | "hpp" | "hh" | "hxx" | "cpp" | "cc" | "cxx" | "c++" | "mm" => CPP_RESERVED_NAMES,
         "java" => &[
             "class", "const", "import", "package", "extends", "implements", "interface", "public",
             "private", "protected", "static", "final", "instanceof",
@@ -3862,6 +3867,38 @@ fn reserved_names(ext: &str) -> &'static [&'static str] {
 
 fn is_reserved_name(word: &str, ext: &str) -> bool {
     reserved_names(ext).contains(&word)
+}
+
+/// Where the name sits in the shape, which is what decides the table that answers.
+///
+/// `Leading` is the word a line opens with, `Method` the bare method name of the
+/// `NAME(...) {` shape, `Identifier` the name after a return type or a keyword.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NamePosition {
+    Leading,
+    Method,
+    Identifier,
+}
+
+/// Whether a word may be the name of a definition in this language.
+///
+/// One decision, called from the counter and from the scan, because they had
+/// drifted: the rule lived in four places and every change in this family needed a
+/// fifth copy of it. The statement tables are about the word a line opens with -
+/// `return`, `else`, `new` - and they are deliberately broader than reservedness:
+/// `new` is listed for Kotlin to keep `new Runnable () {` out of the leading
+/// position, while `fun new (b: Int) {` is a legal Kotlin function. The identifier
+/// position asks the reserved table instead, which is the one drawn on
+/// reservedness. The answer is per extension with no fallback.
+fn may_name_definition(word: &str, ext: &str, position: NamePosition) -> bool {
+    if is_control_word_in(word, ext) {
+        return false;
+    }
+    match position {
+        NamePosition::Leading => !is_statement_word_in(word, ext),
+        NamePosition::Method => !is_bare_statement_word_in(word, ext),
+        NamePosition::Identifier => !is_reserved_name(word, ext),
+    }
 }
 
 /// The languages whose definitions may be written through a dot: Kotlin extension
@@ -3977,8 +4014,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
         if bare_params_hold_a_function(c, start) {
             return None;
         }
-        let excluded = is_control_word_in(&name, ext) || is_bare_statement_word_in(&name, ext);
-        return if excluded { None } else { Some(name) };
+        return if may_name_definition(&name, ext, NamePosition::Method) { Some(name) } else { None };
     }
     let mut j = start;
     // A leading annotation is part of the definition, not a type: `@Override
@@ -4021,7 +4057,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     if j > 0 && c[j - 1] == '.' && !dot_qualified_definition_ext(ext) {
                         return None;
                     }
-                    if is_control_word_in(&name, ext) || is_reserved_name(&name, ext) {
+                    if !may_name_definition(&name, ext, NamePosition::Identifier) {
                         return None;
                     }
                     // A prefix that is one bare word is not evidence of a type.
@@ -4030,7 +4066,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     // definitions adds a phantom to the denominator - the same
                     // failure as `while`, one shape over.
                     if let Some(prev) = &previous {
-                        if is_statement_word_in(prev, ext) {
+                        if !may_name_definition(prev, ext, NamePosition::Leading) {
                             return None;
                         }
                     }
@@ -4860,12 +4896,12 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     // statement in this language. Without this the per-language change would have
     // counted them.
     if !first.is_empty() {
-        let excluded = if is_bare_method_shape(l, &first) {
-            is_bare_statement_word_in(&first, ext)
+        let position = if is_bare_method_shape(l, &first) {
+            NamePosition::Method
         } else {
-            is_statement_word_in(&first, ext)
+            NamePosition::Leading
         };
-        if excluded {
+        if !may_name_definition(&first, ext, position) {
             return false;
         }
     }
@@ -4887,9 +4923,16 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
         if let Some(paren) = l.find('(') {
             let head = l[..paren].trim();
             if let Some(name) = head.split_whitespace().last() {
+                // The signature name goes through the same rule the counter uses,
+                // which is where `int volatile (` used to be a start here and not a
+                // definition there: the reserved check was written for `.c` alone.
+                let position = if is_bare_method_shape(l, name) {
+                    NamePosition::Method
+                } else {
+                    NamePosition::Identifier
+                };
                 if !name.is_empty()
-                    && !is_control_word_in(name, ext)
-                    && (is_bare_method_shape(l, name) || ext != "c" || !is_reserved_name(name, ext))
+                    && may_name_definition(name, ext, position)
                     && name.chars().next().map(|c| c.is_alphabetic() || c == '_' || c == '$').unwrap_or(false)
                     && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 {
@@ -5623,6 +5666,32 @@ mod tests {
     fn gate_weights_stay_under_the_fail_band_ceiling() {
         let total: u8 = GATE_WEIGHTS.iter().map(|(_, w)| *w).sum();
         assert!(total as u16 <= FAIL_BAND_MAX, "weights {total} would let a junk repo out of the fail band");
+    }
+
+    /// The C family's reserved words are the language's, by extension, with no
+    /// fallback - and the position decides which table answers.
+    #[test]
+    fn the_c_family_reserved_words_are_per_extension_and_per_position() {
+        let c_words = ["const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned"];
+        for ext in ["c", "m"] {
+            for word in c_words {
+                assert!(!may_name_definition(word, ext, NamePosition::Identifier), "`{word}` names nothing in .{ext}");
+            }
+        }
+        for ext in ["h", "hpp", "hh", "hxx", "cpp", "cc", "cxx", "c++", "mm"] {
+            for word in c_words {
+                assert!(!may_name_definition(word, ext, NamePosition::Identifier), "`{word}` names nothing in .{ext}");
+            }
+        }
+        // An extension with no entry inherits nothing: over-counting is the safe side.
+        assert!(may_name_definition("volatile", "sol", NamePosition::Identifier));
+        // The position is what keeps `fun new (b: Int) {` a Kotlin function while
+        // `new Runnable () {` stays a statement.
+        assert!(may_name_definition("new", "kt", NamePosition::Identifier));
+        assert!(!may_name_definition("new", "kt", NamePosition::Leading));
+        // A JavaScript property name may be any IdentifierName.
+        assert!(may_name_definition("do", "js", NamePosition::Method));
+        assert!(!may_name_definition("do", "js", NamePosition::Leading));
     }
 
     #[test]

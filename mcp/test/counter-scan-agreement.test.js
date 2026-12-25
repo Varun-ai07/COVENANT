@@ -1,0 +1,115 @@
+/**
+ * The counter and the scan answer one question about a line, and this is the
+ * table where they have to meet.
+ *
+ * `callableNames` says which names a line defines; `callableScan` says which
+ * lines start a callable. They are deliberately two shapes - the scan reads
+ * more, because a definition whose parameter list wraps ends the line at the
+ * `(` and the counter needs the whole signature - but the *judgement about a
+ * name* has to be one answer. It was not: the reserved-word rule lived in the
+ * counter's shapes and in one `ext === ".c"` branch of the scan, so `int
+ * volatile (` was a callable start in one engine and not a definition in the
+ * other. The fix that closed that gap is what this table pins, and it is written
+ * as agreement rather than as expected values on purpose: a rule added to one
+ * engine and not the other fails here without anyone having to remember to
+ * update an expectation.
+ *
+ * Three readings of each (word, extension) pair:
+ *   complete  `int WORD (int x) {`  - both engines must return the same verdict
+ *   wrapped   `int WORD (`          - the scan must return the complete verdict
+ *   bare      `WORD (t) {`          - both engines must return the same verdict
+ *
+ * The wrapped reading is the one that moved: a name the language reserves is not
+ * a definition whether or not the parameter list fits on the line.
+ */
+import assert from "node:assert/strict";
+import { test as nodeTest } from "node:test";
+import { callableNames, callableScan } from "../src/lib/verify.js";
+const test = (name, fn) => nodeTest(name, async () => { await fn(); });
+const EXTS = [
+    ".c", ".h", ".hpp", ".hh", ".cpp", ".cc", ".cxx", ".m", ".mm",
+    ".java", ".kt", ".cs", ".js", ".ts", ".rs", ".go", ".php", ".sol",
+];
+// Python is left out on purpose: its definitions are `def`-shaped, so the counter
+// reads no C-style signature there and the scan's generic signature shape is the
+// documented place the two read different shapes. The table is about the languages
+// whose typed shape both engines read.
+const WORDS = [
+    // Reserved in at least one language this reads, and ordinary names in another.
+    "const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned",
+    "class", "delete", "public", "private", "protected", "package", "import",
+    "interface", "var", "typeof", "function", "extends", "implements", "final",
+    "instanceof", "fn", "let", "async", "def", "func", "override",
+    // Words that open a statement or a block.
+    "return", "else", "case", "do", "try", "throw", "await", "goto", "break",
+    "continue", "if", "for", "while", "when", "catch", "yield", "new",
+    // Names no language here reserves.
+    "render", "parse", "handle", "size", "deleteItem", "slug",
+];
+const SHAPES = [
+    { name: "complete", line: (word) => `int ${word} (int x) {` },
+    { name: "wrapped", line: (word) => `int ${word} (` },
+    { name: "bare", line: (word) => `${word} (t) {` },
+];
+function names(line, ext) {
+    return callableNames(`${line}\n`, `src/x${ext}`);
+}
+function starts(line, ext) {
+    return callableScan(`${line}\n`, `src/x${ext}`).starts.length;
+}
+/**
+ * The narrow claim, on its own: a C reserved word is not a definition in either
+ * reading.
+ *
+ * This is the row that has a history. `int volatile (` was a callable start in the
+ * scan and not a definition in the counter, because the scan's signature branch
+ * consulted the reserved list only for `.c` and the counter's typed shape consulted
+ * it everywhere. Measured by this test: 8 disagreements at f56809f's parent, 0 at
+ * f56809f, which is the commit that closed them. `.h` and `.cpp` inherit the same
+ * question through the C++ list and are covered by the table below, where the same
+ * reading of `const` and `static` was still split until the scan stopped asking the
+ * question per extension.
+ */
+test("a C reserved word is not a definition in either reading", () => {
+    const reserved = ["const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned"];
+    const disagreements = [];
+    for (const word of reserved) {
+        const complete = `int ${word} (int x) {`;
+        const wrapped = `int ${word} (`;
+        const counted = names(complete, ".c").length > 0;
+        if (counted !== starts(complete, ".c") > 0) {
+            disagreements.push(`.c ${word}: counter and scan disagree about \`${complete}\``);
+        }
+        if (counted !== starts(wrapped, ".c") > 0) {
+            disagreements.push(`.c ${word}: the wrapped form \`${wrapped}\` is read differently from the complete line`);
+        }
+    }
+    assert.deepEqual(disagreements, [], `${disagreements.length} of ${reserved.length * 2} readings disagree:\n${disagreements.join("\n")}`);
+});
+test("the counter and the scan agree about every name in the table", () => {
+    const disagreements = [];
+    let rows = 0;
+    for (const ext of EXTS) {
+        for (const word of WORDS) {
+            const complete = SHAPES[0].line(word);
+            const wrapped = SHAPES[1].line(word);
+            const bare = SHAPES[2].line(word);
+            const counted = names(complete, ext).length > 0;
+            const scanned = starts(complete, ext) > 0;
+            const wrappedScan = starts(wrapped, ext) > 0;
+            const bareCounted = names(bare, ext).length > 0;
+            const bareScanned = starts(bare, ext) > 0;
+            rows += 1;
+            if (counted !== scanned) {
+                disagreements.push(`${ext} ${word}: counter ${counted ? "names" : "passes"} \`${complete}\`, scan ${scanned ? "starts" : "passes"} it`);
+            }
+            if (wrappedScan !== counted) {
+                disagreements.push(`${ext} ${word}: wrapped \`${wrapped}\` is ${wrappedScan ? "a start" : "not a start"} but the complete line is ${counted ? "a definition" : "not a definition"}`);
+            }
+            if (bareCounted !== bareScanned) {
+                disagreements.push(`${ext} ${word}: counter ${bareCounted ? "names" : "passes"} \`${bare}\`, scan ${bareScanned ? "starts" : "passes"} it`);
+            }
+        }
+    }
+    assert.deepEqual(disagreements, [], `${disagreements.length} disagreement(s) across ${rows} rows of ${EXTS.length} extensions x ${WORDS.length} words:\n${disagreements.slice(0, 40).join("\n")}`);
+});
