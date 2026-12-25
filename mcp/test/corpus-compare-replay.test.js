@@ -14,7 +14,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -69,7 +69,20 @@ test("--fresh measures the case again and says every row is from this run", () =
         const out = run(home, ["--only", "c-public-surface-unread", "--fresh"]);
         assert.match(out, /every row was measured in this run, at /, "a fresh run says so");
         assert.doesNotMatch(out, /REPLAY/, "and carries no replayed row");
-        assert.match(out, /MATCH/, "the C tree matches once it is measured rather than replayed");
+        // The assertion is on the report and the checkpoint, not on the score: whether this
+        // case matches depends on a C toolchain and a working sandbox being present, and a
+        // test that needs those to pass would go red for an environment reason on a runner
+        // that has them or does not. What `--fresh` promises is that the row was measured
+        // again, and that is what is checked: the checkpoint now holds a row stamped with
+        // this run's commit.
+        const written = readFileSync(join(work, "corpus-compare.jsonl"), "utf-8")
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line));
+        const latest = written.filter((row) => row.case === "c-public-surface-unread").pop();
+        assert.ok(latest, "the fresh run appended its row");
+        assert.ok(latest.head, "the row carries the commit it was measured at");
+        assert.ok(latest.recordedAt, "and when");
     }
     finally {
         rmSync(home, { recursive: true, force: true });
