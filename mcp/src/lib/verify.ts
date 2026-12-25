@@ -3853,8 +3853,18 @@ function isCallableStart(line: string, file: string): boolean {
   if (bareCallHoldsFunctionLiteral(line)) return false;
   const leading = leadingWord(line);
   if (leading !== null && statementWords(ext).includes(leading)) return false;
-  const typedMatch = TYPED_DEFINITION.exec(line);
-  if (ext === ".c" && typedMatch !== null && reservedNames(ext).includes(typedMatch[1])) return false;
+  // A reserved word cannot be the name of a definition, and the scan has to say
+  // so for the same lines the counter does. The typed shape needs its `)` and `{`
+  // on the line; a wrapped parameter list ends at the `(`, so the name is read
+  // from that form too - `int volatile (` was a start here and not in the Rust
+  // scan, which runs the guard on the name it splits off. Two implementations of
+  // one question, and this is where they drifted.
+  if (ext === ".c") {
+    const typedMatch = TYPED_DEFINITION.exec(line);
+    if (typedMatch !== null && reservedNames(ext).includes(typedMatch[1])) return false;
+    const wrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
+    if (wrapped !== null && reservedNames(ext).includes(wrapped[1])) return false;
+  }
   return CALLABLE_START.some((re) => re.test(line));
 }
 

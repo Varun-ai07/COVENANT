@@ -475,3 +475,14 @@ test("the reserved words are the language's, not a union", () => {
   assert.deepEqual(callableNames("void async (int x) {\n}", "src/x.rs"), []);
   assert.deepEqual(callableNames("void override (int x) {\n}", "src/x.cs"), []);
 });
+
+test("a wrapped parameter list is judged by the same name rules", () => {
+  // The typed shape needs its `)` and `{` on the line, so a wrapped parameter
+  // list falls through to the scan's own signature shapes. The reserved-name
+  // guard has to reach that form too, or `int volatile (` is a start here and not
+  // in the Rust scan - the two implementations of one question drifting apart.
+  for (const word of ["volatile", "inline", "register", "auto", "signed", "unsigned"]) {
+    assert.deepEqual(callableScan(`int ${word} (\n`, "src/x.c").starts, [], `int ${word} ( is not a start`);
+  }
+  assert.deepEqual(callableScan("int main (\n", "src/x.c").starts, [0], "a real definition is still a start");
+});
