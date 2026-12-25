@@ -55,6 +55,11 @@ const SHAPES = [
   { name: "complete", line: (word: string) => `int ${word} (int x) {` },
   { name: "wrapped", line: (word: string) => `int ${word} (` },
   { name: "bare", line: (word: string) => `${word} (t) {` },
+  // The shape this table could not produce when it first read 0: a bare method name
+  // whose parameter list wrapped. It has no type before the name and no closing
+  // paren, which is exactly what made both engines judge it as an identifier and
+  // hide every wrapped JavaScript method named with a keyword.
+  { name: "bare-wrapped", line: (word: string) => `${word} (` },
 ];
 
 function names(line: string, ext: string): string[] {
@@ -103,6 +108,7 @@ test("the counter and the scan agree about every name in the table", () => {
       const complete = SHAPES[0].line(word);
       const wrapped = SHAPES[1].line(word);
       const bare = SHAPES[2].line(word);
+      const bareWrapped = SHAPES[3].line(word);
       const counted = names(complete, ext).length > 0;
       const scanned = starts(complete, ext) > 0;
       const wrappedScan = starts(wrapped, ext) > 0;
@@ -118,6 +124,10 @@ test("the counter and the scan agree about every name in the table", () => {
       if (bareCounted !== bareScanned) {
         disagreements.push(`${ext} ${word}: counter ${bareCounted ? "names" : "passes"} \`${bare}\`, scan ${bareScanned ? "starts" : "passes"} it`);
       }
+      const bareWrappedScanned = starts(bareWrapped, ext) > 0;
+      if (bareWrappedScanned !== bareCounted) {
+        disagreements.push(`${ext} ${word}: \`${bareWrapped}\` is ${bareWrappedScanned ? "a start" : "not a start"} but \`${bare}\` is ${bareCounted ? "a definition" : "not a definition"}`);
+      }
     }
   }
   assert.deepEqual(
@@ -125,4 +135,26 @@ test("the counter and the scan agree about every name in the table", () => {
     [],
     `${disagreements.length} disagreement(s) across ${rows} rows of ${EXTS.length} extensions x ${WORDS.length} words:\n${disagreements.slice(0, 40).join("\n")}`,
   );
+});
+
+/**
+ * A word that is a legal method name and an illegal statement is a start when it
+ * names a method and not when it opens a statement.
+ *
+ * This is the case the first version of the table could not express, and the reason
+ * it read 0 while a real method left the denominator: `class (` and `const (` are
+ * bare method names whose parameter list wrapped, so no type precedes them and the
+ * method table answers - while `new Thing();` and `const x = 1;` are statements and
+ * start nothing.
+ */
+test("a keyword name is a start as a wrapped method and not as a statement", () => {
+  for (const ext of [".js", ".ts"]) {
+    for (const word of ["new", "class", "const", "var", "extends", "delete"]) {
+      assert.equal(starts(`${word} (`, ext), 1, `\`${word} (\` is a wrapped method in ${ext}`);
+      assert.deepEqual(names(`${word} (t) {`, ext), [word], `\`${word} (t) {\` is a method in ${ext}`);
+    }
+    for (const line of ["new Thing();", "const x = 1;", "var y;", "delete obj.key;", "typeof x;"]) {
+      assert.equal(starts(line, ext), 0, `\`${line}\` is a statement, not a start`);
+    }
+  }
 });

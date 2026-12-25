@@ -3826,6 +3826,14 @@ function bareCallHoldsFunctionLiteral(line: string): boolean {
  * and the other does not is a number stated against the wrong denominator. A
  * JavaScript method named `match` used to be exactly that.
  */
+/**
+ * The modifiers a line may carry before a name, for the one question the scan asks
+ * that the shapes cannot: whether a wrapped parameter list belongs to a bare method
+ * name or to a name after a return type. `static class (` is a method whose name is
+ * `class`; `int volatile (` is not a name at all.
+ */
+const LEADING_MODIFIERS = /^(?:(?:public|private|protected|static|async|readonly|export|default|abstract|final|virtual|override|inline|extern|synchronized|native)\s+)*/;
+
 function isCallableStart(line: string, file: string): boolean {
   const ext = extname(file).toLowerCase();
   if (isControlFlowLine(line, file)) return false;
@@ -3852,14 +3860,37 @@ function isCallableStart(line: string, file: string): boolean {
   // scan reads it here, so the two cannot disagree about the same line.
   if (bareCallHoldsFunctionLiteral(line)) return false;
   const leading = leadingWord(line);
-  if (leading !== null && !mayNameDefinition(leading, ext, "leading")) return false;
+  // A bare method name whose parameter list wrapped is judged as a method name, not
+  // as the word a line opens with: `return (` is a method called `return` in a class
+  // body, while `return x;` opens a statement. The counter reads the same line the
+  // same way; this check is the one that has to know which of the two it is.
+  const leadingWrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
+  const leadingIsBareName =
+    leadingWrapped !== null &&
+    leadingWrapped[1] === leading &&
+    line.slice(0, leadingWrapped.index).replace(LEADING_MODIFIERS, "").trim() === "";
+  if (leading !== null && !mayNameDefinition(leading, ext, leadingIsBareName ? "method" : "leading")) return false;
   // The scan reads shapes the counter does not, and every one of them names
   // something: the name before a trailing `(`, or the name a typed signature
-  // carries. Both are identifiers, and both go through the same rule the counter
-  // uses - which is where `int volatile (` used to be a start here and not in the
-  // Rust scan.
-  const signature = TYPED_DEFINITION.exec(line)?.[1] ?? /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line)?.[1] ?? null;
-  if (signature !== null && !mayNameDefinition(signature, ext, "identifier")) return false;
+  // carries. Which table judges that name depends on whether a type sits before it.
+  // `int volatile (` is an identifier after a type and the reserved table answers.
+  // `class (` is a bare method name whose parameter list wrapped - there is no type
+  // on the line - and in JavaScript a method name may be any IdentifierName, so the
+  // method table answers. Collapsing the two into one position made every wrapped
+  // JavaScript method with a keyword name invisible: a 21-line file with `class (`
+  // and `const (` wrapped and a one-line `delete (t) {` lost two of its three
+  // definitions and 8 of its 10 logic lines.
+  const typed = TYPED_DEFINITION.exec(line);
+  if (typed !== null) {
+    if (!mayNameDefinition(typed[1], ext, "identifier")) return false;
+  } else {
+    const wrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
+    if (wrapped !== null) {
+      const before = line.slice(0, wrapped.index).replace(LEADING_MODIFIERS, "").trim();
+      const position = before === "" ? "method" : "identifier";
+      if (!mayNameDefinition(wrapped[1], ext, position)) return false;
+    }
+  }
   return CALLABLE_START.some((re) => re.test(line));
 }
 
@@ -4689,7 +4720,9 @@ const RESERVED_NAMES: Record<string, readonly string[]> = {
   // `override` and `final` are modifier keywords and `public`, `private` and
   // `protected` are too: all five are identifiers outside the modifier position.
   // `typeof` is reserved outright.
-  ".kt": ["package", "import", "class", "interface", "var", "typeof"],
+  // Kotlin reserves none of the C-family words: `fun typeof (x: Int) {` and
+  // `fun new (b: Int) {` are both legal, so neither is listed.
+  ".kt": ["package", "import", "class", "interface", "var"],
   ".cs": [
     "class",
     "const",

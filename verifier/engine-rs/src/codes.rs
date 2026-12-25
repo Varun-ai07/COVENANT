@@ -194,6 +194,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // "A function called `filter` or `map` is in no list: neither is a keyword
     // anywhere" - the examples that make the point.
     "filter",
+    // "Whether `line` is a bare method name whose parameter list wrapped" - the
+    // subject of the helper, which is a word of prose rather than a name here.
+    "line",
     "map",
     // "`loop`, `when`, `until` and `foreach` are reserved in some languages read
     // here": `loop` is Rust's, and a Rust `loop` takes no head, so no table lists it.

@@ -3691,7 +3691,8 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             // TypeScript a property name may be any IdentifierName, so `do (t) {`
             // and `try (f) {` are definitions there. A typed or function shape
             // captures an identifier, where the reserved words do apply.
-            let bare = matches!(name_before_brace(&c, j), Some(name) if name == word);
+            let bare = matches!(name_before_brace(&c, j), Some(name) if name == word)
+                || line_is_bare_wrapped(&c[j..].iter().collect::<String>(), &word);
             let position = if bare { NamePosition::Method } else { NamePosition::Leading };
             if !may_name_definition(&word, &ext, position) {
                 continue;
@@ -3849,7 +3850,9 @@ fn reserved_names(ext: &str) -> &'static [&'static str] {
         // `override` and `final` are modifier keywords and `public`, `private` and
         // `protected` are too: all five are identifiers outside the modifier
         // position. `typeof` is reserved outright.
-        "kt" => &["package", "import", "class", "interface", "var", "typeof"],
+        // Kotlin reserves none of the C-family words: `fun typeof (x: Int) {` and
+        // `fun new (b: Int) {` are both legal, so neither is listed.
+        "kt" => &["package", "import", "class", "interface", "var"],
         "cs" => &[
             "class", "const", "interface", "public", "private", "protected", "static", "readonly",
             "override", "typeof",
@@ -3878,6 +3881,34 @@ enum NamePosition {
     Leading,
     Method,
     Identifier,
+}
+
+/// The modifiers a line may carry before a name, for the one question the scan asks
+/// that the shapes cannot: whether a wrapped parameter list belongs to a bare method
+/// name or to a name after a return type. `static class (` is a method whose name is
+/// `class`; `int volatile (` is not a name at all.
+fn is_definition_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "public" | "private" | "protected" | "static" | "async" | "readonly" | "export"
+            | "default" | "abstract" | "final" | "virtual" | "override" | "inline" | "extern"
+            | "synchronized" | "native"
+    )
+}
+
+/// Whether `line` is a bare method name whose parameter list wrapped: the name is the
+/// first non-modifier token and the line ends at the `(`.
+fn line_is_bare_wrapped(line: &str, name: &str) -> bool {
+    let trimmed = line.trim_end();
+    if !trimmed.ends_with('(') {
+        return false;
+    }
+    let head = trimmed[..trimmed.len() - 1].trim();
+    let mut tokens: Vec<&str> = head.split_whitespace().collect();
+    match tokens.pop() {
+        Some(last) => last == name && tokens.iter().all(|word| is_definition_modifier(word)),
+        None => false,
+    }
 }
 
 /// Whether a word may be the name of a definition in this language.
@@ -4896,7 +4927,7 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     // statement in this language. Without this the per-language change would have
     // counted them.
     if !first.is_empty() {
-        let position = if is_bare_method_shape(l, &first) {
+        let position = if is_bare_method_shape(l, &first) || line_is_bare_wrapped(l, &first) {
             NamePosition::Method
         } else {
             NamePosition::Leading
@@ -4926,7 +4957,16 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
                 // The signature name goes through the same rule the counter uses,
                 // which is where `int volatile (` used to be a start here and not a
                 // definition there: the reserved check was written for `.c` alone.
-                let position = if is_bare_method_shape(l, name) {
+                //
+                // Which position it sits in is whether a type precedes it on the
+                // line, not whether a `)` follows it: `int volatile (` is an
+                // identifier after a type, while `class (` is a bare method name
+                // whose parameter list wrapped, and in JavaScript a method name may
+                // be any IdentifierName. Asking `is_bare_method_shape` here asked
+                // for the closing paren, which a wrapped line does not have, so
+                // every wrapped JavaScript method with a keyword name went invisible.
+                let before = head[..head.len() - name.len()].trim();
+                let position = if before.split_whitespace().all(is_definition_modifier) {
                     NamePosition::Method
                 } else {
                     NamePosition::Identifier
@@ -5692,6 +5732,21 @@ mod tests {
         // A JavaScript property name may be any IdentifierName.
         assert!(may_name_definition("do", "js", NamePosition::Method));
         assert!(!may_name_definition("do", "js", NamePosition::Leading));
+    }
+
+    /// The scan's own decision, measured rather than read: a wrapped method name is a
+    /// start when no type precedes it, and not when one does.
+    #[test]
+    fn the_scan_starts_a_wrapped_method_name_and_not_a_typed_one() {
+        for line in ["class (", "const (", "new (", "static class ("] {
+            assert!(is_callable_start(line, "js"), "`{line}` is a wrapped JavaScript method");
+        }
+        for line in ["int volatile (", "int const (", "int do ("] {
+            assert!(!is_callable_start(line, "c"), "`{line}` names nothing in C");
+        }
+        assert!(is_callable_start("int main (", "c"), "a real definition is still a start");
+        assert!(is_callable_start("fun typeof (", "kt"), "Kotlin does not reserve `typeof`");
+        assert!(!is_callable_start("return x;", "js"), "a return statement is not a start");
     }
 
     #[test]
