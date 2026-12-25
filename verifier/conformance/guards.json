@@ -429,9 +429,15 @@
       "code": "public_surface_not_measured",
       "name": "the public surface cannot pass on a language the measure does not read",
       "stops": "a C, C++, Java or C# tree reading as 0 of 0 public callables and satisfying a gate whose whole job is to ask whether the suite exercises the code, because the measure fell through its ESM shapes and matched nothing",
-      "observable": false,
-      "cases": [],
-      "why_not": "a C tree is judged differently by the two engines before this clause is reached - the binary refuses a `make test` command it has no runner for, and has no plan for a tree with no manifest - so no tree the corpus can hand both engines exercises this guard. The behaviour is pinned by mcp/test-src/public-surface-unread.ts (a C tree of forty functions with two named comes back with the gate evaluated:false and not a pass) and by the adversarial case adv:degenerate/c-public-surface-unread."
+      "observable": true,
+      "cases": [
+        "adv:surface/go-cgo-unread-surface"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "  const unreadOnlyBlocker = surfaceUnmeasured && restOk && publicOk;",
+        "replace": "  const unreadOnlyBlocker = false && surfaceUnmeasured && restOk && publicOk;"
+      }
     }
   ]
 }
