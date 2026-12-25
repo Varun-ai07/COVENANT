@@ -207,6 +207,15 @@
       "failedGates": [
         "test_substance"
       ]
+    },
+    "adv:degenerate/c-public-surface-unread": {
+      "score": 30,
+      "band": "fail",
+      "failedGates": [
+        "code_substance",
+        "test_substance"
+      ]
     }
+
   }
 }

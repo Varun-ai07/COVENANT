@@ -431,7 +431,8 @@
       "stops": "a C, C++, Java or C# tree reading as 0 of 0 public callables and satisfying a gate whose whole job is to ask whether the suite exercises the code, because the measure fell through its ESM shapes and matched nothing",
       "observable": true,
       "cases": [
-        "adv:surface/go-cgo-unread-surface"
+        "adv:surface/go-cgo-unread-surface",
+        "adv:degenerate/c-public-surface-unread"
       ],
       "mutation": {
         "file": "src/lib/verify.ts",

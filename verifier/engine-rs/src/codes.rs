@@ -199,6 +199,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // subject of the helper, which is a word of prose rather than a name here.
     "line",
     "map",
+    // "A `make test` target is accepted only when its recipe builds a program and
+    // then runs it" - `test` here is a Makefile target, not a code.
+    "test",
     // "`loop`, `when`, `until` and `foreach` are reserved in some languages read
     // here": `loop` is Rust's, and a Rust `loop` takes no head, so no table lists it.
     "loop",

@@ -6,8 +6,9 @@ name: Corpus compare
 # engines and compares the answer, so a case added to the matrix is measured
 # without being recorded in the golden first. That is the only thing that catches
 # the two engines drifting apart on a case the golden does not hold, and it caught
-# the C-tree divergence - c-public-surface-unread, reference engine 30/fail
-# against the binary 0/fail - which had been sitting there undetected.
+# the C-tree divergence - c-public-surface-unread - which had been sitting there
+# undetected. It is closed now: the binary gained the C runner and the
+# /etc/alternatives bind, and the case reads 30/fail in both engines.
 #
 # Not per-PR, and the cost is measured rather than assumed:
 #   - 73 cases, two materialised trees each, both engines, one of them a real
@@ -70,6 +71,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bubblewrap
+      # The C case is now a case the gate enforces rather than one it allows. It
+      # builds with `cc` and runs through `make`, so the runner needs both: without
+      # them the case cannot run, and a missing compiler would look exactly like a
+      # regression on the first nightly that enforces it. The image carries them,
+      # and this makes the dependency explicit rather than assumed.
+      - name: Install a C toolchain for the C case
+        run: sudo apt-get install -y -qq build-essential
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Bubblewrap actually works on this runner
@@ -103,7 +111,7 @@ jobs:
         env:
           # The one divergence known today, tracked as its own todo: the C tree
           # where the engines disagree about which gates read the public surface.
-          KNOWN_DIFF: c-public-surface-unread
+          KNOWN_DIFF: ""
         run: |
           # Delete first: a file left in the working directory by an earlier step
           # would be read as this run's evidence, which is how a gate passes on

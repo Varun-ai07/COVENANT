@@ -2040,7 +2040,22 @@ fn sandbox_args(
         // unshared namespace, but it still does not get the host's files.
         args.push("--share-net".into());
     }
-    for dir in ["/lib64", "/usr/local", "/etc/ssl", "/etc/passwd", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf"] {
+    // `/etc/alternatives` is not decoration: `/usr/bin/cc` is a symlink through it
+    // to the real compiler, and a namespace that binds /usr but not /etc leaves the
+    // link dangling - `make: cc: No such file or directory`, which read as a broken
+    // C tree rather than as a sandbox that could not see the toolchain. The
+    // TypeScript sandbox binds it and its comment names this exact failure.
+    for dir in [
+        "/lib64",
+        "/usr/local",
+        "/etc/alternatives",
+        "/etc/ssl",
+        "/etc/passwd",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/etc/nsswitch.conf",
+        "/etc/ld.so.cache",
+    ] {
         if Path::new(dir).exists() {
             args.extend(["--ro-bind".into(), dir.into(), dir.into()]);
         }
@@ -2744,6 +2759,52 @@ fn segment_runs_tests(segment: &str) -> bool {
     false
 }
 
+/// Whether a Makefile's `test` target builds a program and then runs it.
+///
+/// `make test` is a shell script the project writes, and this engine does not take a
+/// project's word for what its suite did. What it can read is the recipe: when the
+/// target compiles a program with a compiler and then executes the program it just
+/// built, the TAP on stdout comes from that program rather than from the project's
+/// prose. That is what a C tree looks like, and it is the one shape `make test` is
+/// accepted in - every other `make test` is still refused by name.
+fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join("Makefile")) else {
+        return false;
+    };
+    let mut in_test = false;
+    let mut built: Vec<String> = Vec::new();
+    let mut ran_built = false;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if !trimmed.starts_with('\t') {
+            if in_test {
+                break;
+            }
+            in_test = trimmed.starts_with("test:");
+            continue;
+        }
+        if !in_test {
+            continue;
+        }
+        let recipe = trimmed.trim_start();
+        let tokens: Vec<&str> = recipe.split_whitespace().collect();
+        // `cc -o NAME ...`: a program this recipe builds.
+        if let Some(name) = tokens.windows(2).find(|w| w[0] == "-o").map(|w| w[1]) {
+            built.push(name.to_string());
+            continue;
+        }
+        // `./NAME`: the program it built, run. A `./script` this recipe did not build
+        // is not evidence of anything.
+        if let Some(rest) = recipe.strip_prefix("./") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if built.iter().any(|b| b == name) {
+                ran_built = true;
+            }
+        }
+    }
+    ran_built
+}
+
 /// A chain is fine when every command in it runs a suite. What is refused is a
 /// chain with a segment that is not a suite run, because then the numbers could
 /// be the project's own.
@@ -2758,7 +2819,10 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     if segments.is_empty() {
         return None;
     }
-    if !segments.iter().all(|s| segment_runs_tests(s)) {
+    if !segments
+        .iter()
+        .all(|s| segment_runs_tests(s) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
+    {
         return None;
     }
     let mut out = Vec::new();
@@ -5846,6 +5910,45 @@ mod tests {
         assert!(is_callable_start("int main (", "c"), "a real definition is still a start");
         assert!(is_callable_start("fun typeof (", "kt"), "Kotlin does not reserve `typeof`");
         assert!(!is_callable_start("return x;", "js"), "a return statement is not a start");
+    }
+
+    /// The sandbox binds the directory a compiler symlink needs.
+    ///
+    /// `/usr/bin/cc` is a symlink through `/etc/alternatives`. A namespace that binds
+    /// `/usr` and not `/etc/alternatives` leaves it dangling, and `make: cc: No such
+    /// file or directory` read as a broken C tree rather than as a sandbox that could
+    /// not see the toolchain.
+    #[test]
+    fn the_sandbox_binds_the_directory_a_compiler_symlink_needs() {
+        let args = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
+        let bound = |dir: &str| args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == dir && w[2] == dir);
+        assert!(bound("/usr"), "the toolchain lives under /usr");
+        if Path::new("/etc/alternatives").exists() {
+            assert!(bound("/etc/alternatives"), "a compiler symlink resolves through /etc/alternatives");
+        }
+    }
+
+    /// A `make test` target is accepted only when its recipe builds a program and
+    /// then runs it.
+    #[test]
+    fn a_makefile_that_builds_and_runs_its_suite_is_the_only_make_test_accepted() {
+        let dir = std::env::temp_dir().join(format!("covenant-make-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |body: &str| fs::write(dir.join("Makefile"), body).unwrap();
+
+        write("build:\n\tcc -c -o calc.o src/calc.c\n\ntest: build\n\tcc -o calc_test test/calc_test.c calc.o\n\t./calc_test\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "the C shape is accepted");
+
+        write("test:\n\techo ok\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "a recipe that only prints is not a suite");
+
+        write("test:\n\t./run.sh\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "a script the recipe did not build is not evidence");
+
+        write("test:\n\tcc -o calc_test test/calc_test.c\n");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "building without running proves nothing");
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
