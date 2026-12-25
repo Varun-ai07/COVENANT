@@ -2764,12 +2764,18 @@ fn segment_runs_tests(segment: &str) -> bool {
 /// `make test` is a shell script the project writes, and this engine does not take a
 /// project's word for what its suite did. What this checks is narrow and syntactic,
 /// and the comment claims exactly that: a recipe line whose first token is a compiler
-/// and which passes `-o NAME`, followed by a line that is exactly `./NAME`. It stops
-/// the rule certifying a build that never happened - `echo -o calc_test` then
-/// `./calc_test` is refused - and it does not make the TAP trustworthy: a compiled
-/// program can print whatever it likes, exactly as any test runner can. That is what a
-/// C tree looks like, and it is the one shape `make test` is accepted in; every other
-/// `make test` is still refused by name.
+/// and which passes `-o NAME`, and a line that runs `./NAME` for a name this recipe
+/// built - on its own line, or after the build on the same one.
+///
+/// Two limitations, in one place, because neither of them is a boundary:
+///
+/// - the TAP is not trustworthy. A compiled program can print whatever it likes,
+///   exactly as any test runner can. This stops the rule certifying a build that never
+///   happened (`echo -o calc_test` then `./calc_test` is refused); it says nothing
+///   about what the program printed.
+/// - the compiler is a name, and the tree controls PATH. A Makefile with
+///   `export PATH := .:$(PATH)` and its own `cc` script satisfies this rule with no
+///   compiler at all. The sandbox is the boundary here, not this check.
 fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
     let Ok(text) = fs::read_to_string(root.join("Makefile")) else {
         return false;
@@ -2797,19 +2803,34 @@ fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
         // recipe never compiled was counted as three executed tests.
         let is_compiler = tokens
             .first()
-            .map(|t| matches!(*t, "cc" | "gcc" | "clang" | "c++" | "g++" | "$CC" | "${CC}"))
+            .map(|t| {
+                matches!(
+                    *t,
+                    "cc" | "gcc" | "clang" | "c++" | "g++" | "$CC" | "${CC}" | "$(CC)" | "$CXX"
+                        | "${CXX}" | "$(CXX)"
+                )
+            })
             .unwrap_or(false);
         if is_compiler {
-            if let Some(name) = tokens.windows(2).find(|w| w[0] == "-o").map(|w| w[1]) {
-                built.push(name.to_string());
+            if let Some(at) = tokens.windows(2).position(|w| w[0] == "-o") {
+                let name = tokens[at + 1].to_string();
+                // `cc -o NAME ... && ./NAME`: a Makefile that builds and runs its suite
+                // on one line is honest and not rare, so the rest of the line is read
+                // for the program this line just built.
+                if tokens[at + 2..].iter().any(|t| t.strip_prefix("./") == Some(name.as_str())) {
+                    ran_built = true;
+                }
+                built.push(name);
             }
             continue;
         }
-        // `./NAME` alone: the program it built, run. A `./script` this recipe did not
-        // build is not evidence of anything, and neither is a `./NAME` with arguments,
-        // because that is a different command line from the one this rule read.
+        // `./NAME ...`: the program it built, run. Anything after the name belongs to
+        // that program - `./calc_test --verbose`, `./calc_test 2>&1 | tee out` - and the
+        // property is that the built program ran, not that the line is bare. A
+        // `./script` this recipe did not build is not evidence of anything.
         if let Some(rest) = recipe.strip_prefix("./") {
-            if built.iter().any(|b| b == rest.trim()) {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if built.iter().any(|b| b == name) {
                 ran_built = true;
             }
         }
@@ -5963,7 +5984,16 @@ mod tests {
         assert!(!makefile_test_runs_a_built_suite(&dir), "`echo -o NAME` is not a build");
 
         write("test:\n\tcc -o calc_test test/calc_test.c\n\t./calc_test --verbose\n");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "a different command line from the one read is not the same run");
+        assert!(makefile_test_runs_a_built_suite(&dir), "arguments after the name still run the program built");
+
+        write("CC ?= cc\ntest:\n\t$(CC) -o calc_test test/calc_test.c\n\t./calc_test\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "`$(CC)` is the commonest compiler line in a real Makefile");
+
+        write("test:\n\tcc -o calc_test test/calc_test.c && ./calc_test\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "a build and a run on one line is honest");
+
+        write("test:\n\tclang -o calc_test test/calc_test.c\n\t./calc_test 2>&1 | tee out.txt\n");
+        assert!(makefile_test_runs_a_built_suite(&dir), "a piped run still runs the program built");
 
         write("test:\n\tcc -o calc_test test/calc_test.c\n");
         assert!(!makefile_test_runs_a_built_suite(&dir), "building without running proves nothing");

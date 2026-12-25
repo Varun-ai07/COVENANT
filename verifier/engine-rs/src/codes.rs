@@ -190,6 +190,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // "`echo -o calc_test` is refused" - the example program name in the Makefile
     // rule's doc comment, not a code.
     "calc_test",
+    // "its own `cc` script satisfies this rule with no compiler at all" - the
+    // compiler name in the Makefile rule's residual, not a code.
+    "cc",
     "inline",
     "register",
     "signed",
