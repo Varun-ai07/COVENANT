@@ -1,6 +1,11 @@
 {
-  "note": "The read-only host paths both sandboxes mount. One file, read by the TypeScript sandbox (mcp/src/lib/sandbox.ts) and embedded by the Rust engine (verifier/engine-rs/src/main.rs, include_str!), so the two cannot drift. Drift here is not a cosmetic difference: a path one engine mounts and the other does not is a toolchain that works in one and fails in the other, and the next reader debugs it as a language problem. That is how the missing /etc/alternatives arrived - /usr/bin/cc dangled, and the binary reported `make: cc: No such file or directory` on a host with a working compiler.",
-  "base": ["/usr", "/bin", "/sbin", "/lib"],
+  "note": "The read-only host paths both sandboxes mount. One file, read by the TypeScript sandbox (mcp/src/lib/sandbox.ts) and embedded by the Rust engine (verifier/engine-rs/src/main.rs, include_str!), so the two cannot drift. Drift here is not a cosmetic difference: a path one engine mounts and the other does not is a toolchain that works in one and fails in the other, and the next reader debugs it as a language problem. That is how the missing /etc/alternatives arrived - /usr/bin/cc dangled, and the binary reported `make: cc: No such file or directory` on a host with a working compiler. An optional entry is mounted when the host has it and skipped silently when it does not, so an optional path a toolchain needs is a silent gap on a host without it: /etc/alternatives missing means the compiler symlink dangles again, with nothing but the build failure to say so.",
+  "base": [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib"
+  ],
   "optional": [
     "/lib64",
     "/usr/local",

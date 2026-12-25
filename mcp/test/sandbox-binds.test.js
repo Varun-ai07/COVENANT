@@ -58,24 +58,33 @@ test("neither engine hardcodes a host path the shared list does not name", () =>
     };
     const known = new Set([...SANDBOX_BINDS.base, ...SANDBOX_BINDS.optional]);
     for (const [file, text] of Object.entries(sources)) {
-        // A mount argument is what matters, not every path on the line: the bwrap probe
-        // binds `/` and then runs `/bin/true`, and a comment may name a path to explain
-        // it. So the two quoted paths that follow each `--ro-bind` are read, and each has
-        // to be one the shared file names.
+        // Read the quoted tokens on the line and take the two that follow a bind token,
+        // rather than slicing from the token's index: `indexOf("--ro-bind")` lands on the
+        // first `-` inside the quotes, so a slice from there pairs each closing quote with
+        // the next opening one and yields commas, not paths. The first version of this
+        // test did exactly that and asserted nothing on any line.
         for (const line of text.split("\n")) {
-            let at = line.indexOf("--ro-bind");
-            while (at !== -1) {
-                const tail = line.slice(at);
-                const quoted = [...tail.matchAll(/"([^"]*)"/g)].map((m) => m[1]).slice(1, 3);
-                for (const path of quoted) {
-                    if (path === "/")
-                        continue; // the bwrap probe binds the whole root to test itself
-                    if (!path.startsWith("/"))
+            const tokens = [...line.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+            for (let i = 0; i < tokens.length; i += 1) {
+                const token = tokens[i];
+                if (token !== "--ro-bind" && token !== "--bind")
+                    continue;
+                for (const path of [tokens[i + 1], tokens[i + 2]]) {
+                    if (path === undefined)
+                        continue;
+                    // `/` is the bwrap probe binding the whole root to test itself, and a bind of
+                    // a non-path token (a variable, a `p`) is not a host path.
+                    if (path === "/" || !path.startsWith("/"))
                         continue;
                     assert.ok(known.has(path), `${file} binds ${path}, which the shared bind list does not name`);
                 }
-                at = line.indexOf("--ro-bind", at + 1);
             }
         }
     }
+    // What this cannot see, stated rather than implied: a host path that never sits on a
+    // bind line - a bare `/etc/foo` in a comment, or a path passed to something other
+    // than a bind - is not checked here. The Rust engine takes its paths from a parsed
+    // array, so the natural place for a person to add one by hand is a line without the
+    // token; that case is caught by the mount-side test above only if the path is in the
+    // shared file.
 });
