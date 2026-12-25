@@ -1092,6 +1092,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       metrics.test_command_refused = declaredTest;
     }
 
+    // A make plan runs the project's own recipe, and a recipe is a shell script: a
+    // tree whose `test` target echoes a build line and runs a script it never
+    // compiled used to count three executed tests. Unless the recipe builds a
+    // program and runs the program it built, it is refused by name, exactly like an
+    // unrecognised test script - the same rule the binary applies, so the two
+    // engines judge a Makefile the same way.
+    if (plan.test && plan.ecosystem === "make" && !makefileTestRunsABuiltSuite(readText(join(dir, "Makefile")) ?? "")) {
+      plan.test = null;
+      metrics.test_command_refused = "make test";
+    }
+
     // A tree that brings its own runner declares it at the root, but only when no
     // runner of ours applies. A recognised suite keeps the verifier's own reporter:
     // the framework's binary emitting events on our pipe is the strongest evidence
@@ -1896,6 +1907,60 @@ function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manife
     test: null,
     missingToolchain: { ecosystem, tool, manifest },
   };
+}
+
+/**
+ * Whether a Makefile's `test` target builds a program and then runs it.
+ *
+ * `make test` is a shell script the project writes, and this engine does not take a
+ * project's word for what its suite did. What this checks is narrow and syntactic:
+ * a recipe line whose first token is a compiler and which passes `-o NAME`, and a
+ * line that runs `./NAME` for a name this recipe built - on its own line, or after
+ * the build on the same one.
+ *
+ * Two limitations, in one place, because neither of them is a boundary:
+ *
+ * - the TAP is not trustworthy. A compiled program can print whatever it likes,
+ *   exactly as any test runner can. This stops the rule certifying a build that never
+ *   happened (`echo -o calc_test` then `./calc_test` is refused); it says nothing
+ *   about what the program printed.
+ * - the compiler is a name, and the tree controls PATH. A Makefile with
+ *   `export PATH := .:$(PATH)` and its own `cc` script satisfies this rule with no
+ *   compiler at all. The sandbox is the boundary here, not this check.
+ *
+ * This is the same rule the Rust engine applies, deliberately: the TypeScript engine
+ * is the one that ships, and a tree must not be judged differently by the two.
+ */
+function makefileTestRunsABuiltSuite(makefile: string): boolean {
+  const COMPILERS = new Set(["cc", "gcc", "clang", "c++", "g++", "$CC", "${CC}", "$(CC)", "$CXX", "${CXX}", "$(CXX)"]);
+  let inTest = false;
+  const built = new Set<string>();
+  for (const raw of makefile.split("\n")) {
+    const line = raw.replace(/\s+$/, "");
+    if (!line.startsWith("\t")) {
+      if (inTest) break;
+      inTest = line.startsWith("test:");
+      continue;
+    }
+    if (!inTest) continue;
+    const recipe = line.replace(/^\t+/, "").trim();
+    const tokens = recipe.split(/\s+/).filter((t) => t !== "");
+    if (tokens.length > 0 && COMPILERS.has(tokens[0]!)) {
+      const at = tokens.findIndex((t, i) => t === "-o" && i + 1 < tokens.length);
+      if (at !== -1) {
+        const name = tokens[at + 1]!;
+        // `cc -o NAME ... && ./NAME`: a build and a run on one line.
+        if (tokens.slice(at + 2).some((t) => t === `./${name}`)) return true;
+        built.add(name);
+      }
+      continue;
+    }
+    if (recipe.startsWith("./")) {
+      const name = recipe.slice(2).split(/\s+/)[0] ?? "";
+      if (built.has(name)) return true;
+    }
+  }
+  return false;
 }
 
 async function detectPlan(dir: string, files: string[], allowInstall: boolean): Promise<Plan> {
