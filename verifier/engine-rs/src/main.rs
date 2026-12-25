@@ -5858,6 +5858,28 @@ mod tests {
         assert!(is_callable_start("export const f = () => {", "js"));
     }
 
+    /// The two scored trees, read directly by this engine.
+    ///
+    /// The TypeScript counterpart (`mcp/test-src/scored-trees-agree.ts`) runs the same
+    /// trees through `scoreRepository`, so the scored path - leading word, statement
+    /// tables, control flow, in that order - is covered there and the direct reads are
+    /// pinned here. These are the trees the reviewer measured by hand: a JavaScript
+    /// method named `static` and one named `function`, both of which one engine used to
+    /// lose.
+    #[test]
+    fn the_two_scored_trees_read_the_same_names_and_starts() {
+        let stat = "export class Guard {\n  static (t) {\n    return t + 1;\n  }\n\n  size (t) {\n    return t * 2;\n  }\n}\n";
+        let asy = "export class Guard {\n  async function (int x) {\n    return x + 1;\n  }\n\n  size (t) {\n    return t * 2;\n  }\n}\n";
+        assert_eq!(callable_names(stat, "src/guard.js"), vec!["static".to_string(), "size".to_string()]);
+        assert_eq!(callable_scan(stat, "src/guard.js"), (4, vec![2, 6], vec![1, 5]));
+        assert_eq!(callable_names(asy, "src/guard.js"), vec!["function".to_string(), "size".to_string()]);
+        assert_eq!(callable_scan(asy, "src/guard.js"), (4, vec![2, 6], vec![1, 5]));
+        // The typed line is the other question: `function` in the identifier position
+        // is a reserved word in JavaScript, and neither engine names it.
+        assert!(callable_names("int function (int x) {\n}", "src/guard.js").is_empty());
+        assert!(callable_scan("int function (int x) {\n}", "src/guard.js").2.is_empty());
+    }
+
     /// The scan's own decision, measured rather than read: a wrapped method name is a
     /// start when no type precedes it, and not when one does.
     #[test]
