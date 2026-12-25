@@ -194,6 +194,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // "`echo -o calc_test` is refused" - the example program name in the Makefile
     // rule's doc comment, not a code.
     "calc_test",
+    // "`include_str` embeds it" - the Rust macro named in the bind-list comment, not
+    // a refusal code.
+    "include_str",
     // "its own `cc` script satisfies this rule with no compiler at all" - the
     // compiler name in the Makefile rule's residual, not a code.
     "cc",

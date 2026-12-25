@@ -2007,6 +2007,26 @@ fn node_binary_dir() -> Option<PathBuf> {
         .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)))
 }
 
+/// The read-only host paths both sandboxes mount.
+///
+/// One file, `mcp/src/lib/sandbox-binds.json`: the TypeScript sandbox reads it and
+/// this engine embeds it with `include_str!`, so the two cannot drift. A path one
+/// engine mounts and the other does not is a toolchain that works in one and fails in
+/// the other, and that is exactly how the missing `/etc/alternatives` arrived.
+#[derive(serde::Deserialize)]
+struct SandboxBinds {
+    base: Vec<String>,
+    optional: Vec<String>,
+}
+
+fn sandbox_binds() -> &'static SandboxBinds {
+    static BINDS: std::sync::OnceLock<SandboxBinds> = std::sync::OnceLock::new();
+    BINDS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../mcp/src/lib/sandbox-binds.json"))
+            .expect("sandbox-binds.json is part of the tree and parses")
+    })
+}
+
 /// The namespace a sandboxed command runs in: an empty environment, no network
 /// unless the step needs it, the tree writable, everything else read-only.
 fn sandbox_args(
@@ -2022,19 +2042,17 @@ fn sandbox_args(
         "--die-with-parent".into(),
         "--new-session".into(),
         "--clearenv".into(),
-        "--ro-bind".into(),
-        "/usr".into(),
-        "/usr".into(),
-        "--ro-bind".into(),
-        "/bin".into(),
-        "/bin".into(),
-        "--ro-bind".into(),
-        "/sbin".into(),
-        "/sbin".into(),
-        "--ro-bind".into(),
-        "/lib".into(),
-        "/lib".into(),
     ];
+    // The host paths a build may read come from one file, shared with the TypeScript
+    // sandbox: `mcp/src/lib/sandbox-binds.json`. When the two engines kept their own
+    // lists they drifted - this one mounted /etc/nsswitch.conf and /etc/ld.so.cache
+    // and that one did not, so a toolchain that reads either worked here and failed
+    // there, and the next reader debugged it as a language problem. That is how the
+    // missing /etc/alternatives arrived. One file, embedded at compile time, cannot
+    // drift.
+    for dir in &sandbox_binds().base {
+        args.extend(["--ro-bind".into(), dir.clone(), dir.clone()]);
+    }
     if network {
         // Dependency resolution needs the network, so it cannot use the fully
         // unshared namespace, but it still does not get the host's files.
@@ -2045,19 +2063,9 @@ fn sandbox_args(
     // link dangling - `make: cc: No such file or directory`, which read as a broken
     // C tree rather than as a sandbox that could not see the toolchain. The
     // TypeScript sandbox binds it and its comment names this exact failure.
-    for dir in [
-        "/lib64",
-        "/usr/local",
-        "/etc/alternatives",
-        "/etc/ssl",
-        "/etc/passwd",
-        "/etc/hosts",
-        "/etc/resolv.conf",
-        "/etc/nsswitch.conf",
-        "/etc/ld.so.cache",
-    ] {
+    for dir in &sandbox_binds().optional {
         if Path::new(dir).exists() {
-            args.extend(["--ro-bind".into(), dir.into(), dir.into()]);
+            args.extend(["--ro-bind".into(), dir.clone(), dir.clone()]);
         }
     }
     if let Some(d) = node_dir {
@@ -5990,6 +5998,31 @@ mod tests {
         assert!(is_callable_start("int main (", "c"), "a real definition is still a start");
         assert!(is_callable_start("fun typeof (", "kt"), "Kotlin does not reserve `typeof`");
         assert!(!is_callable_start("return x;", "js"), "a return statement is not a start");
+    }
+
+    /// Both engines mount one list, and it is the shared file.
+    ///
+    /// The list is data, not logic: `mcp/src/lib/sandbox-binds.json`, read by the
+    /// TypeScript sandbox and embedded here. This asserts the engine actually applies
+    /// it - every base entry unconditionally, every optional entry that exists - so a
+    /// path added to the file reaches both engines without another edit, and a path
+    /// removed from it reaches neither.
+    #[test]
+    fn the_sandbox_mounts_the_shared_bind_list() {
+        let binds = sandbox_binds();
+        assert!(binds.base.contains(&"/usr".to_string()));
+        assert!(binds.optional.contains(&"/etc/nsswitch.conf".to_string()), "the file carries the path the engines disagreed about");
+        assert!(binds.optional.contains(&"/etc/ld.so.cache".to_string()));
+        let args = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
+        let bound = |dir: &str| args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == dir && w[2] == dir);
+        for dir in &binds.base {
+            assert!(bound(dir), "{dir} is in the shared base list and is not bound");
+        }
+        for dir in &binds.optional {
+            if Path::new(dir).exists() {
+                assert!(bound(dir), "{dir} exists and is in the shared optional list but is not bound");
+            }
+        }
     }
 
     /// The sandbox binds the directory a compiler symlink needs.
