@@ -414,6 +414,41 @@ test("a generator argument is a function literal, not a definition", () => {
   assert.deepEqual(callableNames("Foo (std::function cb) {", "src/x.cpp"), ["Foo"]);
 });
 
+function assertCReservedWordIsNotAName(word: string) {
+  const source = `int ${word} (int x) {\n}`;
+  assert.deepEqual(callableNames(source, "src/x.c"), [], `${word} is a C keyword, not a definition name`);
+  assert.deepEqual(callableScan(source, "src/x.c").starts, [], `${word} is not a C callable start`);
+}
+
+test("C volatile is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("volatile");
+});
+
+test("C inline is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("inline");
+});
+
+test("C register is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("register");
+});
+
+test("C auto is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("auto");
+});
+
+test("C signed is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("signed");
+});
+
+test("C unsigned is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("unsigned");
+});
+
+test("a C definition with a reserved-word prefix keeps its name", () => {
+  assert.deepEqual(callableNames("int static_fn (int x) {\n}", "src/x.c"), ["static_fn"]);
+  assert.deepEqual(callableScan("int static_fn (int x) {\n}", "src/x.c").starts, [0]);
+});
+
 test("the reserved words are the language's, not a union", () => {
   // PHP 7 reserves nothing this reads as a name, and `delete` is one of the
   // commonest method names in a PHP tree.
