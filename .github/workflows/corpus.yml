@@ -8,7 +8,10 @@ name: Corpus compare
 # the two engines drifting apart on a case the golden does not hold, and it caught
 # the C-tree divergence - c-public-surface-unread - which had been sitting there
 # undetected. It is closed now: the binary gained the C runner and the
-# /etc/alternatives bind, and the case reads 30/fail in both engines.
+# /etc/alternatives bind, and the case reads 30/fail in both engines. The case stays
+# a corpus case rather than a golden one: G32's guard asks whether the unread-surface
+# clause is marked not evaluated, and this tree fails test_substance on its own
+# numbers, so it does not exercise that clause. The corpus compare is what holds it.
 #
 # Not per-PR, and the cost is measured rather than assumed:
 #   - 73 cases, two materialised trees each, both engines, one of them a real
