@@ -18,6 +18,7 @@
 import { spawn, spawnSync } from "child_process";
 import { existsSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
+import SANDBOX_BINDS from "./sandbox-binds.json" with { type: "json" };
 import { join } from "path";
 
 export interface SandboxResult {
@@ -95,20 +96,15 @@ export function runIsolatedWithNetwork(
       "--die-with-parent",
       "--new-session",
       "--clearenv",
-      "--ro-bind", "/usr", "/usr",
-      "--ro-bind", "/bin", "/bin",
-      "--ro-bind", "/sbin", "/sbin",
-      "--ro-bind", "/lib", "/lib",
-      ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []),
-      ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
-      ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
-      ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
-      // Toolchains reach their compilers through /etc/alternatives (cc -> gcc-12).
-      // Without it the symlink dangles inside the namespace and rustc reports
-      // "linker `cc` not found" on a host that has a working compiler.
-      ...(existsSync("/etc/alternatives") ? ["--ro-bind", "/etc/alternatives", "/etc/alternatives"] : []),
-      ...(existsSync("/etc/hosts") ? ["--ro-bind", "/etc/hosts", "/etc/hosts"] : []),
-      ...(existsSync("/etc/resolv.conf") ? ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"] : []),
+      // One list, shared with the Rust engine through sandbox-binds.json. The two
+      // sandboxes are different implementations, but the set of host paths a build
+      // may read is one fact: when the lists drifted, the binary mounted
+      // /etc/nsswitch.conf and /etc/ld.so.cache and this one did not, so a toolchain
+      // that reads either worked in one engine and failed in the other. Every path
+      // here is read-only; a directory the deliverable's code can write to is a
+      // directory it can replace the next task's runner with.
+      ...SANDBOX_BINDS.base.flatMap((p) => ["--ro-bind", p, p]),
+      ...SANDBOX_BINDS.optional.filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p]),
       "--dev", "/dev",
       "--proc", "/proc",
       "--tmpfs", "/tmp",
@@ -267,17 +263,10 @@ function bwrapArguments(
     "--die-with-parent",
     "--new-session",
     "--clearenv",
-    "--ro-bind", "/usr", "/usr",
-    "--ro-bind", "/bin", "/bin",
-    "--ro-bind", "/sbin", "/sbin",
-    "--ro-bind", "/lib", "/lib",
-    ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []),
-    ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
-    ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
-    ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
-    ...(existsSync("/etc/alternatives") ? ["--ro-bind", "/etc/alternatives", "/etc/alternatives"] : []),
-    ...(existsSync("/etc/hosts") ? ["--ro-bind", "/etc/hosts", "/etc/hosts"] : []),
-    ...(existsSync("/etc/resolv.conf") ? ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"] : []),
+    // The shared list, the same one the Rust engine embeds: one file, so the three
+    // argument builders in this module and the binary cannot drift apart. They had.
+    ...SANDBOX_BINDS.base.flatMap((p) => ["--ro-bind", p, p]),
+    ...SANDBOX_BINDS.optional.filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p]),
     "--dev", "/dev",
     "--proc", "/proc",
     "--tmpfs", "/tmp",
@@ -334,23 +323,13 @@ export function runIsolated(
         "--die-with-parent",
         "--new-session",
         "--clearenv",
-        "--ro-bind", "/usr", "/usr",
-        "--ro-bind", "/bin", "/bin",
-        "--ro-bind", "/sbin", "/sbin",
-        "--ro-bind", "/lib", "/lib",
-        ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []),
-        ...(existsSync("/usr/local") ? ["--ro-bind", "/usr/local", "/usr/local"] : []),
-        ...(existsSync("/etc/ssl") ? ["--ro-bind", "/etc/ssl", "/etc/ssl"] : []),
-        ...(existsSync("/etc/passwd") ? ["--ro-bind", "/etc/passwd", "/etc/passwd"] : []),
-      // Toolchains reach their compilers through /etc/alternatives (cc -> gcc-12).
-      // Without it the symlink dangles inside the namespace and rustc reports
-      // "linker `cc` not found" on a host that has a working compiler.
-      ...(existsSync("/etc/alternatives") ? ["--ro-bind", "/etc/alternatives", "/etc/alternatives"] : []),
-        // Name resolution: without /etc/hosts a runner that resolves `localhost`
-        // (vitest starts a Vite server) fails with EAI_AGAIN and a working suite
-        // looks broken. The file is bound read-only; the network namespace is
-        // still unshared, so nothing can reach a real host through it.
-        ...(existsSync("/etc/hosts") ? ["--ro-bind", "/etc/hosts", "/etc/hosts"] : []),
+        // The shared list, the same one the Rust engine embeds. Name resolution and
+        // the loader cache come with it: without /etc/hosts a runner that resolves
+        // `localhost` fails with EAI_AGAIN, and without /etc/nsswitch.conf a
+        // toolchain that reads it works in one engine and not the other. Every path
+        // is read-only and the network namespace is still unshared.
+        ...SANDBOX_BINDS.base.flatMap((p) => ["--ro-bind", p, p]),
+        ...SANDBOX_BINDS.optional.filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p]),
         "--dev", "/dev",
         "--proc", "/proc",
         "--tmpfs", "/tmp",
