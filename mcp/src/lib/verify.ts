@@ -3853,6 +3853,18 @@ function isCallableStart(line: string, file: string): boolean {
   if (bareCallHoldsFunctionLiteral(line)) return false;
   const leading = leadingWord(line);
   if (leading !== null && statementWords(ext).includes(leading)) return false;
+  // A reserved word cannot be the name of a definition, and the scan has to say
+  // so for the same lines the counter does. The typed shape needs its `)` and `{`
+  // on the line; a wrapped parameter list ends at the `(`, so the name is read
+  // from that form too - `int volatile (` was a start here and not in the Rust
+  // scan, which runs the guard on the name it splits off. Two implementations of
+  // one question, and this is where they drifted.
+  if (ext === ".c") {
+    const typedMatch = TYPED_DEFINITION.exec(line);
+    if (typedMatch !== null && reservedNames(ext).includes(typedMatch[1])) return false;
+    const wrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
+    if (wrapped !== null && reservedNames(ext).includes(wrapped[1])) return false;
+  }
   return CALLABLE_START.some((re) => re.test(line));
 }
 
@@ -4599,19 +4611,22 @@ const JS_RESERVED_NAMES: readonly string[] = [
 ];
 
 /**
- * C reserves `const` and `static`, and both are listed: a definition cannot be
- * named either, so the exclusion hides nothing.
- *
- * That is not all of what C reserves, and the list does not claim it is.
- * `volatile`, `inline`, `register`, `auto`, `signed` and `unsigned` are reserved
- * too, and this shape reads any of them as the name: `int volatile (int x) {` is
- * counted as a definition called `volatile`, a line no C compiler accepts. Leaving
- * those words out over-counts a line that cannot exist; listing them would exclude
- * nothing C allows, so neither choice can hide a real definition. The over-count is
- * the side this table takes: a wrong name is a wrong denominator in a sentence,
- * while a wrong exclusion is a missing definition.
+ * C's reserved words `const`, `static`, `volatile`, `inline`, `register`, `auto`,
+ * `signed` and `unsigned` cannot name a definition, so listing each one excludes
+ * nothing C allows. `int volatile (int x) {` is counted as a definition named
+ * `volatile` unless the per-language C list includes it. This list applies only to
+ * `.c`; C++ and other extensions keep their own reserved words.
  */
-const C_RESERVED_NAMES: readonly string[] = ["const", "static"];
+const C_RESERVED_NAMES: readonly string[] = [
+  "const",
+  "static",
+  "volatile",
+  "inline",
+  "register",
+  "auto",
+  "signed",
+  "unsigned",
+];
 
 /**
  * C++ adds the class words. `final` and `override` are contextual identifiers

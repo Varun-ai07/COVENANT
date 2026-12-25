@@ -414,6 +414,41 @@ test("a generator argument is a function literal, not a definition", () => {
   assert.deepEqual(callableNames("Foo (std::function cb) {", "src/x.cpp"), ["Foo"]);
 });
 
+function assertCReservedWordIsNotAName(word: string) {
+  const source = `int ${word} (int x) {\n}`;
+  assert.deepEqual(callableNames(source, "src/x.c"), [], `${word} is a C keyword, not a definition name`);
+  assert.deepEqual(callableScan(source, "src/x.c").starts, [], `${word} is not a C callable start`);
+}
+
+test("C volatile is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("volatile");
+});
+
+test("C inline is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("inline");
+});
+
+test("C register is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("register");
+});
+
+test("C auto is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("auto");
+});
+
+test("C signed is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("signed");
+});
+
+test("C unsigned is not a definition or callable start", () => {
+  assertCReservedWordIsNotAName("unsigned");
+});
+
+test("a C definition with a reserved-word prefix keeps its name", () => {
+  assert.deepEqual(callableNames("int static_fn (int x) {\n}", "src/x.c"), ["static_fn"]);
+  assert.deepEqual(callableScan("int static_fn (int x) {\n}", "src/x.c").starts, [0]);
+});
+
 test("the reserved words are the language's, not a union", () => {
   // PHP 7 reserves nothing this reads as a name, and `delete` is one of the
   // commonest method names in a PHP tree.
@@ -439,4 +474,15 @@ test("the reserved words are the language's, not a union", () => {
   assert.deepEqual(callableNames("void class (int x) {\n}", "src/x.cpp"), []);
   assert.deepEqual(callableNames("void async (int x) {\n}", "src/x.rs"), []);
   assert.deepEqual(callableNames("void override (int x) {\n}", "src/x.cs"), []);
+});
+
+test("a wrapped parameter list is judged by the same name rules", () => {
+  // The typed shape needs its `)` and `{` on the line, so a wrapped parameter
+  // list falls through to the scan's own signature shapes. The reserved-name
+  // guard has to reach that form too, or `int volatile (` is a start here and not
+  // in the Rust scan - the two implementations of one question drifting apart.
+  for (const word of ["volatile", "inline", "register", "auto", "signed", "unsigned"]) {
+    assert.deepEqual(callableScan(`int ${word} (\n`, "src/x.c").starts, [], `int ${word} ( is not a start`);
+  }
+  assert.deepEqual(callableScan("int main (\n", "src/x.c").starts, [0], "a real definition is still a start");
 });

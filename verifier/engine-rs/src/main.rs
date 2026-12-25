@@ -3817,18 +3817,14 @@ const JS_RESERVED_NAMES: &[&str] = &[
     "extends",
 ];
 
-/// C reserves `const` and `static`, and both are listed: a definition cannot be
-/// named either, so the exclusion hides nothing.
-///
-/// That is not all of what C reserves, and the list does not claim it is.
-/// `volatile`, `inline`, `register`, `auto`, `signed` and `unsigned` are reserved
-/// too, and this shape reads any of them as the name: `int volatile (int x) {` is
-/// counted as a definition called `volatile`, a line no C compiler accepts. Leaving
-/// those words out over-counts a line that cannot exist; listing them would exclude
-/// nothing C allows, so neither choice can hide a real definition. The over-count is
-/// the side this table takes: a wrong name is a wrong denominator in a sentence,
-/// while a wrong exclusion is a missing definition.
-const C_RESERVED_NAMES: &[&str] = &["const", "static"];
+/// C's reserved words `const`, `static`, `volatile`, `inline`, `register`, `auto`,
+/// `signed` and `unsigned` cannot name a definition, so listing each one excludes
+/// nothing C allows. `int volatile (int x) {` is counted as a definition named
+/// `volatile` unless the per-language C list includes it. This list applies only to
+/// `.c`; C++ and other extensions keep their own reserved words.
+const C_RESERVED_NAMES: &[&str] = &[
+    "const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned",
+];
 
 /// C++ adds the class words. `final` and `override` are contextual identifiers
 /// there - `void override (int x) {` is a method - so neither is listed, and
@@ -4893,6 +4889,7 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
             if let Some(name) = head.split_whitespace().last() {
                 if !name.is_empty()
                     && !is_control_word_in(name, ext)
+                    && (is_bare_method_shape(l, name) || ext != "c" || !is_reserved_name(name, ext))
                     && name.chars().next().map(|c| c.is_alphabetic() || c == '_' || c == '$').unwrap_or(false)
                     && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 {
@@ -5960,6 +5957,48 @@ mod surface_tests {
         assert!(callable_names("void class (int x) {\n}", "src/x.cpp").is_empty());
         assert!(callable_names("void async (int x) {\n}", "src/x.rs").is_empty());
         assert!(callable_names("void override (int x) {\n}", "src/x.cs").is_empty());
+    }
+
+    fn assert_c_reserved_word_is_not_a_name(word: &str) {
+        let source = format!("int {} (int x) {{\n}}", word);
+        assert!(callable_names(&source, "src/x.c").is_empty(), "C keyword {} names nothing", word);
+        assert!(callable_scan(&source, "src/x.c").2.is_empty(), "C keyword {} is not a callable start", word);
+    }
+
+    #[test]
+    fn c_volatile_is_not_a_definition_or_callable_start() {
+        assert_c_reserved_word_is_not_a_name("volatile");
+    }
+
+    #[test]
+    fn c_inline_is_not_a_definition_or_callable_start() {
+        assert_c_reserved_word_is_not_a_name("inline");
+    }
+
+    #[test]
+    fn c_register_is_not_a_definition_or_callable_start() {
+        assert_c_reserved_word_is_not_a_name("register");
+    }
+
+    #[test]
+    fn c_auto_is_not_a_definition_or_callable_start() {
+        assert_c_reserved_word_is_not_a_name("auto");
+    }
+
+    #[test]
+    fn c_signed_is_not_a_definition_or_callable_start() {
+        assert_c_reserved_word_is_not_a_name("signed");
+    }
+
+    #[test]
+    fn c_unsigned_is_not_a_definition_or_callable_start() {
+        assert_c_reserved_word_is_not_a_name("unsigned");
+    }
+
+    #[test]
+    fn a_c_definition_with_a_reserved_word_prefix_keeps_its_name() {
+        assert_eq!(callable_names("int static_fn (int x) {\n}", "src/x.c"), vec!["static_fn"]);
+        assert_eq!(callable_scan("int static_fn (int x) {\n}", "src/x.c").2, vec![0]);
     }
 
     /// The bare `NAME(...) {` shape is a method name, and in JavaScript and
