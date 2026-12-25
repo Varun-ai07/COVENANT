@@ -3702,7 +3702,17 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             let mut advanced = false;
             for kw in ["public", "private", "protected", "static", "async", "readonly"] {
                 if word_at(&c, j, kw) {
-                    j = skip_blank(&c, j + kw.len());
+                    // A modifier is only a modifier when a name follows it. `static
+                    // (t) {` is a method called `static` - legal in a JavaScript
+                    // class body - and stripping the word left nothing for
+                    // `definition_name` to name, so this counter missed a definition
+                    // the TypeScript counter counted. The differential table found
+                    // it: 190 rows of disagreement, all of this one shape.
+                    let after = skip_blank(&c, j + kw.len());
+                    if after < c.len() && c[after] == '(' {
+                        break;
+                    }
+                    j = after;
                     advanced = true;
                     break;
                 }
@@ -4936,9 +4946,28 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
             return false;
         }
     }
+    // The keyword branch reads a declaration keyword, not a name. `int function (int
+    // x) {` is a line where `function` is the name the counter refuses in JavaScript,
+    // and a bare `contains` started it - 10 rows of the differential table, all of
+    // this shape. The keyword counts when it opens the line or follows another
+    // keyword, which keeps `export function foo () {` and `async function` as starts.
     for kw in ["function ", "function*", "fn ", "func ", "def "] {
-        if l.contains(kw) {
-            return true;
+        if let Some(at) = l.find(kw) {
+            let opens_the_line = at == 0;
+            let follows_a_keyword = l[..at]
+                .split_whitespace()
+                .last()
+                .map(|prev| {
+                    matches!(
+                        prev,
+                        "export" | "default" | "async" | "static" | "public" | "private"
+                            | "protected" | "abstract" | "final" | "override" | "declare"
+                    )
+                })
+                .unwrap_or(false);
+            if opens_the_line || follows_a_keyword {
+                return true;
+            }
         }
     }
     if l.contains("=>") && (l.contains("const ") || l.contains("let ") || l.contains("var ")) {
@@ -5732,6 +5761,76 @@ mod tests {
         // A JavaScript property name may be any IdentifierName.
         assert!(may_name_definition("do", "js", NamePosition::Method));
         assert!(!may_name_definition("do", "js", NamePosition::Leading));
+    }
+
+    /// The differential table, read by this engine.
+    ///
+    /// The same rows the TypeScript table reads: 18 extensions x 52 words, each line
+    /// read four ways - complete `int WORD (int x) {`, typed-wrapped `int WORD (`,
+    /// bare `WORD (t) {`, and bare-wrapped `WORD (`. The counter's answer and the
+    /// scan's answer have to agree, which is the property the whole refactor is for.
+    /// Python is out for the same reason it is out of the TypeScript table: its
+    /// definitions are `def`-shaped, so the counter reads no C-style signature there.
+    #[test]
+    fn the_counter_and_the_scan_agree_over_the_table() {
+        let exts = ["c", "h", "hpp", "hh", "cpp", "cc", "cxx", "m", "mm", "java", "kt", "cs", "js", "ts", "rs", "go", "php", "sol"];
+        let words = [
+            "const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned",
+            "class", "delete", "public", "private", "protected", "package", "import", "interface",
+            "var", "typeof", "function", "extends", "implements", "final", "instanceof", "fn",
+            "let", "async", "def", "func", "override", "return", "else", "case", "do", "try",
+            "throw", "await", "goto", "break", "continue", "if", "for", "while", "when", "catch",
+            "yield", "new", "render", "parse", "handle", "size", "deleteItem", "slug",
+        ];
+        let mut disagreements: Vec<String> = Vec::new();
+        let mut rows = 0;
+        for ext in exts {
+            let file = format!("src/x.{ext}");
+            for word in words {
+                let complete = format!("int {word} (int x) {{\n");
+                let wrapped = format!("int {word} (\n");
+                let bare = format!("{word} (t) {{\n");
+                let bare_wrapped = format!("{word} (\n");
+                let counted = !callable_names(&complete, &file).is_empty();
+                let scanned = !callable_scan(&complete, &file).2.is_empty();
+                let wrapped_scanned = !callable_scan(&wrapped, &file).2.is_empty();
+                let bare_counted = !callable_names(&bare, &file).is_empty();
+                let bare_scanned = !callable_scan(&bare, &file).2.is_empty();
+                let bare_wrapped_scanned = !callable_scan(&bare_wrapped, &file).2.is_empty();
+                rows += 1;
+                if counted != scanned {
+                    disagreements.push(format!("{ext} {word}: counter {counted} scan {scanned} on `{complete}`"));
+                }
+                if wrapped_scanned != counted {
+                    disagreements.push(format!("{ext} {word}: wrapped `{wrapped}` scan {wrapped_scanned}, complete counted {counted}"));
+                }
+                if bare_counted != bare_scanned {
+                    disagreements.push(format!("{ext} {word}: counter {bare_counted} scan {bare_scanned} on `{bare}`"));
+                }
+                if bare_wrapped_scanned != bare_counted {
+                    disagreements.push(format!("{ext} {word}: bare-wrapped `{bare_wrapped}` scan {bare_wrapped_scanned}, bare counted {bare_counted}"));
+                }
+            }
+        }
+        assert!(
+            disagreements.is_empty(),
+            "{} disagreement(s) across {} rows:\n{}",
+            disagreements.len(),
+            rows,
+            disagreements.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    /// A scored tree whose statements wrap: the widening this branch takes on
+    /// purpose must not move the logic-line count, and this engine must read the
+    /// same number the TypeScript engine does - 12, not 16.
+    #[test]
+    fn a_tree_of_wrapped_statements_reads_the_same_logic_lines_in_both_engines() {
+        let text = "class Guard {\n  check (v) {\n    if (v) {\n      return (\n        v.ok\n      );\n    }\n    throw (\n      new Error('x')\n    );\n  }\n\n  audit (v) {\n    if (!v) {\n      return (\n        0\n      );\n    }\n    throw (\n      new Error('y')\n    );\n  }\n}\n";
+        let (count, _bodies, starts) = callable_scan(text, "src/guard.js");
+        assert_eq!(count, 12, "logic lines: starts {starts:?}");
+        assert_eq!(starts, vec![1, 3, 7, 12, 14, 18], "the phantom starts are the widening, and they cost no logic lines");
+        assert_eq!(callable_names(text, "src/guard.js"), vec!["check".to_string(), "audit".to_string()]);
     }
 
     /// The scan's own decision, measured rather than read: a wrapped method name is a

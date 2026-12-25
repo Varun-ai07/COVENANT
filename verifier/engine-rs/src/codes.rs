@@ -146,6 +146,7 @@ const NOT_A_CODE_KEYWORDS: &[&str] = &[
     "class",
     "co_yield",
     "const",
+    "def",
     "else",
     "export",
     "final",
