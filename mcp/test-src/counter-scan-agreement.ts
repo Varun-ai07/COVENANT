@@ -158,3 +158,25 @@ test("a keyword name is a start as a wrapped method and not as a statement", () 
     }
   }
 });
+
+/**
+ * A module keyword is not a definition modifier.
+ *
+ * `export` and `default` sit before a declaration, never before a method name, so
+ * `export default class (` is not a definition in any language this reads - it is not
+ * valid JavaScript at all, because a class declaration takes a name or a `{` after
+ * `class` and a method in a class body cannot carry `export`. The two lists that
+ * judge the shape agree by refusing it: the position decision does not treat those
+ * words as modifiers, and the start regex is not widened to reach a two-word prefix.
+ * `static class (` is the control - a real modifier still names a wrapped method.
+ */
+test("a module keyword does not make a wrapped line a definition", () => {
+  for (const ext of [".js", ".ts"]) {
+    for (const line of ["export default class (", "export class (", "default class ("]) {
+      assert.equal(starts(line, ext), 0, `\`${line}\` is not a definition in ${ext}`);
+    }
+    assert.deepEqual(names("export function foo () {", ext), ["foo"], `an exported function keeps its name in ${ext}`);
+    assert.equal(starts("export function foo () {", ext), 1, `an exported function is still a start in ${ext}`);
+    assert.equal(starts("static class (", ext), 1, `a real modifier still names a wrapped method in ${ext}`);
+  }
+});
