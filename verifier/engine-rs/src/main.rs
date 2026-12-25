@@ -3691,13 +3691,10 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             // TypeScript a property name may be any IdentifierName, so `do (t) {`
             // and `try (f) {` are definitions there. A typed or function shape
             // captures an identifier, where the reserved words do apply.
-            let bare = matches!(name_before_brace(&c, j), Some(name) if name == word);
-            let excluded = if bare {
-                is_bare_statement_word_in(&word, &ext)
-            } else {
-                is_statement_word_in(&word, &ext)
-            };
-            if excluded {
+            let bare = matches!(name_before_brace(&c, j), Some(name) if name == word)
+                || line_is_bare_wrapped(&c[j..].iter().collect::<String>(), &word);
+            let position = if bare { NamePosition::Method } else { NamePosition::Leading };
+            if !may_name_definition(&word, &ext, position) {
                 continue;
             }
         }
@@ -3705,7 +3702,17 @@ fn callable_names(text: &str, rel: &str) -> Vec<String> {
             let mut advanced = false;
             for kw in ["public", "private", "protected", "static", "async", "readonly"] {
                 if word_at(&c, j, kw) {
-                    j = skip_blank(&c, j + kw.len());
+                    // A modifier is only a modifier when a name follows it. `static
+                    // (t) {` is a method called `static` - legal in a JavaScript
+                    // class body - and stripping the word left nothing for
+                    // `definition_name` to name, so this counter missed a definition
+                    // the TypeScript counter counted. The differential table found
+                    // it: 190 rows of disagreement, all of this one shape.
+                    let after = skip_blank(&c, j + kw.len());
+                    if after < c.len() && c[after] == '(' {
+                        break;
+                    }
+                    j = after;
                     advanced = true;
                     break;
                 }
@@ -3829,14 +3836,23 @@ const C_RESERVED_NAMES: &[&str] = &[
 /// C++ adds the class words. `final` and `override` are contextual identifiers
 /// there - `void override (int x) {` is a method - so neither is listed, and
 /// neither is `interface`, which is not a standard keyword.
-const CPP_RESERVED_NAMES: &[&str] =
-    &["const", "static", "class", "delete", "public", "private", "protected"];
+const CPP_RESERVED_NAMES: &[&str] = &[
+    "const", "static", "class", "delete", "public", "private", "protected",
+    // C++ inherits C's reserved words, so these cannot name a definition there
+    // either. `final` and `override` stay out: both are contextual identifiers.
+    "volatile", "inline", "register", "auto", "signed", "unsigned",
+];
 
 fn reserved_names(ext: &str) -> &'static [&'static str] {
     match ext {
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => JS_RESERVED_NAMES,
-        "c" => C_RESERVED_NAMES,
-        "h" | "cpp" => CPP_RESERVED_NAMES,
+        // The C family, by extension rather than by language: every extension that is
+        // compiled as C or C++ gets that language's list, and an extension with no
+        // entry gets none rather than inheriting C's rule. Objective-C is a superset
+        // of C, so its two extensions take the C list; `int volatile (int x) {` in a
+        // `.m` file used to be counted because nothing answered for it.
+        "c" | "m" => C_RESERVED_NAMES,
+        "h" | "hpp" | "hh" | "hxx" | "cpp" | "cc" | "cxx" | "c++" | "mm" => CPP_RESERVED_NAMES,
         "java" => &[
             "class", "const", "import", "package", "extends", "implements", "interface", "public",
             "private", "protected", "static", "final", "instanceof",
@@ -3844,7 +3860,9 @@ fn reserved_names(ext: &str) -> &'static [&'static str] {
         // `override` and `final` are modifier keywords and `public`, `private` and
         // `protected` are too: all five are identifiers outside the modifier
         // position. `typeof` is reserved outright.
-        "kt" => &["package", "import", "class", "interface", "var", "typeof"],
+        // Kotlin reserves none of the C-family words: `fun typeof (x: Int) {` and
+        // `fun new (b: Int) {` are both legal, so neither is listed.
+        "kt" => &["package", "import", "class", "interface", "var"],
         "cs" => &[
             "class", "const", "interface", "public", "private", "protected", "static", "readonly",
             "override", "typeof",
@@ -3862,6 +3880,66 @@ fn reserved_names(ext: &str) -> &'static [&'static str] {
 
 fn is_reserved_name(word: &str, ext: &str) -> bool {
     reserved_names(ext).contains(&word)
+}
+
+/// Where the name sits in the shape, which is what decides the table that answers.
+///
+/// `Leading` is the word a line opens with, `Method` the bare method name of the
+/// `NAME(...) {` shape, `Identifier` the name after a return type or a keyword.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NamePosition {
+    Leading,
+    Method,
+    Identifier,
+}
+
+/// The modifiers a line may carry before a name, for the one question the scan asks
+/// that the shapes cannot: whether a wrapped parameter list belongs to a bare method
+/// name or to a name after a return type. `static class (` is a method whose name is
+/// `class`; `int volatile (` is not a name at all.
+fn is_definition_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "public" | "private" | "protected" | "static" | "async" | "readonly" | "export"
+            | "default" | "abstract" | "final" | "virtual" | "override" | "inline" | "extern"
+            | "synchronized" | "native"
+    )
+}
+
+/// Whether `line` is a bare method name whose parameter list wrapped: the name is the
+/// first non-modifier token and the line ends at the `(`.
+fn line_is_bare_wrapped(line: &str, name: &str) -> bool {
+    let trimmed = line.trim_end();
+    if !trimmed.ends_with('(') {
+        return false;
+    }
+    let head = trimmed[..trimmed.len() - 1].trim();
+    let mut tokens: Vec<&str> = head.split_whitespace().collect();
+    match tokens.pop() {
+        Some(last) => last == name && tokens.iter().all(|word| is_definition_modifier(word)),
+        None => false,
+    }
+}
+
+/// Whether a word may be the name of a definition in this language.
+///
+/// One decision, called from the counter and from the scan, because they had
+/// drifted: the rule lived in four places and every change in this family needed a
+/// fifth copy of it. The statement tables are about the word a line opens with -
+/// `return`, `else`, `new` - and they are deliberately broader than reservedness:
+/// `new` is listed for Kotlin to keep `new Runnable () {` out of the leading
+/// position, while `fun new (b: Int) {` is a legal Kotlin function. The identifier
+/// position asks the reserved table instead, which is the one drawn on
+/// reservedness. The answer is per extension with no fallback.
+fn may_name_definition(word: &str, ext: &str, position: NamePosition) -> bool {
+    if is_control_word_in(word, ext) {
+        return false;
+    }
+    match position {
+        NamePosition::Leading => !is_statement_word_in(word, ext),
+        NamePosition::Method => !is_bare_statement_word_in(word, ext),
+        NamePosition::Identifier => !is_reserved_name(word, ext),
+    }
 }
 
 /// The languages whose definitions may be written through a dot: Kotlin extension
@@ -3977,8 +4055,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
         if bare_params_hold_a_function(c, start) {
             return None;
         }
-        let excluded = is_control_word_in(&name, ext) || is_bare_statement_word_in(&name, ext);
-        return if excluded { None } else { Some(name) };
+        return if may_name_definition(&name, ext, NamePosition::Method) { Some(name) } else { None };
     }
     let mut j = start;
     // A leading annotation is part of the definition, not a type: `@Override
@@ -4021,7 +4098,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     if j > 0 && c[j - 1] == '.' && !dot_qualified_definition_ext(ext) {
                         return None;
                     }
-                    if is_control_word_in(&name, ext) || is_reserved_name(&name, ext) {
+                    if !may_name_definition(&name, ext, NamePosition::Identifier) {
                         return None;
                     }
                     // A prefix that is one bare word is not evidence of a type.
@@ -4030,7 +4107,7 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     // definitions adds a phantom to the denominator - the same
                     // failure as `while`, one shape over.
                     if let Some(prev) = &previous {
-                        if is_statement_word_in(prev, ext) {
+                        if !may_name_definition(prev, ext, NamePosition::Leading) {
                             return None;
                         }
                     }
@@ -4860,18 +4937,37 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
     // statement in this language. Without this the per-language change would have
     // counted them.
     if !first.is_empty() {
-        let excluded = if is_bare_method_shape(l, &first) {
-            is_bare_statement_word_in(&first, ext)
+        let position = if is_bare_method_shape(l, &first) || line_is_bare_wrapped(l, &first) {
+            NamePosition::Method
         } else {
-            is_statement_word_in(&first, ext)
+            NamePosition::Leading
         };
-        if excluded {
+        if !may_name_definition(&first, ext, position) {
             return false;
         }
     }
+    // The keyword branch reads a declaration keyword, not a name. `int function (int
+    // x) {` is a line where `function` is the name the counter refuses in JavaScript,
+    // and a bare `contains` started it - 10 rows of the differential table, all of
+    // this shape. The keyword counts when it opens the line or follows another
+    // keyword, which keeps `export function foo () {` and `async function` as starts.
     for kw in ["function ", "function*", "fn ", "func ", "def "] {
-        if l.contains(kw) {
-            return true;
+        if let Some(at) = l.find(kw) {
+            let opens_the_line = at == 0;
+            let follows_a_keyword = l[..at]
+                .split_whitespace()
+                .last()
+                .map(|prev| {
+                    matches!(
+                        prev,
+                        "export" | "default" | "async" | "static" | "public" | "private"
+                            | "protected" | "abstract" | "final" | "override" | "declare"
+                    )
+                })
+                .unwrap_or(false);
+            if opens_the_line || follows_a_keyword {
+                return true;
+            }
         }
     }
     if l.contains("=>") && (l.contains("const ") || l.contains("let ") || l.contains("var ")) {
@@ -4887,9 +4983,25 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
         if let Some(paren) = l.find('(') {
             let head = l[..paren].trim();
             if let Some(name) = head.split_whitespace().last() {
+                // The signature name goes through the same rule the counter uses,
+                // which is where `int volatile (` used to be a start here and not a
+                // definition there: the reserved check was written for `.c` alone.
+                //
+                // Which position it sits in is whether a type precedes it on the
+                // line, not whether a `)` follows it: `int volatile (` is an
+                // identifier after a type, while `class (` is a bare method name
+                // whose parameter list wrapped, and in JavaScript a method name may
+                // be any IdentifierName. Asking `is_bare_method_shape` here asked
+                // for the closing paren, which a wrapped line does not have, so
+                // every wrapped JavaScript method with a keyword name went invisible.
+                let before = head[..head.len() - name.len()].trim();
+                let position = if before.split_whitespace().all(is_definition_modifier) {
+                    NamePosition::Method
+                } else {
+                    NamePosition::Identifier
+                };
                 if !name.is_empty()
-                    && !is_control_word_in(name, ext)
-                    && (is_bare_method_shape(l, name) || ext != "c" || !is_reserved_name(name, ext))
+                    && may_name_definition(name, ext, position)
                     && name.chars().next().map(|c| c.is_alphabetic() || c == '_' || c == '$').unwrap_or(false)
                     && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 {
@@ -5623,6 +5735,117 @@ mod tests {
     fn gate_weights_stay_under_the_fail_band_ceiling() {
         let total: u8 = GATE_WEIGHTS.iter().map(|(_, w)| *w).sum();
         assert!(total as u16 <= FAIL_BAND_MAX, "weights {total} would let a junk repo out of the fail band");
+    }
+
+    /// The C family's reserved words are the language's, by extension, with no
+    /// fallback - and the position decides which table answers.
+    #[test]
+    fn the_c_family_reserved_words_are_per_extension_and_per_position() {
+        let c_words = ["const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned"];
+        for ext in ["c", "m"] {
+            for word in c_words {
+                assert!(!may_name_definition(word, ext, NamePosition::Identifier), "`{word}` names nothing in .{ext}");
+            }
+        }
+        for ext in ["h", "hpp", "hh", "hxx", "cpp", "cc", "cxx", "c++", "mm"] {
+            for word in c_words {
+                assert!(!may_name_definition(word, ext, NamePosition::Identifier), "`{word}` names nothing in .{ext}");
+            }
+        }
+        // An extension with no entry inherits nothing: over-counting is the safe side.
+        assert!(may_name_definition("volatile", "sol", NamePosition::Identifier));
+        // The position is what keeps `fun new (b: Int) {` a Kotlin function while
+        // `new Runnable () {` stays a statement.
+        assert!(may_name_definition("new", "kt", NamePosition::Identifier));
+        assert!(!may_name_definition("new", "kt", NamePosition::Leading));
+        // A JavaScript property name may be any IdentifierName.
+        assert!(may_name_definition("do", "js", NamePosition::Method));
+        assert!(!may_name_definition("do", "js", NamePosition::Leading));
+    }
+
+    /// The differential table, read by this engine.
+    ///
+    /// The same rows the TypeScript table reads: 18 extensions x 52 words, each line
+    /// read four ways - complete `int WORD (int x) {`, typed-wrapped `int WORD (`,
+    /// bare `WORD (t) {`, and bare-wrapped `WORD (`. The counter's answer and the
+    /// scan's answer have to agree, which is the property the whole refactor is for.
+    /// Python is out for the same reason it is out of the TypeScript table: its
+    /// definitions are `def`-shaped, so the counter reads no C-style signature there.
+    #[test]
+    fn the_counter_and_the_scan_agree_over_the_table() {
+        let exts = ["c", "h", "hpp", "hh", "cpp", "cc", "cxx", "m", "mm", "java", "kt", "cs", "js", "ts", "rs", "go", "php", "sol"];
+        let words = [
+            "const", "static", "volatile", "inline", "register", "auto", "signed", "unsigned",
+            "class", "delete", "public", "private", "protected", "package", "import", "interface",
+            "var", "typeof", "function", "extends", "implements", "final", "instanceof", "fn",
+            "let", "async", "def", "func", "override", "return", "else", "case", "do", "try",
+            "throw", "await", "goto", "break", "continue", "if", "for", "while", "when", "catch",
+            "yield", "new", "render", "parse", "handle", "size", "deleteItem", "slug",
+        ];
+        let mut disagreements: Vec<String> = Vec::new();
+        let mut rows = 0;
+        for ext in exts {
+            let file = format!("src/x.{ext}");
+            for word in words {
+                let complete = format!("int {word} (int x) {{\n");
+                let wrapped = format!("int {word} (\n");
+                let bare = format!("{word} (t) {{\n");
+                let bare_wrapped = format!("{word} (\n");
+                let counted = !callable_names(&complete, &file).is_empty();
+                let scanned = !callable_scan(&complete, &file).2.is_empty();
+                let wrapped_scanned = !callable_scan(&wrapped, &file).2.is_empty();
+                let bare_counted = !callable_names(&bare, &file).is_empty();
+                let bare_scanned = !callable_scan(&bare, &file).2.is_empty();
+                let bare_wrapped_scanned = !callable_scan(&bare_wrapped, &file).2.is_empty();
+                rows += 1;
+                if counted != scanned {
+                    disagreements.push(format!("{ext} {word}: counter {counted} scan {scanned} on `{complete}`"));
+                }
+                if wrapped_scanned != counted {
+                    disagreements.push(format!("{ext} {word}: wrapped `{wrapped}` scan {wrapped_scanned}, complete counted {counted}"));
+                }
+                if bare_counted != bare_scanned {
+                    disagreements.push(format!("{ext} {word}: counter {bare_counted} scan {bare_scanned} on `{bare}`"));
+                }
+                if bare_wrapped_scanned != bare_counted {
+                    disagreements.push(format!("{ext} {word}: bare-wrapped `{bare_wrapped}` scan {bare_wrapped_scanned}, bare counted {bare_counted}"));
+                }
+            }
+        }
+        assert!(
+            disagreements.is_empty(),
+            "{} disagreement(s) across {} rows:\n{}",
+            disagreements.len(),
+            rows,
+            disagreements.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    /// A scored tree whose statements wrap: the widening this branch takes on
+    /// purpose must not move the logic-line count, and this engine must read the
+    /// same number the TypeScript engine does - 12, not 16.
+    #[test]
+    fn a_tree_of_wrapped_statements_reads_the_same_logic_lines_in_both_engines() {
+        let text = "class Guard {\n  check (v) {\n    if (v) {\n      return (\n        v.ok\n      );\n    }\n    throw (\n      new Error('x')\n    );\n  }\n\n  audit (v) {\n    if (!v) {\n      return (\n        0\n      );\n    }\n    throw (\n      new Error('y')\n    );\n  }\n}\n";
+        let (count, _bodies, starts) = callable_scan(text, "src/guard.js");
+        assert_eq!(count, 12, "logic lines: starts {starts:?}");
+        assert_eq!(starts, vec![1, 3, 7, 12, 14, 18], "the phantom starts are the widening, and they cost no logic lines");
+        assert_eq!(callable_names(text, "src/guard.js"), vec!["check".to_string(), "audit".to_string()]);
+    }
+
+    /// The scan's own decision, measured rather than read: a wrapped method name is a
+    /// start when no type precedes it, and not when one does.
+    #[test]
+    fn the_scan_starts_a_wrapped_method_name_and_not_a_typed_one() {
+        for line in ["class (", "const (", "new (", "static class ("] {
+            assert!(is_callable_start(line, "js"), "`{line}` is a wrapped JavaScript method");
+        }
+        for line in ["int volatile (", "int const (", "int do ("] {
+            assert!(!is_callable_start(line, "c"), "`{line}` names nothing in C");
+        }
+        assert!(is_callable_start("int main (", "c"), "a real definition is still a start");
+        assert!(is_callable_start("fun typeof (", "kt"), "Kotlin does not reserve `typeof`");
+        assert!(!is_callable_start("return x;", "js"), "a return statement is not a start");
     }
 
     #[test]

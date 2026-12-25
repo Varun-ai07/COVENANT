@@ -3826,6 +3826,14 @@ function bareCallHoldsFunctionLiteral(line: string): boolean {
  * and the other does not is a number stated against the wrong denominator. A
  * JavaScript method named `match` used to be exactly that.
  */
+/**
+ * The modifiers a line may carry before a name, for the one question the scan asks
+ * that the shapes cannot: whether a wrapped parameter list belongs to a bare method
+ * name or to a name after a return type. `static class (` is a method whose name is
+ * `class`; `int volatile (` is not a name at all.
+ */
+const LEADING_MODIFIERS = /^(?:(?:public|private|protected|static|async|readonly|export|default|abstract|final|virtual|override|inline|extern|synchronized|native)\s+)*/;
+
 function isCallableStart(line: string, file: string): boolean {
   const ext = extname(file).toLowerCase();
   if (isControlFlowLine(line, file)) return false;
@@ -3852,18 +3860,36 @@ function isCallableStart(line: string, file: string): boolean {
   // scan reads it here, so the two cannot disagree about the same line.
   if (bareCallHoldsFunctionLiteral(line)) return false;
   const leading = leadingWord(line);
-  if (leading !== null && statementWords(ext).includes(leading)) return false;
-  // A reserved word cannot be the name of a definition, and the scan has to say
-  // so for the same lines the counter does. The typed shape needs its `)` and `{`
-  // on the line; a wrapped parameter list ends at the `(`, so the name is read
-  // from that form too - `int volatile (` was a start here and not in the Rust
-  // scan, which runs the guard on the name it splits off. Two implementations of
-  // one question, and this is where they drifted.
-  if (ext === ".c") {
-    const typedMatch = TYPED_DEFINITION.exec(line);
-    if (typedMatch !== null && reservedNames(ext).includes(typedMatch[1])) return false;
+  // A bare method name whose parameter list wrapped is judged as a method name, not
+  // as the word a line opens with: `return (` is a method called `return` in a class
+  // body, while `return x;` opens a statement. The counter reads the same line the
+  // same way; this check is the one that has to know which of the two it is.
+  const leadingWrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
+  const leadingIsBareName =
+    leadingWrapped !== null &&
+    leadingWrapped[1] === leading &&
+    line.slice(0, leadingWrapped.index).replace(LEADING_MODIFIERS, "").trim() === "";
+  if (leading !== null && !mayNameDefinition(leading, ext, leadingIsBareName ? "method" : "leading")) return false;
+  // The scan reads shapes the counter does not, and every one of them names
+  // something: the name before a trailing `(`, or the name a typed signature
+  // carries. Which table judges that name depends on whether a type sits before it.
+  // `int volatile (` is an identifier after a type and the reserved table answers.
+  // `class (` is a bare method name whose parameter list wrapped - there is no type
+  // on the line - and in JavaScript a method name may be any IdentifierName, so the
+  // method table answers. Collapsing the two into one position made every wrapped
+  // JavaScript method with a keyword name invisible: a 21-line file with `class (`
+  // and `const (` wrapped and a one-line `delete (t) {` lost two of its three
+  // definitions and 8 of its 10 logic lines.
+  const typed = TYPED_DEFINITION.exec(line);
+  if (typed !== null) {
+    if (!mayNameDefinition(typed[1], ext, "identifier")) return false;
+  } else {
     const wrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
-    if (wrapped !== null && reservedNames(ext).includes(wrapped[1])) return false;
+    if (wrapped !== null) {
+      const before = line.slice(0, wrapped.index).replace(LEADING_MODIFIERS, "").trim();
+      const position = before === "" ? "method" : "identifier";
+      if (!mayNameDefinition(wrapped[1], ext, position)) return false;
+    }
   }
   return CALLABLE_START.some((re) => re.test(line));
 }
@@ -4641,6 +4667,14 @@ const CPP_RESERVED_NAMES: readonly string[] = [
   "public",
   "private",
   "protected",
+  // C++ inherits C's reserved words, so these cannot name a definition there
+  // either. `final` and `override` stay out: both are contextual identifiers.
+  "volatile",
+  "inline",
+  "register",
+  "auto",
+  "signed",
+  "unsigned",
 ];
 
 const RESERVED_NAMES: Record<string, readonly string[]> = {
@@ -4652,9 +4686,22 @@ const RESERVED_NAMES: Record<string, readonly string[]> = {
   ".tsx": JS_RESERVED_NAMES,
   ".mts": JS_RESERVED_NAMES,
   ".cts": JS_RESERVED_NAMES,
+  // The C family, by extension rather than by language: every extension that is
+  // compiled as C or C++ gets that language's list, and an extension with no
+  // entry gets none rather than inheriting C's rule. Objective-C is a superset of
+  // C, so its two extensions take the C list; `int volatile (int x) {` in a `.m`
+  // file used to be counted because nothing answered for it.
   ".c": C_RESERVED_NAMES,
   ".h": CPP_RESERVED_NAMES,
+  ".hpp": CPP_RESERVED_NAMES,
+  ".hh": CPP_RESERVED_NAMES,
+  ".hxx": CPP_RESERVED_NAMES,
   ".cpp": CPP_RESERVED_NAMES,
+  ".cc": CPP_RESERVED_NAMES,
+  ".cxx": CPP_RESERVED_NAMES,
+  ".c++": CPP_RESERVED_NAMES,
+  ".m": C_RESERVED_NAMES,
+  ".mm": CPP_RESERVED_NAMES,
   ".java": [
     "class",
     "const",
@@ -4673,7 +4720,9 @@ const RESERVED_NAMES: Record<string, readonly string[]> = {
   // `override` and `final` are modifier keywords and `public`, `private` and
   // `protected` are too: all five are identifiers outside the modifier position.
   // `typeof` is reserved outright.
-  ".kt": ["package", "import", "class", "interface", "var", "typeof"],
+  // Kotlin reserves none of the C-family words: `fun typeof (x: Int) {` and
+  // `fun new (b: Int) {` are both legal, so neither is listed.
+  ".kt": ["package", "import", "class", "interface", "var"],
   ".cs": [
     "class",
     "const",
@@ -4711,6 +4760,35 @@ const RESERVED_NAMES: Record<string, readonly string[]> = {
 /** The reserved words that cannot name a definition in this language. */
 function reservedNames(ext: string): readonly string[] {
   return RESERVED_NAMES[ext] ?? [];
+}
+
+/**
+ * Whether a word may be the name of a definition in this language.
+ *
+ * One decision, called from the counter and from the scan, because they had
+ * drifted: the rule lived in four places and every change in this family needed a
+ * fifth copy of it. `position` is the shape the name sits in - an identifier after
+ * a return type or a keyword, or a bare method name - and it matters in exactly
+ * one language family: a JavaScript property name may be any IdentifierName, so
+ * `do (t) {` is a method there while `do` can never be an identifier.
+ *
+ * The answer is per extension with no fallback. An extension with no entry
+ * excludes nothing, which is the over-count direction and therefore the safe one;
+ * inheriting another language's rule is how `int volatile (int x) {` came to be
+ * counted in Objective-C.
+ */
+function mayNameDefinition(word: string, ext: string, position: "identifier" | "method" | "leading"): boolean {
+  // A word that opens a block is never a name, in any position.
+  if ((CONTROL_FLOW[ext] ?? []).includes(word)) return false;
+  // Then the position decides which table answers. The statement tables are about
+  // the word a line opens with - `return`, `else`, `new` - and they are deliberately
+  // broader than reservedness: `new` is listed for Kotlin to keep `new Runnable ()
+  // {` out of the leading position, while `fun new (b: Int) {` is a legal Kotlin
+  // function. The identifier position asks the reserved table instead, which is the
+  // one drawn on reservedness.
+  if (position === "leading") return !statementWords(ext).includes(word);
+  if (position === "method") return !bareStatementWords(ext).includes(word);
+  return !reservedNames(ext).includes(word);
 }
 
 /**
@@ -4771,19 +4849,17 @@ function definitionName(line: string, file: string): string | null {
   for (const shape of definitionShapes(ext)) {
     const match = line.match(shape.pattern);
     if (match === null) continue;
-    // Which words can exclude this line depends on the shape: a bare method name
-    // in JavaScript may be any IdentifierName, so `do (t) {` is a definition.
-    const words = shape.bare ? bareStatementWords(ext) : statementWords(ext);
-    if (leading !== null && words.includes(leading)) return null;
-    if (isControlFlowWord(match[1], file)) continue;
-    // A keyword is not a name. `html: function () {` is an object property whose
-    // value is a function, and the typed shape reads it as `html:` plus a
-    // definition called `function` - a call-site false positive of exactly the
-    // kind that moved express's mutation draw into code its suite never runs.
-    // Only where the name is an identifier: the bare shape is a method name, and
-    // a property name may be a keyword (`new (x) {}` is a Kotlin method). The list
-    // is the language's own, because a union of them kills PHP methods.
-    if (!shape.bare && reservedNames(ext).includes(match[1])) continue;
+    // One rule, one place: the shape says which position the name sits in, and
+    // `mayNameDefinition` answers whether the word may fill it. The leading word
+    // and the captured name are checked the same way, because a shape that carries
+    // a return type puts the name past the first word.
+    const position = shape.bare ? "method" : "identifier";
+    // The bare shape's leading word *is* the method name, so it is judged as one;
+    // every other shape opens with a modifier or a return type, where the reserved
+    // list does not apply (`public new void Foo () {`).
+    const leadingPosition = shape.bare ? "method" : "leading";
+    if (leading !== null && !mayNameDefinition(leading, ext, leadingPosition)) return null;
+    if (!mayNameDefinition(match[1], ext, position)) continue;
     // A name immediately preceded by `.` is a member access, not a definition:
     // `app.use(function (req, res, next) {` is a call. Kotlin extension functions
     // and C# explicit interface implementations name a definition with a dot in
