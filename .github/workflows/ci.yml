@@ -309,10 +309,11 @@ jobs:
     # The verifier is the part of this product that judges other people's code.
     # Until this job existed no CI job ran it: "green" was a claim about the rest
     # of the tree while the thing whose whole job is judging code had never been
-    # executed by the pipeline. Three things run here, in the order that fails
-    # fastest first: the engine's own Rust tests, the conformance corpus against
-    # the reference engine, and the parity adapter against the built binary.
-    name: Rust verifier — engine tests, conformance, parity
+    # executed by the pipeline. Four things run here, in the order that fails
+    # fastest first: the engine's own Rust tests, the binding refusals, the
+    # conformance corpus against the reference engine, and the parity adapter
+    # against the built binary.
+    name: Rust verifier — engine tests, binding, conformance, parity
     runs-on: ubuntu-latest
     # The go conformance cases build a module each on a cold runner (about 23
     # seconds apiece, five cases), cargo compiles the engine twice (test profile
@@ -322,6 +323,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          # binding-verify.mjs forges a pair from HEAD~1: the tree of this
+          # checkout under the name of its parent, which has to be refused as a
+          # tree_id_mismatch. A depth-1 clone has no parent, git rev-parse HEAD~1
+          # throws outside the harness's try, and the step dies before it asserts
+          # anything - measured on a depth-1 clone of this repository. The depth
+          # is what makes that step a gate rather than a crash.
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -361,6 +370,19 @@ jobs:
       - name: Build the verifier binary
         working-directory: verifier/engine-rs
         run: cargo build --release
+      # This harness existed and nothing ran it. When the refusal shape changed
+      # from an error to a refusal document, the harness was the caller that
+      # broke - it read answer.error, where the document now carries
+      # answer.refusals[0].code, and would have printed "undefined" - which is
+      # the class of defect a harness is for, sitting unexecuted. It needs
+      # mcp/dist and the release binary, both built above, and two seconds: six
+      # binding calls plus the two attestations they are built from.
+      #
+      # Its expectations are refusals, so it does not care which commit the
+      # runner holds; it cares that the tree id of the commit the record names is
+      # the tree it has, and that an attestation naming another task is refused.
+      - name: Binding — six refusals a caller routes on
+        run: node verifier/conformance/binding-verify.mjs
       - name: Conformance — every guard, every case, the golden, the empty band
         run: node verifier/conformance/run.mjs
       - name: Parity — the binary reproduces the recorded golden

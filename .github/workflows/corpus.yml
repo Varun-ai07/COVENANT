@@ -1,0 +1,170 @@
+name: Corpus compare
+
+# The second harness that existed and that nothing ran.
+#
+# corpus-compare.mjs runs every case the corpus can hand over through both
+# engines and compares the answer, so a case added to the matrix is measured
+# without being recorded in the golden first. That is the only thing that catches
+# the two engines drifting apart on a case the golden does not hold, and it caught
+# the C-tree divergence - c-public-surface-unread, reference engine 30/fail
+# against the binary 0/fail - which had been sitting there undetected.
+#
+# Not per-PR, and the cost is measured rather than assumed:
+#   - 73 cases, two materialised trees each, both engines, one of them a real
+#     sandboxed build-and-test run per tree;
+#   - a 12-case sample of the cheap end came to 53s on the engine side alone,
+#     with four of them at 10-16s (aws-access-key 11.3s, jest-through-pipe
+#     16.5s, large-tree 11.2s, build-is-a-stamp 10.6s);
+#   - build-hangs sits out the engine's build timeout by design and alone ran
+#     past 100s before it was killed;
+#   - 15 cases install dependencies and 4 clone repositories.
+# A no-clone, no-install subset is still 52 cases and still holds build-hangs,
+# because the corpus does not expose its slow flag to this harness, so there is no
+# fast subset to put in ci.yml today. What runs there instead is the recorded
+# golden parity: 29 cases, minutes.
+on:
+  schedule:
+    # Nightly. A divergence found here is a day old at worst, and by definition it
+    # is one the golden does not cover, so nothing else is looking for it.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  corpus:
+    name: Corpus compare — both engines on every case
+    # A label rather than every pull request: `corpus-compare` on a PR asks for
+    # this run when a change to either engine could plausibly move a case. The
+    # nightly is what keeps the answer fresh when nobody asks.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'corpus-compare'
+    runs-on: ubuntu-latest
+    # Hours, not minutes, and a hang should fail the job rather than sit on a
+    # runner. The case that hangs is the one this harness exists to see.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          # The go cases build a module each. Without a toolchain the engine
+          # refuses with ecosystem_toolchain_missing and the comparison becomes
+          # two refusals agreeing, which is not a comparison.
+          go-version: "1.22"
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # Every sandboxed step runs under bubblewrap, and without it the engine
+      # refuses to score anything - the same reason the calibration job installs
+      # it. A comparison of two refusals would come out MATCH on every case.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Bubblewrap actually works on this runner
+        run: |
+          if ! bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true; then
+            echo "::error::bubblewrap cannot unshare on this runner, so no case can be scored and every row would be a refusal on both sides"
+            exit 1
+          fi
+      - run: npm ci
+      # Both harnesses import mcp/dist, and the corpus does too.
+      - name: Build every workspace package
+        run: npm run build
+      - name: Build the verifier binary
+        working-directory: verifier/engine-rs
+        run: cargo build --release
+      - name: Compare the two engines on every case
+        run: |
+          set -o pipefail
+          node verifier/conformance/corpus-compare.mjs | tee corpus-compare.txt
+      # The harness prints DIFF rows and exits 0 - it was written to be read, not
+      # to gate - so the gate is here, over the jsonl it appends, which is the
+      # structured record rather than the table. A known divergence is allowed so
+      # this is a gate about NEW divergence; a list that is allowed to grow would
+      # be the same harness that never ran.
+      #
+      # The jsonl is deliberately not cached between runs: a row recorded against
+      # one commit is not evidence about another, and the checkpoint that makes a
+      # hand-run resumable would make a CI run lie.
+      - name: Gate — only a tracked divergence may be present
+        if: always()
+        env:
+          # The one divergence known today, tracked as its own todo: the C tree
+          # where the engines disagree about which gates read the public surface.
+          KNOWN_DIFF: c-public-surface-unread
+        run: |
+          # Delete first: a file left in the working directory by an earlier step
+          # would be read as this run's evidence, which is how a gate passes on
+          # nothing.
+          rm -f corpus-compare.jsonl
+          cp -f "$HOME/.covenant-conformance/corpus/corpus-compare.jsonl" corpus-compare.jsonl 2>/dev/null || true
+          node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          (async () => {
+            const known = (process.env.KNOWN_DIFF || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+
+            const file = path.join(process.cwd(), "corpus-compare.jsonl");
+            if (!fs.existsSync(file)) {
+              console.log("::error::no results file: the run wrote nothing, so nothing was compared");
+              process.exit(1);
+            }
+            const rows = fs
+              .readFileSync(file, "utf-8")
+              .split("\n")
+              .filter((l) => l.trim())
+              .map((l) => JSON.parse(l));
+
+            const corpus = await import(path.join(process.cwd(), "verifier", "calibration", "adversarial", "run.mjs"));
+            const expected = corpus.listCases().length;
+            if (rows.length !== expected) {
+              console.log(`::error::incomplete run: ${rows.length} of ${expected} cases have a row`);
+              process.exit(1);
+            }
+
+            const diff = rows.filter((r) => !r.same).map((r) => r.case);
+            const unexpected = diff.filter((c) => !known.includes(c));
+            const resolved = known.filter((c) => !diff.includes(c));
+
+            console.log(`cases ${rows.length}, match ${rows.length - diff.length}, diff ${diff.length}`);
+            if (diff.length) console.log(`diff: ${diff.join(", ")}`);
+            // A list that outlives its reason excuses the next regression of the
+            // same case, so a tracked divergence that is no longer there fails the
+            // run: the fix is one line, and the failure says which line.
+            if (resolved.length) {
+              console.log(`::error::tracked divergence gone, remove from KNOWN_DIFF: ${resolved.join(", ")}`);
+              process.exit(1);
+            }
+            if (unexpected.length) {
+              console.log(`::error::new divergence between the engines: ${unexpected.join(", ")}`);
+              for (const r of rows.filter((x) => unexpected.includes(x.case))) {
+                console.log(`${r.case}: engine ${JSON.stringify(r.engine)} / binary ${JSON.stringify(r.binary)}`);
+              }
+              process.exit(1);
+            }
+          })();
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-compare
+          path: |
+            corpus-compare.txt
+            corpus-compare.jsonl
+          if-no-files-found: warn
