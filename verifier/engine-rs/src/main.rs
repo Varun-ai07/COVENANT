@@ -794,6 +794,52 @@ fn score(job: &Job) -> Result<Result_, String> {
                     detail: detail.join("; "),
                 });
             }
+            Some(_) if declared_runs_a_tree_script(declared, &tree) => {
+                // A declared script that reports through the verifier's pipe: the
+                // tree names the command, the verifier opens the descriptor and counts
+                // what arrives on it. The script's own printed summary is not read.
+                let token = format!("{}{}", now_secs(), std::process::id());
+                let evidence = match evidence_dir() {
+                    Ok(d) => d,
+                    Err(e) => return Err(e),
+                };
+                // The declared command runs directly rather than through npm:
+                // npm spawns the script with descriptors 0-2 only, so the verifier's
+                // pipe on descriptor 3 never reaches it and the script's writes fail.
+                // Running the declared tokens themselves is the same command the tree
+                // asked for, without the wrapper that drops the pipe.
+                let tokens: Vec<String> = declared.split_whitespace().map(|t| t.to_string()).collect();
+                let mut step = step(&tokens[0], tokens[1..].to_vec());
+                if let Some(original) = test_step.as_ref() {
+                    step.env = original.env.clone();
+                    step.binds = original.binds.clone();
+                    step.ro_binds = original.ro_binds.clone();
+                }
+                let (run, events) = run_with_evidence(&step, &tree, 300_000, &evidence, &token);
+                records.push(record("test", &step.label(), &run));
+                let tally = parse_evidence(&events, &token);
+                executed = tally.executed;
+                failed_tests = tally.failed;
+                metrics.insert("execution_evidence".into(), "pipe".into());
+                metrics.insert("evidence_events".into(), executed.into());
+                let passed = run.ok && tally.failed == 0 && executed > 0;
+                let detail = if tally.cases > 0 || tally.end_seen {
+                    format!(
+                        "{} -> exit {}, {} executed, {} failed",
+                        step.label(),
+                        run.exit.unwrap_or(-1),
+                        executed,
+                        failed_tests
+                    )
+                } else {
+                    format!(
+                        "{} -> exit {}, no events on the verifier's pipe: the script reported nothing the verifier can count",
+                        step.label(),
+                        run.exit.unwrap_or(-1)
+                    )
+                };
+                tests_gate = Some(Gate { evaluated: true, id: "tests_execute", passed, weight: weight("tests_execute"), detail });
+            }
             Some(_) => {}
         }
     }
@@ -3269,6 +3315,18 @@ fn segment_runs_tests(segment: &str, root: &Path) -> bool {
         return !files.is_empty() && files.iter().all(|f| is_test_file(f) || glob_names_test_files(f));
     }
     false
+}
+
+/// Whether a declared test command is a runtime pointed at one of the tree's own
+/// scripts - the shape that reports through the verifier's pipe.
+fn declared_runs_a_tree_script(declared: &str, root: &Path) -> bool {
+    let tokens: Vec<&str> = declared.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let Some(first) = tokens.first() else { return false };
+    if !RUNTIME_TOKENS.contains(first) {
+        return false;
+    }
+    let files: Vec<&str> = tokens[1..].iter().copied().filter(|t| !t.starts_with('-')).collect();
+    files.len() == 1 && is_tree_script(files[0], root)
 }
 
 /// Whether a token names a script that is in the tree, so running it runs the tree's
