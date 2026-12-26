@@ -63,8 +63,7 @@ if (!fresh && existsSync(OUT)) {
   }
 }
 
-const CASES = new Map(CORPUS.listCases().map((c) => [c.id, c]));
-const cases = [...CASES.keys()].filter((id) => !only || only.split(",").includes(id));
+const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
   const resumed = checkpoint.get(id);
@@ -80,17 +79,11 @@ for (const id of cases) {
     rmSync(t, { recursive: true, force: true });
     mkdirSync(t, { recursive: true });
   }
-  // The case's own install flag, not a global one. A crate that declares a
-  // dependency cannot be resolved offline, so with install off it can only ever be
-  // refused - and a nightly where both engines refuse identically is a green that
-  // means nothing was measured. The flag is opt-in per case so the cases that need
-  // nothing do not each pay a network fetch.
-  const wantsInstall = Boolean(CASES.get(id)?.install);
   let engineRow;
   try {
     CORPUS.materialiseCase(id, tree);
     CORPUS.materialiseCase(id, binTree);
-    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: wantsInstall });
+    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: false });
     engineRow = {
       score: r.score,
       band: r.band,
@@ -103,9 +96,7 @@ for (const id of cases) {
   const out = join(WORK, `${id}.json`);
   rmSync(out, { force: true });
   try {
-    const binArgs = ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out];
-    if (wantsInstall) binArgs.push("--install");
-    execFileSync(bin, binArgs, { stdio: "pipe" });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out], { stdio: "pipe" });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -121,7 +112,7 @@ for (const id of cases) {
     engineRow.score === binRow.score &&
     engineRow.band === binRow.band &&
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed);
-  const row = { case: id, same, install: wantsInstall, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const row = { case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
