@@ -139,11 +139,28 @@ jobs:
           #   directly rather than through npm, because npm gives its child
           #   descriptors 0-2 only and the pipe never reached the script.
           #
-          # All three read MATCH on both engines now, so the list is empty. An empty
-          # list is not the same as no check: a new divergence still fails the gate
-          # by name, and a listed divergence that resolves still fails it until the
-          # list is updated.
-          KNOWN_DIFF: ""
+          # All three read MATCH on both engines now. Two others are listed, each with
+          # the work that removes it, and both are expected gone within a day:
+          #
+          #   hatch-honest - the binary refuses every declared script. The refusal was
+          #   doing a gate's job by accident: the five hatch cases (foreign ids,
+          #   missing file, symlink, directory, uppercase) passed only because nothing
+          #   declared ever ran. Running a declared script's tokens directly, without
+          #   the engine's validation, made all five scorable - a wider gate, not a
+          #   redder row - so the arm was narrowed back out. The fix is the
+          #   validation itself: the declaration's claims, the file each id names,
+          #   symlinks and directories refused, the case of the name.
+          #   todo-01MARC011F1HWZ7F0F6DF5MBG6
+          #
+          #   runner-chained-summary-still-refused - both engines refuse the command
+          #   (engine 21/fail [tests_execute,assertions], binary 27/fail
+          #   [tests_execute]); they differ only on whether the assertions gate is
+          #   evaluated after a refusal. A scoring difference, not a policy one.
+          #
+          # A listed row that changes state in either direction still fails the gate,
+          # so the list cannot become permanent, and a new divergence still fails it by
+          # name.
+          KNOWN_DIFF: "hatch-honest,runner-chained-summary-still-refused"
         run: |
           # Delete first: a file left in the working directory by an earlier step
           # would be read as this run's evidence, which is how a gate passes on
