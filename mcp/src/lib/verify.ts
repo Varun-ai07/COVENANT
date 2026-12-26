@@ -5381,6 +5381,24 @@ function countTestCases(content: string): number {
  * import whose root is a module in the tree. Go, Rust and Java keep their tests
  * in the package, so a test file sitting next to non-test sources counts.
  */
+/**
+ * Whether a Rust file's inline `#[cfg(test)]` module asserts on an item the same file
+ * defines. The assertions are the evidence: a module of `assert_eq!(1, 1)` proves
+ * nothing about the code above it.
+ */
+function inlineModuleAssertsOwnItems(content: string): boolean {
+  const at = content.indexOf("#[cfg(test)]");
+  if (at < 0) return false;
+  const code = content.slice(0, at);
+  const module = content.slice(at);
+  const names = Array.from(code.matchAll(/fn\s+([A-Za-z_][A-Za-z0-9_]*)/g)).map((m) => m[1]);
+  if (names.length === 0) return false;
+  return module
+    .split("\n")
+    .filter((line) => line.includes("assert"))
+    .some((line) => names.some((name) => new RegExp(`(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`).test(line)));
+}
+
 function isCoupled(dir: string, file: string, content: string): boolean {
   const full = join(dir, file);
   const ext = extname(file).toLowerCase();
@@ -5390,6 +5408,12 @@ function isCoupled(dir: string, file: string, content: string): boolean {
   // classes in the same package directory. A sibling source file is the coupling,
   // and without Java here every Java deliverable failed the coupling check
   // unconditionally, which is a whole ecosystem the engine plans for.
+  // Rust keeps its unit tests inside the file, so the file is both the suite and the
+  // code it tests. An inline `#[cfg(test)]` module whose assertions name an item
+  // defined above it is the idiomatic coupling; a module asserting on literals is
+  // not, which is the same rule already applied to a test that asserts nothing.
+  if (ext === ".rs" && inlineModuleAssertsOwnItems(content)) return true;
+
   if (ext === ".go" || ext === ".rs" || ext === ".java" || ext === ".kt" || ext === ".cs" || ext === ".scala") {
     const folder = dirname(full);
     const siblings = safeReaddir(folder);

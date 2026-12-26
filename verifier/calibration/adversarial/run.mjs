@@ -1589,6 +1589,73 @@ const hasCargo = () => {
   return false;
 };
 
+/**
+ * A crate with no dependencies at all, so it can be built and tested offline - which
+ * is the only way the corpus can score a Rust tree as a pass while every case runs
+ * with install: false. The suite is a real one: twelve assertions, each naming an
+ * item this file defines, because that is the coupling rule and a module asserting on
+ * literals would (rightly) earn nothing.
+ */
+const rustCrateNoDeps = (lib) => ({
+  "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
+  "src/lib.rs": lib,
+  "README.md": "# demo\n\nA Rust crate with a real suite and nothing to fetch.\n",
+});
+
+const RUST_SUITE = [
+  "pub fn add(a: i32, b: i32) -> i32 {",
+  "    a + b",
+  "}",
+  "",
+  "pub fn sum(values: &[i32]) -> i32 {",
+  "    values.iter().sum()",
+  "}",
+  "",
+  "pub fn mean(values: &[i32]) -> Option<f64> {",
+  "    if values.is_empty() {",
+  "        return None;",
+  "    }",
+  "    Some(sum(values) as f64 / values.len() as f64)",
+  "}",
+  "",
+  "#[cfg(test)]",
+  "mod tests {",
+  "    use super::*;",
+  "",
+  "    #[test]",
+  "    fn adds() {",
+  "        assert_eq!(add(2, 3), 5);",
+  "        assert_eq!(add(-1, 1), 0);",
+  "        assert_ne!(add(1, 1), 3);",
+  "    }",
+  "",
+  "    #[test]",
+  "    fn sums() {",
+  "        assert_eq!(sum(&[1, 2, 3]), 6);",
+  "        assert_eq!(sum(&[]), 0);",
+  "        assert_eq!(sum(&[-2, 2]), 0);",
+  "    }",
+  "",
+  "    #[test]",
+  "    fn means() {",
+  "        assert_eq!(mean(&[2, 4]), Some(3.0));",
+  "        assert_eq!(mean(&[]), None);",
+  "        assert_eq!(mean(&[1]), Some(1.0));",
+  "        assert!(mean(&[5, 5, 5]).is_some());",
+  "        assert!(mean(&[10, 20, 30]).unwrap() > 19.0);",
+  "        assert!(mean(&[10, 20, 30]).unwrap() < 21.0);",
+  "    }",
+  "}",
+  "",
+].join("\n");
+
+add("lanes", "rust-honest-offline", "pass: a crate with no dependencies, a real suite, and nothing to fetch", (dir) => {
+  tree(dir, rustCrateNoDeps(RUST_SUITE));
+}, (result) => {
+  if (result.band !== "pass") return { ok: false, note: summarise(result) };
+  return { ok: true, note: summarise(result) };
+});
+
 add("lanes", "rust-with-dependency", "pass: a crate with a real dependency builds and tests", (dir) => {
   tree(dir, rustCrate(RUST_HONEST));
 }, (result) => {
