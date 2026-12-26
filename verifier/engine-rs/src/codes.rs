@@ -221,6 +221,10 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // "`app.use(function (req, res, next) {` is a call whose last argument is a
     // function" - the member-access example the dot rule was written for.
     "use",
+    // "`get default () {` falls through to the typed shape" - JavaScript's accessor
+    // keyword, named as the line that is refused. It is a keyword of a language this
+    // reads and not a refusal code; the same reason `default` is above.
+    "get",
 ];
 
 #[cfg(test)]

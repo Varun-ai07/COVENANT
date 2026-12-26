@@ -4703,9 +4703,15 @@ function definitionShapes(ext: string): readonly DefinitionShape[] {
  * `export` as a type and `default` as the name and counted a callable start that
  * the counter - which has no shape for the line - refused. `export default` takes
  * an expression, so the `(` there opens a parenthesised expression, never a
- * parameter list, and no definition is at that line in any reading. A method
- * named `default` is still a method: the bare shape asks a different table, and
- * `default (t) {` keeps naming and starting.
+ * parameter list, and no definition is at that line in any reading.
+ *
+ * What still counts is the bare shape and only the bare shape: `default (t) {`
+ * names and starts, because a line that opens with the name routes it to the
+ * method position. This is not a statement about member names in general. An
+ * accessor line such as `get default () {` falls through to the typed shape,
+ * which reads `get` as a return type and `default` as an identifier, and is
+ * refused - the same gap that already refused `get class () {` and `get delete
+ * () {` before this word was added. That gap is its own todo.
  */
 const JS_RESERVED_NAMES: readonly string[] = [
   "function",

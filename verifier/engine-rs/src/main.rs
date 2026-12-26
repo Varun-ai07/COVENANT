@@ -3931,9 +3931,14 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
 /// `TYPE NAME (` when a word sits before the name, so `export default (` read
 /// `export` as a return type and `default` as the name and counted a callable start
 /// the counter refused. `export default` takes an expression, so the `(` there opens
-/// a parenthesised expression, never a parameter list. A method named `default` is
-/// still a method: the bare shape asks a different table, and `default (t) {` keeps
-/// naming and starting.
+/// a parenthesised expression, never a parameter list.
+///
+/// What still counts is the bare shape and only the bare shape: `default (t) {`
+/// names and starts, because a line that opens with the name routes it to the
+/// method position. Not member names in general: `get default () {` falls through
+/// to the typed shape, which reads `get` as a return type and `default` as an
+/// identifier, and is refused - the same gap that already refused `get class () {`
+/// before this word was added. That gap is its own todo.
 const JS_RESERVED_NAMES: &[&str] = &[
     "function", "class", "const", "var", "delete", "typeof", "instanceof", "import", "export",
     "extends", "default",

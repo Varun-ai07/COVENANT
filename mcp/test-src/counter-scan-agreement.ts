@@ -192,8 +192,11 @@ test("a module keyword does not make a wrapped line a definition", () => {
  * type and `default` as the name, and `default` was not in the list that says
  * which words cannot be one. It is now, which is where `export` already was.
  *
- * `default (t) {` is the control: a JavaScript method may be named `default`, so
- * the bare shape must keep naming and starting it.
+ * `default (t) {` is the control, and it is the only control: a line that opens
+ * with the name routes it to the method position, so it keeps naming and starting.
+ * This is not a claim about member names in general - `get default () {` is
+ * refused, as `get class () {` already was, because an accessor line falls to the
+ * typed shape. That is tracked separately.
  */
 test("a reserved word cannot be the name after a type, wrapped or not", () => {
   for (const ext of [".js", ".ts"]) {
