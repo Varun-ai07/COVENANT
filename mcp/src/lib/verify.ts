@@ -5359,8 +5359,12 @@ function countTestCases(content: string): number {
     /\btest\s*\(\s*['"`]/g,
     /^\s*def test_\w+/gm,
     /^func Test\w+/gm,
+    // One pattern for Rust, anchored: `#\[test\]` on its own line, with the
+    // tokio variant. A second, unanchored `#\[test\]` used to sit here as well and
+    // counted every Rust test twice, so a file with three tests reported six cases
+    // while the binary reported three - a number that decides the executed-test
+    // floor, not just a detail string.
     /^\s*#\[(?:tokio::)?test\]/gm,
-    /#\[test\]/g,
     /@Test\b/g,
     /^\s*it ['"]/gm,
     /\bdescribe\s*\(\s*['"`]/g,

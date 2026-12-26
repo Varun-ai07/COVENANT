@@ -6424,6 +6424,22 @@ mod tests {
         }
     }
 
+    /// An inline module that asserts on its own file is coupled; one that asserts on
+    /// literals is not.
+    ///
+    /// The second half is what keeps the clause a gate rather than a formality: a
+    /// module of `assert_eq!(1, 1)` proves nothing about the code above it, and the
+    /// names are taken from before the module so a helper inside the tests cannot
+    /// couple them to themselves.
+    #[test]
+    fn an_inline_module_is_coupled_only_when_it_asserts_on_its_own_items() {
+        let coupled = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(2, 3), 5); }\n}\n";
+        assert!(inline_module_asserts_own_items(coupled), "the assertion names add");
+        let literals = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(1, 1); }\n}\n";
+        assert!(!inline_module_asserts_own_items(literals), "asserting on literals proves nothing");
+        assert!(!inline_module_asserts_own_items("pub fn add(a: i32, b: i32) -> i32 { a + b }\n"), "no module, no coupling");
+    }
+
     /// A Rust file with an inline test module is a test file, as it is to the engine.
     ///
     /// The two disagreed about a crate both of them had just run: the TypeScript
