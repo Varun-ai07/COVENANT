@@ -158,6 +158,19 @@ jobs:
           # Not listed: dotenv-committed. That one was a real defect in the Rust
           # engine's secrets walk - a committed .env never reached the gate - and it
           # is fixed in #46 rather than tracked here.
+          # Expected inconclusive, and not in the list above because the two engines
+          # agree: rust-with-dependency and rust-broken-build read
+          # 45/inconclusive [dependencies_unavailable] on both sides, because every
+          # case runs with install: false and a crate that declares a dependency
+          # cannot resolve it. A green nightly therefore means the two engines
+          # refused identically, which is honest and is not a pass. This note is what
+          # stops "everything refused" reading as "everything works"; enforcing it
+          # needs the row to carry the refusal code, which is tracked separately.
+          #
+          # rust-honest-offline is the counterweight: a crate with no dependencies and
+          # twelve assertions, expected 87/pass in both engines. If that row ever
+          # reads inconclusive, the Rust plan stopped being able to score a crate it
+          # has nothing to fetch for.
           KNOWN_DIFF: "hatch-honest,jest-through-pipe,mocha-through-pipe"
         run: |
           # Delete first: a file left in the working directory by an earlier step
