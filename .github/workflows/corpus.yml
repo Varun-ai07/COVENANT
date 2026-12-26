@@ -113,9 +113,43 @@ jobs:
       - name: Gate — only a tracked divergence may be present
         if: always()
         env:
-          # The one divergence known today, tracked as its own todo: the C tree
-          # where the engines disagree about which gates read the public surface.
-          KNOWN_DIFF: ""
+          # Every divergence in this list is tracked work with an owner, and the
+          # gate fails when a listed case stops diverging, so an entry cannot
+          # outlive its reason silently: it is a to-do list with teeth, not a
+          # cover-up. Green here means nothing NEW diverged.
+          #
+          # The C tree was the only entry and is closed: c-public-surface-unread
+          # reads 30/fail [code_substance,test_substance] in both engines on the
+          # scored path, so it is not listed and a return of it would be a new
+          # divergence.
+          #
+          # The five below came from the first real run of this workflow
+          # (dispatch 51895114049, main 4af19e5). They are two decisions, not five
+          # bugs:
+          #
+          # Runner provenance - todo-01MARAZY5H7QZM6Y5SB9WQGQRN. The TypeScript
+          # engine runs a suite with a verifier-owned runner
+          # (/tmp/covenant-verifier-toolchain/node_modules/.bin/jest) and reads a
+          # tree's own evidence declaration; the Rust engine runs the tree's
+          # declared command with no install ("jest: not found", exit 127) and does
+          # not read the declaration. Which engine's semantics this corpus measures
+          # is the open question.
+          #   hatch-honest        declaration path, one layer up
+          #   jest-through-pipe   verifier-supplied runner
+          #   mocha-through-pipe  verifier-supplied runner
+          #
+          # Offline build versus absent toolchain - todo-01MARAZYEHTCMJQ4HFNNT5C8RG.
+          # The TypeScript engine runs `cargo build --offline` on the host, cannot
+          # fetch the dependency, and scores 0/fail; the Rust engine finds no cargo
+          # inside its sandbox and refuses as inconclusive (45). A 0/fail there is a
+          # verdict neither engine earned.
+          #   rust-with-dependency
+          #   rust-broken-build
+          #
+          # Not listed: dotenv-committed, which was a real defect in the Rust
+          # engine's secrets walk (a committed .env was invisible to the gate) and
+          # is fixed in #46 rather than tracked here.
+          KNOWN_DIFF: "hatch-honest,jest-through-pipe,mocha-through-pipe,rust-with-dependency,rust-broken-build"
         run: |
           # Delete first: a file left in the working directory by an earlier step
           # would be read as this run's evidence, which is how a gate passes on
