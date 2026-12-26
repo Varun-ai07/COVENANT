@@ -2827,6 +2827,14 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
         let mut check = step(&interpreter, args);
         if let Some(build) = &plan.build {
             check.binds = build.binds.clone();
+            // The read-only binds travel with the writable ones. A python on a host
+            // outside the sandbox's base binds - a CI runner keeps it under /opt in a
+            // tool cache - is only visible because the plan binds its prefix, and
+            // this step cloned the venv but not the prefix. The compile then died as
+            // "bwrap: execvp .../bin/python: No such file or directory", the build
+            // gate failed for a tree that builds, and the row said the deliverable
+            // did not compile.
+            check.ro_binds = build.ro_binds.clone();
         }
         let run = run_step(&check, root, 120_000);
         return (Some(run.ok), run.stderr.clone());
