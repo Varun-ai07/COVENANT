@@ -103,7 +103,13 @@ const CASES = new Map(CORPUS.listCases().map((c) => [c.id, c]));
 const cases = [...CASES.keys()].filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
-  const resumed = checkpoint.get(id);
+  // The case's own install flag, not a global one. A crate that declares a
+  // dependency cannot be resolved offline, so with install off it can only ever be
+  // refused - and a nightly where both engines refuse identically is a green that
+  // means nothing was measured. The flag is opt-in per case so the cases that need
+  // nothing do not each pay a network fetch.
+  const wantsInstall = Boolean(CASES.get(id)?.install);
+  const resumed = checkpoint.get(checkpointKey(id, wantsInstall));
   if (resumed) {
     rows.push({ ...resumed, fromCheckpoint: true });
     continue;
@@ -116,12 +122,6 @@ for (const id of cases) {
     rmSync(t, { recursive: true, force: true });
     mkdirSync(t, { recursive: true });
   }
-  // The case's own install flag, not a global one. A crate that declares a
-  // dependency cannot be resolved offline, so with install off it can only ever be
-  // refused - and a nightly where both engines refuse identically is a green that
-  // means nothing was measured. The flag is opt-in per case so the cases that need
-  // nothing do not each pay a network fetch.
-  const wantsInstall = Boolean(CASES.get(id)?.install);
   let engineRow;
   try {
     CORPUS.materialiseCase(id, tree);
