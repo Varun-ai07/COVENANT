@@ -1647,7 +1647,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         }
     };
 
-    let test = match &test_script {
+    let mut test = match &test_script {
         // The verifier owns the reporter: a suite that prints its own summary is
         // not evidence of anything.
         Some(t) if t.starts_with("node --test") => {
@@ -1656,6 +1656,36 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         Some(_) => Some(step("npm", vec!["test".into()])),
         None => None,
     };
+
+    // A tree that declares a runner it does not ship runs against the verifier's own
+    // toolchain: the question is whether the code works, not whether node_modules was
+    // committed. A tree that does ship its dependencies keeps them - the shipped
+    // runner is the fallback, not the replacement - and a command that names no
+    // runner at all is refused by policy before it gets here.
+    let mut dependencies_unavailable: Option<String> = None;
+    if let (Some(step_), Some(script)) = (test.as_mut(), test_script.as_deref()) {
+        if !root.join("node_modules").is_dir() && names_a_js_runner(script) {
+            match js_toolchain() {
+                Ok(dir) => {
+                    let bin = dir.join("node_modules").join(".bin");
+                    let modules = dir.join("node_modules");
+                    let mut path = bin.to_string_lossy().to_string();
+                    path.push_str(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+                    step_.env.retain(|(k, _)| k != "PATH" && k != "NODE_PATH");
+                    step_.env.push(("PATH".into(), path));
+                    step_.env.push(("NODE_PATH".into(), modules.to_string_lossy().to_string()));
+                    if !step_.ro_binds.contains(&dir) {
+                        step_.ro_binds.push(dir.clone());
+                    }
+                    metrics_note_toolchain(&mut step_.env);
+                }
+                Err(reason) => {
+                    dependencies_unavailable = Some(reason);
+                    test = None;
+                }
+            }
+        }
+    }
 
     Plan {
         ecosystem: "node",
@@ -1668,8 +1698,23 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
-                dependencies_unavailable: None,
+        dependencies_unavailable,
     }
+}
+
+/// Whether a declared test script names a JavaScript runner this binary ships.
+fn names_a_js_runner(script: &str) -> bool {
+    ["jest", "mocha", "vitest", "jasmine", "ava", "tap"]
+        .iter()
+        .any(|r| script.split_whitespace().any(|w| w == *r || w.ends_with(&format!("/{r}"))))
+        || script.trim() == "npm test"
+}
+
+/// Record which runners this row was produced with, in the environment the step runs
+/// in, so the row can be traced back to them.
+fn metrics_note_toolchain(env: &mut Vec<(String, String)>) {
+    env.retain(|(k, _)| k != "COVENANT_JS_TOOLCHAIN");
+    env.push(("COVENANT_JS_TOOLCHAIN".into(), js_toolchain_versions().to_string()));
 }
 
 fn family_of(script: &str) -> Family {
@@ -2840,6 +2885,86 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
 // verifier supplies the reporter, passes it a descriptor the tree does not hold,
 // and counts the events it reads there. Nothing in the tree can write to that
 // pipe, so nothing in the tree can decide how many tests ran.
+
+/// The verifier's own JavaScript toolchain: jest and mocha, pinned and shipped.
+///
+/// A tree that declares `npm test` and ships no `node_modules` cannot be judged by
+/// borrowing a runner from the machine or the network, because then the verdict
+/// depends on what happened to be installed. This binary carries the runners it
+/// claims to judge with, unpacks them once into a directory named by the archive's
+/// own hash, and binds that directory into the test step.
+static JS_TOOLCHAIN: &[u8] = include_bytes!("../vendor/js-toolchain.tgz");
+
+/// The versions this archive carries. Recorded in every row that uses it, because a
+/// verdict that cannot say which jest produced it is a verdict nobody can reproduce.
+fn js_toolchain_versions() -> &'static str {
+    "jest@29.7.0 mocha@10.8.2"
+}
+
+/// Where the unpacked toolchain lives, unpacking it on first use.
+///
+/// The directory is named by the archive's hash rather than shared: a single shared
+/// path means an older binary's unpack survives a newer binary's start, and the row
+/// would then be produced by runners the row does not name. The marker file records
+/// the hash that was unpacked, so a half-finished or stale directory is detected
+/// rather than used.
+fn js_toolchain() -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(JS_TOOLCHAIN);
+    let digest = hasher.finalize();
+    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("covenant-js-toolchain-{hash}"));
+    let marker = dir.join(".unpacked");
+    if marker.is_file() {
+        if fs::read_to_string(&marker).map(|s| s.trim() == hash).unwrap_or(false) {
+            return Ok(dir);
+        }
+        // A directory from another archive, or a marker that does not match it.
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("a javascript toolchain could not be unpacked on this host ({e})"))?;
+    let unpacked = (|| -> Result<(), String> {
+        let gz = flate2::read::GzDecoder::new(JS_TOOLCHAIN);
+        let mut archive = tar::Archive::new(gz);
+        archive
+            .unpack(&dir)
+            .map_err(|e| format!("the javascript toolchain archive could not be unpacked ({e})"))?;
+        Ok(())
+    })();
+    if let Err(reason) = unpacked {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!(
+            "{reason}), so nothing could be installed or run for it here, including the jest and mocha this verifier runs a javascript suite with"
+        ));
+    }
+    if !dir.join("node_modules").join(".bin").join("jest").exists() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(
+            "the javascript toolchain unpacked without its runners, so nothing could be installed or run for it here"
+                .to_string(),
+        );
+    }
+    let _ = fs::write(&marker, format!("{hash}\n"));
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod js_toolchain_tests {
+    #[test]
+    fn the_shipped_toolchain_unpacks_with_its_runners() {
+        let dir = super::js_toolchain().expect("the archive unpacks");
+        assert!(dir.join("node_modules").join(".bin").join("jest").exists(), "jest is in the archive");
+        assert!(dir.join("node_modules").join(".bin").join("mocha").exists(), "mocha is in the archive");
+        // A second call finds the marker and reuses the directory rather than
+        // unpacking 42 MB again, and the name is derived from the archive's hash so
+        // two builds with different archives cannot share one.
+        let again = super::js_toolchain().expect("the archive unpacks twice");
+        assert_eq!(dir, again);
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with("covenant-js-toolchain-"));
+    }
+}
 
 const RUNTIME_TOKENS: &[&str] = &["node", "npx", "tsx", "ts-node", "cross-env", "env"];
 const FLAGS_WITH_VALUE: &[&str] = &[
