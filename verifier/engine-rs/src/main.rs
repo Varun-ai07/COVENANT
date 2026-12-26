@@ -689,7 +689,24 @@ fn score(job: &Job) -> Result<Result_, String> {
                 go_unbuilt = Some(package.clone());
                 build_gate.detail = format!("{package} did not build: {diagnostic}");
             } else {
-                build_gate.detail = format!("{} -> exit {}", build.label(), run.exit.unwrap_or(-1));
+                // A build that failed without a nameable package still said
+                // something, and dropping it is how go-gin read "go build ./... ->
+                // exit 1" with nothing beside it: a step that fails silently is a
+                // row nobody can diagnose, and the same defect as a reporter that
+                // counts zero and a venv that swallows its failure. Quote the tail.
+                let said = format!("{}{}", run.stdout, run.stderr);
+                let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
+                let from = lines.len().saturating_sub(6);
+                let quoted: String = lines[from..].join(" | ").chars().take(400).collect();
+                build_gate.detail = if quoted.is_empty() {
+                    format!(
+                        "{} -> exit {}, and it printed nothing at all: the step died before it could say why",
+                        build.label(),
+                        run.exit.unwrap_or(-1)
+                    )
+                } else {
+                    format!("{} -> exit {}: {}", build.label(), run.exit.unwrap_or(-1), quoted)
+                };
             }
         } else {
             // An exit code proves a process ran, not that anything was built. A
