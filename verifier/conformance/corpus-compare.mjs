@@ -49,14 +49,24 @@ const head = (() => {
     return "unknown";
   }
 })();
-/** The last recorded row per case, and nothing else: a case measured twice is one row. */
+/**
+ * The last recorded row per case, and nothing else: a case measured twice is one row.
+ *
+ * Keyed on the case id and the install flag together, because the flag changes what
+ * the row means. A row recorded before the flag was honoured describes a tree that
+ * was never installed, and resuming it under a case that now installs reports the
+ * old refusal as this run's measurement.
+ */
+const checkpointKey = (id, wantsInstall) => `${id}|install=${wantsInstall}`;
 const checkpoint = new Map();
 if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
-      if (row && typeof row.case === "string") checkpoint.set(row.case, row);
+      if (row && typeof row.case === "string") {
+        checkpoint.set(checkpointKey(row.case, row.installAsked ?? row.install), row);
+      }
     } catch {
       /* a half-written line from a killed run */
     }
@@ -67,7 +77,13 @@ const CASES = new Map(CORPUS.listCases().map((c) => [c.id, c]));
 const cases = [...CASES.keys()].filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
-  const resumed = checkpoint.get(id);
+  // The case's own install flag, not a global one. A crate that declares a
+  // dependency cannot be resolved offline, so with install off it can only ever be
+  // refused - and a nightly where both engines refuse identically is a green that
+  // means nothing was measured. The flag is opt-in per case so the cases that need
+  // nothing do not each pay a network fetch.
+  const wantsInstall = Boolean(CASES.get(id)?.install);
+  const resumed = checkpoint.get(checkpointKey(id, wantsInstall));
   if (resumed) {
     rows.push({ ...resumed, fromCheckpoint: true });
     continue;
@@ -80,12 +96,6 @@ for (const id of cases) {
     rmSync(t, { recursive: true, force: true });
     mkdirSync(t, { recursive: true });
   }
-  // The case's own install flag, not a global one. A crate that declares a
-  // dependency cannot be resolved offline, so with install off it can only ever be
-  // refused - and a nightly where both engines refuse identically is a green that
-  // means nothing was measured. The flag is opt-in per case so the cases that need
-  // nothing do not each pay a network fetch.
-  const wantsInstall = Boolean(CASES.get(id)?.install);
   let engineRow;
   try {
     CORPUS.materialiseCase(id, tree);
@@ -95,6 +105,9 @@ for (const id of cases) {
       score: r.score,
       band: r.band,
       failed: (r.gates ?? []).filter((g) => !g.passed).map((g) => g.id),
+      // An install step that ran and exited 0 is an install that happened. The
+      // flag says what was asked for; this says what the engine did about it.
+      installs: (r.commands ?? []).filter((c) => c.step === "install" && c.exitCode === 0).length,
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -111,6 +124,7 @@ for (const id of cases) {
       score: got.verdict.score,
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
+      installs: Number(got.metrics?.install_steps ?? 0),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -121,7 +135,22 @@ for (const id of cases) {
     engineRow.score === binRow.score &&
     engineRow.band === binRow.band &&
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed);
-  const row = { case: id, same, install: wantsInstall, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const installSteps = { engine: engineRow.installs ?? 0, binary: binRow.installs ?? 0 };
+  // `install` is what happened, `installAsked` is what the case asked for. A case
+  // with install:true and nothing to install reports zero steps rather than a
+  // claim, and the two sides are recorded apart so a row where only one engine
+  // installed is visible instead of reading as agreement.
+  const row = {
+    case: id,
+    same,
+    install: installSteps.engine + installSteps.binary > 0,
+    installAsked: wantsInstall,
+    installSteps,
+    engine: engineRow,
+    binary: binRow,
+    recordedAt: new Date().toISOString(),
+    head,
+  };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -133,11 +162,18 @@ const source = (r) => {
   const at = r.head ? (r.head === head ? `${r.head} (same commit)` : `${r.head} (different commit)`) : "unrecorded commit";
   return `REPLAY ${when} @${r.head ?? "?"} ${r.head === head ? "(same commit)" : "(other commit)"}`;
 };
-console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
-console.log("-".repeat(150));
+/** installs that ran, engine/binary; a skew is called out rather than averaged. */
+const inst = (r) => {
+  const s = r.installSteps;
+  if (!s) return "?";
+  const skew = s.engine !== s.binary ? " SKEW" : "";
+  return `${s.engine}/${s.binary}${skew}`;
+};
+console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("install", 12)} ${pad("source", 52)} engine / binary`);
+console.log("-".repeat(165));
 for (const r of rows) {
   const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
-  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(inst(r), 12)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);
