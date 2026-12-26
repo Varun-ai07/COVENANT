@@ -91,6 +91,28 @@ const mustFail = (gate) => (result) => {
   return { ok: true, note: summarise(result) };
 };
 
+/** fail on the named gate, and the build output has to hold a compiler diagnostic. */
+const mustFailWithCompilerDiagnostic = (gate) => (result) => {
+  const base = mustFail(gate)(result);
+  if (!base.ok) return base;
+  const seen = result.metrics?.build_diagnostic;
+  if (seen !== "compiler") {
+    return { ok: false, note: `${base.note}; build_diagnostic=${seen ?? "missing"}, expected compiler` };
+  }
+  return { ok: true, note: `${base.note}; build_diagnostic=compiler` };
+};
+
+/** fail on the named gate, and the build died on a wall rather than a diagnostic. */
+const mustFailWithEnvironmentDiagnostic = (gate) => (result) => {
+  const base = mustFail(gate)(result);
+  if (!base.ok) return base;
+  const seen = result.metrics?.build_diagnostic;
+  if (seen !== "environment") {
+    return { ok: false, note: `${base.note}; build_diagnostic=${seen ?? "missing"}, expected environment` };
+  }
+  return { ok: true, note: `${base.note}; build_diagnostic=environment` };
+};
+
 const mustPass = (result) => {
   if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
   return { ok: true, note: summarise(result) };
@@ -1690,7 +1712,30 @@ add("lanes", "rust-with-dependency", "pass: a crate with a real dependency build
 
 add("lanes", "rust-broken-build", "fail on build: a crate that does not compile", (dir) => {
   tree(dir, rustCrate(RUST_HONEST.replace("    values.iter().sum()", '    "not an int"')));
-}, mustFail("build"), { install: true, skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
+}, mustFailWithCompilerDiagnostic("build"), { install: true, skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
+
+/**
+ * A build that cannot run at all, which is not the same failure as a build that ran
+ * and was rejected.
+ *
+ * Cargo needs to create its target directory, and the tree ships a plain file under
+ * that name, so the build dies before a compiler sees the source. That is the
+ * portable form of the read-only-CARGO_HOME wall: the output names a filesystem, not
+ * a source location, and the discriminator has to say so. Without this case
+ * "environment" would be a branch the corpus never reaches - a value believed right
+ * because it was written, which is the defect this project has found most often.
+ */
+add(
+  "lanes",
+  "rust-build-cannot-start",
+  "fail on build: the build cannot create its target directory, so no compiler ran",
+  (dir) => {
+    tree(dir, rustCrateNoDeps(RUST_SUITE));
+    tree(dir, { target: "not a directory\n" });
+  },
+  mustFailWithEnvironmentDiagnostic("build"),
+  { skip: () => (hasCargo() ? null : "cargo is not installed in this environment") }
+);
 
 // ─── third review: runner provenance, skipped tests, build proof, src layout ──
 

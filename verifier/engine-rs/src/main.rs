@@ -673,6 +673,19 @@ fn score(job: &Job) -> Result<Result_, String> {
         let run = run_step(build, &tree, 180_000);
         missing_mounts.extend(run.missing_binds.iter().cloned());
         records.push(record("build", &build.label(), &run));
+        // What a failed build's output is evidence of. A crate that does not compile
+        // and a build that died on a read-only CARGO_HOME produce the same gates, so
+        // the row has to say which happened. A build that passed carries none.
+        let build_output = format!("{}{}", run.stdout, run.stderr);
+        metrics.insert(
+            "build_diagnostic".into(),
+            if run.ok && !run.output_limit {
+                "none".to_string()
+            } else {
+                build_diagnostic(&build_output).to_string()
+            }
+            .into(),
+        );
         if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
         } else if !run.ok {
@@ -3058,6 +3071,34 @@ fn segment_runs_tests(segment: &str) -> bool {
 /// - the compiler is a name, and the tree controls PATH. A Makefile with
 ///   `export PATH := .:$(PATH)` and its own `cc` script satisfies this rule with no
 ///   compiler at all. The sandbox is the boundary here, not this check.
+/// Whether a failed build's output holds a compiler diagnostic or only a wall.
+///
+/// A compiler diagnostic names a source location; an environment failure - a
+/// read-only CARGO_HOME, an unwritable target directory, a missing tool - does not.
+/// The rule is deliberately narrow and the same in both engines, so a MATCH on a
+/// failing build means both engines saw the same kind of failure.
+fn build_diagnostic(output: &str) -> &'static str {
+    if output.trim().is_empty() {
+        return "none";
+    }
+    let rustc_span = output.lines().any(|l| l.trim_start().starts_with("--> "));
+    for line in output.lines() {
+        if line.contains(" - error TS") {
+            return "compiler";
+        }
+        if line.contains(": error:") || line.contains(": fatal error:") {
+            return "compiler";
+        }
+        if line.starts_with("error[") {
+            return "compiler";
+        }
+        if rustc_span && line.starts_with("error: ") {
+            return "compiler";
+        }
+    }
+    "environment"
+}
+
 fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
     let Ok(text) = fs::read_to_string(root.join("Makefile")) else {
         return false;
