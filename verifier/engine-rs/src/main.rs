@@ -725,6 +725,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     // hands it a pipe the tree does not hold, and counts what arrives there; a
     // project that prints its own summary has printed nothing.
     let mut test_step = plan.test.clone();
+    // The verifier runs the runner itself with a structured reporter when the tree
+    // ships no dependencies, so the command that ran is not literally the one the
+    // tree declared. Recorded here so a reader comparing the row with the tree's
+    // package.json knows why the output does not match what the tree asked for.
+    if let Some((_, said)) = test_step
+        .as_ref()
+        .and_then(|t| t.env.iter().find(|(k, _)| k == "COVENANT_REPORTER_SUBSTITUTED"))
+    {
+        metrics.insert("reporter_substituted".into(), said.clone().into());
+    }
     let mut refused: Option<String> = None;
     let mut executed: usize = 0;
     let mut failed_tests: usize = 0;
@@ -1436,6 +1446,12 @@ enum Family {
     /// tests passed counted as zero executed - and the engine said 3 while the
     /// binary said 0 on the same output.
     Cargo,
+    /// `jest --json`: the runner's own machine-readable report, not its printed
+    /// summary. The tree can print anything; it cannot make jest report tests that
+    /// jest did not run.
+    JestJson,
+    /// `mocha --reporter json`, the same rule for the other runner.
+    MochaJson,
     Other,
 }
 
@@ -1663,6 +1679,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     // runner is the fallback, not the replacement - and a command that names no
     // runner at all is refused by policy before it gets here.
     let mut dependencies_unavailable: Option<String> = None;
+    let mut family_override: Option<Family> = None;
     if let (Some(step_), Some(script)) = (test.as_mut(), test_script.as_deref()) {
         if !root.join("node_modules").is_dir() && names_a_js_runner(script) {
             match js_toolchain() {
@@ -1678,6 +1695,37 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                         step_.ro_binds.push(dir.clone());
                     }
                     metrics_note_toolchain(&mut step_.env);
+                    // The count comes from the runner's own report, not from its
+                    // printed summary, so the verifier runs the runner itself with a
+                    // structured reporter. That means the command in the row is not
+                    // literally the tree's command, and the row says so.
+                    if script.split_whitespace().any(|w| w == "jest") {
+                        let mut substituted = step(
+                            &bin.join("jest").to_string_lossy(),
+                            vec!["--json".into(), "--silent".into()],
+                        );
+                        substituted.env = step_.env.clone();
+                        substituted.ro_binds = step_.ro_binds.clone();
+                        *step_ = substituted;
+                        family_override = Some(Family::JestJson);
+                        step_.env.push((
+                            "COVENANT_REPORTER_SUBSTITUTED".into(),
+                            "jest --json, in place of the declared test command".into(),
+                        ));
+                    } else if script.split_whitespace().any(|w| w == "mocha") {
+                        let mut substituted = step(
+                            &bin.join("mocha").to_string_lossy(),
+                            vec!["--reporter".into(), "json".into()],
+                        );
+                        substituted.env = step_.env.clone();
+                        substituted.ro_binds = step_.ro_binds.clone();
+                        *step_ = substituted;
+                        family_override = Some(Family::MochaJson);
+                        step_.env.push((
+                            "COVENANT_REPORTER_SUBSTITUTED".into(),
+                            "mocha --reporter json, in place of the declared test command".into(),
+                        ));
+                    }
                 }
                 Err(reason) => {
                     dependencies_unavailable = Some(reason);
@@ -1689,7 +1737,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
 
     Plan {
         ecosystem: "node",
-        family: family_of(test_script.as_deref().unwrap_or("")),
+        family: family_override.unwrap_or_else(|| family_of(test_script.as_deref().unwrap_or(""))),
         install,
         build,
         test,
@@ -2702,8 +2750,45 @@ fn tally(out: &str, family: Family) -> (usize, usize) {
     match family {
         Family::Pytest => tally_pytest(out),
         Family::Cargo => tally_cargo(out),
+        Family::JestJson => tally_jest_json(out),
+        Family::MochaJson => tally_mocha_json(out),
         _ => tally_tap(out),
     }
+}
+
+/// jest's own report: `numPassedTests` and `numFailedTests` at the root.
+///
+/// The printed summary is the tree's claim; this is the runner's. A tree that prints
+/// "Tests: 3 passed" over a report that says zero is now counted as zero, which is
+/// the whole reason the flag is there.
+fn tally_jest_json(out: &str) -> (usize, usize) {
+    let Some(start) = out.find('{') else { return (0, 0) };
+    let Some(end) = out.rfind('}') else { return (0, 0) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out[start..=end]) else { return (0, 0) };
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    (n("numPassedTests"), n("numFailedTests"))
+}
+
+/// mocha's own report: `stats.passes` and `stats.failures`, or an array of tests.
+fn tally_mocha_json(out: &str) -> (usize, usize) {
+    let Some(start) = out.find('{') else { return (0, 0) };
+    let Some(end) = out.rfind('}') else { return (0, 0) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out[start..=end]) else { return (0, 0) };
+    if let Some(stats) = v.get("stats") {
+        let n = |k: &str| stats.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        return (n("passes"), n("failures"));
+    }
+    let Some(tests) = v.get("tests").and_then(|t| t.as_array()) else { return (0, 0) };
+    let mut pass = 0;
+    let mut fail = 0;
+    for t in tests {
+        match t.get("state").and_then(|s| s.as_str()).unwrap_or("") {
+            "passed" => pass += 1,
+            "failed" => fail += 1,
+            _ => {}
+        }
+    }
+    (pass, fail)
 }
 
 // ─── the build's proof ──────────────────────────────────────
