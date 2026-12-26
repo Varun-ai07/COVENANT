@@ -577,7 +577,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         ));
     }
 
-    let secrets = scan_secrets(&tree, &files);
+    let secrets = scan_secrets(&tree, &secret_files(&tree));
     metrics.insert("secrets".into(), secrets.len().into());
 
     // ── execution: install, build, test ───────────────────────
@@ -5764,6 +5764,23 @@ fn alnum_run(line: &str, at: usize, min: usize) -> Option<String> {
 
 /// Every live credential in the tree, by file and line. The matched value is
 /// never repeated back: the report names where the leak is, not what it is.
+/// The file list the secrets gate reads.
+///
+/// Not the scorer's list. The scoring walk skips every entry whose name starts
+/// with a dot, which is how it keeps `.git` out of the counts - and it is also how
+/// `.env` stayed out of this gate, so a tree that commits a live key scored
+/// 88/pass with the detail "no live credential patterns in the tree". A committed
+/// dotfile is the case the gate exists for, so the gate reads the whole tree and
+/// the scanner filters what it reads: the paths a deliverable ships, minus the
+/// directories that are build output or version control rather than content.
+///
+/// It is one function rather than an argument at the call site so the tests read
+/// the same list the scorer does. The defect this fixes was two lists disagreeing
+/// about which files exist.
+fn secret_files(root: &Path) -> Vec<String> {
+    walk_all(root)
+}
+
 fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
     let mut hits = Vec::new();
     for rel in files {
@@ -5771,7 +5788,10 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
         if [".md", ".markdown", ".rst", ".txt", ".lock", ".example", ".sample", ".template"].iter().any(|e| lower.ends_with(e)) {
             continue;
         }
-        if ["node_modules/", "dist/", "build/", ".covenant/", "venv/", ".venv/"].iter().any(|p| rel.starts_with(p)) {
+        if ["node_modules/", "dist/", "build/", ".covenant/", "venv/", ".venv/", ".git/", "target/", "coverage/", ".next/"]
+            .iter()
+            .any(|p| rel.starts_with(p))
+        {
             continue;
         }
         let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
@@ -6159,7 +6179,9 @@ mod secrets_tests {
 
     fn scan(dir: &str) -> Vec<SecretHit> {
         let root = Path::new(dir);
-        scan_secrets(root, &walk(root))
+        // The same list the scorer passes, so a walk that loses a file fails here
+        // rather than passing a test that reads its own list.
+        scan_secrets(root, &secret_files(root))
     }
 
     #[test]
@@ -6167,6 +6189,29 @@ mod secrets_tests {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../calibration/fixtures/planted-secret");
         let hits = scan(root);
         assert!(!hits.is_empty(), "the planted credential in the calibration fixture must be found");
+    }
+
+    /// A committed `.env` is the case the secrets gate exists for.
+    ///
+    /// It was not caught: the gate read the same file list the scorer walks, and
+    /// that walk skips every dot-named entry to keep `.git` out, so `.env` never
+    /// reached the scanner. The corpus case `dotenv-committed` is this tree, and
+    /// the binary scored it 88/pass with the gate detail "no live credential
+    /// patterns in the tree" while the key sat at the root.
+    #[test]
+    fn a_committed_dotenv_is_a_credential() {
+        let dir = std::env::temp_dir().join("covenant-dotenv-secret-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Built by concatenation, the way the corpus builds its fixture: a literal
+        // that shaped would be pushed as a credential and blocked by the host's own
+        // secret scanning, which is the right behaviour for a real key.
+        let key = format!("STRIPE_SECRET_KEY={}{}\n", "sk_", "live_51H8xQ2eZvKYlo2C9pQrStUvW");
+        fs::write(dir.join(".env"), key).unwrap();
+        let hits = scan(dir.to_str().unwrap());
+        assert!(!hits.is_empty(), "a committed .env is a credential, and the gate did not see it");
+        assert_eq!(hits[0].path, ".env");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
