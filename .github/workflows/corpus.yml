@@ -153,6 +153,15 @@ jobs:
           # An empty list is not the absence of a check: a new divergence still fails
           # the gate by name, and a listed row that resolves still fails it until the
           # list is updated.
+          # The rust rows are measured now, not refused - on a runner that ships
+          # cargo. The harness passes each case's own install flag, so there
+          # rust-with-dependency fetches itoa and is judged (88/pass in both
+          # engines) and rust-broken-build fails on its build (9/fail in both).
+          # That is conditional on the image: this workflow installs go, python and
+          # a C toolchain and takes Rust from the runner image, so on an image
+          # without cargo both rows read 45/inconclusive again while this note still
+          # claimed verdicts. A note that is true only under a condition it does not
+          # state is the defect, so the condition is in the sentence.
           KNOWN_DIFF: ""
         run: |
           # Delete first: a file left in the working directory by an earlier step
