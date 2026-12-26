@@ -900,7 +900,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     let (real_assertions, test_cases, empty_files, coupled_files, test_files) = test_substance(&tree, &files);
     let source_loc = logic_lines(&tree, &files, false);
     let source_files_v: Vec<String> = files.iter().filter(|f| is_source(f) && !is_test(f)).cloned().collect();
-    let test_files_v: Vec<String> = files.iter().filter(|f| is_test(f)).cloned().collect();
+    let test_files_v: Vec<String> = files.iter().filter(|f| is_test(f) || rust_inline_tests(&tree, f)).cloned().collect();
     let source_files = source_files_v.len();
     let reviewable_loc = callable_logic_lines(&tree, &source_files_v);
     // The surface the suite is about: measured once, read by test_substance and
@@ -3404,6 +3404,22 @@ fn is_source(rel: &str) -> bool {
     EXTS.contains(&ext.as_str())
 }
 
+/// A Rust crate keeps its tests inline, under `#[cfg(test)]`, so a `.rs` file that
+/// carries one is a test file.
+///
+/// The TypeScript engine has read this shape since it grew a cargo plan
+/// (`isTestFile(f) || (f.endsWith(".rs") && content.includes("#[cfg(test)]"))`).
+/// Without it the binary counted zero test files on a crate whose three tests passed
+/// and the engine counted one, so the two disagreed about a tree both of them had
+/// just run - a divergence the corpus could not see while it ran every case with
+/// install: false.
+fn rust_inline_tests(root: &Path, rel: &str) -> bool {
+    if !rel.ends_with(".rs") {
+        return false;
+    }
+    read_text(&root.join(rel)).map(|text| text.contains("#[cfg(test)]")).unwrap_or(false)
+}
+
 fn is_test(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let by_name = [".test.", ".spec."].iter().any(|m| name.contains(m) && is_source(rel))
@@ -5628,7 +5644,7 @@ fn imports_own_code(root: &Path, rel: &str, text: &str) -> bool {
 }
 
 fn test_substance(root: &Path, files: &[String]) -> (usize, usize, usize, usize, usize) {
-    let tests: Vec<&String> = files.iter().filter(|f| is_test(f)).collect();
+    let tests: Vec<&String> = files.iter().filter(|f| is_test(f) || rust_inline_tests(root, f)).collect();
     let mut assertions = 0;
     let mut cases = 0;
     let mut empty = 0;
@@ -6360,6 +6376,24 @@ mod tests {
             assert!(is_callable_start("default (t) {", ext), "{ext}: a method named default is still a start");
             assert_eq!(callable_names("default (t) {\n}\n", "src/x.js"), vec!["default".to_string()]);
         }
+    }
+
+    /// A Rust file with an inline test module is a test file, as it is to the engine.
+    ///
+    /// The two disagreed about a crate both of them had just run: the TypeScript
+    /// engine counted one test file and the binary counted none, because Rust keeps
+    /// its unit tests inside `src/lib.rs` rather than in a file named after them.
+    #[test]
+    fn a_rust_file_with_an_inline_test_module_is_a_test_file() {
+        let dir = std::env::temp_dir().join("covenant-rust-inline-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn one() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it() { assert_eq!(1, 1); }\n}\n").unwrap();
+        fs::write(dir.join("src/plain.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+        assert!(rust_inline_tests(&dir, "src/lib.rs"), "an inline test module makes the file a test file");
+        assert!(!rust_inline_tests(&dir, "src/plain.rs"), "and a file without one is not");
+        assert!(!rust_inline_tests(&dir, "src/lib.ts"), "only for Rust files");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// libtest's summary is a tally, and it used to be read by the TAP reader.
