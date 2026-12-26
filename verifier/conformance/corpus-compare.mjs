@@ -67,7 +67,14 @@ const checkpointKey = (id, wantsInstall) => `${id}|install=${Boolean(wantsInstal
  * a command that ran and returned non-zero are three different defects that produce
  * that one line, and the engine already knows which one it was.
  */
-const firstRefusalCode = (refusals) => (Array.isArray(refusals) && refusals[0]?.code) || null;
+const firstRefusalCode = (refusals) => {
+  const codes = (Array.isArray(refusals) ? refusals : []).map((r) => r?.code).filter(Boolean);
+  // `toolchain_integrity` is pushed on every scored run that has a test command: it
+  // is a limitation notice, not a refusal, so it cannot say why this row differs.
+  // Printing it first made a python row look refused for a reason every honest tree
+  // shares - the instrument repeating the defect it exists to expose.
+  return codes.find((code) => code !== "toolchain_integrity") ?? null;
+};
 const firstFailedDetail = (gates) => {
   const gate = (gates ?? []).find((g) => !g.passed);
   if (!gate) return null;
