@@ -165,3 +165,27 @@ test("a module keyword does not make a wrapped line a definition", () => {
         assert.equal(starts("static class (", ext), 1, `a real modifier still names a wrapped method in ${ext}`);
     }
 });
+/**
+ * `default` is reserved in JavaScript, and the reserved list was missing it.
+ *
+ * `export default (` is not a definition in any reading. `export default` takes an
+ * expression, so the `(` after it opens a parenthesised expression rather than a
+ * parameter list, and a module keyword cannot sit in the type position of a
+ * signature. The counter already refused the line - no shape names it - while the
+ * scan counted it, because the wrapped signature shape reads `export` as a return
+ * type and `default` as the name, and `default` was not in the list that says
+ * which words cannot be one. It is now, which is where `export` already was.
+ *
+ * `default (t) {` is the control: a JavaScript method may be named `default`, so
+ * the bare shape must keep naming and starting it.
+ */
+test("a reserved word cannot be the name after a type, wrapped or not", () => {
+    for (const ext of [".js", ".ts"]) {
+        assert.equal(starts("export default (", ext), 0, `\`export default (\` is not a start in ${ext}`);
+        assert.deepEqual(names("export default (", ext), [], `\`export default (\` names nothing in ${ext}`);
+        assert.equal(starts("export default function foo () {", ext), 1, `an exported default function is still a start in ${ext}`);
+        assert.deepEqual(names("export default function foo () {", ext), ["foo"], `an exported default function keeps its name in ${ext}`);
+        assert.equal(starts("default (t) {", ext), 1, `a method named default is still a start in ${ext}`);
+        assert.deepEqual(names("default (t) {", ext), ["default"], `a method named default keeps its name in ${ext}`);
+    }
+});

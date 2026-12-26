@@ -4695,6 +4695,17 @@ function definitionShapes(ext: string): readonly DefinitionShape[] {
  * a sentence; listing the strict-mode words would hide the definitions a sloppy
  * script may write, and that costs a definition. The over-count is the side this
  * table takes.
+ *
+ * `default` is in the list for the rule above rather than as an exception to it:
+ * it is reserved in a sloppy script too. It was missing, and the gap was not
+ * theoretical. The scan's wrapped signature shape reads a line ending at `(` as
+ * `TYPE NAME (` when a word sits before the name, so `export default (` read
+ * `export` as a type and `default` as the name and counted a callable start that
+ * the counter - which has no shape for the line - refused. `export default` takes
+ * an expression, so the `(` there opens a parenthesised expression, never a
+ * parameter list, and no definition is at that line in any reading. A method
+ * named `default` is still a method: the bare shape asks a different table, and
+ * `default (t) {` keeps naming and starting.
  */
 const JS_RESERVED_NAMES: readonly string[] = [
   "function",
@@ -4707,6 +4718,7 @@ const JS_RESERVED_NAMES: readonly string[] = [
   "import",
   "export",
   "extends",
+  "default",
 ];
 
 /**

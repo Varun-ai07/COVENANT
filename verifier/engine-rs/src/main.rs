@@ -3924,9 +3924,19 @@ fn name_before_brace(c: &[char], i: usize) -> Option<String> {
 /// a sentence; listing the strict-mode words would hide the definitions a sloppy
 /// script may write, and that costs a definition. The over-count is the side this
 /// table takes.
+///
+/// `default` is in the list for that rule rather than as an exception to it: it is
+/// reserved in a sloppy script too. It was missing, and the gap was not
+/// theoretical. The scan's wrapped signature branch reads a line ending at `(` as
+/// `TYPE NAME (` when a word sits before the name, so `export default (` read
+/// `export` as a return type and `default` as the name and counted a callable start
+/// the counter refused. `export default` takes an expression, so the `(` there opens
+/// a parenthesised expression, never a parameter list. A method named `default` is
+/// still a method: the bare shape asks a different table, and `default (t) {` keeps
+/// naming and starting.
 const JS_RESERVED_NAMES: &[&str] = &[
     "function", "class", "const", "var", "delete", "typeof", "instanceof", "import", "export",
-    "extends",
+    "extends", "default",
 ];
 
 /// C's reserved words `const`, `static`, `volatile`, `inline`, `register`, `auto`,
@@ -5961,6 +5971,28 @@ mod tests {
         assert!(is_callable_start("static class (", "js"));
         assert!(is_callable_start("static (t) {", "js"));
         assert!(is_callable_start("export const f = () => {", "js"));
+    }
+
+    /// `default` is reserved in JavaScript, and the reserved list was missing it.
+    ///
+    /// `export default (` is not a definition in any reading: `export default` takes
+    /// an expression, so the `(` opens a parenthesised expression rather than a
+    /// parameter list. The counter already refused the line while the scan counted
+    /// it, because the wrapped signature branch reads `export` as a return type and
+    /// `default` as the name, and `default` was not in the list that says which words
+    /// cannot be one. It is now, which is where `export` already was.
+    ///
+    /// `default (t) {` is the control: a JavaScript method may be named `default`,
+    /// so the bare shape must keep naming and starting it.
+    #[test]
+    fn a_reserved_word_cannot_name_a_wrapped_signature() {
+        for ext in ["js", "ts"] {
+            assert!(!is_callable_start("export default (", ext), "{ext}: export default ( is not a start");
+            assert!(callable_names("export default (\n", "src/x.js").is_empty(), "export default ( names nothing");
+            assert!(is_callable_start("export default function foo () {", ext), "{ext}: an exported default function is still a start");
+            assert!(is_callable_start("default (t) {", ext), "{ext}: a method named default is still a start");
+            assert_eq!(callable_names("default (t) {\n}\n", "src/x.js"), vec!["default".to_string()]);
+        }
     }
 
     /// The two scored trees, read directly by this engine.
