@@ -3232,7 +3232,7 @@ fn expand_globs(root: &Path, patterns: &[String]) -> Vec<String> {
 /// One command in a script: a recognised runner, or a runtime pointed straight at
 /// test files (`tsx test/a.test.ts`), which is how a project runs a suite it has
 /// not put behind a runner of its own.
-fn segment_runs_tests(segment: &str) -> bool {
+fn segment_runs_tests(segment: &str, root: &Path) -> bool {
     let tokens: Vec<&str> = segment.split_whitespace().filter(|t| !t.is_empty()).collect();
     let Some(first) = tokens.first() else { return false };
     // Skip runtime tokens and the flags that belong to them.
@@ -3259,9 +3259,24 @@ fn segment_runs_tests(segment: &str) -> bool {
             files.push(token);
             i += 1;
         }
+        // A runtime pointed at one of the tree's own scripts is the declared shape:
+        // `node ./run-suite.mjs` names node, which is recognised, and the script is
+        // the tree's code. The policy executes it rather than refusing it, and the
+        // declaration in package.json is what makes it declared rather than guessed.
+        if files.len() == 1 && is_tree_script(files[0], root) {
+            return true;
+        }
         return !files.is_empty() && files.iter().all(|f| is_test_file(f) || glob_names_test_files(f));
     }
     false
+}
+
+/// Whether a token names a script that is in the tree, so running it runs the tree's
+/// own code rather than something the sandbox would have to fetch.
+fn is_tree_script(token: &str, root: &Path) -> bool {
+    let path = token.trim_start_matches("./");
+    let looks_like_a_script = ["js", "mjs", "cjs"].iter().any(|e| path.ends_with(&format!(".{e}")));
+    looks_like_a_script && root.join(path).is_file()
 }
 
 /// Whether a glob names test files by directory and extension, as test/*.ts does.
@@ -3374,7 +3389,7 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     }
     if !segments
         .iter()
-        .all(|s| segment_runs_tests(s) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
+        .all(|s| segment_runs_tests(s, root) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
     {
         return None;
     }
