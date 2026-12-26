@@ -123,20 +123,20 @@ jobs:
           # scored path, so it is not listed and a return of it would be a new
           # divergence.
           #
-          # The five below came from the first real run of this workflow (dispatch
+          # The three below came from the first real run of this workflow (dispatch
           # 51895114049, main 4af19e5) and reproduce locally with identical rows.
           # The reasons are the engines' own refusal documents, read from the
-          # binary's output, not inferred from the scores. They are three defects
-          # and two of them are the same one twice:
+          # binary's output, not inferred from the scores. Two of them are the same
+          # question asked twice, and the third is the make-recipe shape of it:
           #
-          # 1. The Rust engine cannot score a Rust tree at all - todo-01MARBMHZMM1XAWHAS6RKXBSJY.
-          #    Any tree with a Cargo.toml gets plan.unsupported = "cargo" and the
-          #    refusal ecosystem_not_supported: "this verifier has no build or test
-          #    plan for cargo, so it cannot judge this tree; it is not scored rather
-          #    than failed", band inconclusive, no gates. The TypeScript engine has a
-          #    cargo plan and runs it. So this is not a disagreement about a build;
-          #    one engine has no opinion and the other does.
-          #      rust-with-dependency, rust-broken-build
+          # 1. Rust is scored now, and both rust cases are out of this list. The
+          #    binary carries a cargo plan (todo-01MARBMHZMM1XAWHAS6RKXBSJY): the
+          #    toolchain is resolved on the host, CARGO_HOME is verifier-owned, the
+          #    fetch has the network and build/test run offline. A crate that
+          #    declares dependencies in a run that does not install them is refused
+          #    by name - dependencies_unavailable - rather than recorded as a build
+          #    failure, in both engines, so the pair reads MATCH 45/inconclusive
+          #    where it used to read 0/fail against 45/inconclusive.
           #
           # 2. The Rust engine supplies no test runner, so a suite that needs one
           #    gets exit 127 - todo-01MARAZY5H7QZM6Y5SB9WQGQRN. The tree's own
@@ -158,7 +158,7 @@ jobs:
           # Not listed: dotenv-committed. That one was a real defect in the Rust
           # engine's secrets walk - a committed .env never reached the gate - and it
           # is fixed in #46 rather than tracked here.
-          KNOWN_DIFF: "hatch-honest,jest-through-pipe,mocha-through-pipe,rust-with-dependency,rust-broken-build"
+          KNOWN_DIFF: "hatch-honest,jest-through-pipe,mocha-through-pipe"
         run: |
           # Delete first: a file left in the working directory by an earlier step
           # would be read as this run's evidence, which is how a gate passes on

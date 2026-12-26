@@ -593,6 +593,17 @@ fn score(job: &Job) -> Result<Result_, String> {
             ),
         ));
     }
+    if let Some(reason) = &plan.dependencies_unavailable {
+        // The plan is real and the toolchain is here; what is missing is the
+        // network this run does not have. A build that could not be attempted is
+        // not a build that failed.
+        return Ok(inconclusive(
+            job,
+            &tree,
+            "dependencies_unavailable",
+            &format!("this tree cannot be built or tested in this run: {reason}; it is not scored rather than failed"),
+        ));
+    }
     if let Some(ecosystem) = &plan.unsupported {
         // Say so, and do not score it: a fail band here would be this verifier's
         // gap blamed on the worker.
@@ -609,6 +620,10 @@ fn score(job: &Job) -> Result<Result_, String> {
     // An environment the verifier could not reproduce is not the worker's
     // failure: the run is undetermined, whatever the gates say.
     let mut environment_error: Option<String> = None;
+    // A mount this run needs and the host does not have. Collected rather than
+    // ignored: the alternative was bwrap aborting with "Can't find source path",
+    // which every gate then read as a project that does not build.
+    let mut missing_mounts: Vec<String> = Vec::new();
     if let Some(spec) = &plan.rejected_spec {
         environment_error = Some(format!(
             "dependency spec `{spec}` is not a bare package name, so it was not installed; the run cannot prove the suite"
@@ -618,6 +633,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     let mut install_steps = 0;
     for install in &plan.install {
         let run = run_step(install, &tree, 240_000);
+        missing_mounts.extend(run.missing_binds.iter().cloned());
         records.push(record("install", &install.label(), &run));
         if !run.namespaced {
             environment_error = Some(
@@ -655,6 +671,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     if let Some(build) = &plan.build {
         let before = snapshot(&tree);
         let run = run_step(build, &tree, 180_000);
+        missing_mounts.extend(run.missing_binds.iter().cloned());
         records.push(record("build", &build.label(), &run));
         if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
@@ -776,6 +793,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         None => match &test_step {
             Some(test) => {
                 let run = run_step(test, &tree, 300_000);
+                missing_mounts.extend(run.missing_binds.iter().cloned());
                 records.push(record("test", &test.label(), &run));
                 if plan.family == Family::GoJson {
                     let mut t = tally_go_json(&run.stdout);
@@ -1046,6 +1064,12 @@ fn score(job: &Job) -> Result<Result_, String> {
     // measured.
     let unevaluated = gates.iter().any(|g| !g.evaluated);
     let judged_all_pass = gates.iter().filter(|g| g.evaluated).all(|g| g.passed);
+    if !missing_mounts.is_empty() && environment_error.is_none() {
+        environment_error = Some(format!(
+            "a directory this run must mount is missing on this host ({}), so its commands could not run in a namespace",
+            missing_mounts.join(", ")
+        ));
+    }
     let (band, score) = if let Some(reason) = &environment_error {
         metrics.insert("environment_error".into(), reason.clone().into());
         (Band::Inconclusive, INCONCLUSIVE_SCORE)
@@ -1406,6 +1430,12 @@ enum Family {
     /// `go test -json`: one event per test, so a name, a skip and a package that
     /// never compiled are each readable instead of guessed from a summary line.
     GoJson,
+    /// `cargo test`: libtest prints one `test NAME ... ok` line per test and a
+    /// `test result: ok. 3 passed; 0 failed` summary. Without this arm the tally
+    /// read the TAP reader, which looks for `# pass N`, so a crate whose three
+    /// tests passed counted as zero executed - and the engine said 3 while the
+    /// binary said 0 on the same output.
+    Cargo,
     Other,
 }
 
@@ -1422,6 +1452,10 @@ struct Plan {
     unsupported: Option<String>,
     /// An ecosystem it can build, but the toolchain is not on this host.
     missing_toolchain: Option<String>,
+    /// A plan that exists but cannot be attempted in this run: a crate that
+    /// declares dependencies, in a run that does not install them. The tree is
+    /// not at fault and neither is the toolchain, so it is not a failure.
+    dependencies_unavailable: Option<String>,
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -1461,6 +1495,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 rejected_spec: None,
                 unsupported: None,
                 missing_toolchain: None,
+                dependencies_unavailable: None,
             };
         }
     }
@@ -1470,8 +1505,10 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     if files.iter().any(|f| f == "go.mod") {
         return go_plan(root, allow_install);
     }
+    if files.iter().any(|f| f == "Cargo.toml") {
+        return cargo_plan(root, allow_install);
+    }
     for (file, name) in [
-        ("Cargo.toml", "cargo"),
         ("pom.xml", "maven"),
         ("build.gradle", "gradle"),
         ("build.gradle.kts", "gradle"),
@@ -1492,6 +1529,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 rejected_spec: None,
                 unsupported: Some(name.to_string()),
                 missing_toolchain: None,
+                dependencies_unavailable: None,
             };
         }
     }
@@ -1506,6 +1544,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1577,6 +1616,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                     rejected_spec: None,
                     unsupported: None,
                     missing_toolchain: None,
+                dependencies_unavailable: None,
                 };
             }
         }
@@ -1628,6 +1668,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1722,6 +1763,190 @@ fn python_test_deps(root: &Path) -> (Vec<String>, Option<String>) {
 /// The go toolchain on the host, resolved and mounted the way node's directory
 /// is: a toolchain under /usr/local is not on the sandbox PATH, and a build step
 /// that cannot find its compiler is not the worker's fault.
+/// Where cargo is, on this host.
+///
+/// `~/.cargo/bin` is not on the default PATH and that is where a rustup install
+/// lives, so the shell is asked first and the two CI layouts are the fallback. The
+/// TypeScript engine resolves it the same way, for the same reason: on a machine
+/// where a crate builds, both engines have to find the toolchain, or one of them
+/// reports a project that does not build.
+fn cargo_toolchain() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Ask the shell first, exactly as the go resolver does: a bare "cargo" that
+    // runs is a name, not a path, and a name has no parent directory to bind. The
+    // two CI layouts are the fallback.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(out) = std::process::Command::new("sh").arg("-c").arg("command -v cargo").output() {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !path.is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    candidates.push(PathBuf::from(format!("{home}/.cargo/bin/cargo")));
+    candidates.push(PathBuf::from("/usr/local/cargo/bin/cargo"));
+    for candidate in candidates {
+        if let Ok(out) = std::process::Command::new(&candidate).arg("--version").output() {
+            if out.status.success() {
+                // Not canonicalized, deliberately: a rustup install makes `cargo` a
+                // symlink to `rustup`, and resolving it runs rustup under its own
+                // name, where `cargo fetch` parses as `rustup fetch` and fails with
+                // "invalid value 'fetch' for '[+toolchain]'". The shim's name is
+                // part of how the toolchain is selected.
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a crate names any dependency at all.
+///
+/// Read from the manifest, not from cargo's output. A crate that declares a
+/// dependency cannot be built offline with an empty CARGO_HOME, and that is a fact
+/// about the run rather than about the tree - so it belongs in a refusal the plan
+/// can carry, not in a string match on a compiler's prose. The sections that can
+/// pull a crate in are the dependency sections and the target-specific ones; a
+/// `[dependencies.foo]` table counts as one entry, which is what `contains('=')`
+/// below would miss, so the table form is caught by its header.
+fn crate_declares_dependencies(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join("Cargo.toml")) else { return false };
+    let mut in_deps = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_deps = line.starts_with("[dependencies")
+                || line.starts_with("[dev-dependencies")
+                || line.starts_with("[build-dependencies")
+                || (line.starts_with("[target.") && line.contains("dependencies"));
+            // `[dependencies.foo]` is a dependency by its header alone.
+            if in_deps && line.starts_with("[dependencies.") || line.starts_with("[dev-dependencies.") || line.starts_with("[build-dependencies.") {
+                return true;
+            }
+            continue;
+        }
+        if in_deps {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cargo, planned the way go is planned: a verifier-owned cache outside the tree,
+/// the toolchain's own directories bound read-only, and the network only on the
+/// fetch.
+///
+/// The dependency question comes first. `cargo build --offline` against an empty
+/// CARGO_HOME cannot resolve a single crate, and recording that as a build failure
+/// is a verdict neither engine earned - so a crate that declares dependencies in a
+/// run that does not install them is refused by name instead.
+fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
+    let refusal = |reason: String| Plan {
+        ecosystem: "rust",
+        family: Family::Cargo,
+        install: Vec::new(),
+        build: None,
+        test: None,
+        build_script: None,
+        test_script: None,
+        rejected_spec: None,
+        unsupported: None,
+        missing_toolchain: None,
+        dependencies_unavailable: Some(reason),
+    };
+    let Some(cargo) = cargo_toolchain() else {
+        return Plan {
+            ecosystem: "rust",
+            family: Family::Cargo,
+            install: Vec::new(),
+            build: None,
+            test: None,
+            build_script: None,
+            test_script: None,
+            rejected_spec: None,
+            unsupported: None,
+            missing_toolchain: Some("cargo".into()),
+            dependencies_unavailable: None,
+        };
+    };
+    let deps = crate_declares_dependencies(root);
+    if deps && !allow_install {
+        return refusal("it declares dependencies, and this run does not fetch them, so no crate could be resolved offline".into());
+    }
+    // cargo runs rustc from PATH, and rustup keeps both shims in one directory: the
+    // toolchain is the directory, not the binary. Inside the sandbox HOME is empty,
+    // so RUSTUP_HOME has to be named or the proxy cannot choose a toolchain.
+    let bin_dir = cargo.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+    // An empty RUSTUP_HOME is worse than an unset one: it becomes a bind of the
+    // empty path, and bwrap refuses the whole run with "Can't find source path",
+    // which reads as a project that does not build.
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        // And a path that is set but absent is worse still: it goes into ro_binds
+        // and bwrap aborts the run with "Can't find source path", which reads as a
+        // project that does not build.
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            let home = std::env::var("HOME").ok()?;
+            let dir = PathBuf::from(home).join(".rustup");
+            dir.is_dir().then_some(dir)
+        });
+    let cargo_home = std::env::temp_dir().join("covenant-cargo");
+    let _ = fs::create_dir_all(cargo_home.join("registry"));
+    let mut path = bin_dir.to_string_lossy().to_string();
+    path.push_str(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut env = vec![
+        ("CARGO_HOME".to_string(), cargo_home.to_string_lossy().to_string()),
+        ("PATH".to_string(), path),
+    ];
+    let mut toolchain_dirs = vec![bin_dir];
+    if let Some(home) = &rustup_home {
+        env.push(("RUSTUP_HOME".to_string(), home.to_string_lossy().to_string()));
+        toolchain_dirs.push(home.clone());
+    }
+    let cargo_bin = cargo.to_string_lossy().to_string();
+    let mut build = step(&cargo_bin, vec!["build".into(), "--offline".into()]);
+    build.ro_binds = toolchain_dirs.clone();
+    build.ro_binds.push(cargo_home.clone());
+    build.env = env.clone();
+    let mut test = step(&cargo_bin, vec!["test".into(), "--offline".into()]);
+    test.ro_binds = build.ro_binds.clone();
+    test.env = env.clone();
+    let mut install = Vec::new();
+    if allow_install && deps {
+        // Only the fetch has the network. What that window actually contains is
+        // worth stating rather than implying: cargo reads `.cargo/config.toml` from
+        // the tree, and a credential-provider or registry entry there runs a command
+        // of the tree's choosing when a registry challenges - with the network up.
+        // It is the same class as an npm install running the tree's postinstall,
+        // which the corpus has a case for. The fetch also writes `Cargo.lock` into
+        // the tree when there is none, and the tree is writable in every step.
+        let mut fetch = step(&cargo_bin, vec!["fetch".into()]);
+        fetch.network = true;
+        fetch.binds = vec![cargo_home.clone()];
+        fetch.ro_binds = toolchain_dirs;
+        fetch.env = env;
+        install.push(fetch);
+    }
+    Plan {
+        ecosystem: "rust",
+        family: Family::Cargo,
+        install,
+        build: Some(build),
+        test: Some(test),
+        build_script: Some("cargo build --offline".into()),
+        test_script: Some("cargo test --offline".into()),
+        rejected_spec: None,
+        unsupported: None,
+        missing_toolchain: None,
+        dependencies_unavailable: None,
+    }
+}
+
 fn go_toolchain() -> Option<PathBuf> {
     let out = std::process::Command::new("sh").arg("-c").arg("command -v go").output().ok()?;
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1758,6 +1983,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: Some("go".into()),
+            dependencies_unavailable: None,
         };
     };
     // GOPATH and the module cache are verifier-owned and read-only while the
@@ -1822,6 +2048,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1949,6 +2176,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         rejected_spec: rejected,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1961,6 +2189,11 @@ struct Run {
     stderr: String,
     output_limit: bool,
     namespaced: bool,
+    /// Bind sources skipped because they are empty or absent. A missing mount used
+    /// to reach bwrap, which aborts the whole run with "Can't find source path" - a
+    /// sandbox condition that reads as a project that does not build. It is a stated
+    /// refusal instead.
+    missing_binds: Vec<String>,
 }
 
 /// Everything the deliverable's code touches runs in a namespace: an empty
@@ -2036,7 +2269,7 @@ fn sandbox_args(
     node_dir: Option<&Path>,
     binds: &[PathBuf],
     ro_binds: &[PathBuf],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut args: Vec<String> = vec![
         "--unshare-all".into(),
         "--die-with-parent".into(),
@@ -2079,13 +2312,19 @@ fn sandbox_args(
     args.extend(["--dev".into(), "/dev".into(), "--proc".into(), "/proc".into(), "--tmpfs".into(), "/tmp".into()]);
     args.extend(["--bind".into(), tree.to_string_lossy().to_string(), tree.to_string_lossy().to_string()]);
     args.extend(["--bind".into(), home.to_string_lossy().to_string(), home.to_string_lossy().to_string()]);
-    for dir in binds {
-        let dir = dir.to_string_lossy().to_string();
-        args.extend(["--bind".into(), dir.clone(), dir]);
-    }
-    for dir in ro_binds {
-        let dir = dir.to_string_lossy().to_string();
-        args.extend(["--ro-bind".into(), dir.clone(), dir]);
+    // A bind whose source is empty or absent is not a mount, it is an abort: bwrap
+    // refuses the whole run with "Can't find source path", and every gate then reads
+    // a project that did not build. Skip it and say so.
+    let mut missing: Vec<String> = Vec::new();
+    for (flag, dirs) in [("--bind", binds), ("--ro-bind", ro_binds)] {
+        for dir in dirs {
+            if dir.as_os_str().is_empty() || !dir.exists() {
+                missing.push(dir.to_string_lossy().to_string());
+                continue;
+            }
+            let dir = dir.to_string_lossy().to_string();
+            args.extend([flag.into(), dir.clone(), dir]);
+        }
     }
     args.extend(["--chdir".into(), tree.to_string_lossy().to_string()]);
     let home_s = home.to_string_lossy().to_string();
@@ -2097,7 +2336,7 @@ fn sandbox_args(
     ] {
         args.extend(["--setenv".into(), k.into(), v.to_string()]);
     }
-    args
+    (args, missing)
 }
 
 /// Directories an absolute command needs inside the namespace.
@@ -2128,6 +2367,11 @@ fn command_dirs(step: &Step) -> Vec<PathBuf> {
     // file system" on the venv's own site-packages.
     let skip = [
         "/", "/usr", "/usr/bin", "/bin", "/sbin", "/lib", "/lib64", "/tmp", "/var", "/etc", "/dev", "/proc", "/sys",
+        // A home directory is not a toolchain. On a machine where the toolchain
+        // lives under $HOME the walk stops here, and binding /home read-only puts
+        // the whole home inside the namespace - with the network up, for a step
+        // that has it. A step that needs its own toolchain directories names them.
+        "/home", "/root",
     ];
     if dir.exists() && !skip.iter().any(|d| dir == Path::new(d)) {
         out.push(dir.to_path_buf());
@@ -2141,7 +2385,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
-    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
+    let (mut args, missing_binds) = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -2156,7 +2400,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
         Ok(f) => f,
         Err(_) => {
             let _ = fs::remove_dir_all(&home);
-            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false };
+            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new() };
         }
     };
     let mut child = match std::process::Command::new("bwrap")
@@ -2169,7 +2413,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
         Ok(c) => c,
         Err(_) => {
             let _ = fs::remove_dir_all(&home);
-            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false };
+            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new() };
         }
     };
 
@@ -2221,6 +2465,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
         stderr,
         output_limit: limit_hit,
         namespaced: true,
+        missing_binds,
     }
 }
 
@@ -2380,9 +2625,38 @@ fn tally_go_json(out: &str) -> GoTally {
     t
 }
 
+/// libtest's own summary, the shape the TypeScript engine reads: `test result:
+/// ok. 3 passed; 0 failed; 0 ignored`. Summed over every block, because a crate
+/// with a unit-test binary and a doc-test binary prints two.
+fn tally_cargo(out: &str) -> (usize, usize) {
+    // The digits immediately before the word, read from the end: the count sits
+    // between the status and "passed", and everything before it is prose.
+    fn before_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+        let at = text.find(word)?;
+        Some(&text[..at])
+    }
+    fn trailing_number(text: &str) -> Option<usize> {
+        let digits: String = text.chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+        digits.chars().rev().collect::<String>().parse::<usize>().ok()
+    }
+    let (mut pass, mut fail) = (0usize, 0usize);
+    for line in out.lines() {
+        let Some(at) = line.find("test result:") else { continue };
+        let rest = &line[at..];
+        if let Some(before) = before_word(rest, "passed") {
+            pass += trailing_number(before.trim_end()).unwrap_or(0);
+        }
+        if let Some(before) = before_word(rest, "failed") {
+            fail += trailing_number(before.trim_end()).unwrap_or(0);
+        }
+    }
+    (pass, fail)
+}
+
 fn tally(out: &str, family: Family) -> (usize, usize) {
     match family {
         Family::Pytest => tally_pytest(out),
+        Family::Cargo => tally_cargo(out),
         _ => tally_tap(out),
     }
 }
@@ -2933,7 +3207,7 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
-    let mut args = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
+    let (mut args, missing_binds) = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -3057,6 +3331,7 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
             stderr,
             output_limit: limit_hit,
             namespaced: true,
+            missing_binds,
         },
         events,
     )
@@ -6087,6 +6362,98 @@ mod tests {
         }
     }
 
+    /// libtest's summary is a tally, and it used to be read by the TAP reader.
+    ///
+    /// A crate whose three tests passed printed "test result: ok. 3 passed; 0 failed"
+    /// under a gate that said "0 executed", because Family::Other sends everything to
+    /// the TAP reader, which looks for "# pass N". The TypeScript engine has read
+    /// this shape since it grew a cargo plan, so the two disagreed on the same output.
+    #[test]
+    fn a_cargo_test_summary_is_a_tally() {
+        assert_eq!(tally("test result: ok. 3 passed; 0 failed; 0 ignored\n", Family::Cargo), (3, 0));
+        assert_eq!(tally("test result: FAILED. 2 passed; 1 failed; 0 ignored\n", Family::Cargo), (2, 1));
+        // A crate with a unit-test binary and a doc-test binary prints two blocks.
+        let two = "test result: ok. 3 passed; 0 failed\n\ntest result: ok. 0 passed; 0 failed\n";
+        assert_eq!(tally(two, Family::Cargo), (3, 0));
+        // And the TAP shape is not a cargo summary.
+        assert_eq!(tally("# pass 2\n# fail 1\n", Family::Cargo), (0, 0));
+    }
+
+    /// A bind whose source is absent is skipped and recorded, not handed to bwrap.
+    ///
+    /// bwrap aborts the whole run with "Can't find source path", and every gate then
+    /// reads a project that does not build. The empty path is the same failure one
+    /// step earlier: an unset variable that becomes a bind of "".
+    #[test]
+    fn a_bind_that_does_not_exist_is_recorded_not_mounted() {
+        let binds = vec![PathBuf::from(""), PathBuf::from("/definitely/not/here")];
+        let (args, missing) = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &binds, &[]);
+        assert_eq!(missing.len(), 2, "both are recorded: {missing:?}");
+        assert!(!args.iter().any(|a| a == "/definitely/not/here"), "and neither reaches bwrap");
+        assert!(!args.windows(2).any(|w| w[0] == "--bind" && w[1].is_empty()), "an empty source is not a bind");
+    }
+
+    /// A crate that declares a dependency, in a run that does not fetch it.
+    ///
+    /// `cargo build --offline` against an empty CARGO_HOME cannot resolve a single
+    /// crate, so the build would fail for a reason that has nothing to do with the
+    /// tree. The plan refuses by name instead, which is the difference between "this
+    /// tree is broken" and "this run could not look".
+    #[test]
+    fn a_crate_with_dependencies_is_refused_when_the_run_does_not_install() {
+        let dir = std::env::temp_dir().join("covenant-cargo-deps-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nitoa = \"1\"\n",
+        )
+        .unwrap();
+        let plan = cargo_plan(&dir, false);
+        assert!(plan.unsupported.is_none(), "rust is no longer an ecosystem with no plan");
+        assert!(plan.missing_toolchain.is_none(), "the toolchain is on this host");
+        assert!(plan.dependencies_unavailable.is_some(), "the run cannot fetch, so it cannot build");
+        assert!(plan.build.is_none() && plan.test.is_none(), "no step that would fail for the wrong reason");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same crate with no dependencies is still judged: the refusal is about
+    /// the fetch, not about Rust.
+    #[test]
+    fn a_crate_without_dependencies_is_planned_even_without_install() {
+        let dir = std::env::temp_dir().join("covenant-cargo-nodeps-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let plan = cargo_plan(&dir, false);
+        assert!(plan.dependencies_unavailable.is_none(), "nothing to fetch, nothing to refuse");
+        let build = plan.build.expect("a dependency-free crate is built");
+        assert!(build.args.iter().any(|a| a == "--offline"), "offline, because the network is the fetch's alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The dependency sections a crate can pull another crate in through.
+    #[test]
+    fn dependencies_are_read_from_the_manifest() {
+        let dir = std::env::temp_dir().join("covenant-cargo-manifest-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (toml, expected) in [
+            ("[package]\nname=\"d\"\n", false),
+            ("[package]\nname=\"d\"\n\n[dependencies]\nitoa = \"1\"\n", true),
+            ("[package]\nname=\"d\"\n\n[dev-dependencies]\ntempfile = \"3\"\n", true),
+            ("[package]\nname=\"d\"\n\n[dependencies.itoa]\nversion = \"1\"\n", true),
+            ("[package]\nname=\"d\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n", true),
+            ("[package]\nname=\"d\"\n# [dependencies]\n", false),
+        ] {
+            fs::write(dir.join("Cargo.toml"), toml).unwrap();
+            assert_eq!(crate_declares_dependencies(&dir), expected, "manifest: {toml:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The two scored trees, read directly by this engine.
     ///
     /// The TypeScript counterpart (`mcp/test-src/scored-trees-agree.ts`) runs the same
@@ -6137,7 +6504,7 @@ mod tests {
         assert!(binds.base.contains(&"/usr".to_string()));
         assert!(binds.optional.contains(&"/etc/nsswitch.conf".to_string()), "the file carries the path the engines disagreed about");
         assert!(binds.optional.contains(&"/etc/ld.so.cache".to_string()));
-        let args = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
+        let (args, _missing) = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
         let bound = |dir: &str| args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == dir && w[2] == dir);
         for dir in &binds.base {
             assert!(bound(dir), "{dir} is in the shared base list and is not bound");
@@ -6157,7 +6524,7 @@ mod tests {
     /// not see the toolchain.
     #[test]
     fn the_sandbox_binds_the_directory_a_compiler_symlink_needs() {
-        let args = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
+        let (args, _missing) = sandbox_args(Path::new("/tmp/tree"), Path::new("/tmp/home"), false, None, &[], &[]);
         let bound = |dir: &str| args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == dir && w[2] == dir);
         assert!(bound("/usr"), "the toolchain lives under /usr");
         if Path::new("/etc/alternatives").exists() {
