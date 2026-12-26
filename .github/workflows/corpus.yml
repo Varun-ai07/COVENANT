@@ -147,12 +147,12 @@ jobs:
           #      jest-through-pipe, mocha-through-pipe
           #
           # 3. The Rust engine refuses a declared `node <script>` test command by
-          #    policy: tests_execute detail "test command refused: node
-          #    ./run-suite.mjs", with refusals toolchain_integrity and
-          #    install_namespace_required. The TypeScript engine executes it and
-          #    scores the tree. Same family as 2 (who is allowed to run the suite)
-          #    and the same todo owns the decision - todo-01MARAZY5H7QZM6Y5SB9WQGQRN -
-          #    but the mechanism is a refusal of the command, not a missing runner.
+          #    policy - todo-01MARC011F1HWZ7F0F6DF5MBG6. tests_execute detail "test
+          #    command refused: node ./run-suite.mjs", with refusals
+          #    toolchain_integrity and install_namespace_required, while the
+          #    TypeScript engine executes the declaration and scores the tree. Its
+          #    own todo because it is a different question from 2: not who supplies
+          #    the runner, but whether a tree's declared command is trusted.
           #      hatch-honest
           #
           # Not listed: dotenv-committed. That one was a real defect in the Rust
