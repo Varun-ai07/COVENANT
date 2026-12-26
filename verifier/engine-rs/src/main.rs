@@ -1536,11 +1536,18 @@ fn script_of(pkg: &serde_json::Value, name: &str) -> Option<String> {
 }
 
 fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
-    // The order is the engine's, and it is not arbitrary: a tree with a go.mod and a
-    // Makefile is a Go project with a convenience Makefile, and reading the Makefile
-    // first scored go-gin as a make tree with no build step - 9/fail against the
-    // engine's 39/fail, and its `go mod download` never ran at all. Two engines that
-    // disagree about what a tree IS will disagree about everything after that.
+    // The rule, and it is one sentence: a manifest beats a build convenience file.
+    //
+    // A Makefile is how a project builds, not what it is, so it is read last, after
+    // every manifest that names an ecosystem. A tree with a go.mod and a Makefile is a
+    // Go project with a convenience Makefile; reading the Makefile first scored go-gin
+    // as a make tree with no build step - 9/fail against the engine's 39/fail, with
+    // its `go mod download` never run - and that was the whole of a divergence we had
+    // recorded as an install problem. Two engines that disagree about what a tree IS
+    // will disagree about everything after it.
+    //
+    // The order below is the engine's, manifest by manifest, so the rule holds the
+    // same way in both: go.mod, Cargo.toml, pom/gradle, package.json, python, Makefile.
     if files.iter().any(|f| f == "go.mod") {
         return go_plan(root, allow_install);
     }
