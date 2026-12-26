@@ -49,14 +49,27 @@ const head = (() => {
     return "unknown";
   }
 })();
-/** The last recorded row per case, and nothing else: a case measured twice is one row. */
+/**
+ * The last recorded row per case, and nothing else: a case measured twice is one row.
+ *
+ * Keyed on the case id and the install flag together, because the flag changes what
+ * the row means. A row recorded before the flag was honoured describes a tree that
+ * was never installed, and resuming it under a case that now installs reports the
+ * old refusal as this run's measurement.
+ */
+const checkpointKey = (id, wantsInstall) => `${id}|install=${Boolean(wantsInstall)}`;
 const checkpoint = new Map();
 if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
-      if (row && typeof row.case === "string") checkpoint.set(row.case, row);
+      if (row && typeof row.case === "string") {
+        // A row recorded before this field existed has no installAsked. It resumes
+        // only when the case's flag agrees with the only thing the row says about
+        // installing, which is the flag it was run with.
+        checkpoint.set(checkpointKey(row.case, row.installAsked ?? row.install), row);
+      }
     } catch {
       /* a half-written line from a killed run */
     }
