@@ -1498,6 +1498,8 @@ enum Family {
     JestJson,
     /// `mocha --reporter json`, the same rule for the other runner.
     MochaJson,
+    /// `vitest run --reporter=json`, the same rule again.
+    VitestJson,
     Other,
 }
 
@@ -1759,6 +1761,19 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                         step_.env.push((
                             "COVENANT_REPORTER_SUBSTITUTED".into(),
                             "jest --json, in place of the declared test command".into(),
+                        ));
+                    } else if script.split_whitespace().any(|w| w == "vitest") {
+                        let mut substituted = step(
+                            &bin.join("vitest").to_string_lossy(),
+                            vec!["run".into(), "--reporter=json".into()],
+                        );
+                        substituted.env = step_.env.clone();
+                        substituted.ro_binds = step_.ro_binds.clone();
+                        *step_ = substituted;
+                        family_override = Some(Family::VitestJson);
+                        step_.env.push((
+                            "COVENANT_REPORTER_SUBSTITUTED".into(),
+                            "vitest run --reporter=json, in place of the declared test command".into(),
                         ));
                     } else if script.split_whitespace().any(|w| w == "mocha") {
                         let mut substituted = step(
@@ -2800,6 +2815,7 @@ fn tally(out: &str, family: Family) -> (usize, usize) {
         Family::Cargo => tally_cargo(out),
         Family::JestJson => tally_jest_json(out),
         Family::MochaJson => tally_mocha_json(out),
+        Family::VitestJson => tally_vitest_json(out),
         _ => tally_tap(out),
     }
 }
@@ -2815,6 +2831,11 @@ fn tally_jest_json(out: &str) -> (usize, usize) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&out[start..=end]) else { return (0, 0) };
     let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     (n("numPassedTests"), n("numFailedTests"))
+}
+
+/// vitest's own report: `numPassedTests` and `numFailedTests`, like jest's.
+fn tally_vitest_json(out: &str) -> (usize, usize) {
+    tally_jest_json(out)
 }
 
 /// mocha's own report: `stats.passes` and `stats.failures`, or an array of tests.
@@ -3031,7 +3052,26 @@ static JS_TOOLCHAIN: &[u8] = include_bytes!("../vendor/js-toolchain.tgz");
 /// The versions this archive carries. Recorded in every row that uses it, because a
 /// verdict that cannot say which jest produced it is a verdict nobody can reproduce.
 fn js_toolchain_versions() -> &'static str {
-    "jest@29.7.0 mocha@10.8.2"
+    "jest@29.7.0 mocha@10.8.2 vitest@3.2.7"
+}
+
+/// The runners this binary carries, by ecosystem, and the list is the decision.
+///
+/// A tree that needs a runner this list does not name is refused by name, saying which
+/// runner was needed - so a missing runner is a visible gap in a table rather than a
+/// mystery divergence, and the next one does not arrive as a red row on a Sunday night.
+const CARRIED_RUNNERS: &[(&str, &[&str])] = &[
+    ("javascript", &["jest", "mocha", "vitest"]),
+    ("python", &["pytest"]),
+    ("rust", &["cargo test"]),
+    ("go", &["go test"]),
+];
+
+/// Whether a declared JavaScript runner is one this binary carries.
+fn carried_js_runner(script: &str) -> Option<&'static str> {
+    ["jest", "mocha", "vitest"]
+        .into_iter()
+        .find(|r| script.split_whitespace().any(|w| w == *r))
 }
 
 /// Where the unpacked toolchain lives, unpacking it on first use.
