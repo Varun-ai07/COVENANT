@@ -2812,30 +2812,25 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
         .cloned()
         .collect();
     if !py.is_empty() {
-        // Compile with the interpreter the project's own build uses: a tree whose
-        // suite needs a virtualenv has no useful `python3` on the sandbox PATH.
-        let interpreter = if plan.ecosystem == "python" {
-            plan.build.as_ref().map(|b| b.cmd.clone()).unwrap_or_else(|| "python3".to_string())
-        } else {
-            "python3".to_string()
-        };
+        // The proof is the plan's own build step with different arguments, cloned
+        // rather than assembled field by field. Copying binds and ro_binds by hand
+        // missed the read-only ones: a python outside the sandbox's base binds - a
+        // CI runner keeps it under /opt in a tool cache - is visible only through
+        // the prefix the plan binds, so the compile died as "bwrap: execvp
+        // .../bin/python: No such file or directory" and six trees were told they do
+        // not compile. A clone cannot forget a field the next one gains, and it
+        // carries the environment too.
         let mut args = vec!["-m".to_string(), "py_compile".into()];
         // Relative to the tree, which is the sandbox's working directory: an
         // absolute path built from a relative tree path is not a path the sandbox
         // can open.
         args.extend(py.iter().cloned());
-        let mut check = step(&interpreter, args);
-        if let Some(build) = &plan.build {
-            check.binds = build.binds.clone();
-            // The read-only binds travel with the writable ones. A python on a host
-            // outside the sandbox's base binds - a CI runner keeps it under /opt in a
-            // tool cache - is only visible because the plan binds its prefix, and
-            // this step cloned the venv but not the prefix. The compile then died as
-            // "bwrap: execvp .../bin/python: No such file or directory", the build
-            // gate failed for a tree that builds, and the row said the deliverable
-            // did not compile.
-            check.ro_binds = build.ro_binds.clone();
-        }
+        let mut check = match &plan.build {
+            Some(build) => build.clone(),
+            // No build step in the plan: keep the plain interpreter lookup.
+            None => step("python3", args.clone()),
+        };
+        check.args = args;
         let run = run_step(&check, root, 120_000);
         return (Some(run.ok), run.stderr.clone());
     }
