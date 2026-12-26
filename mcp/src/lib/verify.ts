@@ -880,6 +880,21 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // command comes back ENOENT, and the build and test gates score an honest tree
   // into the fail band for the machine it was scored on. The Rust binary refuses
   // the same way: 45, inconclusive, gates empty, the toolchain named.
+  if (plan.dependenciesUnavailable) {
+    const { ecosystem, reason } = plan.dependenciesUnavailable;
+    if (ecosystem === "rust") metrics.ecosystem_manifest = "Cargo.toml";
+    return refusalResult({
+      code: "dependencies_unavailable",
+      detail: `this tree cannot be built or tested in this run: ${reason}`,
+      recommendation: "Run the verifier with dependency installation enabled, or vendor the dependencies into the tree",
+      repoUrl,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+      deliverableHash,
+      metrics,
+      commands: [],
+      secretFindings,
+    });
+  }
   if (plan.missingToolchain) {
     const { ecosystem, tool, manifest } = plan.missingToolchain;
     // The tree's own manifest chose this ecosystem, so the refusal says so: it is
@@ -1707,6 +1722,17 @@ interface Plan {
    * engine refuses instead, naming the toolchain, as the Rust binary does.
    */
   missingToolchain?: { ecosystem: string; tool: string; manifest: string };
+  /**
+   * A plan that exists but cannot be attempted in this run: a crate that declares
+   * dependencies, in a run that does not fetch them.
+   *
+   * `cargo build --offline` against an empty CARGO_HOME cannot resolve a single
+   * crate, so the build fails for a reason that has nothing to do with the tree.
+   * Recording that as a build failure scores an honest crate into the fail band for
+   * the network this run does not have; the refusal names the real reason, and the
+   * Rust binary refuses the same way with the same code.
+   */
+  dependenciesUnavailable?: { ecosystem: string; reason: string };
   family: TestFamily;
   install: Command[];
   build: Command | null;
@@ -1898,6 +1924,40 @@ function packageManifestsUnder(dir: string): string[] {
 }
 
 /** A plan for an ecosystem this host cannot run: named, never executed. */
+/**
+ * Whether a crate names any dependency at all.
+ *
+ * Read from the manifest rather than from cargo's output: the dependency sections
+ * and the target-specific ones are the places a crate can pull another in, and a
+ * `[dependencies.foo]` table counts by its header alone.
+ */
+function crateDeclaresDependencies(dir: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(join(dir, "Cargo.toml"), "utf-8");
+  } catch {
+    return false;
+  }
+  let inDeps = false;
+  for (const raw of text.split("\n")) {
+    const line = (raw.split("#")[0] ?? "").trim();
+    if (line === "") continue;
+    if (line.startsWith("[")) {
+      inDeps =
+        line.startsWith("[dependencies") ||
+        line.startsWith("[dev-dependencies") ||
+        line.startsWith("[build-dependencies") ||
+        (line.startsWith("[target.") && line.includes("dependencies"));
+      if (inDeps && (line.startsWith("[dependencies.") || line.startsWith("[dev-dependencies.") || line.startsWith("[build-dependencies."))) {
+        return true;
+      }
+      continue;
+    }
+    if (inDeps) return true;
+  }
+  return false;
+}
+
 function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manifest: string): Plan {
   return {
     ecosystem,
@@ -2010,6 +2070,23 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("Cargo.toml")) {
+    // A crate that names a dependency cannot be built offline with an empty
+    // CARGO_HOME. That is a fact about the run, not about the tree, so it is a
+    // refusal with a name rather than a build failure - read from the manifest,
+    // never from cargo's stderr.
+    if (!allowInstall && crateDeclaresDependencies(dir)) {
+      return {
+        ecosystem: "rust",
+        family: "cargo",
+        install: [],
+        build: null,
+        test: null,
+        dependenciesUnavailable: {
+          ecosystem: "rust",
+          reason: "it declares dependencies, and this run does not fetch them, so no crate could be resolved offline",
+        },
+      };
+    }
     // Same shape: fetch into a verifier-owned CARGO_HOME while the network is
     // reachable, then build offline against it. `cargo build --offline` with an
     // empty home cannot resolve a single crate.

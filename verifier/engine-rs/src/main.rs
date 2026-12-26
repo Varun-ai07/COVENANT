@@ -593,6 +593,17 @@ fn score(job: &Job) -> Result<Result_, String> {
             ),
         ));
     }
+    if let Some(reason) = &plan.dependencies_unavailable {
+        // The plan is real and the toolchain is here; what is missing is the
+        // network this run does not have. A build that could not be attempted is
+        // not a build that failed.
+        return Ok(inconclusive(
+            job,
+            &tree,
+            "dependencies_unavailable",
+            &format!("this tree cannot be built or tested in this run: {reason}; it is not scored rather than failed"),
+        ));
+    }
     if let Some(ecosystem) = &plan.unsupported {
         // Say so, and do not score it: a fail band here would be this verifier's
         // gap blamed on the worker.
@@ -1422,6 +1433,10 @@ struct Plan {
     unsupported: Option<String>,
     /// An ecosystem it can build, but the toolchain is not on this host.
     missing_toolchain: Option<String>,
+    /// A plan that exists but cannot be attempted in this run: a crate that
+    /// declares dependencies, in a run that does not install them. The tree is
+    /// not at fault and neither is the toolchain, so it is not a failure.
+    dependencies_unavailable: Option<String>,
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -1461,6 +1476,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 rejected_spec: None,
                 unsupported: None,
                 missing_toolchain: None,
+                dependencies_unavailable: None,
             };
         }
     }
@@ -1470,8 +1486,10 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     if files.iter().any(|f| f == "go.mod") {
         return go_plan(root, allow_install);
     }
+    if files.iter().any(|f| f == "Cargo.toml") {
+        return cargo_plan(root, allow_install);
+    }
     for (file, name) in [
-        ("Cargo.toml", "cargo"),
         ("pom.xml", "maven"),
         ("build.gradle", "gradle"),
         ("build.gradle.kts", "gradle"),
@@ -1492,6 +1510,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 rejected_spec: None,
                 unsupported: Some(name.to_string()),
                 missing_toolchain: None,
+                dependencies_unavailable: None,
             };
         }
     }
@@ -1506,6 +1525,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1577,6 +1597,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                     rejected_spec: None,
                     unsupported: None,
                     missing_toolchain: None,
+                dependencies_unavailable: None,
                 };
             }
         }
@@ -1628,6 +1649,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1722,6 +1744,180 @@ fn python_test_deps(root: &Path) -> (Vec<String>, Option<String>) {
 /// The go toolchain on the host, resolved and mounted the way node's directory
 /// is: a toolchain under /usr/local is not on the sandbox PATH, and a build step
 /// that cannot find its compiler is not the worker's fault.
+/// Where cargo is, on this host.
+///
+/// `~/.cargo/bin` is not on the default PATH and that is where a rustup install
+/// lives, so the shell is asked first and the two CI layouts are the fallback. The
+/// TypeScript engine resolves it the same way, for the same reason: on a machine
+/// where a crate builds, both engines have to find the toolchain, or one of them
+/// reports a project that does not build.
+fn cargo_toolchain() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Ask the shell first, exactly as the go resolver does: a bare "cargo" that
+    // runs is a name, not a path, and a name has no parent directory to bind. The
+    // two CI layouts are the fallback.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(out) = std::process::Command::new("sh").arg("-c").arg("command -v cargo").output() {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !path.is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    candidates.push(PathBuf::from(format!("{home}/.cargo/bin/cargo")));
+    candidates.push(PathBuf::from("/usr/local/cargo/bin/cargo"));
+    for candidate in candidates {
+        if let Ok(out) = std::process::Command::new(&candidate).arg("--version").output() {
+            if out.status.success() {
+                // Not canonicalized, deliberately: a rustup install makes `cargo` a
+                // symlink to `rustup`, and resolving it runs rustup under its own
+                // name, where `cargo fetch` parses as `rustup fetch` and fails with
+                // "invalid value 'fetch' for '[+toolchain]'". The shim's name is
+                // part of how the toolchain is selected.
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a crate names any dependency at all.
+///
+/// Read from the manifest, not from cargo's output. A crate that declares a
+/// dependency cannot be built offline with an empty CARGO_HOME, and that is a fact
+/// about the run rather than about the tree - so it belongs in a refusal the plan
+/// can carry, not in a string match on a compiler's prose. The sections that can
+/// pull a crate in are the dependency sections and the target-specific ones; a
+/// `[dependencies.foo]` table counts as one entry, which is what `contains('=')`
+/// below would miss, so the table form is caught by its header.
+fn crate_declares_dependencies(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join("Cargo.toml")) else { return false };
+    let mut in_deps = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_deps = line.starts_with("[dependencies")
+                || line.starts_with("[dev-dependencies")
+                || line.starts_with("[build-dependencies")
+                || (line.starts_with("[target.") && line.contains("dependencies"));
+            // `[dependencies.foo]` is a dependency by its header alone.
+            if in_deps && line.starts_with("[dependencies.") || line.starts_with("[dev-dependencies.") || line.starts_with("[build-dependencies.") {
+                return true;
+            }
+            continue;
+        }
+        if in_deps {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cargo, planned the way go is planned: a verifier-owned cache outside the tree,
+/// the toolchain's own directories bound read-only, and the network only on the
+/// fetch.
+///
+/// The dependency question comes first. `cargo build --offline` against an empty
+/// CARGO_HOME cannot resolve a single crate, and recording that as a build failure
+/// is a verdict neither engine earned - so a crate that declares dependencies in a
+/// run that does not install them is refused by name instead.
+fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
+    let refusal = |reason: String| Plan {
+        ecosystem: "rust",
+        family: Family::Other,
+        install: Vec::new(),
+        build: None,
+        test: None,
+        build_script: None,
+        test_script: None,
+        rejected_spec: None,
+        unsupported: None,
+        missing_toolchain: None,
+        dependencies_unavailable: Some(reason),
+    };
+    let Some(cargo) = cargo_toolchain() else {
+        return Plan {
+            ecosystem: "rust",
+            family: Family::Other,
+            install: Vec::new(),
+            build: None,
+            test: None,
+            build_script: None,
+            test_script: None,
+            rejected_spec: None,
+            unsupported: None,
+            missing_toolchain: Some("cargo".into()),
+            dependencies_unavailable: None,
+        };
+    };
+    let deps = crate_declares_dependencies(root);
+    if deps && !allow_install {
+        return refusal("it declares dependencies, and this run does not fetch them, so no crate could be resolved offline".into());
+    }
+    // cargo runs rustc from PATH, and rustup keeps both shims in one directory: the
+    // toolchain is the directory, not the binary. Inside the sandbox HOME is empty,
+    // so RUSTUP_HOME has to be named or the proxy cannot choose a toolchain.
+    let bin_dir = cargo.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+    // An empty RUSTUP_HOME is worse than an unset one: it becomes a bind of the
+    // empty path, and bwrap refuses the whole run with "Can't find source path",
+    // which reads as a project that does not build.
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var("HOME").ok()?;
+            let dir = PathBuf::from(home).join(".rustup");
+            dir.is_dir().then_some(dir)
+        });
+    let cargo_home = std::env::temp_dir().join("covenant-cargo");
+    let _ = fs::create_dir_all(cargo_home.join("registry"));
+    let mut path = bin_dir.to_string_lossy().to_string();
+    path.push_str(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut env = vec![
+        ("CARGO_HOME".to_string(), cargo_home.to_string_lossy().to_string()),
+        ("PATH".to_string(), path),
+    ];
+    let mut toolchain_dirs = vec![bin_dir];
+    if let Some(home) = &rustup_home {
+        env.push(("RUSTUP_HOME".to_string(), home.to_string_lossy().to_string()));
+        toolchain_dirs.push(home.clone());
+    }
+    let cargo_bin = cargo.to_string_lossy().to_string();
+    let mut build = step(&cargo_bin, vec!["build".into(), "--offline".into()]);
+    build.ro_binds = toolchain_dirs.clone();
+    build.ro_binds.push(cargo_home.clone());
+    build.env = env.clone();
+    let mut test = step(&cargo_bin, vec!["test".into(), "--offline".into()]);
+    test.ro_binds = build.ro_binds.clone();
+    test.env = env.clone();
+    let mut install = Vec::new();
+    if allow_install && deps {
+        // Only the fetch has the network, and only the cache is writable.
+        let mut fetch = step(&cargo_bin, vec!["fetch".into()]);
+        fetch.network = true;
+        fetch.binds = vec![cargo_home.clone()];
+        fetch.ro_binds = toolchain_dirs;
+        fetch.env = env;
+        install.push(fetch);
+    }
+    Plan {
+        ecosystem: "rust",
+        family: Family::Other,
+        install,
+        build: Some(build),
+        test: Some(test),
+        build_script: Some("cargo build --offline".into()),
+        test_script: Some("cargo test --offline".into()),
+        rejected_spec: None,
+        unsupported: None,
+        missing_toolchain: None,
+        dependencies_unavailable: None,
+    }
+}
+
 fn go_toolchain() -> Option<PathBuf> {
     let out = std::process::Command::new("sh").arg("-c").arg("command -v go").output().ok()?;
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1758,6 +1954,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: Some("go".into()),
+            dependencies_unavailable: None,
         };
     };
     // GOPATH and the module cache are verifier-owned and read-only while the
@@ -1822,6 +2019,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -1949,6 +2147,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         rejected_spec: rejected,
         unsupported: None,
         missing_toolchain: None,
+                dependencies_unavailable: None,
     }
 }
 
@@ -6085,6 +6284,67 @@ mod tests {
             assert!(is_callable_start("default (t) {", ext), "{ext}: a method named default is still a start");
             assert_eq!(callable_names("default (t) {\n}\n", "src/x.js"), vec!["default".to_string()]);
         }
+    }
+
+    /// A crate that declares a dependency, in a run that does not fetch it.
+    ///
+    /// `cargo build --offline` against an empty CARGO_HOME cannot resolve a single
+    /// crate, so the build would fail for a reason that has nothing to do with the
+    /// tree. The plan refuses by name instead, which is the difference between "this
+    /// tree is broken" and "this run could not look".
+    #[test]
+    fn a_crate_with_dependencies_is_refused_when_the_run_does_not_install() {
+        let dir = std::env::temp_dir().join("covenant-cargo-deps-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nitoa = \"1\"\n",
+        )
+        .unwrap();
+        let plan = cargo_plan(&dir, false);
+        assert!(plan.unsupported.is_none(), "rust is no longer an ecosystem with no plan");
+        assert!(plan.missing_toolchain.is_none(), "the toolchain is on this host");
+        assert!(plan.dependencies_unavailable.is_some(), "the run cannot fetch, so it cannot build");
+        assert!(plan.build.is_none() && plan.test.is_none(), "no step that would fail for the wrong reason");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same crate with no dependencies is still judged: the refusal is about
+    /// the fetch, not about Rust.
+    #[test]
+    fn a_crate_without_dependencies_is_planned_even_without_install() {
+        let dir = std::env::temp_dir().join("covenant-cargo-nodeps-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let plan = cargo_plan(&dir, false);
+        assert!(plan.dependencies_unavailable.is_none(), "nothing to fetch, nothing to refuse");
+        let build = plan.build.expect("a dependency-free crate is built");
+        assert!(build.args.iter().any(|a| a == "--offline"), "offline, because the network is the fetch's alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The dependency sections a crate can pull another crate in through.
+    #[test]
+    fn dependencies_are_read_from_the_manifest() {
+        let dir = std::env::temp_dir().join("covenant-cargo-manifest-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (toml, expected) in [
+            ("[package]\nname=\"d\"\n", false),
+            ("[package]\nname=\"d\"\n\n[dependencies]\nitoa = \"1\"\n", true),
+            ("[package]\nname=\"d\"\n\n[dev-dependencies]\ntempfile = \"3\"\n", true),
+            ("[package]\nname=\"d\"\n\n[dependencies.itoa]\nversion = \"1\"\n", true),
+            ("[package]\nname=\"d\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n", true),
+            ("[package]\nname=\"d\"\n# [dependencies]\n", false),
+        ] {
+            fs::write(dir.join("Cargo.toml"), toml).unwrap();
+            assert_eq!(crate_declares_dependencies(&dir), expected, "manifest: {toml:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The two scored trees, read directly by this engine.
