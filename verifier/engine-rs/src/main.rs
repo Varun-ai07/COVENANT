@@ -3245,10 +3245,38 @@ fn segment_runs_tests(segment: &str) -> bool {
         return true;
     }
     if RUNTIME_TOKENS.contains(first) {
-        let files: Vec<&str> = tokens[1..].iter().copied().filter(|t| !t.starts_with('-')).collect();
-        return !files.is_empty() && files.iter().all(|f| is_test_file(f));
+        // A flag that takes a value takes the next token with it: `node --import
+        // tsx --test test/*.ts` names the loader `tsx`, and reading it as a file
+        // refused a command whose runner is the one this binary recognises best.
+        let mut files: Vec<&str> = Vec::new();
+        let mut i = 1;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if token.starts_with('-') {
+                i += if FLAGS_WITH_VALUE.contains(&token) { 2 } else { 1 };
+                continue;
+            }
+            files.push(token);
+            i += 1;
+        }
+        return !files.is_empty() && files.iter().all(|f| is_test_file(f) || glob_names_test_files(f));
     }
     false
+}
+
+/// Whether a glob names test files by directory and extension, as test/*.ts does.
+///
+/// The alternative was to expand the glob here and look at what it found, but this
+/// check answers a question about the command rather than about the tree: the files
+/// are expanded once, when the command is planned, after it has been accepted.
+fn glob_names_test_files(pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        return false;
+    }
+    let dir = pattern.rsplit('/').nth(1).unwrap_or("");
+    let extension = pattern.rsplit('.').next().unwrap_or("");
+    TEST_DIRS.contains(&dir)
+        && ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&extension)
 }
 
 /// Whether a Makefile's `test` target builds a program and then runs it.
