@@ -2081,7 +2081,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
                 .unwrap_or(false);
         if !made_venv || !venv.join("bin/python").exists() {
             venv_failure = Some(format!(
-                "a python virtualenv could not be created on this host (python3 -m venv {} did not produce an interpreter), so its dependencies cannot be installed here",
+                "a python virtualenv could not be created on this host (python3 -m venv {} did not produce an interpreter), so nothing could be installed for it here, including the pytest this verifier runs the suite with",
                 venv.display()
             ));
         }

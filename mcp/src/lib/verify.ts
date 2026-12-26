@@ -2404,12 +2404,21 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   // Created on the host, then bound into both namespaces: a virtualenv inside the
   // tree could be shipped by the deliverable, and one inside the namespace's
   // tmpfs would not survive the install step.
+  // A virtualenv this host cannot make is a capability gap, and it used to be
+  // swallowed here: the catch said "the install step will report it", so the tree
+  // was told its dependency install failed when the truth was that nothing could be
+  // installed for it at all. The plan installs pytest into this venv for every
+  // python tree, so it is not only a tree's dependencies that need it.
+  let venvFailure: string | null = null;
   if (allowInstall && !existsSync(join(venv, "bin", "python"))) {
     try {
       mkdirSync(venv, { recursive: true });
       await runCommand("python3", ["-m", "venv", venv], { timeoutMs: 120_000 });
-    } catch {
-      // the install step will report it
+    } catch (e) {
+      venvFailure = `a python virtualenv could not be created on this host (python3 -m venv ${venv}: ${String((e as Error)?.message ?? e).split("\n")[0].slice(0, 120)}), so nothing could be installed for it here, including the pytest this verifier runs the suite with`;
+    }
+    if (!venvFailure && !existsSync(join(venv, "bin", "python"))) {
+      venvFailure = `a python virtualenv could not be created on this host (python3 -m venv ${venv} produced no interpreter), so nothing could be installed for it here, including the pytest this verifier runs the suite with`;
     }
   }
   const python = join(venv, "bin", "python");
@@ -2464,6 +2473,11 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
     ecosystem: "python",
     family: "pytest",
     ...(declared.rejected ? { rejectedSpec: declared.rejected } : {}),
+    // A virtualenv this host could not make is a fact about the run, not about the
+    // tree: the plan installs pytest into it for every python tree, so nothing can be
+    // installed here at all. Named as a refusal rather than left for the install step
+    // to report as "dependency install failed", which blames the tree.
+    ...(venvFailure ? { dependenciesUnavailable: { ecosystem: "python", reason: venvFailure } } : {}),
     install,
     build: {
       cmd: python,
