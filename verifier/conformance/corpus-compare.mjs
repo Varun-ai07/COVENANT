@@ -58,6 +58,22 @@ const head = (() => {
  * old refusal as this run's measurement.
  */
 const checkpointKey = (id, wantsInstall) => `${id}|install=${Boolean(wantsInstall)}`;
+
+/**
+ * Why a side failed, in its own words, and the code it refused with.
+ *
+ * The row has always carried the score, the band and the failed gate ids, so a DIFF
+ * said "build failed" and nothing more. A missing bind, a PATH without the tool, and
+ * a command that ran and returned non-zero are three different defects that produce
+ * that one line, and the engine already knows which one it was.
+ */
+const firstRefusalCode = (refusals) => (Array.isArray(refusals) && refusals[0]?.code) || null;
+const firstFailedDetail = (gates) => {
+  const gate = (gates ?? []).find((g) => !g.passed);
+  if (!gate) return null;
+  const said = String(gate.reason ?? gate.detail ?? "").replace(/\s+/g, " ").trim();
+  return said ? `${gate.id}: ${said.slice(0, 200)}` : gate.id;
+};
 const checkpoint = new Map();
 if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
@@ -108,6 +124,11 @@ for (const id of cases) {
       score: r.score,
       band: r.band,
       failed: (r.gates ?? []).filter((g) => !g.passed).map((g) => g.id),
+      // An install step that ran and exited 0 is an install that happened. The
+      // flag says what was asked for; this says what the engine did about it.
+      installs: (r.commands ?? []).filter((c) => c.step === "install" && c.exitCode === 0).length,
+      code: firstRefusalCode(r.refusals),
+      why: firstFailedDetail(r.gates),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -124,6 +145,9 @@ for (const id of cases) {
       score: got.verdict.score,
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
+      installs: Number(got.metrics?.install_steps ?? 0),
+      code: firstRefusalCode(got.refusals),
+      why: firstFailedDetail(got.gates),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -150,7 +174,14 @@ console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine 
 console.log("-".repeat(150));
 for (const r of rows) {
   const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
-  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(inst(r), 12)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  // A DIFF, or a row where either side refused, prints why in each side's own
+  // words. A row that only says "build failed" cannot be diagnosed from the table.
+  const why = (x) => [x.code ? `[${x.code}]` : "", x.why ?? ""].filter(Boolean).join(" ");
+  if (!r.same || r.engine.code || r.binary.code) {
+    if (why(r.engine)) console.log(`${" ".repeat(34)}engine: ${why(r.engine).slice(0, 220)}`);
+    if (why(r.binary)) console.log(`${" ".repeat(34)}binary: ${why(r.binary).slice(0, 220)}`);
+  }
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);
