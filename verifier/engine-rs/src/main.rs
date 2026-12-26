@@ -2063,9 +2063,28 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // and the first one to finish would delete the other's interpreter. The engine
     // has always named its venv with random bytes; this side now matches it.
     let venv = std::env::temp_dir().join(format!("covenant-venv-{}", random_suffix()));
+    // A virtualenv this run could not create is a capability gap on this host, and it
+    // used to be thrown away: `let _ =` on both calls, then the plan went on to use a
+    // venv/bin/pip that was never made, the bind list silently dropped the venv, and
+    // the tree was told its build failed. That is the worst direction to be wrong in -
+    // a sandbox limitation reported as a property of the deliverable.
+    let mut venv_failure: Option<String> = None;
     if allow_install && !venv.join("bin/python").exists() {
-        let _ = fs::create_dir_all(&venv);
-        let _ = std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv).output();
+        let made_dir = fs::create_dir_all(&venv).is_ok();
+        let made_venv = made_dir
+            && std::process::Command::new("python3")
+                .arg("-m")
+                .arg("venv")
+                .arg(&venv)
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false);
+        if !made_venv || !venv.join("bin/python").exists() {
+            venv_failure = Some(format!(
+                "a python virtualenv could not be created on this host (python3 -m venv {} did not produce an interpreter), so nothing could be installed for it here, including the pytest this verifier runs the suite with",
+                venv.display()
+            ));
+        }
     }
     // The venv's python is a link to the base interpreter, and pyvenv.cfg records
     // where that lives. The sandbox binds only system paths, so a venv built from a
@@ -2176,7 +2195,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         rejected_spec: rejected,
         unsupported: None,
         missing_toolchain: None,
-                dependencies_unavailable: None,
+        dependencies_unavailable: venv_failure,
     }
 }
 
