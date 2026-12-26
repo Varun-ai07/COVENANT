@@ -5533,6 +5533,14 @@ function isPlaceholder(value: string): boolean {
  * The matched value is never repeated back: the report names where the leak is,
  * not what it is, because the report is stored, hashed and shown to both sides.
  */
+/**
+ * The directories the secrets scan does not read, matched as a path segment at any
+ * depth. One list, and the Rust engine carries the same six in
+ * `SECRET_SKIP_SEGMENTS`: version control, the dependency trees (whose fixtures
+ * carry live-shaped placeholders by design) and the verifier's own scratch.
+ */
+const SECRET_SKIP_SEGMENTS = new Set([".git", "node_modules", "venv", ".venv", "vendor", ".covenant"]);
+
 export async function scanForSecrets(dir: string, files: string[]): Promise<SecretFinding[]> {
   const findings: SecretFinding[] = [];
   // Dot files are skipped by walk(); a key in .envrc or .env.local is still a
@@ -5543,8 +5551,20 @@ export async function scanForSecrets(dir: string, files: string[]): Promise<Secr
   const corpusRepo = process.env.COVENANT_VERIFIER_CORPUS === "1";
   for (const file of scanFiles) {
     if (SECRET_SKIP.test(file)) continue;
-    // A dependency's own source is not the deliverable's leak.
-    if (/^(?:node_modules|dist|build|\.covenant|venv|\.venv)\//.test(file)) continue;
+    // A dependency's own source is not the deliverable's leak, and neither is
+    // version control. Those are the only directories this scan does not read, and
+    // they are matched as a path segment at any depth because the walk is
+    // recursive: a rule anchored at the root skips `node_modules/` at the top and
+    // reads `pkg/node_modules/`, which nobody can state.
+    //
+    // `dist`, `build`, `target`, `coverage`, `.next` and `.cache` are deliberately
+    // not here. They are the tree's own output, and a key in one of them was
+    // committed just as much as a key in `src/`. "Usually gitignored" is the
+    // assumption that makes a committed one invisible, and it is the same
+    // assumption that hid a committed `.env` from this scan. The Rust engine reads
+    // the same list, in `SECRET_SKIP_SEGMENTS`, so the two cannot disagree about
+    // which files a credential can hide in.
+    if (file.split("/").some((segment) => SECRET_SKIP_SEGMENTS.has(segment))) continue;
     // The calibration corpus carries planted credentials on purpose, so scoring
     // this repository as a deliverable would otherwise fail it on its own test
     // data. The exemption is by repository identity (this tree carries the
