@@ -123,31 +123,40 @@ jobs:
           # scored path, so it is not listed and a return of it would be a new
           # divergence.
           #
-          # The five below came from the first real run of this workflow
-          # (dispatch 51895114049, main 4af19e5). They are two decisions, not five
-          # bugs:
+          # The five below came from the first real run of this workflow (dispatch
+          # 51895114049, main 4af19e5) and reproduce locally with identical rows.
+          # The reasons are the engines' own refusal documents, read from the
+          # binary's output, not inferred from the scores. They are three defects
+          # and two of them are the same one twice:
           #
-          # Runner provenance - todo-01MARAZY5H7QZM6Y5SB9WQGQRN. The TypeScript
-          # engine runs a suite with a verifier-owned runner
-          # (/tmp/covenant-verifier-toolchain/node_modules/.bin/jest) and reads a
-          # tree's own evidence declaration; the Rust engine runs the tree's
-          # declared command with no install ("jest: not found", exit 127) and does
-          # not read the declaration. Which engine's semantics this corpus measures
-          # is the open question.
-          #   hatch-honest        declaration path, one layer up
-          #   jest-through-pipe   verifier-supplied runner
-          #   mocha-through-pipe  verifier-supplied runner
+          # 1. The Rust engine cannot score a Rust tree at all - todo-01MARBMHZMM1XAWHAS6RKXBSJY.
+          #    Any tree with a Cargo.toml gets plan.unsupported = "cargo" and the
+          #    refusal ecosystem_not_supported: "this verifier has no build or test
+          #    plan for cargo, so it cannot judge this tree; it is not scored rather
+          #    than failed", band inconclusive, no gates. The TypeScript engine has a
+          #    cargo plan and runs it. So this is not a disagreement about a build;
+          #    one engine has no opinion and the other does.
+          #      rust-with-dependency, rust-broken-build
           #
-          # Offline build versus absent toolchain - todo-01MARAZYEHTCMJQ4HFNNT5C8RG.
-          # The TypeScript engine runs `cargo build --offline` on the host, cannot
-          # fetch the dependency, and scores 0/fail; the Rust engine finds no cargo
-          # inside its sandbox and refuses as inconclusive (45). A 0/fail there is a
-          # verdict neither engine earned.
-          #   rust-with-dependency
-          #   rust-broken-build
+          # 2. The Rust engine supplies no test runner, so a suite that needs one
+          #    gets exit 127 - todo-01MARAZY5H7QZM6Y5SB9WQGQRN. The tree's own
+          #    npm test runs with nothing installed: "exit 127 ... jest: not found".
+          #    The TypeScript engine runs the same suite with a verifier-owned
+          #    runner (/tmp/covenant-verifier-toolchain/node_modules/.bin/jest,
+          #    exit 0, 3 executed). Neither installs.
+          #      jest-through-pipe, mocha-through-pipe
           #
-          # Not listed: dotenv-committed, which was a real defect in the Rust
-          # engine's secrets walk (a committed .env was invisible to the gate) and
+          # 3. The Rust engine refuses a declared `node <script>` test command by
+          #    policy: tests_execute detail "test command refused: node
+          #    ./run-suite.mjs", with refusals toolchain_integrity and
+          #    install_namespace_required. The TypeScript engine executes it and
+          #    scores the tree. Same family as 2 (who is allowed to run the suite)
+          #    and the same todo owns the decision - todo-01MARAZY5H7QZM6Y5SB9WQGQRN -
+          #    but the mechanism is a refusal of the command, not a missing runner.
+          #      hatch-honest
+          #
+          # Not listed: dotenv-committed. That one was a real defect in the Rust
+          # engine's secrets walk - a committed .env never reached the gate - and it
           # is fixed in #46 rather than tracked here.
           KNOWN_DIFF: "hatch-honest,jest-through-pipe,mocha-through-pipe,rust-with-dependency,rust-broken-build"
         run: |
