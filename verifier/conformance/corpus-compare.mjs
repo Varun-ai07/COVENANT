@@ -134,7 +134,9 @@ for (const id of cases) {
       // An install step that ran and exited 0 is an install that happened. The
       // flag says what was asked for; this says what the engine did about it.
       installs: (r.commands ?? []).filter((c) => c.step === "install" && c.exitCode === 0).length,
-      code: firstRefusalCode(r.refusals),
+      // The engine reports a refusal as one code on the result; the binary reports a
+      // list. Reading only the list left every engine refusal blank in the row.
+      code: r.refusalCode ?? firstRefusalCode(r.refusals),
       why: firstFailedDetail(r.gates),
     };
   } catch (e) {
