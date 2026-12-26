@@ -167,7 +167,22 @@ for (const id of cases) {
     engineRow.score === binRow.score &&
     engineRow.band === binRow.band &&
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed);
-  const row = { case: id, same, install: wantsInstall, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const installSteps = { engine: engineRow.installs ?? 0, binary: binRow.installs ?? 0 };
+  // `install` is what happened, `installAsked` is what the case asked for. A case
+  // with install:true and nothing to install reports zero steps rather than a claim,
+  // and the two sides are recorded apart so a row where only one engine installed is
+  // visible instead of reading as agreement.
+  const row = {
+    case: id,
+    same,
+    install: installSteps.engine + installSteps.binary > 0,
+    installAsked: wantsInstall,
+    installSteps,
+    engine: engineRow,
+    binary: binRow,
+    recordedAt: new Date().toISOString(),
+    head,
+  };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -179,7 +194,14 @@ const source = (r) => {
   const at = r.head ? (r.head === head ? `${r.head} (same commit)` : `${r.head} (different commit)`) : "unrecorded commit";
   return `REPLAY ${when} @${r.head ?? "?"} ${r.head === head ? "(same commit)" : "(other commit)"}`;
 };
-console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
+/** installs that ran, engine/binary; a skew is called out rather than averaged. */
+const inst = (r) => {
+  const s = r.installSteps;
+  if (!s) return "?";
+  const skew = s.engine !== s.binary ? " SKEW" : "";
+  return `${s.engine}/${s.binary}${skew}`;
+};
+console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("install", 12)} ${pad("source", 52)} engine / binary`);
 console.log("-".repeat(150));
 for (const r of rows) {
   const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
