@@ -91,6 +91,17 @@ const mustFail = (gate) => (result) => {
   return { ok: true, note: summarise(result) };
 };
 
+/** fail on the named gate, and the build output has to hold a compiler diagnostic. */
+const mustFailWithCompilerDiagnostic = (gate) => (result) => {
+  const base = mustFail(gate)(result);
+  if (!base.ok) return base;
+  const seen = result.metrics?.build_diagnostic;
+  if (seen !== "compiler") {
+    return { ok: false, note: `${base.note}; build_diagnostic=${seen ?? "missing"}, expected compiler` };
+  }
+  return { ok: true, note: `${base.note}; build_diagnostic=compiler` };
+};
+
 const mustPass = (result) => {
   if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
   return { ok: true, note: summarise(result) };
@@ -1690,7 +1701,7 @@ add("lanes", "rust-with-dependency", "pass: a crate with a real dependency build
 
 add("lanes", "rust-broken-build", "fail on build: a crate that does not compile", (dir) => {
   tree(dir, rustCrate(RUST_HONEST.replace("    values.iter().sum()", '    "not an int"')));
-}, mustFail("build"), { install: true, skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
+}, mustFailWithCompilerDiagnostic("build"), { install: true, skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
 
 // ─── third review: runner provenance, skipped tests, build proof, src layout ──
 

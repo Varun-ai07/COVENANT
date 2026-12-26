@@ -1070,6 +1070,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       // mutation could take out half the guard with the corpus none the wiser.
       const proof = await proveCompiled(dir, plan, beforeBuild);
       const passed = exited && proof.proven;
+      // What a failed build's output is evidence of, recorded beside the exit code:
+      // rust-broken-build reads the same gates whether rustc rejected the source or
+      // the build died on a read-only CARGO_HOME. A build that passed carries none,
+      // because there is nothing to discriminate.
+      metrics.build_diagnostic = passed ? "none" : buildDiagnostic(buildOutput);
       build = {
         id: "build",
         passed,
@@ -3202,6 +3207,27 @@ function noopBuildScript(dir: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether a failed build's output holds a compiler diagnostic or only a wall.
+ *
+ * A compiler diagnostic names a source location; an environment failure - a
+ * read-only CARGO_HOME, an unwritable target directory, a missing tool - does not.
+ * The rule is deliberately narrow and the same in both engines, so a MATCH on a
+ * failing build means both engines saw the same kind of failure.
+ */
+function buildDiagnostic(output: string): "compiler" | "environment" | "none" {
+  if (!output.trim()) return "none";
+  const lines = output.split("\n");
+  const rustcSpan = lines.some((l) => l.trimStart().startsWith("--> "));
+  for (const line of lines) {
+    if (line.includes(" - error TS")) return "compiler";
+    if (line.includes(": error:") || line.includes(": fatal error:")) return "compiler";
+    if (line.startsWith("error[")) return "compiler";
+    if (rustcSpan && line.startsWith("error: ")) return "compiler";
+  }
+  return "environment";
 }
 
 function firstFailure(output: string): string {

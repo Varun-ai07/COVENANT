@@ -108,6 +108,8 @@ for (const id of cases) {
       // An install step that ran and exited 0 is an install that happened. The
       // flag says what was asked for; this says what the engine did about it.
       installs: (r.commands ?? []).filter((c) => c.step === "install" && c.exitCode === 0).length,
+      // What the build output was evidence of: a compiler diagnostic or a wall.
+      diagnostic: String(r.metrics?.build_diagnostic ?? "none"),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -125,6 +127,7 @@ for (const id of cases) {
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
       installs: Number(got.metrics?.install_steps ?? 0),
+      diagnostic: String(got.metrics?.build_diagnostic ?? "none"),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -134,7 +137,10 @@ for (const id of cases) {
     !binRow.error &&
     engineRow.score === binRow.score &&
     engineRow.band === binRow.band &&
-    JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed);
+    JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
+    // A MATCH on a failing build says what agreed: both engines saw a compiler
+    // diagnostic, or both hit a wall. Without this the two read identically.
+    engineRow.diagnostic === binRow.diagnostic;
   const installSteps = { engine: engineRow.installs ?? 0, binary: binRow.installs ?? 0 };
   // `install` is what happened, `installAsked` is what the case asked for. A case
   // with install:true and nothing to install reports zero steps rather than a
