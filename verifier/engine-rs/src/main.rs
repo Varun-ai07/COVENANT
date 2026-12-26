@@ -1534,36 +1534,11 @@ fn script_of(pkg: &serde_json::Value, name: &str) -> Option<String> {
 }
 
 fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
-    if files.iter().any(|f| f == "package.json") {
-        return node_plan(root, files, allow_install);
-    }
-    if files.iter().any(|f| f == "pyproject.toml" || f == "setup.py" || f == "setup.cfg")
-        || files.iter().any(|f| f.ends_with(".py"))
-    {
-        return python_plan(root, allow_install);
-    }
-    if root.join("Makefile").is_file() {
-        let text = fs::read_to_string(root.join("Makefile")).unwrap_or_default();
-        if text.lines().any(|l| l.starts_with("test:")) {
-            let has_build = text.lines().any(|l| l.starts_with("build:"));
-            return Plan {
-                ecosystem: "make",
-                family: Family::Other,
-                install: Vec::new(),
-                build: if has_build { Some(step("make", vec!["build".into()])) } else { None },
-                test: Some(step("make", vec!["test".into()])),
-                build_script: None,
-                test_script: Some("make test".into()),
-                rejected_spec: None,
-                unsupported: None,
-                missing_toolchain: None,
-                dependencies_unavailable: None,
-            };
-        }
-    }
-    // An ecosystem this verifier has no plan for is refused, not failed. Scoring a
-    // crate as a fail band because we cannot build it would blame the worker for
-    // our gap.
+    // The order is the engine's, and it is not arbitrary: a tree with a go.mod and a
+    // Makefile is a Go project with a convenience Makefile, and reading the Makefile
+    // first scored go-gin as a make tree with no build step - 9/fail against the
+    // engine's 39/fail, and its `go mod download` never ran at all. Two engines that
+    // disagree about what a tree IS will disagree about everything after that.
     if files.iter().any(|f| f == "go.mod") {
         return go_plan(root, allow_install);
     }
@@ -1590,6 +1565,33 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 test_script: None,
                 rejected_spec: None,
                 unsupported: Some(name.to_string()),
+                missing_toolchain: None,
+                dependencies_unavailable: None,
+            };
+        }
+    }
+    if files.iter().any(|f| f == "package.json") {
+        return node_plan(root, files, allow_install);
+    }
+    if files.iter().any(|f| f == "pyproject.toml" || f == "setup.py" || f == "setup.cfg")
+        || files.iter().any(|f| f.ends_with(".py"))
+    {
+        return python_plan(root, allow_install);
+    }
+    if root.join("Makefile").is_file() {
+        let text = fs::read_to_string(root.join("Makefile")).unwrap_or_default();
+        if text.lines().any(|l| l.starts_with("test:")) {
+            let has_build = text.lines().any(|l| l.starts_with("build:"));
+            return Plan {
+                ecosystem: "make",
+                family: Family::Other,
+                install: Vec::new(),
+                build: if has_build { Some(step("make", vec!["build".into()])) } else { None },
+                test: Some(step("make", vec!["test".into()])),
+                build_script: None,
+                test_script: Some("make test".into()),
+                rejected_spec: None,
+                unsupported: None,
                 missing_toolchain: None,
                 dependencies_unavailable: None,
             };
