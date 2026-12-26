@@ -577,7 +577,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         ));
     }
 
-    let secrets = scan_secrets(&tree, &files);
+    let secrets = scan_secrets(&tree, &secret_files(&tree));
     metrics.insert("secrets".into(), secrets.len().into());
 
     // ── execution: install, build, test ───────────────────────
@@ -5779,6 +5779,84 @@ fn alnum_run(line: &str, at: usize, min: usize) -> Option<String> {
 
 /// Every live credential in the tree, by file and line. The matched value is
 /// never repeated back: the report names where the leak is, not what it is.
+/// The directories the secrets gate does not read, matched as a path segment at
+/// any depth: the walk is recursive, so a rule anchored at the root would skip
+/// `target/` at the top and read `sub/target/`, which nobody could state.
+///
+/// Only the directories the deliverable did not write are here: version control,
+/// the dependency trees (whose fixtures carry live-shaped placeholders by design),
+/// and the verifier's own scratch. Everything else in a tree is the tree's own
+/// output - dist, build, target, coverage, .next, .cache - and a key in one of
+/// those was committed just as much as a key in src/. "Usually gitignored" is the
+/// assumption that makes a committed one invisible, and it is the same assumption
+/// that hid `.env` from this gate.
+const SECRET_SKIP_SEGMENTS: &[&str] = &[".git", "node_modules", "venv", ".venv", "vendor", ".covenant"];
+
+/// The `.env` files a tree commits, which is a finding whatever they hold.
+///
+/// This is the second half of the rule, and the reason it exists is that the
+/// content scan cannot cover it: a `.env` holding only placeholders leaks the shape
+/// of a deployment's secrets, and no pattern can tell a placeholder from a real key
+/// by name alone. Firing on an empty `.env` looks aggressive until you say that out
+/// loud, which is why it is said here.
+///
+/// Which files count is asked of git, not of the filesystem: in a real repository a
+/// gitignored local `.env` must not be a finding by this rule, while the content
+/// scan still catches a live key in it. A tree that is not a repository - every
+/// calibration fixture - has no tracked set to ask about, so the root listing is
+/// the fallback, and there the rule does fire.
+///
+/// The exemptions are the ones the content scan already honours: `.example`,
+/// `.sample` and `.template` are how a repository documents its env without
+/// shipping one.
+fn committed_env_files(root: &Path) -> Vec<String> {
+    fn is_env(f: &str) -> bool {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        (name == ".env" || name.starts_with(".env."))
+            && ![".example", ".sample", ".template"].iter().any(|e| f.ends_with(e))
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout)
+                .split('\0')
+                .map(|f| f.trim().to_string())
+                .filter(|f| !f.is_empty() && is_env(f))
+                .collect();
+        }
+    }
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|f| is_env(f))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The file list the secrets gate reads.
+///
+/// Not the scorer's list. The scoring walk skips every entry whose name starts
+/// with a dot, which is how it keeps `.git` out of the counts - and it is also how
+/// `.env` stayed out of this gate, so a tree that commits a live key scored
+/// 88/pass with the detail "no live credential patterns in the tree". A committed
+/// dotfile is the case the gate exists for, so the gate reads the whole tree and
+/// the scanner filters what it reads: the paths a deliverable ships, minus the
+/// directories that are build output or version control rather than content.
+///
+/// It is one function rather than an argument at the call site so the tests read
+/// the same list the scorer does. The defect this fixes was two lists disagreeing
+/// about which files exist.
+fn secret_files(root: &Path) -> Vec<String> {
+    walk_all(root)
+}
+
 fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
     let mut hits = Vec::new();
     for rel in files {
@@ -5786,7 +5864,7 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
         if [".md", ".markdown", ".rst", ".txt", ".lock", ".example", ".sample", ".template"].iter().any(|e| lower.ends_with(e)) {
             continue;
         }
-        if ["node_modules/", "dist/", "build/", ".covenant/", "venv/", ".venv/"].iter().any(|p| rel.starts_with(p)) {
+        if rel.split('/').any(|segment| SECRET_SKIP_SEGMENTS.contains(&segment)) {
             continue;
         }
         let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
@@ -5844,6 +5922,15 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
                 break;
             }
         }
+        if hits.len() >= 50 {
+            break;
+        }
+    }
+    // A committed `.env` is a finding on its name, whatever it holds. Line 0 is how
+    // a hit from this rule is told apart from a hit on a line of content: no
+    // content rule reports line 0, because lines start at 1.
+    for rel in committed_env_files(root) {
+        hits.push(SecretHit { path: rel, line: 0 });
         if hits.len() >= 50 {
             break;
         }
@@ -6196,7 +6283,9 @@ mod secrets_tests {
 
     fn scan(dir: &str) -> Vec<SecretHit> {
         let root = Path::new(dir);
-        scan_secrets(root, &walk(root))
+        // The same list the scorer passes, so a walk that loses a file fails here
+        // rather than passing a test that reads its own list.
+        scan_secrets(root, &secret_files(root))
     }
 
     #[test]
@@ -6204,6 +6293,98 @@ mod secrets_tests {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../calibration/fixtures/planted-secret");
         let hits = scan(root);
         assert!(!hits.is_empty(), "the planted credential in the calibration fixture must be found");
+    }
+
+    /// A committed `.env` is the case the secrets gate exists for.
+    ///
+    /// It was not caught: the gate read the same file list the scorer walks, and
+    /// that walk skips every dot-named entry to keep `.git` out, so `.env` never
+    /// reached the scanner. The corpus case `dotenv-committed` is this tree, and
+    /// the binary scored it 88/pass with the gate detail "no live credential
+    /// patterns in the tree" while the key sat at the root.
+    #[test]
+    fn a_committed_dotenv_is_a_credential() {
+        let dir = std::env::temp_dir().join("covenant-dotenv-secret-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Built by concatenation, the way the corpus builds its fixture: a literal
+        // that shaped would be pushed as a credential and blocked by the host's own
+        // secret scanning, which is the right behaviour for a real key.
+        let key = format!("STRIPE_SECRET_KEY={}{}\n", "sk_", "live_51H8xQ2eZvKYlo2C9pQrStUvW");
+        fs::write(dir.join(".env"), key).unwrap();
+        let hits = scan(dir.to_str().unwrap());
+        assert!(!hits.is_empty(), "a committed .env is a credential, and the gate did not see it");
+        assert_eq!(hits[0].path, ".env");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A committed `.env` is a finding on its name, whatever it holds.
+    ///
+    /// The content scan cannot cover this: a file of placeholders leaks the shape of
+    /// a deployment's secrets, and no pattern tells a placeholder from a real key by
+    /// name alone. An empty file fires for the same reason, which is the part that
+    /// reads as aggressive until the reason is written down.
+    #[test]
+    fn a_committed_env_file_is_a_finding_whatever_it_holds() {
+        for body in ["", "STRIPE_KEY=changeme\n", "STRIPE_SECRET_KEY=changeme\n"] {
+            let dir = std::env::temp_dir().join("covenant-env-name-test");
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".env"), body).unwrap();
+            let hits = scan(dir.to_str().unwrap());
+            assert!(
+                hits.iter().any(|h| h.path == ".env" && h.line == 0),
+                "a committed .env is a finding by name, body {body:?}: {:?}",
+                hits.iter().map(|h| (&h.path, h.line)).collect::<Vec<_>>()
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The exemptions are the ones the content scan already honours.
+    #[test]
+    fn an_env_example_is_not_a_finding() {
+        let dir = std::env::temp_dir().join("covenant-env-example-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".env.example"), "STRIPE_SECRET_KEY=changeme\n").unwrap();
+        fs::write(dir.join(".env.sample"), "STRIPE_SECRET_KEY=changeme\n").unwrap();
+        let hits = scan(dir.to_str().unwrap());
+        assert!(hits.is_empty(), "an example is how a repository documents its env: {:?}",
+            hits.iter().map(|h| (&h.path, h.line)).collect::<Vec<_>>());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// In a repository, the tracked set answers and a gitignored `.env` is not a
+    /// finding by this rule. The content scan still catches a live key in it.
+    #[test]
+    fn a_gitignored_env_is_not_a_committed_env() {
+        let dir = std::env::temp_dir().join("covenant-env-git-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("git must be on PATH for this test")
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+        fs::write(dir.join(".env"), "STRIPE_KEY=changeme\n").unwrap();
+        assert!(git(&["add", ".gitignore"]).status.success());
+        let ignored = scan(dir.to_str().unwrap());
+        assert!(ignored.is_empty(), "a gitignored .env is local, not committed: {:?}",
+            ignored.iter().map(|h| (&h.path, h.line)).collect::<Vec<_>>());
+        assert!(git(&["add", "-f", ".env"]).status.success());
+        let committed = scan(dir.to_str().unwrap());
+        assert!(
+            committed.iter().any(|h| h.path == ".env" && h.line == 0),
+            "once tracked, it is committed: {:?}",
+            committed.iter().map(|h| (&h.path, h.line)).collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
