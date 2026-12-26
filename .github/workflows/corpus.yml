@@ -152,15 +152,17 @@ jobs:
           #   symlinks and directories refused, the case of the name.
           #   todo-01MARC011F1HWZ7F0F6DF5MBG6
           #
-          #   runner-chained-summary-still-refused - both engines refuse the command
-          #   (engine 21/fail [tests_execute,assertions], binary 27/fail
-          #   [tests_execute]); they differ only on whether the assertions gate is
-          #   evaluated after a refusal. A scoring difference, not a policy one.
+          # runner-chained-summary-still-refused and runner-lies-exit-zero were listed
+          # here for one run and are closed: both came from the binary accepting a
+          # bare `node <script>` that names no runner and no declaration, which the
+          # policy does not allow ("do not extend this to a bare script nobody
+          # declared"). With that acceptance removed, both engines refuse the command
+          # and read MATCH 21/fail [tests_execute,assertions].
           #
           # A listed row that changes state in either direction still fails the gate,
           # so the list cannot become permanent, and a new divergence still fails it by
           # name.
-          KNOWN_DIFF: "hatch-honest,runner-chained-summary-still-refused"
+          KNOWN_DIFF: "hatch-honest"
         run: |
           # Delete first: a file left in the working directory by an earlier step
           # would be read as this run's evidence, which is how a gate passes on
