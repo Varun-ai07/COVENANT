@@ -14,8 +14,9 @@ name: Corpus compare
 # numbers, so it does not exercise that clause. The corpus compare is what holds it.
 #
 # Not per-PR, and the cost is measured rather than assumed:
-#   - 73 cases, two materialised trees each, both engines, one of them a real
-#     sandboxed build-and-test run per tree;
+#   - every case listCases() returns (74 today, and the gate below reads that
+#     live count rather than this line), two materialised trees each, both
+#     engines, one of them a real sandboxed build-and-test run per tree;
 #   - a 12-case sample of the cheap end came to 53s on the engine side alone,
 #     with four of them at 10-16s (aws-access-key 11.3s, jest-through-pipe
 #     16.5s, large-tree 11.2s, build-is-a-stamp 10.6s);
