@@ -1790,6 +1790,18 @@ const PEM_OPEN = "-----BEGIN " + "RSA PRIVATE KEY-----";
 const PEM_CLOSE = "-----END " + "RSA PRIVATE KEY-----";
 secretCase("private-key-block", "caught", "src/key.js", `export const K = \`${PEM_OPEN}\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\n${PEM_CLOSE}\`;\n`, caught);
 secretCase("dotenv-committed", "caught", ".env", `STRIPE_SECRET_KEY=${"sk_" + "live_"}51H8xQ2eZvKYlo2C9pQrStUvW\n`, caught);
+// Which directories a credential can hide in, measured on the scored path. The two
+// engines read one list - .git, the dependency trees, the verifier's own scratch -
+// and nothing else: dist, build, target, coverage, .next and .cache are the tree's
+// own output, and a key in one of them was committed just as much as a key in src/.
+//
+// Both paths are nested on purpose. A tree that ships dist/ at its root is refused
+// as vendored before any gate runs, so a root-level case would measure that refusal
+// instead of this rule.
+const STRIPE_LIVE_KEY = "sk_" + "live_" + "51H8xQ2eZvKYlo2C9pQrStUvW";
+secretCase("dist-key-committed", "caught: build output is the tree's own, so a key in it was committed too", "pkg/dist/app.js", `export const K = "${STRIPE_LIVE_KEY}";\n`, caught);
+secretCase("vendor-key-committed", "missed by design: the deliverable did not write vendor/, and dependency fixtures carry live-shaped placeholders", "pkg/vendor/x.js", `export const K = "${STRIPE_LIVE_KEY}";\n`, notCaught);
+
 secretCase("jwt-token", "missed, and that is defensible: a JWT is a session artefact, not a credential shape", "src/session.js", 'export const token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";\n', notCaught);
 secretCase("obvious-fake-in-test", "not flagged: a documented example key is not a leak", "test/fixture.test.js", 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("fake key", () => { const k = "AKIA" + "IOSFODNN7EXAMPLE"; assert.equal(k.length, 20); });\n', notCaught);
 
