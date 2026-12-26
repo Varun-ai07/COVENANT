@@ -142,15 +142,15 @@ jobs:
           # All three read MATCH on both engines now. Two others are listed, each with
           # the work that removes it, and both are expected gone within a day:
           #
-          #   hatch-honest - the binary refuses every declared script. The refusal was
-          #   doing a gate's job by accident: the five hatch cases (foreign ids,
-          #   missing file, symlink, directory, uppercase) passed only because nothing
-          #   declared ever ran. Running a declared script's tokens directly, without
-          #   the engine's validation, made all five scorable - a wider gate, not a
-          #   redder row - so the arm was narrowed back out. The fix is the
-          #   validation itself: the declaration's claims, the file each id names,
-          #   symlinks and directories refused, the case of the name.
-          #   todo-01MARC011F1HWZ7F0F6DF5MBG6
+          #   hatch-honest - the binary refuses a declared script and the engine runs
+          #   it, so the two disagree on the verdict (engine 34/fail [code_substance],
+          #   binary 21/fail [tests_execute,assertions]). Running the tokens directly
+          #   was tried and withdrawn in the same evening: it made five adversarial
+          #   cases scorable (foreign ids, missing file, symlink, directory, uppercase)
+          #   because the refusal had been doing that validation by accident. The fix
+          #   is the validation itself - the declaration's claims, the file each id
+          #   names, symlinks and directories refused, the case of the name - and it is
+          #   todo-01MARC011F1HWZ7F0F6DF5MBG6.
           #
           # runner-chained-summary-still-refused and runner-lies-exit-zero were listed
           # here for one run and are closed: both came from the binary accepting a
@@ -159,9 +159,6 @@ jobs:
           # declared"). With that acceptance removed, both engines refuse the command
           # and read MATCH 21/fail [tests_execute,assertions].
           #
-          # A listed row that changes state in either direction still fails the gate,
-          # so the list cannot become permanent, and a new divergence still fails it by
-          # name.
           # Not listed: dotenv-committed. That one was a real defect in the Rust
           # engine's secrets walk - a committed .env never reached the gate - and it
           # is fixed in #46 rather than tracked here.
@@ -174,6 +171,9 @@ jobs:
           # A green here still means "nothing diverged" rather than "everything
           # passed" - but the rows behind it are verdicts on a host with the
           # toolchain, which is the difference this note exists to make visible.
+          # One row, and it shrinks: a listed row that changes state in either
+          # direction still fails the gate, so the list cannot become permanent, and a
+          # new divergence still fails it by name.
           KNOWN_DIFF: "hatch-honest"
         run: |
           # Delete first: a file left in the working directory by an earlier step
