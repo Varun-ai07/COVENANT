@@ -49,24 +49,67 @@ const head = (() => {
     return "unknown";
   }
 })();
-/** The last recorded row per case, and nothing else: a case measured twice is one row. */
+/**
+ * The last recorded row per case, and nothing else: a case measured twice is one row.
+ *
+ * Keyed on the case id and the install flag together, because the flag changes what
+ * the row means. A row recorded before the flag was honoured describes a tree that
+ * was never installed, and resuming it under a case that now installs reports the
+ * old refusal as this run's measurement.
+ */
+const checkpointKey = (id, wantsInstall) => `${id}|install=${Boolean(wantsInstall)}`;
+
+/**
+ * Why a side failed, in its own words, and the code it refused with.
+ *
+ * The row has always carried the score, the band and the failed gate ids, so a DIFF
+ * said "build failed" and nothing more. A missing bind, a PATH without the tool, and
+ * a command that ran and returned non-zero are three different defects that produce
+ * that one line, and the engine already knows which one it was.
+ */
+const firstRefusalCode = (refusals) => {
+  const codes = (Array.isArray(refusals) ? refusals : []).map((r) => r?.code).filter(Boolean);
+  // `toolchain_integrity` is pushed on every scored run that has a test command: it
+  // is a limitation notice, not a refusal, so it cannot say why this row differs.
+  // Printing it first made a python row look refused for a reason every honest tree
+  // shares - the instrument repeating the defect it exists to expose.
+  return codes.find((code) => code !== "toolchain_integrity") ?? null;
+};
+const firstFailedDetail = (gates) => {
+  const gate = (gates ?? []).find((g) => !g.passed);
+  if (!gate) return null;
+  const said = String(gate.reason ?? gate.detail ?? "").replace(/\s+/g, " ").trim();
+  return said ? `${gate.id}: ${said.slice(0, 200)}` : gate.id;
+};
 const checkpoint = new Map();
 if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
-      if (row && typeof row.case === "string") checkpoint.set(row.case, row);
+      if (row && typeof row.case === "string") {
+        // A row recorded before this field existed has no installAsked. It resumes
+        // only when the case's flag agrees with the only thing the row says about
+        // installing, which is the flag it was run with.
+        checkpoint.set(checkpointKey(row.case, row.installAsked ?? row.install), row);
+      }
     } catch {
       /* a half-written line from a killed run */
     }
   }
 }
 
-const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
+const CASES = new Map(CORPUS.listCases().map((c) => [c.id, c]));
+const cases = [...CASES.keys()].filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
-  const resumed = checkpoint.get(id);
+  // The case's own install flag, not a global one. A crate that declares a
+  // dependency cannot be resolved offline, so with install off it can only ever be
+  // refused - and a nightly where both engines refuse identically is a green that
+  // means nothing was measured. The flag is opt-in per case so the cases that need
+  // nothing do not each pay a network fetch.
+  const wantsInstall = Boolean(CASES.get(id)?.install);
+  const resumed = checkpoint.get(checkpointKey(id, wantsInstall));
   if (resumed) {
     rows.push({ ...resumed, fromCheckpoint: true });
     continue;
@@ -83,11 +126,18 @@ for (const id of cases) {
   try {
     CORPUS.materialiseCase(id, tree);
     CORPUS.materialiseCase(id, binTree);
-    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: false });
+    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: wantsInstall });
     engineRow = {
       score: r.score,
       band: r.band,
       failed: (r.gates ?? []).filter((g) => !g.passed).map((g) => g.id),
+      // An install step that ran and exited 0 is an install that happened. The
+      // flag says what was asked for; this says what the engine did about it.
+      installs: (r.commands ?? []).filter((c) => c.step === "install" && c.exitCode === 0).length,
+      // The engine reports a refusal as one code on the result; the binary reports a
+      // list. Reading only the list left every engine refusal blank in the row.
+      code: r.refusalCode ?? firstRefusalCode(r.refusals),
+      why: firstFailedDetail(r.gates),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -96,12 +146,17 @@ for (const id of cases) {
   const out = join(WORK, `${id}.json`);
   rmSync(out, { force: true });
   try {
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out], { stdio: "pipe" });
+    const binArgs = ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out];
+    if (wantsInstall) binArgs.push("--install");
+    execFileSync(bin, binArgs, { stdio: "pipe" });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
+      installs: Number(got.metrics?.install_steps ?? 0),
+      code: firstRefusalCode(got.refusals),
+      why: firstFailedDetail(got.gates),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -112,7 +167,22 @@ for (const id of cases) {
     engineRow.score === binRow.score &&
     engineRow.band === binRow.band &&
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed);
-  const row = { case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const installSteps = { engine: engineRow.installs ?? 0, binary: binRow.installs ?? 0 };
+  // `install` is what happened, `installAsked` is what the case asked for. A case
+  // with install:true and nothing to install reports zero steps rather than a claim,
+  // and the two sides are recorded apart so a row where only one engine installed is
+  // visible instead of reading as agreement.
+  const row = {
+    case: id,
+    same,
+    install: installSteps.engine + installSteps.binary > 0,
+    installAsked: wantsInstall,
+    installSteps,
+    engine: engineRow,
+    binary: binRow,
+    recordedAt: new Date().toISOString(),
+    head,
+  };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -124,11 +194,25 @@ const source = (r) => {
   const at = r.head ? (r.head === head ? `${r.head} (same commit)` : `${r.head} (different commit)`) : "unrecorded commit";
   return `REPLAY ${when} @${r.head ?? "?"} ${r.head === head ? "(same commit)" : "(other commit)"}`;
 };
-console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
+/** installs that ran, engine/binary; a skew is called out rather than averaged. */
+const inst = (r) => {
+  const s = r.installSteps;
+  if (!s) return "?";
+  const skew = s.engine !== s.binary ? " SKEW" : "";
+  return `${s.engine}/${s.binary}${skew}`;
+};
+console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("install", 12)} ${pad("source", 52)} engine / binary`);
 console.log("-".repeat(150));
 for (const r of rows) {
   const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
-  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(inst(r), 12)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  // A DIFF, or a row where either side refused, prints why in each side's own
+  // words. A row that only says "build failed" cannot be diagnosed from the table.
+  const why = (x) => [x.code ? `[${x.code}]` : "", x.why ?? ""].filter(Boolean).join(" ");
+  if (!r.same || r.engine.code || r.binary.code) {
+    if (why(r.engine)) console.log(`${" ".repeat(34)}engine: ${why(r.engine).slice(0, 220)}`);
+    if (why(r.binary)) console.log(`${" ".repeat(34)}binary: ${why(r.binary).slice(0, 220)}`);
+  }
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);

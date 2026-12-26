@@ -39,6 +39,13 @@ test("a replayed row says when it was recorded and at which commit", () => {
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
             case: "c-public-surface-unread",
             same: false,
+            // The checkpoint is keyed on the case id and the install flag together, and
+            // this case does not install. A row recorded under the other flag would not
+            // resume - which is the point of the key, and what keeps a row recorded
+            // before the flag was honoured from being read as this run's measurement.
+            install: false,
+            installAsked: false,
+            installSteps: { engine: 0, binary: 0 },
             engine: { score: 30, band: "fail", failed: ["code_substance", "test_substance"] },
             binary: { score: 0, band: "fail", failed: ["build", "tests_execute"] },
             recordedAt: "2026-12-24T22:47:00.000Z",
@@ -61,6 +68,13 @@ test("--fresh measures the case again and says every row is from this run", () =
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
             case: "c-public-surface-unread",
             same: false,
+            // The checkpoint is keyed on the case id and the install flag together, and
+            // this case does not install. A row recorded under the other flag would not
+            // resume - which is the point of the key, and what keeps a row recorded
+            // before the flag was honoured from being read as this run's measurement.
+            install: false,
+            installAsked: false,
+            installSteps: { engine: 0, binary: 0 },
             engine: { score: 30, band: "fail", failed: ["code_substance"] },
             binary: { score: 0, band: "fail", failed: ["build"] },
             recordedAt: "2026-12-24T22:47:00.000Z",
@@ -99,6 +113,13 @@ test("a replayed row with no recorded commit says so, not \"a different commit\"
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
             case: "c-public-surface-unread",
             same: false,
+            // The checkpoint is keyed on the case id and the install flag together, and
+            // this case does not install. A row recorded under the other flag would not
+            // resume - which is the point of the key, and what keeps a row recorded
+            // before the flag was honoured from being read as this run's measurement.
+            install: false,
+            installAsked: false,
+            installSteps: { engine: 0, binary: 0 },
             engine: { score: 30, band: "fail", failed: [] },
             binary: { score: 0, band: "fail", failed: ["build"] },
             recordedAt: "2026-12-20T10:00:00.000Z",
