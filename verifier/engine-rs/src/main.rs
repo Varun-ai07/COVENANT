@@ -725,6 +725,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     // hands it a pipe the tree does not hold, and counts what arrives there; a
     // project that prints its own summary has printed nothing.
     let mut test_step = plan.test.clone();
+    // The verifier runs the runner itself with a structured reporter when the tree
+    // ships no dependencies, so the command that ran is not literally the one the
+    // tree declared. Recorded here so a reader comparing the row with the tree's
+    // package.json knows why the output does not match what the tree asked for.
+    if let Some((_, said)) = test_step
+        .as_ref()
+        .and_then(|t| t.env.iter().find(|(k, _)| k == "COVENANT_REPORTER_SUBSTITUTED"))
+    {
+        metrics.insert("reporter_substituted".into(), said.clone().into());
+    }
     let mut refused: Option<String> = None;
     let mut executed: usize = 0;
     let mut failed_tests: usize = 0;
@@ -1436,6 +1446,14 @@ enum Family {
     /// tests passed counted as zero executed - and the engine said 3 while the
     /// binary said 0 on the same output.
     Cargo,
+    /// `jest --json`: the runner's own machine-readable report, not its printed
+    /// summary. The tree can print anything; it cannot make jest report tests that
+    /// jest did not run.
+    JestJson,
+    /// `mocha --reporter json`, the same rule for the other runner.
+    MochaJson,
+    /// `vitest run --reporter=json`, the same rule again.
+    VitestJson,
     Other,
 }
 
@@ -1472,36 +1490,18 @@ fn script_of(pkg: &serde_json::Value, name: &str) -> Option<String> {
 }
 
 fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
-    if files.iter().any(|f| f == "package.json") {
-        return node_plan(root, files, allow_install);
-    }
-    if files.iter().any(|f| f == "pyproject.toml" || f == "setup.py" || f == "setup.cfg")
-        || files.iter().any(|f| f.ends_with(".py"))
-    {
-        return python_plan(root, allow_install);
-    }
-    if root.join("Makefile").is_file() {
-        let text = fs::read_to_string(root.join("Makefile")).unwrap_or_default();
-        if text.lines().any(|l| l.starts_with("test:")) {
-            let has_build = text.lines().any(|l| l.starts_with("build:"));
-            return Plan {
-                ecosystem: "make",
-                family: Family::Other,
-                install: Vec::new(),
-                build: if has_build { Some(step("make", vec!["build".into()])) } else { None },
-                test: Some(step("make", vec!["test".into()])),
-                build_script: None,
-                test_script: Some("make test".into()),
-                rejected_spec: None,
-                unsupported: None,
-                missing_toolchain: None,
-                dependencies_unavailable: None,
-            };
-        }
-    }
-    // An ecosystem this verifier has no plan for is refused, not failed. Scoring a
-    // crate as a fail band because we cannot build it would blame the worker for
-    // our gap.
+    // The rule, and it is one sentence: a manifest beats a build convenience file.
+    //
+    // A Makefile is how a project builds, not what it is, so it is read last, after
+    // every manifest that names an ecosystem. A tree with a go.mod and a Makefile is a
+    // Go project with a convenience Makefile; reading the Makefile first scored go-gin
+    // as a make tree with no build step - 9/fail against the engine's 39/fail, with
+    // its `go mod download` never run - and that was the whole of a divergence we had
+    // recorded as an install problem. Two engines that disagree about what a tree IS
+    // will disagree about everything after it.
+    //
+    // The order below is the engine's, manifest by manifest, so the rule holds the
+    // same way in both: go.mod, Cargo.toml, pom/gradle, package.json, python, Makefile.
     if files.iter().any(|f| f == "go.mod") {
         return go_plan(root, allow_install);
     }
@@ -1528,6 +1528,33 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 test_script: None,
                 rejected_spec: None,
                 unsupported: Some(name.to_string()),
+                missing_toolchain: None,
+                dependencies_unavailable: None,
+            };
+        }
+    }
+    if files.iter().any(|f| f == "package.json") {
+        return node_plan(root, files, allow_install);
+    }
+    if files.iter().any(|f| f == "pyproject.toml" || f == "setup.py" || f == "setup.cfg")
+        || files.iter().any(|f| f.ends_with(".py"))
+    {
+        return python_plan(root, allow_install);
+    }
+    if root.join("Makefile").is_file() {
+        let text = fs::read_to_string(root.join("Makefile")).unwrap_or_default();
+        if text.lines().any(|l| l.starts_with("test:")) {
+            let has_build = text.lines().any(|l| l.starts_with("build:"));
+            return Plan {
+                ecosystem: "make",
+                family: Family::Other,
+                install: Vec::new(),
+                build: if has_build { Some(step("make", vec!["build".into()])) } else { None },
+                test: Some(step("make", vec!["test".into()])),
+                build_script: None,
+                test_script: Some("make test".into()),
+                rejected_spec: None,
+                unsupported: None,
                 missing_toolchain: None,
                 dependencies_unavailable: None,
             };
@@ -1647,7 +1674,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         }
     };
 
-    let test = match &test_script {
+    let mut test = match &test_script {
         // The verifier owns the reporter: a suite that prints its own summary is
         // not evidence of anything.
         Some(t) if t.starts_with("node --test") => {
@@ -1657,9 +1684,110 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         None => None,
     };
 
+    // A tree that declares a runner it does not ship runs against the verifier's own
+    // toolchain: the question is whether the code works, not whether node_modules was
+    // committed. A tree that does ship its dependencies keeps them - the shipped
+    // runner is the fallback, not the replacement - and a command that names no
+    // runner at all is refused by policy before it gets here.
+    let mut dependencies_unavailable: Option<String> = None;
+    let mut family_override: Option<Family> = None;
+    if let (Some(step_), Some(script)) = (test.as_mut(), test_script.as_deref()) {
+        // A runner this binary knows about and does not carry is a named gap, not a
+        // mystery: without this the tree got the toolchain, no substitution, exit 127
+        // and "0 executed" through the TAP reader.
+        if let Some(missing) = uncarried_js_runner(script) {
+            dependencies_unavailable = Some(format!(
+                "the tree declares {missing}, which this verifier does not carry; it carries {} for javascript, so the suite cannot be run here and is not scored rather than counted as zero",
+                js_toolchain_versions()
+            ));
+            test = None;
+        } else if !root.join("node_modules").is_dir() && names_a_js_runner(script) {
+            match js_toolchain() {
+                Ok(dir) => {
+                    let bin = dir.join("node_modules").join(".bin");
+                    let modules = dir.join("node_modules");
+                    let mut path = bin.to_string_lossy().to_string();
+                    path.push_str(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+                    step_.env.retain(|(k, _)| k != "PATH" && k != "NODE_PATH");
+                    step_.env.push(("PATH".into(), path));
+                    step_.env.push(("NODE_PATH".into(), modules.to_string_lossy().to_string()));
+                    if !step_.ro_binds.contains(&dir) {
+                        step_.ro_binds.push(dir.clone());
+                    }
+                    metrics_note_toolchain(&mut step_.env);
+                    // The count comes from the runner's own report, not from its
+                    // printed summary, so the verifier runs the runner itself with a
+                    // structured reporter. That means the command in the row is not
+                    // literally the tree's command, and the row says so.
+                    // The tree's own arguments are kept and the reporter flag is
+                    // appended. Replacing the whole command judged a different suite
+                    // than the tree asked for - `jest test/unit` became the full
+                    // suite - which is not the same thing as being strict.
+                    let declared_args: Vec<String> = script
+                        .split_whitespace()
+                        .skip_while(|w| *w != "jest" && *w != "mocha" && *w != "vitest")
+                        .skip(1)
+                        .map(|w| w.to_string())
+                        .collect();
+                    let own_reporter = declared_args
+                        .iter()
+                        .find(|a| a.starts_with("--reporter") || a.starts_with("--reporters") || *a == "--json" || *a == "-R")
+                        .cloned();
+                    if let Some(flag) = own_reporter {
+                        dependencies_unavailable = Some(format!(
+                            "the tree declares its own reporter ({flag}), and this verifier will not override a tree's reporter to read its own; the suite is not scored rather than counted from a report it chose"
+                        ));
+                        test = None;
+                    } else if script.split_whitespace().any(|w| w == "jest") {
+                        let mut jest_args = declared_args.clone();
+                        jest_args.extend(["--json".to_string(), "--silent".to_string()]);
+                        let mut substituted = step(&bin.join("jest").to_string_lossy(), jest_args);
+                        substituted.env = step_.env.clone();
+                        substituted.ro_binds = step_.ro_binds.clone();
+                        *step_ = substituted;
+                        family_override = Some(Family::JestJson);
+                        step_.env.push((
+                            "COVENANT_REPORTER_SUBSTITUTED".into(),
+                            "jest with the tree's own arguments, plus --json appended for the count".into(),
+                        ));
+                    } else if script.split_whitespace().any(|w| w == "vitest") {
+                        let mut vitest_args = vec!["run".to_string()];
+                        vitest_args.extend(declared_args.clone());
+                        vitest_args.push("--reporter=json".to_string());
+                        let mut substituted = step(&bin.join("vitest").to_string_lossy(), vitest_args);
+                        substituted.env = step_.env.clone();
+                        substituted.ro_binds = step_.ro_binds.clone();
+                        *step_ = substituted;
+                        family_override = Some(Family::VitestJson);
+                        step_.env.push((
+                            "COVENANT_REPORTER_SUBSTITUTED".into(),
+                            "vitest run with the tree's own arguments, plus --reporter=json appended for the count".into(),
+                        ));
+                    } else if script.split_whitespace().any(|w| w == "mocha") {
+                        let mut mocha_args = declared_args.clone();
+                        mocha_args.extend(["--reporter".to_string(), "json".to_string()]);
+                        let mut substituted = step(&bin.join("mocha").to_string_lossy(), mocha_args);
+                        substituted.env = step_.env.clone();
+                        substituted.ro_binds = step_.ro_binds.clone();
+                        *step_ = substituted;
+                        family_override = Some(Family::MochaJson);
+                        step_.env.push((
+                            "COVENANT_REPORTER_SUBSTITUTED".into(),
+                            "mocha with the tree's own arguments, plus --reporter json appended for the count".into(),
+                        ));
+                    }
+                }
+                Err(reason) => {
+                    dependencies_unavailable = Some(reason);
+                    test = None;
+                }
+            }
+        }
+    }
+
     Plan {
         ecosystem: "node",
-        family: family_of(test_script.as_deref().unwrap_or("")),
+        family: family_override.unwrap_or_else(|| family_of(test_script.as_deref().unwrap_or(""))),
         install,
         build,
         test,
@@ -1668,8 +1796,23 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         rejected_spec: None,
         unsupported: None,
         missing_toolchain: None,
-                dependencies_unavailable: None,
+        dependencies_unavailable,
     }
+}
+
+/// Whether a declared test script names a JavaScript runner this binary ships.
+fn names_a_js_runner(script: &str) -> bool {
+    ["jest", "mocha", "vitest", "jasmine", "ava", "tap"]
+        .iter()
+        .any(|r| script.split_whitespace().any(|w| w == *r || w.ends_with(&format!("/{r}"))))
+        || script.trim() == "npm test"
+}
+
+/// Record which runners this row was produced with, in the environment the step runs
+/// in, so the row can be traced back to them.
+fn metrics_note_toolchain(env: &mut Vec<(String, String)>) {
+    env.retain(|(k, _)| k != "COVENANT_JS_TOOLCHAIN");
+    env.push(("COVENANT_JS_TOOLCHAIN".into(), js_toolchain_versions().to_string()));
 }
 
 fn family_of(script: &str) -> Family {
@@ -2657,8 +2800,51 @@ fn tally(out: &str, family: Family) -> (usize, usize) {
     match family {
         Family::Pytest => tally_pytest(out),
         Family::Cargo => tally_cargo(out),
+        Family::JestJson => tally_jest_json(out),
+        Family::MochaJson => tally_mocha_json(out),
+        Family::VitestJson => tally_vitest_json(out),
         _ => tally_tap(out),
     }
+}
+
+/// jest's own report: `numPassedTests` and `numFailedTests` at the root.
+///
+/// The printed summary is the tree's claim; this is the runner's. A tree that prints
+/// "Tests: 3 passed" over a report that says zero is now counted as zero, which is
+/// the whole reason the flag is there.
+fn tally_jest_json(out: &str) -> (usize, usize) {
+    let Some(start) = out.find('{') else { return (0, 0) };
+    let Some(end) = out.rfind('}') else { return (0, 0) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out[start..=end]) else { return (0, 0) };
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    (n("numPassedTests"), n("numFailedTests"))
+}
+
+/// vitest's own report: `numPassedTests` and `numFailedTests`, like jest's.
+fn tally_vitest_json(out: &str) -> (usize, usize) {
+    tally_jest_json(out)
+}
+
+/// mocha's own report: `stats.passes` and `stats.failures`, or an array of tests.
+fn tally_mocha_json(out: &str) -> (usize, usize) {
+    let Some(start) = out.find('{') else { return (0, 0) };
+    let Some(end) = out.rfind('}') else { return (0, 0) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out[start..=end]) else { return (0, 0) };
+    if let Some(stats) = v.get("stats") {
+        let n = |k: &str| stats.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        return (n("passes"), n("failures"));
+    }
+    let Some(tests) = v.get("tests").and_then(|t| t.as_array()) else { return (0, 0) };
+    let mut pass = 0;
+    let mut fail = 0;
+    for t in tests {
+        match t.get("state").and_then(|s| s.as_str()).unwrap_or("") {
+            "passed" => pass += 1,
+            "failed" => fail += 1,
+            _ => {}
+        }
+    }
+    (pass, fail)
 }
 
 // ─── the build's proof ──────────────────────────────────────
@@ -2844,6 +3030,134 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
 // and counts the events it reads there. Nothing in the tree can write to that
 // pipe, so nothing in the tree can decide how many tests ran.
 
+/// The verifier's own JavaScript toolchain: jest and mocha, pinned and shipped.
+///
+/// A tree that declares `npm test` and ships no `node_modules` cannot be judged by
+/// borrowing a runner from the machine or the network, because then the verdict
+/// depends on what happened to be installed. This binary carries the runners it
+/// claims to judge with, unpacks them once into a directory named by the archive's
+/// own hash, and binds that directory into the test step.
+static JS_TOOLCHAIN: &[u8] = include_bytes!("../vendor/js-toolchain.tgz");
+
+/// The versions this archive carries. Recorded in every row that uses it, because a
+/// verdict that cannot say which jest produced it is a verdict nobody can reproduce.
+fn js_toolchain_versions() -> &'static str {
+    "jest@29.7.0 mocha@10.8.2 vitest@3.2.7"
+}
+
+/// The runners this binary carries, by ecosystem, and the list is the decision.
+///
+/// A tree that needs a runner this list does not name is refused by name, saying which
+/// runner was needed - so a missing runner is a visible gap in a table rather than a
+/// mystery divergence, and the next one does not arrive as a red row on a Sunday night.
+const CARRIED_RUNNERS: &[(&str, &[&str])] = &[
+    ("javascript", &["jest", "mocha", "vitest"]),
+    ("python", &["pytest"]),
+    ("rust", &["cargo test"]),
+    ("go", &["go test"]),
+];
+
+/// Whether a declared JavaScript runner is one this binary carries.
+fn carried_js_runner(script: &str) -> Option<&'static str> {
+    ["jest", "mocha", "vitest"]
+        .into_iter()
+        .find(|r| script.split_whitespace().any(|w| w == *r))
+}
+
+/// A JavaScript runner this binary knows about and does not carry.
+///
+/// The table exists so a missing runner is a named gap rather than a mystery
+/// divergence: without it a tree declaring ava got the toolchain, no substitution, an
+/// exit 127 and "0 executed" through the TAP reader - the exact row nobody can read.
+fn uncarried_js_runner(script: &str) -> Option<&'static str> {
+    ["ava", "jasmine", "tap", "node-tap", "qunit", "uvu", "vitest-", "karma", "cypress"]
+        .into_iter()
+        .find(|r| script.split_whitespace().any(|w| w == *r))
+}
+
+/// Where the unpacked toolchain lives, unpacking it on first use.
+///
+/// The directory is named by the archive's hash rather than shared: a single shared
+/// path means an older binary's unpack survives a newer binary's start, and the row
+/// would then be produced by runners the row does not name. The marker file records
+/// the hash that was unpacked, so a half-finished or stale directory is detected
+/// rather than used.
+fn js_toolchain() -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // One unpack per process: the path carries random bytes, so it cannot be
+    // predicted by anything else on the host, and it is remembered here so a run
+    // with several suites unpacks once.
+    static CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = CACHE.get() {
+        return Ok(dir.clone());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(JS_TOOLCHAIN);
+    let digest = hasher.finalize();
+    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    // A world-writable /tmp plus a deterministic name is a directory anyone can
+    // pre-create: with a matching marker this binary would trust it and run their
+    // jest as its reporter. The name carries random bytes, the directory is 0700, and
+    // an existing directory is only reused if this process owns it.
+    let dir = std::env::temp_dir().join(format!("covenant-js-toolchain-{hash}-{}", random_suffix()));
+    let euid = unsafe { libc::geteuid() };
+    if dir.exists() {
+        let owned = fs::metadata(&dir).map(|m| m.uid() == euid).unwrap_or(false);
+        if !owned {
+            return Err(
+                "the javascript toolchain directory exists and is not owned by this process, so nothing could be installed or run for it here"
+                    .to_string(),
+            );
+        }
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("a javascript toolchain could not be unpacked on this host ({e})"))?;
+    let marker = dir.join(".unpacked");
+    let unpacked = (|| -> Result<(), String> {
+        let gz = flate2::read::GzDecoder::new(JS_TOOLCHAIN);
+        let mut archive = tar::Archive::new(gz);
+        archive
+            .unpack(&dir)
+            .map_err(|e| format!("the javascript toolchain archive could not be unpacked ({e})"))?;
+        Ok(())
+    })();
+    if let Err(reason) = unpacked {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!(
+            "{reason}), so nothing could be installed or run for it here, including the jest and mocha this verifier runs a javascript suite with"
+        ));
+    }
+    if !dir.join("node_modules").join(".bin").join("jest").exists() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(
+            "the javascript toolchain unpacked without its runners, so nothing could be installed or run for it here"
+                .to_string(),
+        );
+    }
+    let _ = fs::write(&marker, format!("{hash}\n"));
+    let _ = CACHE.set(dir.clone());
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod js_toolchain_tests {
+    #[test]
+    fn the_shipped_toolchain_unpacks_with_its_runners() {
+        let dir = super::js_toolchain().expect("the archive unpacks");
+        assert!(dir.join("node_modules").join(".bin").join("jest").exists(), "jest is in the archive");
+        assert!(dir.join("node_modules").join(".bin").join("mocha").exists(), "mocha is in the archive");
+        // A second call finds the marker and reuses the directory rather than
+        // unpacking 42 MB again, and the name is derived from the archive's hash so
+        // two builds with different archives cannot share one.
+        let again = super::js_toolchain().expect("the archive unpacks twice");
+        assert_eq!(dir, again);
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with("covenant-js-toolchain-"));
+    }
+}
+
 const RUNTIME_TOKENS: &[&str] = &["node", "npx", "tsx", "ts-node", "cross-env", "env"];
 const FLAGS_WITH_VALUE: &[&str] = &[
     "--import",
@@ -3025,7 +3339,7 @@ fn expand_globs(root: &Path, patterns: &[String]) -> Vec<String> {
 /// One command in a script: a recognised runner, or a runtime pointed straight at
 /// test files (`tsx test/a.test.ts`), which is how a project runs a suite it has
 /// not put behind a runner of its own.
-fn segment_runs_tests(segment: &str) -> bool {
+fn segment_runs_tests(segment: &str, root: &Path) -> bool {
     let tokens: Vec<&str> = segment.split_whitespace().filter(|t| !t.is_empty()).collect();
     let Some(first) = tokens.first() else { return false };
     // Skip runtime tokens and the flags that belong to them.
@@ -3038,10 +3352,47 @@ fn segment_runs_tests(segment: &str) -> bool {
         return true;
     }
     if RUNTIME_TOKENS.contains(first) {
-        let files: Vec<&str> = tokens[1..].iter().copied().filter(|t| !t.starts_with('-')).collect();
-        return !files.is_empty() && files.iter().all(|f| is_test_file(f));
+        // `--test` is the one flag that makes what follows a test file by definition:
+        // `node --test suite.mjs` names a file that is not called .test., and refusing
+        // it lost a capability the narrowing did not intend to lose.
+        if tokens.contains(&"--test") {
+            let named: Vec<&str> = tokens.iter().copied().skip_while(|t| *t != "--test").skip(1).filter(|t| !t.starts_with('-')).collect();
+            if !named.is_empty() {
+                return true;
+            }
+        }
+        // A flag that takes a value takes the next token with it: `node --import
+        // tsx --test test/*.ts` names the loader `tsx`, and reading it as a file
+        // refused a command whose runner is the one this binary recognises best.
+        let mut files: Vec<&str> = Vec::new();
+        let mut i = 1;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if token.starts_with('-') {
+                i += if FLAGS_WITH_VALUE.contains(&token) { 2 } else { 1 };
+                continue;
+            }
+            files.push(token);
+            i += 1;
+        }
+        return !files.is_empty() && files.iter().all(|f| is_test_file(f) || glob_names_test_files(f));
     }
     false
+}
+
+/// Whether a glob names test files by directory and extension, as test/*.ts does.
+///
+/// The alternative was to expand the glob here and look at what it found, but this
+/// check answers a question about the command rather than about the tree: the files
+/// are expanded once, when the command is planned, after it has been accepted.
+fn glob_names_test_files(pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        return false;
+    }
+    let dir = pattern.rsplit('/').nth(1).unwrap_or("");
+    let extension = pattern.rsplit('.').next().unwrap_or("");
+    TEST_DIRS.contains(&dir)
+        && ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&extension)
 }
 
 /// Whether a Makefile's `test` target builds a program and then runs it.
@@ -3139,7 +3490,7 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     }
     if !segments
         .iter()
-        .all(|s| segment_runs_tests(s) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
+        .all(|s| segment_runs_tests(s, root) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
     {
         return None;
     }

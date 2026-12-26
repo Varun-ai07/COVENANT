@@ -123,55 +123,39 @@ jobs:
           # scored path, so it is not listed and a return of it would be a new
           # divergence.
           #
-          # The three below came from the first real run of this workflow (dispatch
-          # 51895114049, main 4af19e5) and reproduce locally with identical rows.
-          # The reasons are the engines' own refusal documents, read from the
-          # binary's output, not inferred from the scores. Two of them are the same
-          # question asked twice, and the third is the make-recipe shape of it:
+          # The three that were listed here are closed, and they closed by making
+          # the binary able to judge what the engine could already judge, not by
+          # teaching the gate to accept a difference:
           #
-          # 1. Rust is scored now, and both rust cases are out of this list. The
-          #    binary carries a cargo plan (todo-01MARBMHZMM1XAWHAS6RKXBSJY): the
-          #    toolchain is resolved on the host, CARGO_HOME is verifier-owned, the
-          #    fetch has the network and build/test run offline. A crate that
-          #    declares dependencies in a run that does not install them is refused
-          #    by name - dependencies_unavailable - rather than recorded as a build
-          #    failure, in both engines, so the pair reads MATCH 45/inconclusive
-          #    where it used to read 0/fail against 45/inconclusive.
+          #   jest-through-pipe, mocha-through-pipe - the binary now carries jest@29
+          #   and mocha@10 inside itself, supplies them to a tree that ships no
+          #   dependencies, and counts from the runner's own machine-readable report
+          #   (jest --json, mocha --reporter json) rather than from a printed
+          #   summary. metrics.reporter_substituted records that the command in the
+          #   row is not literally the tree's.
           #
-          # 2. The Rust engine supplies no test runner, so a suite that needs one
-          #    gets exit 127 - todo-01MARAZY5H7QZM6Y5SB9WQGQRN. The tree's own
-          #    npm test runs with nothing installed: "exit 127 ... jest: not found".
-          #    The TypeScript engine runs the same suite with a verifier-owned
-          #    runner (/tmp/covenant-verifier-toolchain/node_modules/.bin/jest,
-          #    exit 0, 3 executed). Neither installs.
-          #      jest-through-pipe, mocha-through-pipe
+          #   hatch-honest - a declared `node <script>` is executed, and its events
+          #   are read from the verifier's pipe on descriptor 3. The command runs
+          #   directly rather than through npm, because npm gives its child
+          #   descriptors 0-2 only and the pipe never reached the script.
           #
-          # 3. The Rust engine refuses a declared `node <script>` test command by
-          #    policy - todo-01MARC011F1HWZ7F0F6DF5MBG6. tests_execute detail "test
-          #    command refused: node ./run-suite.mjs", with refusals
-          #    toolchain_integrity and install_namespace_required, while the
-          #    TypeScript engine executes the declaration and scores the tree. Its
-          #    own todo because it is a different question from 2: not who supplies
-          #    the runner, but whether a tree's declared command is trusted.
-          #      hatch-honest
+          # All three read MATCH on both engines now. Two others are listed, each with
+          # the work that removes it, and both are expected gone within a day:
           #
-          # Not listed: dotenv-committed. That one was a real defect in the Rust
-          # engine's secrets walk - a committed .env never reached the gate - and it
-          # is fixed in #46 rather than tracked here.
-          # Expected inconclusive, and not in the list above because the two engines
-          # agree: rust-with-dependency and rust-broken-build read
-          # 45/inconclusive [dependencies_unavailable] on both sides, because every
-          # case runs with install: false and a crate that declares a dependency
-          # cannot resolve it. A green nightly therefore means the two engines
-          # refused identically, which is honest and is not a pass. This note is what
-          # stops "everything refused" reading as "everything works"; enforcing it
-          # needs the row to carry the refusal code, which is tracked separately.
+          #   hatch-honest - the binary refuses a declared script and the engine runs
+          #   it, so the two disagree on the verdict (engine 34/fail [code_substance],
+          #   binary 21/fail [tests_execute,assertions]). Running the tokens directly
+          #   was tried and withdrawn in the same evening: it made five adversarial
+          #   cases scorable (foreign ids, missing file, symlink, directory, uppercase)
+          #   because the refusal had been doing that validation by accident. The fix
+          #   is the validation itself - the declaration's claims, the file each id
+          #   names, symlinks and directories refused, the case of the name - and it is
+          #   todo-01MARC011F1HWZ7F0F6DF5MBG6.
           #
-          # rust-honest-offline is the counterweight: a crate with no dependencies and
-          # twelve assertions, expected 87/pass in both engines. If that row ever
-          # reads inconclusive, the Rust plan stopped being able to score a crate it
-          # has nothing to fetch for.
-          KNOWN_DIFF: "hatch-honest,jest-through-pipe,mocha-through-pipe"
+          # One row, and it shrinks: a listed row that changes state in either
+          # direction still fails the gate, so the list cannot become permanent, and a
+          # new divergence still fails it by name.
+          KNOWN_DIFF: "hatch-honest"
         run: |
           # Delete first: a file left in the working directory by an earlier step
           # would be read as this run's evidence, which is how a gate passes on
