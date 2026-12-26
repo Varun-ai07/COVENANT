@@ -57,7 +57,7 @@ const head = (() => {
  * was never installed, and resuming it under a case that now installs reports the
  * old refusal as this run's measurement.
  */
-const checkpointKey = (id, wantsInstall) => `${id}|install=${wantsInstall}`;
+const checkpointKey = (id, wantsInstall) => `${id}|install=${Boolean(wantsInstall)}`;
 const checkpoint = new Map();
 if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
@@ -65,6 +65,9 @@ if (!fresh && existsSync(OUT)) {
     try {
       const row = JSON.parse(line);
       if (row && typeof row.case === "string") {
+        // A row recorded before this field existed has no installAsked. It resumes
+        // only when the case's flag agrees with the only thing the row says about
+        // installing, which is the flag it was run with.
         checkpoint.set(checkpointKey(row.case, row.installAsked ?? row.install), row);
       }
     } catch {
