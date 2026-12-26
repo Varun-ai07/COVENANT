@@ -225,6 +225,10 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // keyword, named as the line that is refused. It is a keyword of a language this
     // reads and not a refusal code; the same reason `default` is above.
     "get",
+    // "a module of `assert_eq!(1, 1)` proves nothing" - Rust's assertion macro, named
+    // in the coupling rule's comment as the shape that earns no credit. A macro, not
+    // a refusal code.
+    "assert_eq",
 ];
 
 #[cfg(test)]

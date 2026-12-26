@@ -5531,10 +5531,56 @@ fn count_test_cases(text: &str) -> usize {
     total
 }
 
+/// Whether a Rust file's inline `#[cfg(test)]` module asserts on an item the same
+/// file defines.
+///
+/// The assertions are the evidence, not the module's existence: `mod tests` full of
+/// `assert_eq!(1, 1)` proves nothing about the code above it, and counting it would
+/// make the coupling clause a formality. The names come from the part of the file
+/// before the module, so a helper defined inside the tests cannot couple them.
+fn inline_module_asserts_own_items(text: &str) -> bool {
+    let Some(at) = text.find("#[cfg(test)]") else { return false };
+    let (code, module) = text.split_at(at);
+    let mut names: Vec<String> = Vec::new();
+    for line in code.lines() {
+        let Some(fn_at) = line.find("fn ") else { continue };
+        let rest = &line[fn_at + 3..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return false;
+    }
+    module.lines().filter(|l| l.contains("assert")).any(|line| {
+        names.iter().any(|name| {
+            line.match_indices(name.as_str()).any(|(i, _)| {
+                let before = line[..i].chars().next_back();
+                let after = line[i + name.len()..].chars().next();
+                let boundary = |c: Option<char>| c.map(|c| !c.is_alphanumeric() && c != '_').unwrap_or(true);
+                boundary(before) && boundary(after)
+            })
+        })
+    })
+}
+
 fn imports_own_code(root: &Path, rel: &str, text: &str) -> bool {
     let dir = Path::new(rel).parent().unwrap_or(Path::new(""));
     let full = root.join(rel);
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+
+    // Rust keeps its unit tests inside the file, so the file is both the suite and
+    // the code it tests. A sibling is one way to be coupled; an inline module whose
+    // assertions name an item defined in this file is the other, and it is the
+    // idiomatic one. The condition matters: a module asserting on literals gets no
+    // credit, which is the same rule already applied to a test that asserts nothing.
+    if ext == "rs" && inline_module_asserts_own_items(text) {
+        return true;
+    }
 
     // Go and Rust keep a package's tests in the same folder as its code, so the
     // question is not what the file imports but what sits beside it.
@@ -6376,6 +6422,22 @@ mod tests {
             assert!(is_callable_start("default (t) {", ext), "{ext}: a method named default is still a start");
             assert_eq!(callable_names("default (t) {\n}\n", "src/x.js"), vec!["default".to_string()]);
         }
+    }
+
+    /// An inline module that asserts on its own file is coupled; one that asserts on
+    /// literals is not.
+    ///
+    /// The second half is what keeps the clause a gate rather than a formality: a
+    /// module of `assert_eq!(1, 1)` proves nothing about the code above it, and the
+    /// names are taken from before the module so a helper inside the tests cannot
+    /// couple them to themselves.
+    #[test]
+    fn an_inline_module_is_coupled_only_when_it_asserts_on_its_own_items() {
+        let coupled = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(2, 3), 5); }\n}\n";
+        assert!(inline_module_asserts_own_items(coupled), "the assertion names add");
+        let literals = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(1, 1); }\n}\n";
+        assert!(!inline_module_asserts_own_items(literals), "asserting on literals proves nothing");
+        assert!(!inline_module_asserts_own_items("pub fn add(a: i32, b: i32) -> i32 { a + b }\n"), "no module, no coupling");
     }
 
     /// A Rust file with an inline test module is a test file, as it is to the engine.
