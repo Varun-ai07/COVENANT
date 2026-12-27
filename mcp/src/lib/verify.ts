@@ -733,6 +733,15 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       repoUrl,
       commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
       metrics: { runner: vendoredRunner.name },
+      // The binary files this refusal by name; the engine wrote the same fact as prose
+      // and left the code out, so the two documents described one refusal in two shapes.
+      refusalCode: "vendored_runner",
+      refusals: [
+        {
+          code: "vendored_runner",
+          detail: `a deliverable may not supply its own test runner (${vendoredRunner.name}: ${vendoredRunner.spec}); the verifier runs the runner it installed`,
+        },
+      ],
       deliverableHash,
       commands: [],
       secretFindings: [],
@@ -774,6 +783,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       commands: [],
       secretFindings: [],
       inconclusiveReason: `the tree ships ${shipped.join(", ")}, which cannot be scored as a deliverable`,
+      refusalCode: "vendored_tree",
+      refusals: [
+        {
+          code: "vendored_tree",
+          detail: `a deliverable may not commit ${shipped.join(", ")}: those paths can carry a prebuilt artefact or a fake tool`,
+        },
+      ],
       timestamp: Date.now(),
     };
   }
