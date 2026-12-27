@@ -5517,7 +5517,15 @@ fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
                     if j > 0 && c[j - 1] == '.' && !dot_qualified_definition_ext(ext) {
                         return None;
                     }
-                    if !may_name_definition(&name, ext, NamePosition::Identifier) {
+                    // A getter or setter names a property behind an accessor
+                    // keyword, not an identifier behind a return type: `get default
+                    // () {` names `default`.
+                    let position = if accessor_before_name(previous.as_deref(), ext) {
+                        NamePosition::Method
+                    } else {
+                        NamePosition::Identifier
+                    };
+                    if !may_name_definition(&name, ext, position) {
                         return None;
                     }
                     // A prefix that is one bare word is not evidence of a type.
@@ -5586,6 +5594,27 @@ fn is_statement_word_in(word: &str, ext: &str) -> bool {
 /// The extensions whose bare method names may be any IdentifierName.
 fn is_js_method_name_ext(ext: &str) -> bool {
     matches!(ext, "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts")
+}
+
+/// Whether the word before a captured name is an accessor keyword, which makes the
+/// name a property name rather than an identifier behind a return type.
+///
+/// `get default () {` is a getter named `default`. The shape reads it as a return
+/// type `get` and a name `default`, and `default` is reserved as an identifier, so
+/// the line was refused - in this binary and in the engine alike, which is why the
+/// two agreed about a definition neither counted. A property name may be any
+/// IdentifierName, which is the rule the bare shape already applies; the accessor
+/// only hides which shape the line is. `get class () {` was refused the same way,
+/// and so was a setter carrying a reserved word as its name.
+///
+/// The keyword is the language's, not a guess: the get and set words open an accessor only
+/// in the JavaScript family, so the check is scoped to it. Everywhere else a word
+/// before a name is a type or a modifier, and the identifier position is right.
+fn accessor_before_name(previous: Option<&str>, ext: &str) -> bool {
+    if !is_js_method_name_ext(ext) {
+        return false;
+    }
+    matches!(previous, Some("get") | Some("set"))
 }
 
 /// Whether a word excludes the bare `NAME(...) {` shape in this language.
@@ -6414,7 +6443,13 @@ fn is_callable_start(line: &str, ext: &str) -> bool {
                 // for the closing paren, which a wrapped line does not have, so
                 // every wrapped JavaScript method with a keyword name went invisible.
                 let before = head[..head.len() - name.len()].trim();
-                let position = if before.split_whitespace().all(is_definition_modifier) {
+                // A getter or setter is a property name behind an accessor keyword,
+                // so `get default (` is a method start, not an identifier after a
+                // type. Without this the scan refused a getter the counter now names.
+                let words: Vec<&str> = before.split_whitespace().collect();
+                let position = if words.iter().all(|w| is_definition_modifier(w))
+                    || accessor_before_name(words.last().copied(), ext)
+                {
                     NamePosition::Method
                 } else {
                     NamePosition::Identifier
@@ -8675,6 +8710,47 @@ mod surface_tests {
         assert!(
             line.contains("2/3 mutants killed, drawn from 2 of 40 callables the suite exercises"),
             "the sentence must say what it drew from: {line}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod accessor_name_tests {
+    use super::*;
+
+    /// A getter named with a reserved word is a definition, not a refusal.
+    ///
+    /// `get default () {` reads to the typed shape as a return type `get` and a name
+    /// `default`, and `default` is reserved as an identifier - so the line was refused
+    /// in the counter and in the scan alike, and the two agreed about a definition
+    /// neither counted. A property name may be any IdentifierName; the accessor keyword
+    /// only hides which shape the line is. `get class () {` was refused the same way
+    /// before `default` was ever in the list.
+    #[test]
+    fn an_accessor_names_a_property_not_an_identifier() {
+        assert!(accessor_before_name(Some("get"), "js"));
+        assert!(accessor_before_name(Some("set"), "ts"));
+        assert!(
+            !accessor_before_name(Some("get"), "py"),
+            "`get` opens an accessor only in the JavaScript family, so a Python `get name (` is an identifier after a type"
+        );
+        assert!(!accessor_before_name(Some("int"), "js"), "a return type is not an accessor keyword");
+        assert!(!accessor_before_name(None, "js"));
+
+        for file in ["src/m.js", "src/m.ts"] {
+            let source = "class K {\n  get default () {\n    return 1;\n  }\n}\n";
+            assert_eq!(
+                callable_names(source, file),
+                vec!["default".to_string()],
+                "a getter named default is a definition in {file}"
+            );
+            assert_eq!(callable_scan(source, file).2, vec![1], "and a callable start to the scan in {file}");
+        }
+        // The identifier position still refuses the same word: the rule is about the
+        // keyword in front of the name, not about the word.
+        assert!(
+            callable_names("const default = 1;\n", "src/m.js").is_empty(),
+            "an identifier named default is still refused"
         );
     }
 }

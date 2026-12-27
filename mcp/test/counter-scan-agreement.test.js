@@ -176,11 +176,16 @@ test("a module keyword does not make a wrapped line a definition", () => {
  * type and `default` as the name, and `default` was not in the list that says
  * which words cannot be one. It is now, which is where `export` already was.
  *
- * `default (t) {` is the control, and it is the only control: a line that opens
- * with the name routes it to the method position, so it keeps naming and starting.
- * This is not a claim about member names in general - `get default () {` is
- * refused, as `get class () {` already was, because an accessor line falls to the
- * typed shape. That is tracked separately.
+ * `default (t) {` is the control: a line that opens with the name routes it to the
+ * method position, so it keeps naming and starting.
+ *
+ * `get default () {` is the second control, and it is the one that used to fail.
+ * An accessor line falls to the typed shape, which read `get` as a return type and
+ * `default` as an identifier, and the reserved table refused it - in the counter and
+ * in the scan alike. A getter named `default` is a definition, and a property name
+ * may be any IdentifierName, so the name behind an accessor keyword is judged as a
+ * method name. `get class () {` rides with it, having been refused the same way
+ * before `default` was ever in the list.
  */
 test("a reserved word cannot be the name after a type, wrapped or not", () => {
     for (const ext of [".js", ".ts"]) {
@@ -190,5 +195,14 @@ test("a reserved word cannot be the name after a type, wrapped or not", () => {
         assert.deepEqual(names("export default function foo () {", ext), ["foo"], `an exported default function keeps its name in ${ext}`);
         assert.equal(starts("default (t) {", ext), 1, `a method named default is still a start in ${ext}`);
         assert.deepEqual(names("default (t) {", ext), ["default"], `a method named default keeps its name in ${ext}`);
+        // The second control: an accessor keyword makes the name a property name, so a
+        // reserved word after it names a getter rather than failing as an identifier.
+        assert.equal(starts("get default () {", ext), 1, `a getter named default is a start in ${ext}`);
+        assert.deepEqual(names("get default () {", ext), ["default"], `a getter named default keeps its name in ${ext}`);
+        assert.equal(starts("get class () {", ext), 1, `a getter named class is a start in ${ext}`);
+        assert.deepEqual(names("get class () {", ext), ["class"], `a getter named class keeps its name in ${ext}`);
+        // And the identifier position still refuses the same words: the accessor rule is
+        // about the keyword in front of the name, not about the word.
+        assert.equal(starts("const default = 1", ext), 0, `an identifier named default is still refused in ${ext}`);
     }
 });

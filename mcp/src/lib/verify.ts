@@ -4266,7 +4266,10 @@ function isCallableStart(line: string, file: string): boolean {
   // definitions and 8 of its 10 logic lines.
   const typed = TYPED_DEFINITION.exec(line);
   if (typed !== null) {
-    if (!mayNameDefinition(typed[1], ext, "identifier")) return false;
+    // A getter or setter is a property name behind an accessor keyword, not an
+    // identifier behind a return type: `get default () {` names `default`.
+    const position = accessorBeforeName(line, typed[1], ext) ? "method" : "identifier";
+    if (!mayNameDefinition(typed[1], ext, position)) return false;
   } else {
     const wrapped = /([A-Za-z_$][\w$]*)\s*\(\s*$/.exec(line);
     if (wrapped !== null) {
@@ -5053,13 +5056,14 @@ function definitionShapes(ext: string): readonly DefinitionShape[] {
  * an expression, so the `(` there opens a parenthesised expression, never a
  * parameter list, and no definition is at that line in any reading.
  *
- * What still counts is the bare shape and only the bare shape: `default (t) {`
- * names and starts, because a line that opens with the name routes it to the
- * method position. This is not a statement about member names in general. An
- * accessor line such as `get default () {` falls through to the typed shape,
- * which reads `get` as a return type and `default` as an identifier, and is
- * refused - the same gap that already refused `get class () {` and `get delete
- * () {` before this word was added. That gap is its own todo.
+ * The bare shape counts: `default (t) {` names and starts, because a line that
+ * opens with the name routes it to the method position. And so does the accessor
+ * shape: `get default () {` is a getter named `default`, judged as a property name
+ * rather than as an identifier behind a return type. That used to be refused here
+ * and in the counter alike - `get class () {` and `get delete () {` with it - and
+ * the two agreeing on a definition that exists is not agreement worth having. The
+ * reserved list still answers for the identifier position, which is the one it was
+ * drawn for: `export default (` and `const class = 1` are refused there.
  */
 const JS_RESERVED_NAMES: readonly string[] = [
   "function",
@@ -5245,6 +5249,29 @@ const DOT_QUALIFIED_DEFINITION_EXTS = new Set([".kt", ".cs"]);
 /** The extensions whose bare method names may be any IdentifierName. */
 const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]);
 
+/**
+ * Whether an accessor keyword sits immediately before a captured name.
+ *
+ * `get default () {` is a getter named `default`. The typed shape reads it as a
+ * return type `get` and a name `default`, and `default` is reserved as an
+ * identifier, so the line was refused - in the counter and in the scan alike, which
+ * is why the two agreed about a definition neither counted. A property name may be
+ * any IdentifierName, which is the rule the bare shape already applies; the accessor
+ * only hides which shape the line is. `get class () {` and `set delete (v) {` were
+ * refused the same way.
+ *
+ * The keyword is the language's, not a guess: `get` and `set` open an accessor only
+ * in the JavaScript family, so the check is scoped to it. In every other language a
+ * word before a name is a type or a modifier, and the identifier position is right.
+ */
+const ACCESSOR_BEFORE_NAME = /(?:^|[^\w$.])(?:get|set)\s+$/;
+function accessorBeforeName(matched: string, name: string, ext: string): boolean {
+  if (!JS_METHOD_NAME_EXTS.has(ext)) return false;
+  const at = matched.lastIndexOf(name);
+  if (at <= 0) return false;
+  return ACCESSOR_BEFORE_NAME.test(matched.slice(0, at));
+}
+
 /** The C and C++ extensions that reserve `co_yield`. */
 const CPP_EXTS = new Set([".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hxx", ".hh", ".h"]);
 
@@ -5292,7 +5319,11 @@ function definitionName(line: string, file: string): string | null {
     // `mayNameDefinition` answers whether the word may fill it. The leading word
     // and the captured name are checked the same way, because a shape that carries
     // a return type puts the name past the first word.
-    const position = shape.bare ? "method" : "identifier";
+    // A shape that is not bare still names a property when an accessor keyword
+    // precedes it: `get default () {` is a getter named `default`, and a property
+    // name may be any IdentifierName. Without this the counter and the scan agreed
+    // on refusing a definition that exists.
+    const position = shape.bare || accessorBeforeName(match[0], match[1], ext) ? "method" : "identifier";
     // The bare shape's leading word *is* the method name, so it is judged as one;
     // every other shape opens with a modifier or a return type, where the reserved
     // list does not apply (`public new void Foo () {`).
