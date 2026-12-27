@@ -764,6 +764,10 @@ fn score(job: &Job) -> Result<Result_, String> {
     // like any other, and computing mutation from plan.test is what made the clause
     // vanish on a tree that declares no test script.
     let mut mutate_step: Option<Step> = None;
+    // The pipe the suite ran on, when it ran on one: the mutation probe has to give
+    // the runner the same fd 3, or its first write throws EBADF and the refusal reads
+    // as a suite that does not pass. The engine counts survivors on the same tree.
+    let mut mutate_pipe: Option<(std::path::PathBuf, String)> = None;
     if let Some(declared_evidence) = declaration.as_ref().filter(|_| !policy_accepts) {
         // A declared script runs only with the engine's conditions applied to what it
         // reports: the ids have to name test files this tree has, the claims have to
@@ -870,6 +874,10 @@ fn score(job: &Job) -> Result<Result_, String> {
                     args.push(format!("--test-reporter={}", evidence.join("node-test-reporter.mjs").display()));
                     args.extend(segment.files.iter().cloned());
                     let step = step("node", args);
+                    if mutate_pipe.is_none() {
+                        mutate_pipe = Some((evidence.clone(), token.clone()));
+                        mutate_step = Some(step.clone());
+                    }
                     let (run, events) = run_with_evidence(&step, &tree, 300_000, &evidence, &token);
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
@@ -883,7 +891,10 @@ fn score(job: &Job) -> Result<Result_, String> {
                     }
                     detail.push(format!("`{}` -> exit {}, {} executed, {} failed", segment.raw, run.exit.unwrap_or(-1), tally.executed, tally.failed));
                 }
-                let _ = fs::remove_dir_all(&evidence);
+                // The directory stays until the mutation probe has run: the command
+                // that probe repeats names the reporter by a path inside it, and
+                // deleting it here made every mutant run fail for want of a reporter
+                // rather than for the mutation. Removed after the sample below.
                 metrics.insert("execution_evidence".into(), "pipe".into());
                 metrics.insert("evidence_events".into(), executed.into());
                 let passed = ok && failed_tests == 0 && executed > 0 && any_events;
@@ -1065,8 +1076,27 @@ fn score(job: &Job) -> Result<Result_, String> {
     // skipping the sample here made the binary pass a tree the engine refuses -
     // and "no step to mutate with" is a refusal, not evidence.
     if suite_passed {
-        let evidence = match mutate_step.as_ref().or(test_step.as_ref()) {
-            Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v),
+        let evidence = if declaration_ran {
+            // Strict rule, decided 27 Dec: mutation is scored only from a suite run
+            // by a runner the verifier controls. A declared command is a script the
+            // tree wrote to describe itself, so its events can be counted but its
+            // resistance to mutation cannot be measured - a script that hashes its own
+            // source reads as a kill, and a hang reads as a kill too. The clause is
+            // therefore unsatisfiable here, and it says so instead of scoring.
+            MutationEvidence {
+                attempted: 0,
+                killed: 0,
+                survivors: Vec::new(),
+                groups: Vec::new(),
+                baseline_ms: 0,
+                too_slow: Some(
+                    "the suite is self-reporting: a declared command describes its own evidence, so mutation resistance could not be measured".into(),
+                ),
+                exhausted: false,
+            }
+        } else {
+        match mutate_step.as_ref().or(test_step.as_ref()) {
+            Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v, mutate_pipe.as_ref().map(|(d, t)| (d.as_path(), t.as_str()))),
             None => MutationEvidence {
                 attempted: 0,
                 killed: 0,
@@ -1076,10 +1106,14 @@ fn score(job: &Job) -> Result<Result_, String> {
                 too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
                 exhausted: false,
             },
+        }
         };
         metrics.insert("mutation_attempted".into(), evidence.attempted.into());
         metrics.insert("mutation_killed".into(), evidence.killed.into());
         mutation = Some(evidence);
+        if let Some((dir, _)) = &mutate_pipe {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
     // No mutation at all means the suite did not pass, and tests_execute already
     // carries that: one fact, one failed gate. A sample that ran and came back weak
@@ -4367,7 +4401,13 @@ fn mutation_groups(root: &Path, files: &[String], test_files: &[String], fallbac
 /// callable bodies are mutated and the package's own suite is run against the
 /// mutated tree. The baseline comes first, per package: without it a timeout says
 /// nothing about the mutant, only about the suite.
-fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+fn mutation_evidence(
+    root: &Path,
+    fallback: &Step,
+    files: &[String],
+    test_files: &[String],
+    pipe: Option<(&Path, &str)>,
+) -> MutationEvidence {
     let groups = mutation_groups(root, files, test_files, fallback);
     let mut evidence = MutationEvidence {
         attempted: 0,
@@ -4383,12 +4423,10 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
     // probe opens one too. Without it the write fails and the error reads as a suite
     // that does not pass on the unmutated tree, which is a refusal nobody can see the
     // reason for.
-    let token = fallback.env.iter().find(|(k, _)| k == "COVENANT_EVIDENCE_TOKEN").map(|(_, v)| v.clone());
-    let probe_dir = if token.is_some() { evidence_dir().ok() } else { None };
     let probe = |st: &Step, cwd: &Path, ms: u64| -> Run {
-        match (&probe_dir, &token) {
-            (Some(dir), Some(tok)) => run_with_evidence(st, cwd, ms, dir, tok).0,
-            _ => run_step(st, cwd, ms),
+        match pipe {
+            Some((dir, tok)) => run_with_evidence(st, cwd, ms, dir, tok).0,
+            None => run_step(st, cwd, ms),
         }
     };
     for group in &groups {
@@ -4477,6 +4515,11 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
             record.attempted += 1;
             if run.ok {
                 evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
+            } else if run.exit.is_none() {
+                // A hang is not a mutant caught. A suite that never finishes has not
+                // noticed the mutation, so the sample is neutral rather than a kill.
+                evidence.attempted = evidence.attempted.saturating_sub(1);
+                record.attempted = record.attempted.saturating_sub(1);
             } else {
                 evidence.killed += 1;
                 record.killed += 1;

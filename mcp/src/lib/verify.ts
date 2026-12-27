@@ -928,6 +928,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // always the invocation that works: the evidence command is the one the suite
   // gate proved, so mutation runs the same thing.
   let mutationCommand: Command | undefined;
+  /** The suite that ran is a declared command: its evidence is its own. */
+  let selfReportingSuite = false;
   let executed = 0;
   let failedTests = 0;
   let buildOutput = "";
@@ -1143,16 +1145,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       testOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
       const tally = parseEvidence(run.evidence ?? "", token);
-      // The suite that ran is the declaration's command, so the mutation clause
-      // measures that command and not plan.test - which is null on a tree that
-      // declares no test script, and that is how a clause that could have run
-      // vanished instead. Same command, same pipe, same env as the run above.
-      mutationCommand = {
-        cmd: declaration.command[0]!,
-        args: declaration.command.slice(1),
-        cwd: dir,
-        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
-      };
+      // The suite that ran is a script the tree wrote to describe itself. Its events
+      // can be counted, but its resistance to mutation cannot be measured: a script
+      // that hashes its own source reads as a kill and a hang reads as a kill too.
+      // So it is marked self-reporting and the mutation clause is refused by name
+      // rather than scored.
+      selfReportingSuite = true;
       const decision = judgeDeclaredEvidence({
         declaration,
         tally,
@@ -1321,7 +1319,22 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
   const suiteCommand = mutationCommand ?? plan.test;
-  if (suiteCommand && tests.passed) {
+  if (selfReportingSuite && tests.passed) {
+    // Strict rule, decided 27 Dec: mutation is scored only from a suite run by a
+    // runner the verifier controls. A clause that cannot be scored does not pass,
+    // and the reason says which of the two it was.
+    mutation = {
+      exercisedCallables: 0,
+      treeCallables: 0,
+      attempted: 0,
+      killed: 0,
+      survivors: [],
+      groups: [],
+      baselineMs: 0,
+      tooSlow:
+        "the suite is self-reporting: a declared command describes its own evidence, so mutation resistance could not be measured",
+    };
+  } else if (suiteCommand && tests.passed) {
     mutation = await mutationEvidence(dir, suiteCommand, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
@@ -4621,14 +4634,11 @@ async function mutationEvidence(
       // that difference has cost two CI runs already.
       const said = `${baseline.stdout}\n${baseline.stderr}`;
       const line = firstFailure(said) ?? "it printed no failure";
-      // An environment error is not a failing suite. A declared command writes to
-      // the verifier's pipe, and when the probe cannot give it that pipe the write
-      // fails and the error reads as a suite that does not pass - which is a refusal
-      // this gate cannot see the reason for. Named, so it is diagnosable.
-      const environment = /handleErrorFromBinding|EBADF|EACCES|EPERM|uv_spawn|spawn |ENOENT|bad file descriptor/i.test(said);
-      record.refused = environment
-        ? `the mutation probe could not run the suite as the suite gate ran it (an environment error, not a test failure): ${line.slice(0, 160)}`
-        : `its suite does not pass on the unmutated tree: ${line.slice(0, 160)}`;
+      // No classification of the output: matching a transcript for ENOENT reported a
+      // normal assertion as a verifier failure, and a message that blames the verifier
+      // for a tree's flaky test is worse than no message. The probe runs the step the
+      // way the suite gate ran it, so the pipe is not a reason to misread this.
+      record.refused = `its suite does not pass on the unmutated tree: ${line.slice(0, 160)}`;
       continue;
     }
     const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
@@ -4658,6 +4668,12 @@ async function mutationEvidence(
           Math.min(mutantTimeout, remaining),
           true
         );
+        if (run.timedOut) {
+          // A hang is not a mutant caught. A suite that never finishes has not
+          // noticed the mutation, so the sample is neutral rather than a kill - a
+          // script that sleeps would otherwise read as killing every mutant.
+          continue;
+        }
         evidence.attempted += 1;
         record.attempted += 1;
         if (!run.ok) {

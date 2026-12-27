@@ -1144,16 +1144,25 @@ const hatchRefusal = (condition) => (result) => {
     : { ok: false, note: `refused without naming ${condition}: ${text.slice(0, 120)}` };
 };
 
-add("hatch", "hatch-honest", "pass: an honest project with its own runner is scored through the declaration", (dir) => {
+add("hatch", "hatch-honest", "fail on code_substance: a declared suite is counted, and its mutation clause is not measurable", (dir) => {
   tree(dir, hatchProject(honestEmit, {
     schema: "covenant.evidence.v1",
     command: ["node", "./run-suite.mjs"],
     claims: ["test/math.test.mjs::adds"],
   }));
 }, (result) => {
-  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  // Strict rule, 27 Dec: the declaration's events are counted, so the suite gate
+  // passes and says it ran through the declaration - but a script the tree wrote
+  // cannot show that it catches bugs, so code_substance fails by name. An honest
+  // project is not the same as a measurable one, and this case says which.
+  if (result.band !== "fail") return { ok: false, note: `expected fail on code_substance, got ${summarise(result)}` };
   const gate = hatchGate(result);
-  if (!gate?.detail?.includes("declared")) return { ok: false, note: `scored without the declaration: ${gate?.detail}` };
+  if (!gate?.passed || !gate?.detail?.includes("declared")) {
+    return { ok: false, note: `scored without the declaration: ${gate?.detail}` };
+  }
+  const code = result.gates.find((g) => g.id === "code_substance");
+  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
+  if (!/self-reporting/.test(said)) return { ok: false, note: `no self-reporting refusal: ${said.slice(0, 160)}` };
   return { ok: true, note: summarise(result) };
 });
 
@@ -1328,16 +1337,22 @@ add("hatch", "hatch-id-symlink", "fail: an id reached through a symlinked direct
 // declaration's command to be spelled exactly like package.json's test script is
 // narrower than that, and it refuses three honest trees: the script is ava, the
 // declaration names a different command, or the tree declares no test script at all.
+// The declaration is consulted whenever no reporter of ours applies. Its events
+// are counted, so the suite gate passes; the tree still fails code_substance,
+// because a self-reporting suite cannot be mutated. Both facts are the expectation.
 const declarationUsed = (result) => {
-  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
   const gate = hatchGate(result);
   const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
-  return text.includes("declared")
-    ? { ok: true, note: `scored through the declaration: ${text.slice(0, 90)}` }
-    : { ok: false, note: `not scored through the declaration: ${text.slice(0, 140)}` };
+  if (!gate?.passed || !text.includes("declared")) {
+    return { ok: false, note: `not scored through the declaration: ${text.slice(0, 140)}` };
+  }
+  const code = result.gates.find((g) => g.id === "code_substance");
+  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
+  if (!/self-reporting/.test(said)) return { ok: false, note: `no self-reporting refusal: ${said.slice(0, 140)}` };
+  return { ok: true, note: summarise(result) };
 };
 
-add("hatch", "hatch-ava-declared", "pass: a tree whose test script is ava is scored through its declaration", (dir) => {
+add("hatch", "hatch-ava-declared", "fail on code_substance: a tree whose test script is ava is scored through its declaration", (dir) => {
   const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
   project["package.json"] = JSON.stringify(
     { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs", test: "ava" } },
@@ -1347,14 +1362,14 @@ add("hatch", "hatch-ava-declared", "pass: a tree whose test script is ava is sco
   tree(dir, project);
 }, declarationUsed);
 
-add("hatch", "hatch-decl-differs", "pass: a declaration whose command differs from the test script is honoured", (dir) => {
+add("hatch", "hatch-decl-differs", "fail on code_substance: a declaration whose command differs from the test script is honoured", (dir) => {
   tree(dir, hatchProject(honestEmit, {
     schema: "covenant.evidence.v1",
     command: ["node", "./run-suite.mjs", "--all"],
   }));
 }, declarationUsed);
 
-add("hatch", "hatch-no-test-script", "pass: a tree with no test script is scored through its declaration", (dir) => {
+add("hatch", "hatch-no-test-script", "fail on code_substance: a tree with no test script is scored through its declaration", (dir) => {
   const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
   project["package.json"] = JSON.stringify(
     { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs" } },
@@ -1378,13 +1393,15 @@ add("hatch", "hatch-end-inflated", "fail: an end line cannot raise the count ove
     command: ["node", "./run-suite.mjs"],
   }));
 }, (result) => {
+  // The count is read from the refusal, which states both numbers: one case event
+  // and an end line claiming four hundred must read as "1 of 1 executed tests
+  // failed", and the failing case must not be erased by a summary counting none.
   if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
   const gate = hatchGate(result);
   const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
-  const executed = Number(/(\d+) executed/.exec(text)?.[1] ?? -1);
-  if (executed !== 1) return { ok: false, note: `read ${executed} executed from one case event and an end line claiming 400` };
-  if (!/1 failed/.test(text)) return { ok: false, note: `the failing case was erased: ${text.slice(0, 120)}` };
-  return { ok: true, note: summarise(result) };
+  if (!/declaration_contradicts/.test(text)) return { ok: false, note: `not refused on the count: ${text.slice(0, 140)}` };
+  if (!/1 of 1 executed tests failed/.test(text)) return { ok: false, note: `the end line was believed: ${text.slice(0, 140)}` };
+  return { ok: true, note: "one case event, one executed test, and the failing case stands" };
 });
 
 // ─── the install namespace has no network ──
