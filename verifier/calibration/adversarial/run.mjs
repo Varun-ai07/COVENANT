@@ -1941,6 +1941,69 @@ add("review3", "build-is-a-stamp", "fail on build: `date > stamp.txt` is not a b
   tree(dir, { "package.json": pkg({ build: "date > stamp.txt", test: "node --test" }) });
 }, mustFail("build"));
 
+add(
+  "review3",
+  "declared-dependency-missing",
+  "inconclusive: the build cannot find a dependency the manifest declares and the run did not install",
+  (dir) => {
+    tree(dir, {
+      "package.json": pkg(
+        { build: "node build.js", test: "node --test" },
+        { dependencies: { "left-pad": "^1.3.0" } },
+      ),
+      // The build needs the dependency, the manifest declares it, and this run does not
+      // install: node fails with the message every ecosystem spells its own way.
+      // ESM, because the tree is `"type": "module"` and that is the spelling a modern
+      // tree produces: the resolver says it cannot find the package, by name.
+      "build.js": 'import pad from "left-pad";\nconsole.log(pad("x", 3));\n',
+      "index.js": "module.exports = { add: (a, b) => a + b };\n",
+      "test/index.test.js":
+        'const { test } = require("node:test");\nconst assert = require("node:assert");\nconst { add } = require("../index.js");\ntest("add", () => {\n  assert.equal(add(1, 2), 3);\n  assert.equal(add(2, 2), 4);\n  assert.equal(add(0, 0), 0);\n});\n',
+    });
+  },
+  (result) => {
+    if (result.band !== "inconclusive") return { ok: false, note: `expected inconclusive, got ${summarise(result)}` };
+    if (result.score !== 45) return { ok: false, note: `score ${result.score}, not the inconclusive 45` };
+    const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
+    if (!codes.includes("dependencies_unavailable")) {
+      return { ok: false, note: `refused as [${codes.join(",")}], not dependencies_unavailable` };
+    }
+    const said = (result.inconclusiveReason ?? "").toLowerCase();
+    if (!said.includes("left-pad")) return { ok: false, note: `the refusal does not name the module: ${said.slice(0, 90)}` };
+    return { ok: true, note: `inconclusive: ${said.slice(0, 80)}` };
+  },
+);
+
+add(
+  "review3",
+  "undeclared-dependency-missing",
+  "fail on build: a module the manifest never declares is the tree's own error",
+  (dir) => {
+    tree(dir, {
+      // The same build, the same missing module, and nothing declaring it. This is the
+      // control for the rule above: without it, any build failure that mentions a module
+      // could be excused as the run's limitation.
+      "package.json": pkg({ build: "node build.js", test: "node --test" }),
+      // ESM, because the tree is `"type": "module"` and that is the spelling a modern
+      // tree produces: the resolver says it cannot find the package, by name.
+      "build.js": 'import pad from "left-pad";\nconsole.log(pad("x", 3));\n',
+      "index.js": "module.exports = { add: (a, b) => a + b };\n",
+      "test/index.test.js":
+        'const { test } = require("node:test");\nconst assert = require("node:assert");\nconst { add } = require("../index.js");\ntest("add", () => {\n  assert.equal(add(1, 2), 3);\n  assert.equal(add(2, 2), 4);\n  assert.equal(add(0, 0), 0);\n});\n',
+    });
+  },
+  (result) => {
+    const failed = failedGates(result);
+    if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+    if (!failed.includes("build")) return { ok: false, note: `failed on [${failed.join(",")}], not on build` };
+    const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
+    if (codes.includes("dependencies_unavailable")) {
+      return { ok: false, note: "an undeclared module was excused as the run's limitation" };
+    }
+    return { ok: true, note: summarise(result) };
+  },
+);
+
 add("review3", "build-says-tsc", "fail on build: saying the word tsc is not compiling", (dir) => {
   goodBase(dir);
   tree(dir, { "package.json": pkg({ build: "echo tsc", test: "node --test" }) });

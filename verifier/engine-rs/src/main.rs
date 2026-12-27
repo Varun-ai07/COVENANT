@@ -6986,9 +6986,13 @@ fn walk_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
 /// forms. The first match is enough: a build that fails on a missing module fails on the
 /// first one it reaches.
 fn missing_module_in(output: &str) -> Option<String> {
-    let patterns: [&str; 8] = [
+    let patterns: [&str; 10] = [
         "Cannot find module '",
         "Cannot find module \"",
+        // Node's ES module resolver says "package" rather than "module", and it is the
+        // spelling a modern tree produces: cannot-find-package, imported from.
+        "Cannot find package '",
+        "Cannot find package \"",
         "ModuleNotFoundError: No module named '",
         "No module named '",
         "cannot find package \"",

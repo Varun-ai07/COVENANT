@@ -1921,6 +1921,10 @@ function missingModuleIn(output: string): string | null {
   const patterns = [
     /Cannot find module '([^']+)'/,
     /Cannot find module "([^"]+)"/,
+    // Node's ES module resolver says "package" rather than "module", and it is the
+    // spelling a modern tree produces: `Cannot find package 'left-pad' imported from`.
+    /Cannot find package '([^']+)'/,
+    /Cannot find package "([^"]+)"/,
     /ModuleNotFoundError: No module named '([^']+)'/,
     /No module named '([^']+)'/,
     /cannot find package "([^"]+)"/,
