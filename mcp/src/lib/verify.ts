@@ -1163,6 +1163,38 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       };
     }
 
+    // A build that fails on a module the tree declares, on a run that did not
+    // install, is this run's limitation and not the tree's defect: the dependency
+    // exists in the manifest and was not fetched. It reads as the refusal the
+    // toolchain case already reads as, naming the module and the manifest, so a
+    // reader can tell "cannot build" from "cannot build without its dependencies".
+    //
+    // The other half is the control: a module the manifest does not declare stays a
+    // build failure, because a tree that imports something it never declared is
+    // broken. Without that half this rule would excuse any build failure that
+    // mentions a module.
+    // A run installed dependencies only if installation was allowed and a step ran.
+    const installedDependencies = options.install !== false && Number(metrics.install_steps ?? 0) > 0;
+    if (!build.passed && !installedDependencies) {
+      const missing = missingModuleIn(buildOutput);
+      const manifest = missing === null ? null : declaredDependency(dir, missing);
+      if (missing !== null && manifest !== null) {
+        metrics.build_missing_declared_module = missing;
+        metrics.build_missing_module_manifest = manifest;
+        return refusalResult({
+          code: "dependencies_unavailable",
+          detail: `the build failed on \`${missing}\`, which ${manifest} declares, and this run did not install dependencies`,
+          recommendation: "Run the verifier with dependency installation enabled, or vendor the dependencies into the tree",
+          repoUrl,
+          commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+          deliverableHash,
+          metrics,
+          commands: [],
+          secretFindings,
+        });
+      }
+    }
+
     // Text is not proof of execution. A declared test command that is not a
     // recognised runner can print any summary it likes, so it is refused before
     // it runs rather than believed afterwards. (The full fix is a reporter we
@@ -1877,6 +1909,103 @@ interface Plan {
  * uses. A refusal is not a verdict on the deliverable, so it never carries a
  * failed gate a client could read as the worker's failure.
  */
+/**
+ * The module a failed build could not find, if its output names one.
+ *
+ * One shape per ecosystem, because the message is the compiler's: `Cannot find module
+ * 'viem'` from tsc, `ModuleNotFoundError: No module named 'flask'` from python, Go's
+ * two spellings, and rustc's crate and import forms. The first match is enough: a
+ * build that fails on a missing module fails on the first one it reaches.
+ */
+function missingModuleIn(output: string): string | null {
+  const patterns = [
+    /Cannot find module '([^']+)'/,
+    /Cannot find module "([^"]+)"/,
+    /ModuleNotFoundError: No module named '([^']+)'/,
+    /No module named '([^']+)'/,
+    /cannot find package "([^"]+)"/,
+    /no required module provides package ([^\s;]+)/,
+    /can't find crate for `([^`]+)`/,
+    /unresolved import `([^`]+)`/,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(output);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/** The manifest key for a module name: the package root, without a subpath. */
+function moduleRoot(name: string): string {
+  const parts = name.split("/");
+  if (name.startsWith("@") && parts.length >= 2) return `${parts[0]}/${parts[1]}`;
+  return parts[0];
+}
+
+/**
+ * Whether the tree's own manifest declares a dependency, and which manifest says so.
+ *
+ * A build that fails on a module the tree declares, on a run that did not install, is
+ * the run's limitation: the dependency exists, it was not fetched. A build that fails
+ * on a module the tree never declares is the tree's own error - it imports something it
+ * does not depend on - and that stays a build failure. The distinction is the whole
+ * rule, so this answers only the declared question and nothing about the failure.
+ *
+ * Every ecosystem is read by its own manifest, and a workspace monorepo is read through
+ * its workspace manifests too: `viem` is declared in `packages/shared-types/package.json`
+ * and not in the root, and a reader that only looked at the root would call a declared
+ * dependency undeclared.
+ */
+function declaredDependency(dir: string, moduleName: string): string | null {
+  const root = moduleRoot(moduleName);
+  const readJson = (file: string): Record<string, unknown> | null => {
+    try {
+      return JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  };
+  // Every package.json in the tree, not only the root: a workspace package declares its
+  // own dependencies, and that is where the missing module is usually named.
+  for (const rel of walkAll(dir)) {
+    if (!rel.endsWith("package.json")) continue;
+    if (rel.split("/").includes("node_modules")) continue;
+    const json = readJson(join(dir, rel));
+    if (json === null) continue;
+    for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+      const deps = json[field];
+      if (deps && typeof deps === "object" && root in (deps as Record<string, unknown>)) return rel;
+    }
+  }
+  for (const rel of walkAll(dir)) {
+    if (rel.split("/").includes("node_modules")) continue;
+    if (rel.endsWith("go.mod")) {
+      const text = safeRead(join(dir, rel));
+      if (text && new RegExp(`(^|\\s)${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s+v`, "m").test(text)) return rel;
+    }
+    if (rel.endsWith("Cargo.toml")) {
+      const text = safeRead(join(dir, rel));
+      if (text && new RegExp(`^\\s*${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`, "m").test(text)) return rel;
+    }
+    if (rel.endsWith("requirements.txt") || rel.endsWith("pyproject.toml")) {
+      const text = safeRead(join(dir, rel));
+      if (!text) continue;
+      const name = root.toLowerCase().replace(/-/g, "_");
+      if (new RegExp(`(^|[^A-Za-z0-9_.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9_.-]|$)`, "im").test(text)) return rel;
+    }
+  }
+  return null;
+}
+
+/** Read a file, or null when it cannot be read. */
+function safeRead(file: string): string | null {
+  try {
+    return readFileSync(file, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
 function refusalResult(input: {
   code: string;
   detail: string;
