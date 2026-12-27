@@ -41,6 +41,16 @@ const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
 const OUT = join(WORK, "corpus-compare.jsonl");
 
+/**
+ * What a row is allowed to claim, versioned.
+ *
+ * `same` compares what this number says it compares. A row recorded under an older
+ * schema was measured before a field existed, so replaying it would report agreement
+ * on something it never looked at - the same trap as the checkpoint that replayed a
+ * row from before the C-tree fix and reported DIFF until it was deleted. A stored row
+ * from another schema is measured again instead.
+ */
+const ROW_SCHEMA = 2;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -56,12 +66,25 @@ if (!fresh && existsSync(OUT)) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
-      if (row && typeof row.case === "string") checkpoint.set(row.case, row);
+      if (row && typeof row.case === "string" && row.schema === ROW_SCHEMA) checkpoint.set(row.case, row);
     } catch {
       /* a half-written line from a killed run */
     }
   }
 }
+
+/**
+ * Why a side refused, as one comparable value.
+ *
+ * A band and a failed-gate list cannot tell agreement from coincidence on an
+ * inconclusive row: two engines that both return 45/inconclusive read as MATCH
+ * whatever each of them said. The engine carries the reason as `refusalCode` plus a
+ * `refusals[]` of {code, detail}; the binary carries `refusals[]` of {code}. Both
+ * reduce to the sorted set of codes, joined - empty when neither refused, which is
+ * itself a fact worth comparing, because "both scored" and "both shrugged" are not
+ * the same agreement.
+ */
+const reasonOf = (codes) => [...new Set((codes ?? []).filter(Boolean))].sort().join(",");
 
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
@@ -93,6 +116,7 @@ for (const id of cases) {
       // and "none" is a claim that the build passed. Five rows read MATCH-adjacent for an
       // afternoon because an absent value was spelled as a passing one.
       diagnostic: String(r.metrics?.build_diagnostic ?? "unrecorded"),
+      reason: reasonOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -108,6 +132,7 @@ for (const id of cases) {
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
       diagnostic: String(got.metrics?.build_diagnostic ?? "unrecorded"),
+      reason: reasonOf((got.refusals ?? []).map((x) => x.code)),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -120,8 +145,12 @@ for (const id of cases) {
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
     // A MATCH on a failing build says what agreed: both engines saw a compiler
     // diagnostic, or both hit a wall. Without this the two read identically.
-    engineRow.diagnostic === binRow.diagnostic;
-  const row = { case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+    engineRow.diagnostic === binRow.diagnostic &&
+    // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
+    // a build diagnostic and a refusal reason are different questions about the same row,
+    // and either one alone lets a row agree on one and disagree on the other.
+    engineRow.reason === binRow.reason;
+  const row = { schema: ROW_SCHEMA, case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -136,7 +165,10 @@ const source = (r) => {
 console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
 console.log("-".repeat(150));
 for (const r of rows) {
-  const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
+  const fmt = (x) =>
+    x.error
+      ? `ERR ${x.error.slice(0, 40)}`
+      : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}`;
   console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
