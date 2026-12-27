@@ -1159,8 +1159,16 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         exists: (p: string) => existsSync(join(dir, p)),
       });
       if (decision.ok) {
-        executed = decision.executed;
+        // A self-reporting suite cannot claim more tests than the tree declares. The
+        // events are the tree's own, so a script that emits four hundred case lines
+        // naming one real test file would otherwise satisfy the executed-test floor
+        // with one assertion behind it. test_substance already counts the
+        // declarations; this is the same count read as a ceiling.
+        executed = Math.min(decision.executed, testCases);
         failedTests = decision.failed;
+        if (executed < decision.executed) {
+          metrics.executed_capped_by_declarations = `${executed} of ${decision.executed}`;
+        }
       }
       metrics.execution_evidence = "declared";
       metrics.evidence_events = tally.cases.length;
@@ -1172,7 +1180,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         passed: decision.ok,
         weight: GATE_WEIGHTS.tests_execute,
         detail: decision.ok
-          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${decision.executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)`
+          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)${executed < decision.executed ? `, capped at the ${testCases} test declarations the tree has` : ""}`
           : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
         reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
       };

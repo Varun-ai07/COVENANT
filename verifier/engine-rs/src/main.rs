@@ -748,6 +748,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     // condition is membership in this listing. `./` is the only spelling
     // difference both sides forgive.
     let test_listing: Vec<String> = files.iter().filter(|f| is_test(f) || rust_inline_tests(&tree, f)).cloned().collect();
+    // The declarations the tree makes, counted before anything runs: a self-reporting
+    // suite cannot claim more tests than this, or four hundred emitted case lines
+    // naming one real test file satisfy the executed-test floor with one assertion
+    // behind them. test_substance counts the same declarations later; this is the
+    // same number read as a ceiling.
+    let declared_test_cases: usize = test_listing
+        .iter()
+        .filter_map(|f| read_text(&tree.join(f)))
+        .map(|text| count_test_cases(&text))
+        .sum();
 
     // A tree that brings its own runner. The engine consults the declaration
     // whenever no reporter of ours applies, which is not the same as "the
@@ -801,8 +811,11 @@ fn score(job: &Job) -> Result<Result_, String> {
         records.push(record("test", &step_.label(), &run));
         let tally = parse_evidence(&events, &token);
         let judged = judge_declared_evidence(declared_evidence, &tally, &tally.ids, run.ok, &test_listing, &tree);
-                executed = tally.executed;
+                executed = tally.executed.min(declared_test_cases);
                 failed_tests = tally.failed;
+                if executed < tally.executed {
+                    metrics.insert("executed_capped_by_declarations".into(), format!("{} of {}", executed, tally.executed).into());
+                }
                 metrics.insert("execution_evidence".into(), "pipe".into());
                 metrics.insert("evidence_events".into(), executed.into());
                 match judged {
