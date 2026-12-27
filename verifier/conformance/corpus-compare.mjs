@@ -89,7 +89,10 @@ for (const id of cases) {
       band: r.band,
       failed: (r.gates ?? []).filter((g) => !g.passed).map((g) => g.id),
       // What the build output was evidence of: a compiler diagnostic or a wall.
-      diagnostic: String(r.metrics?.build_diagnostic ?? "none"),
+      // Not defaulted to "none": a missing field means the engine did not record one,
+      // and "none" is a claim that the build passed. Five rows read MATCH-adjacent for an
+      // afternoon because an absent value was spelled as a passing one.
+      diagnostic: String(r.metrics?.build_diagnostic ?? "unrecorded"),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -104,7 +107,7 @@ for (const id of cases) {
       score: got.verdict.score,
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
-      diagnostic: String(got.metrics?.build_diagnostic ?? "none"),
+      diagnostic: String(got.metrics?.build_diagnostic ?? "unrecorded"),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };

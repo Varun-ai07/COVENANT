@@ -1105,6 +1105,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             : proof.reason,
       };
     } else {
+      // A tree with nothing to build still fails the build gate, and a failed gate
+      // carries what the failure was. Leaving the field unset let the comparison read it
+      // as "none" - the value that means the build passed - on five corpus rows where the
+      // gate had failed. Nothing to compile is not a compiler rejecting the source, so it
+      // is `environment`, which is what the binary says for the same trees.
+      metrics.build_diagnostic = buildDiagnostic("");
       build = {
         id: "build",
         passed: false,
