@@ -1177,7 +1177,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     const installedDependencies = options.install !== false && Number(metrics.install_steps ?? 0) > 0;
     if (!build.passed && !installedDependencies) {
       const missing = missingModuleIn(buildOutput);
-      const manifest = missing === null ? null : declaredDependency(dir, missing);
+      const manifest = missing === null ? null : declaredDependency(dir, missing, failingFileIn(buildOutput));
       if (missing !== null && manifest !== null) {
         metrics.build_missing_declared_module = missing;
         metrics.build_missing_module_manifest = manifest;
@@ -1921,12 +1921,37 @@ function missingModuleIn(output: string): string | null {
   const patterns = [
     /Cannot find module '([^']+)'/,
     /Cannot find module "([^"]+)"/,
+    // Node's ES module resolver says "package" rather than "module", and it is the
+    // spelling a modern tree produces: `Cannot find package 'left-pad' imported from`.
+    /Cannot find package '([^']+)'/,
+    /Cannot find package "([^"]+)"/,
     /ModuleNotFoundError: No module named '([^']+)'/,
     /No module named '([^']+)'/,
     /cannot find package "([^"]+)"/,
     /no required module provides package ([^\s;]+)/,
     /can't find crate for `([^`]+)`/,
     /unresolved import `([^`]+)`/,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(output);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * The source file a build error names, when it names one.
+ *
+ * The point is to say which manifest declares the missing module, and in a monorepo
+ * several do: the error comes from one workspace and the reader needs that workspace's
+ * manifest, not the first one in the tree that happens to declare the same package.
+ * tsc writes `src/a.ts(22,8)`, python writes `File "src/a.py", line 3`, and a bare path
+ * before a colon covers the rest.
+ */
+function failingFileIn(output: string): string | null {
+  const patterns = [
+    /(?:^|\s)([\w./@-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|cs|rb|php|sol|m|c|cc|cpp|h|hpp))[(:]/,
+    /File "([^"]+)", line \d+/,
   ];
   for (const pattern of patterns) {
     const match = pattern.exec(output);
@@ -1956,8 +1981,21 @@ function moduleRoot(name: string): string {
  * and not in the root, and a reader that only looked at the root would call a declared
  * dependency undeclared.
  */
-function declaredDependency(dir: string, moduleName: string): string | null {
+function declaredDependency(dir: string, moduleName: string, failingFile?: string | null): string | null {
   const root = moduleRoot(moduleName);
+  // A manifest whose directory holds the file the error came from is the one to name,
+  // when there is more than one that declares the module.
+  const nearest = (rel: string): boolean => {
+    if (!failingFile) return false;
+    const manifestDir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+    const candidate = manifestDir === "" ? failingFile : `${manifestDir}/${failingFile}`;
+    try {
+      return existsSync(join(dir, candidate));
+    } catch {
+      return false;
+    }
+  };
+  let fallback: string | null = null;
   const readJson = (file: string): Record<string, unknown> | null => {
     try {
       return JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
@@ -1974,27 +2012,39 @@ function declaredDependency(dir: string, moduleName: string): string | null {
     if (json === null) continue;
     for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
       const deps = json[field];
-      if (deps && typeof deps === "object" && root in (deps as Record<string, unknown>)) return rel;
+      if (deps && typeof deps === "object" && root in (deps as Record<string, unknown>)) {
+        if (nearest(rel)) return rel;
+        fallback = fallback ?? rel;
+      }
     }
   }
   for (const rel of walkAll(dir)) {
     if (rel.split("/").includes("node_modules")) continue;
     if (rel.endsWith("go.mod")) {
       const text = safeRead(join(dir, rel));
-      if (text && new RegExp(`(^|\\s)${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s+v`, "m").test(text)) return rel;
+      if (text && new RegExp(`(^|\\s)${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s+v`, "m").test(text)) {
+        if (nearest(rel)) return rel;
+        fallback = fallback ?? rel;
+      }
     }
     if (rel.endsWith("Cargo.toml")) {
       const text = safeRead(join(dir, rel));
-      if (text && new RegExp(`^\\s*${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`, "m").test(text)) return rel;
+      if (text && new RegExp(`^\\s*${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`, "m").test(text)) {
+        if (nearest(rel)) return rel;
+        fallback = fallback ?? rel;
+      }
     }
     if (rel.endsWith("requirements.txt") || rel.endsWith("pyproject.toml")) {
       const text = safeRead(join(dir, rel));
       if (!text) continue;
       const name = root.toLowerCase().replace(/-/g, "_");
-      if (new RegExp(`(^|[^A-Za-z0-9_.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9_.-]|$)`, "im").test(text)) return rel;
+      if (new RegExp(`(^|[^A-Za-z0-9_.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9_.-]|$)`, "im").test(text)) {
+        if (nearest(rel)) return rel;
+        fallback = fallback ?? rel;
+      }
     }
   }
-  return null;
+  return fallback;
 }
 
 /** Read a file, or null when it cannot be read. */

@@ -802,7 +802,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     // Without that half this rule would excuse any build failure that mentions a module.
     if !build_passed && install_steps == 0 {
         if let Some(missing) = missing_module_in(&build_output_seen) {
-            if let Some(manifest) = declared_dependency(&tree, &missing) {
+            if let Some(manifest) = declared_dependency(&tree, &missing, failing_file_in(&build_output_seen).as_deref()) {
                 metrics.insert("build_missing_declared_module".into(), missing.clone().into());
                 metrics.insert("build_missing_module_manifest".into(), manifest.clone().into());
                 return Ok(inconclusive(
@@ -7008,9 +7008,13 @@ fn walk_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
 /// forms. The first match is enough: a build that fails on a missing module fails on the
 /// first one it reaches.
 fn missing_module_in(output: &str) -> Option<String> {
-    let patterns: [&str; 8] = [
+    let patterns: [&str; 10] = [
         "Cannot find module '",
         "Cannot find module \"",
+        // Node's ES module resolver says "package" rather than "module", and it is the
+        // spelling a modern tree produces: cannot-find-package, imported from.
+        "Cannot find package '",
+        "Cannot find package \"",
         "ModuleNotFoundError: No module named '",
         "No module named '",
         "cannot find package \"",
@@ -7040,6 +7044,32 @@ fn missing_module_in(output: &str) -> Option<String> {
     None
 }
 
+/// The source file a build error names, when it names one.
+///
+/// The point is to say which manifest declares the missing module, and in a monorepo
+/// several do: the error comes from one workspace and the reader needs that workspace's
+/// manifest, not the first one in the tree that happens to declare the same package. tsc
+/// writes a path before `(line,col)`, python writes a quoted path before `line`, and a
+/// bare path before a colon covers the rest.
+fn failing_file_in(output: &str) -> Option<String> {
+    const EXTS: [&str; 21] = [
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".java", ".kt", ".cs",
+        ".rb", ".php", ".sol", ".m", ".c", ".cc", ".cpp", ".h", ".hpp",
+    ];
+    for line in output.lines() {
+        for token in line.split(|c: char| c.is_whitespace() || c == '(' || c == ':' || c == '"' || c == ',') {
+            if token.is_empty() {
+                continue;
+            }
+            let lower = token.to_lowercase();
+            if EXTS.iter().any(|ext| lower.ends_with(ext)) && token.contains('/') {
+                return Some(token.trim_start_matches("./").to_string());
+            }
+        }
+    }
+    None
+}
+
 /// The manifest key for a module name: the package root, without a subpath.
 fn module_root(name: &str) -> String {
     let parts: Vec<&str> = name.split('/').collect();
@@ -7058,8 +7088,24 @@ fn module_root(name: &str) -> String {
 /// its workspace manifests too: a dependency is often declared in a workspace package.json
 /// and not in the root, and a reader that only looked at the root would call a declared
 /// dependency undeclared.
-fn declared_dependency(tree: &Path, module_name: &str) -> Option<String> {
+fn declared_dependency(tree: &Path, module_name: &str, failing_file: Option<&str>) -> Option<String> {
     let root = module_root(module_name);
+    // A manifest whose directory holds the file the error came from is the one to name,
+    // when more than one manifest declares the module.
+    let nearest = |rel: &str| -> bool {
+        let failing = match failing_file {
+            Some(file) => file,
+            None => return false,
+        };
+        let manifest_dir = rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        let candidate = if manifest_dir.is_empty() {
+            failing.to_string()
+        } else {
+            format!("{manifest_dir}/{failing}")
+        };
+        tree.join(candidate).exists()
+    };
+    let mut fallback: Option<String> = None;
     for rel in walk_all(tree) {
         if rel.split('/').any(|part| part == "node_modules") {
             continue;
@@ -7073,7 +7119,10 @@ fn declared_dependency(tree: &Path, module_name: &str) -> Option<String> {
                 for field in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
                     if let Some(map) = json.get(field).and_then(|v| v.as_object()) {
                         if map.contains_key(&root) {
-                            return Some(rel);
+                            if nearest(&rel) {
+                                return Some(rel);
+                            }
+                            fallback = fallback.or(Some(rel.clone()));
                         }
                     }
                 }
@@ -7087,7 +7136,10 @@ fn declared_dependency(tree: &Path, module_name: &str) -> Option<String> {
                 name.split_whitespace().next() == Some(root.as_str())
             });
             if named {
-                return Some(rel);
+                if nearest(&rel) {
+                    return Some(rel);
+                }
+                fallback = fallback.or(Some(rel.clone()));
             }
             continue;
         }
@@ -7097,7 +7149,10 @@ fn declared_dependency(tree: &Path, module_name: &str) -> Option<String> {
                 line.strip_prefix(&root).map(|rest| rest.trim_start().starts_with('=')).unwrap_or(false)
             });
             if named {
-                return Some(rel);
+                if nearest(&rel) {
+                    return Some(rel);
+                }
+                fallback = fallback.or(Some(rel.clone()));
             }
             continue;
         }
@@ -7109,11 +7164,14 @@ fn declared_dependency(tree: &Path, module_name: &str) -> Option<String> {
                     && line[name.len()..].chars().next().map(|c| !c.is_alphanumeric() && c != '_' && c != '.').unwrap_or(true)
             });
             if named {
-                return Some(rel);
+                if nearest(&rel) {
+                    return Some(rel);
+                }
+                fallback = fallback.or(Some(rel.clone()));
             }
         }
     }
-    None
+    fallback
 }
 
 fn walk_all(root: &Path) -> Vec<String> {
