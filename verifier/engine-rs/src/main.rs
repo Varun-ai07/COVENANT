@@ -2314,7 +2314,15 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             dir.is_dir().then_some(dir)
         });
     let cargo_home = std::env::temp_dir().join("covenant-cargo");
-    let _ = fs::create_dir_all(cargo_home.join("registry"));
+    // A cache this run cannot make is a fact about the host, not about the tree. Without
+    // it cargo has nowhere to fetch a crate into, and the build that follows fails with
+    // a message about the crate - which is the misattribution this names instead.
+    if let Err(e) = fs::create_dir_all(cargo_home.join("registry")) {
+        return refusal(format!(
+            "the cargo registry cache at {} could not be created on this host ({e}), so a crate could not be fetched for it here",
+            cargo_home.join("registry").display()
+        ));
+    }
     let mut path = bin_dir.to_string_lossy().to_string();
     path.push_str(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     let mut env = vec![
@@ -2413,7 +2421,28 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // fails the whole sandbox, which reads as a project that did not build.
     let gopath = std::env::temp_dir().join("covenant-go");
     let gomodcache = gopath.join("mod");
-    let _ = fs::create_dir_all(&gomodcache);
+    // The module cache has to exist on the host before it can be bound read-only, and a
+    // run that cannot make it has no place to put a module: the build would fail as a
+    // build. Named here, on the install gate, as the environment it is.
+    if let Err(e) = fs::create_dir_all(&gomodcache) {
+        return Plan {
+            ecosystem: "go",
+            test_refusal: None,
+            family: Family::Other,
+            install: Vec::new(),
+            build: None,
+            test: None,
+            build_script: None,
+            test_script: None,
+            rejected_spec: None,
+            unsupported: None,
+            missing_toolchain: None,
+            dependencies_unavailable: Some(format!(
+                "the go module cache at {} could not be created on this host ({e}), so a module could not be fetched for it here",
+                gomodcache.display()
+            )),
+        };
+    }
     // No GOCACHE of its own: the build cache is the sandbox's own ephemeral
     // HOME, thrown away with the run. A shared build cache would be a second
     // dependency source beside the module cache, so the same deliverable could
@@ -2546,11 +2575,19 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // same in both. A private wheelhouse made this binary install pytest from the
     // network every time, and where that fails the venv has no pytest at all.
     let wheelhouse = std::env::temp_dir().join("covenant-verify-cache").join("wheels");
+    // A wheelhouse this run cannot make is a host limitation with the same shape as the
+    // venv above: pip would have nowhere to download into, and the install would fail as
+    // the tree's fault. A bind of a directory that does not exist fails the whole run,
+    // and pip would create it only inside the namespace, where the next step cannot see
+    // it - so the directory is made here, and its failure is named here.
+    let mut prep_failure: Option<String> = None;
     if allow_install {
-        // A bind of a directory that does not exist fails the whole run, and pip
-        // would create it only inside the namespace, where the next step cannot
-        // see it.
-        let _ = fs::create_dir_all(&wheelhouse);
+        if let Err(e) = fs::create_dir_all(&wheelhouse) {
+            prep_failure = Some(format!(
+                "the wheel cache at {} could not be created on this host ({e}), so a dependency could not be downloaded for it here",
+                wheelhouse.display()
+            ));
+        }
     }
     // A bind whose source does not exist makes bwrap refuse the whole run:
     // "Can't find source path /tmp/covenant-venv-..." and exit 1 with nothing
@@ -2617,7 +2654,10 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
-        dependencies_unavailable: venv_failure,
+        // Either the virtualenv or the wheel cache could not be made on this host.
+        // Both are the same refusal with a different sentence, so whichever failed first
+        // is the one the row names.
+        dependencies_unavailable: venv_failure.or(prep_failure),
     }
 }
 
