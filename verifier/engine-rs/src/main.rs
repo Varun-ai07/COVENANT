@@ -7156,6 +7156,15 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
         if rel.split('/').any(|segment| SECRET_SKIP_SEGMENTS.contains(&segment)) {
             continue;
         }
+        // A gitleaks config is an allowlist: it names the exact values it permits, so
+        // scanning it for those values is circular - the file exists to hold them. The
+        // engine skips this filename for the same reason. Without it the binary flagged
+        // this repository's own .gitleaks.toml on three lines (the allowlisted AWS key,
+        // private key and secret key) and read a tree the engine reads clean as carrying
+        // three live credentials.
+        if lower.ends_with(".gitleaks.toml") || lower == "gitleaks.toml" {
+            continue;
+        }
         let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
         for (n, line) in text.lines().enumerate() {
             if line.len() > 4000 {
@@ -7734,6 +7743,38 @@ mod secrets_tests {
     /// the binary scored it 88/pass with the gate detail "no live credential
     /// patterns in the tree" while the key sat at the root.
     #[test]
+    /// An allowlist file is not a credential, and a real key in a source file still is.
+    ///
+    /// The two engines disagreed on this repository's own tree: the binary read
+    /// `.gitleaks.toml` as three live credentials - the allowlisted AWS key, private key
+    /// and secret key that the file exists to permit - while the engine read the tree
+    /// clean. A gate that fires on the file that says which values are allowed has no way
+    /// to say what it is for, so the file is skipped by name on both sides. The second
+    /// half of this test is what keeps the skip from being a hole: the same value in a
+    /// source file is still a finding.
+    fn an_allowlist_is_not_a_credential_but_a_source_file_still_is() {
+        let dir = std::env::temp_dir().join("covenant-gitleaks-allowlist-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key = format!("{}{}", "AKIA", "Q3EGRH7Y2K4MNPZX");
+        let allowlist = format!("[allowlist]\n  '''^{key}$''',\n");
+        fs::write(dir.join(".gitleaks.toml"), allowlist).unwrap();
+        let allowlisted = scan(dir.to_str().unwrap());
+        assert!(
+            allowlisted.iter().all(|h| h.path != ".gitleaks.toml"),
+            "an allowlist names the values it permits, so scanning it for them is circular: {:?}",
+            allowlisted.iter().map(|h| (h.path.clone(), h.line)).collect::<Vec<_>>()
+        );
+        fs::write(dir.join("config.js"), format!("const id = \"{key}\";\n")).unwrap();
+        let in_source = scan(dir.to_str().unwrap());
+        assert!(
+            in_source.iter().any(|h| h.path == "config.js"),
+            "the same value in a source file is still a credential: {:?}",
+            in_source.iter().map(|h| (h.path.clone(), h.line)).collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn a_committed_dotenv_is_a_credential() {
         let dir = std::env::temp_dir().join("covenant-dotenv-secret-test");
         let _ = fs::remove_dir_all(&dir);
