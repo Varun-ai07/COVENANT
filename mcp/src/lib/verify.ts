@@ -961,6 +961,16 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   let buildOutput = "";
   let beforeBuild: Map<string, string> = new Map();
   let testOutput = "";
+  /**
+   * The codes this run files for a tree that broke a rule, as opposed to a host that
+   * could not do something.
+   *
+   * The binary files these on `refusals`; the engine wrote the same fact into the gate
+   * detail as prose and left the code out, so two documents described one failure in two
+   * shapes and a client could not treat them the same way. Same fact, same field, both
+   * engines.
+   */
+  const ruleRefusals: { code: string; detail: string }[] = [];
   const commands: CommandEvidence[] = [];
 
   if (depth === "quick") {
@@ -1224,6 +1234,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         if (executed < decision.executed) {
           metrics.executed_capped_by_declarations = `${executed} of ${decision.executed}`;
         }
+      }
+      if (!decision.ok) {
+        ruleRefusals.push({ code: decision.condition, detail: decision.reason });
       }
       metrics.execution_evidence = "declared";
       metrics.evidence_events = tally.cases.length;
@@ -1679,13 +1692,18 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
-    ...(surfaceUnmeasured
+    ...(surfaceUnmeasured || ruleRefusals.length > 0
       ? {
           refusals: [
-            {
-              code: "public_surface_not_measured",
-              detail: `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the ${surface.exercised} of ${surface.total} it did count is a partial surface`,
-            },
+            ...(surfaceUnmeasured
+              ? [
+                  {
+                    code: "public_surface_not_measured",
+                    detail: `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the ${surface.exercised} of ${surface.total} it did count is a partial surface`,
+                  },
+                ]
+              : []),
+            ...ruleRefusals,
           ],
         }
       : {}),
