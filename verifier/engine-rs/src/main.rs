@@ -1045,7 +1045,14 @@ fn score(job: &Job) -> Result<Result_, String> {
                         mutate_pipe = Some((evidence.clone(), token.clone()));
                         mutate_step = Some(step.clone());
                     }
-                    let (run, events) = run_with_evidence(&step, &tree, 300_000, &evidence, &token);
+                    // A segment that resolved into a workspace runs there: the package's own
+                    // script expects its own directory, and a runner pointed at the tree root
+                    // would find no suite and count zero, which is the defect this closes.
+                    let segment_tree = match &segment.dir {
+                        Some(dir) => tree.join(dir),
+                        None => tree.clone(),
+                    };
+                    let (run, events) = run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
                     if tally.cases > 0 || tally.end_seen {
@@ -3655,6 +3662,10 @@ struct Segment {
     /// The files the suite was pointed at, after glob expansion.
     files: Vec<String>,
     raw: String,
+    /// The directory to run in, relative to the tree, when the segment resolved into a
+    /// workspace package. `None` is the tree itself, which is every segment that did not
+    /// name a workspace.
+    dir: Option<String>,
 }
 
 fn is_test_file(rel: &str) -> bool {
@@ -3733,7 +3744,7 @@ fn parse_node_test(segment: &str) -> Segment {
         files.push(t.to_string());
         i += 1;
     }
-    Segment { flags, files, raw: segment.to_string() }
+    Segment { flags, files, raw: segment.to_string(), dir: None }
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {
@@ -4085,6 +4096,37 @@ fn workspace_script(root: &Path, workspace: &str, script: &str) -> Option<(Strin
     Some((dir, body))
 }
 
+/// The workspace a test command names, and the script that workspace would run.
+///
+/// `npm run test --workspace X`, `npm run test -w X` and `npm run test --workspace=X` all
+/// mean the same thing, and the caller needs the directory and the script body to decide
+/// whether it can drive it. Anything else - a plain `npm test`, a runner command - is not a
+/// workspace command and is answered with `None` so the caller keeps its current reading.
+fn workspace_command(segment: &str, root: &Path) -> Option<(String, String)> {
+    let tokens: Vec<&str> = segment.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let at = tokens.iter().position(|t| *t == "npm")?;
+    let rest = &tokens[at..];
+    if rest.len() < 4 || rest[1] != "run" {
+        return None;
+    }
+    let script = rest[2];
+    let mut name: Option<String> = None;
+    let mut i = 3;
+    while i < rest.len() {
+        if rest[i] == "--workspace" || rest[i] == "-w" {
+            name = rest.get(i + 1).map(|s| s.to_string());
+            break;
+        }
+        if let Some(value) = rest[i].strip_prefix("--workspace=") {
+            name = Some(value.to_string());
+            break;
+        }
+        i += 1;
+    }
+    let name = name?;
+    workspace_script(root, &name, script)
+}
+
 fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     let segments: Vec<String> = script
         .split("&&")
@@ -4104,9 +4146,34 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     }
     let mut out = Vec::new();
     for s in &segments {
+        // A command that names a workspace is a chain, not a suite: npm would run that
+        // package's own script, which may be a runner we can drive or another name to
+        // follow. Resolving it here is what lets a monorepo be measured instead of counted
+        // as zero.
+        if let Some((dir, body)) = workspace_command(s, root) {
+            if body.split("&&").count() > 1 || body.split("||").count() > 1 || body.split(';').count() > 1 {
+                // An assembling script: refused by name rather than chased, because the
+                // segments inside it are other people's commands and following them is how
+                // a verifier ends up running a chain it cannot report on.
+                return None;
+            }
+            if body.trim_start().starts_with("npm run ") {
+                // Two hops: a workspace script that names another script is a chain, and the
+                // hop that would be needed to resolve it is the one this refuses.
+                return None;
+            }
+            let workspace_root = root.join(&dir);
+            if !segment_runs_tests(&body, &workspace_root) {
+                return None;
+            }
+            let parsed = parse_node_test(&body);
+            let files = expand_globs(&workspace_root, &parsed.files);
+            out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: Some(dir) });
+            continue;
+        }
         let parsed = parse_node_test(s);
         let files = expand_globs(root, &parsed.files);
-        out.push(Segment { flags: parsed.flags, files, raw: s.clone() });
+        out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: None });
     }
     Some(out)
 }
@@ -9210,6 +9277,31 @@ mod workspace_resolver_tests {
             "the script is read from the workspace it belongs to, with the directory to run it in"
         );
         assert_eq!(workspace_script(&root, "no-such-workspace", "test"), None, "an unknown workspace is not guessed at");
+
+        // The command a monorepo's test script actually carries resolves into that
+        // workspace, with the directory to run in, instead of being run as npm at the root.
+        let segments = plan_tests("npm run test --workspace @scope/a", &root).expect("a workspace command is a suite");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].dir.as_deref(), Some("packages/a"), "the segment carries the workspace directory");
+        // And the three spellings npm accepts all resolve the same way.
+        for spelling in ["npm run test -w @scope/a", "npm run test --workspace=@scope/a"] {
+            let segments = plan_tests(spelling, &root).expect("the spelling is a workspace command");
+            assert_eq!(segments[0].dir.as_deref(), Some("packages/a"), "{spelling} resolves");
+        }
+        // A workspace whose script names another script is two hops, and an assembling
+        // script is a chain: both are refused rather than chased.
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"npm run test:unit","test:unit":"node --test"}}"#,
+        )
+        .unwrap();
+        assert!(plan_tests("npm run test --workspace @scope/a", &root).is_none(), "a script that names another script is refused");
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"node --test && node --test"}}"#,
+        )
+        .unwrap();
+        assert!(plan_tests("npm run test --workspace @scope/a", &root).is_none(), "an assembling script is refused");
         assert_eq!(workspace_script(&root, "@scope/a", "build"), None, "a script the workspace does not declare is absent");
 
         let _ = fs::remove_dir_all(&root);
