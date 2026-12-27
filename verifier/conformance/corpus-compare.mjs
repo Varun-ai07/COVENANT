@@ -94,12 +94,21 @@ const reasonOf = (codes) => [...new Set((codes ?? []).filter(Boolean))].sort().j
  * Comparing it made a python row read as refused for a reason every honest tree
  * shares - the instrument repeating the defect it exists to expose.
  *
- * This exclusion expires. It exists because the notice is on the refusals list
- * today; the queued item that moves `toolchain_integrity` out of refusals and into
- * an informational field removes the reason for it, and the line goes with it. An
- * exclusion with no expiry is how a comparison stops meaning what its name says.
+ * `install_namespace_required` is the same shape and was measured the same way: the
+ * binary attaches it to every row on a host where it cannot create an install
+ * namespace, so a first run of this comparison read 83 DIFF of 85 - not one of them
+ * an engine disagreement, every one a host notice about the machine the comparison
+ * ran on. A row where the two engines scored the same tree and got the same band,
+ * gates and score has not disagreed because one of them also said its host was
+ * limited.
+ *
+ * These exclusions expire. They exist because the notices are on the refusals list
+ * today; the queued item that moves them out of refusals and into an informational
+ * field removes the reason for them, and this set goes with it. An exclusion with no
+ * expiry is how a comparison stops meaning what its name says.
  */
-const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && c !== "toolchain_integrity"));
+const NOTICES = new Set(["toolchain_integrity", "install_namespace_required"]);
+const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && !NOTICES.has(c)));
 
 /**
  * What a failing side said, in its own words.
