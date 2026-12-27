@@ -203,6 +203,9 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // The field the notices moved to, named in the same comment: `notices` is what a
     // limited run reports and `refusals` is what a declined one reports.
     "notices",
+    // The two values `BuildDiagnostic` can take, named in its doc comment and in the
+    // test that pins them. They are a classifier's answers, not refusal codes.
+    "environment",
     // "its own `cc` script satisfies this rule with no compiler at all" - the
     // compiler name in the Makefile rule's residual, not a code.
     "cc",
