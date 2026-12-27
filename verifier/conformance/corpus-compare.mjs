@@ -86,6 +86,31 @@ if (!fresh && existsSync(OUT)) {
  */
 const reasonOf = (codes) => [...new Set((codes ?? []).filter(Boolean))].sort().join(",");
 
+/**
+ * The code that says why a side refused, out of the codes it carries.
+ *
+ * `toolchain_integrity` is pushed on every scored run that has a test command: it is
+ * a limitation notice, not a refusal, so it cannot be the reason two rows differ.
+ * Comparing it made a python row read as refused for a reason every honest tree
+ * shares - the instrument repeating the defect it exists to expose.
+ */
+const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && c !== "toolchain_integrity"));
+
+/**
+ * What a failing side said, in its own words.
+ *
+ * The row has always carried the score, the band and the failed gate ids, so a DIFF
+ * said "build failed" and nothing more. A missing bind, a PATH without the tool, and
+ * a command that ran and returned non-zero are three different defects that produce
+ * that one line, and the engine already knows which one it was.
+ */
+const firstFailedDetail = (gates) => {
+  const gate = (gates ?? []).find((g) => !g.passed);
+  if (!gate) return null;
+  const said = String(gate.reason ?? gate.detail ?? "").replace(/\s+/g, " ").trim();
+  return said ? `${gate.id}: ${said.slice(0, 200)}` : gate.id;
+};
+
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
@@ -116,7 +141,8 @@ for (const id of cases) {
       // and "none" is a claim that the build passed. Five rows read MATCH-adjacent for an
       // afternoon because an absent value was spelled as a passing one.
       diagnostic: String(r.metrics?.build_diagnostic ?? "unrecorded"),
-      reason: reasonOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
+      reason: refusalOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
+      why: firstFailedDetail(r.gates),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -132,7 +158,8 @@ for (const id of cases) {
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
       diagnostic: String(got.metrics?.build_diagnostic ?? "unrecorded"),
-      reason: reasonOf((got.refusals ?? []).map((x) => x.code)),
+      reason: refusalOf((got.refusals ?? []).map((x) => x.code)),
+      why: firstFailedDetail(got.gates),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -170,6 +197,13 @@ for (const r of rows) {
       ? `ERR ${x.error.slice(0, 40)}`
       : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}`;
   console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  // A DIFF, or a row where either side refused, prints why in each side's own words.
+  // A row that only says "build failed" cannot be diagnosed from the table.
+  const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");
+  if (!r.same || r.engine.reason || r.binary.reason) {
+    if (why(r.engine)) console.log(`${" ".repeat(34)}engine: ${why(r.engine).slice(0, 220)}`);
+    if (why(r.binary)) console.log(`${" ".repeat(34)}binary: ${why(r.binary).slice(0, 220)}`);
+  }
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);
