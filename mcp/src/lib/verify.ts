@@ -1099,6 +1099,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // launch ourselves writing machine-readable results outside the tree; this
     // closes the "node -e console.log('Tests 999 passed')" shape today.)
     const declaredTest = declaredTestScript(dir);
+    if (plan.testRefusal) {
+      plan.test = null;
+      metrics.test_command_refused = plan.testRefusal;
+    }
     // A declaration is only the sanctioned path when no runner of ours applies;
     // with one, the unrecognised script is still refused and the runner is used.
     const declarationApplies = !reporterFor(plan) && readEvidenceDeclaration(dir) !== null;
@@ -1778,6 +1782,8 @@ interface Plan {
   test: Command | null;
   /** The scripts.test text, when the project declares one. */
   testScript?: string;
+  /** A test command the plan could not resolve, with the reason it could not. */
+  testRefusal?: string;
 }
 
 /**
@@ -2293,10 +2299,15 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
     .sort()
     .slice(0, 200);
 
+  const resolved = resolveOneHop(
+    (root?.scripts ?? undefined) as Record<string, string> | undefined,
+    root?.scripts?.test
+  );
   return {
     ecosystem: "node",
-    family: nodeFamily(root?.scripts?.test ?? ""),
-    testScript: root?.scripts?.test ?? "",
+    family: nodeFamily(resolved.script ?? root?.scripts?.test ?? ""),
+    testScript: resolved.script ?? root?.scripts?.test ?? "",
+    ...(resolved.refusal ? { testRefusal: resolved.refusal } : {}),
     install,
     build: buildScript
       ? { cmd: "npm", args: ["run", "build"], cwd: dir }
@@ -2816,6 +2827,40 @@ async function committedVendoredDirs(dir: string): Promise<string[]> {
 }
 
 /** The scripts.test a package declares, or null when it declares none. */
+/**
+ * One hop of script resolution: `npm run test:unit` names a script, and that script's
+ * command is what runs - so the verifier supplies its reporter for the real runner
+ * instead of running npm blind. Resolution is exactly one hop. A second hop, a script
+ * that assembles other commands, and a name package.json does not have are each
+ * refused with what could not be resolved.
+ */
+function resolveOneHop(
+  scripts: Record<string, string> | undefined,
+  script: string | undefined
+): { script?: string; refusal?: string } {
+  const raw = (script ?? "").trim();
+  if (!raw.startsWith("npm run ")) return { script: raw };
+  const name = raw.slice("npm run ".length).trim().split(/\s+/)[0] ?? "";
+  if (!name || name === "test") return { script: raw };
+  const body = scripts?.[name];
+  if (typeof body !== "string") {
+    return { refusal: `the test script runs \`npm run ${name}\`, and package.json has no script named ${name}` };
+  }
+  const trimmed = body.trim();
+  if (trimmed.startsWith("npm run ")) {
+    const other = trimmed.slice("npm run ".length).trim().split(/\s+/)[0] ?? "";
+    return {
+      refusal: `the test script runs \`npm run ${name}\`, which runs \`npm run ${other}\`: two hops of script resolution, and this verifier follows one`,
+    };
+  }
+  if (trimmed.includes("&&") || trimmed.includes(";")) {
+    return {
+      refusal: `the test script runs \`npm run ${name}\`, whose body assembles other commands (\`${trimmed}\`), and this verifier does not follow a chain`,
+    };
+  }
+  return { script: trimmed };
+}
+
 function declaredTestScript(dir: string): string | null {
   try {
     const pkgPath = join(dir, "package.json");

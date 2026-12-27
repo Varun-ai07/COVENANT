@@ -724,14 +724,18 @@ fn score(job: &Job) -> Result<Result_, String> {
     // stdout is a claim. For a Node suite the verifier supplies the reporter,
     // hands it a pipe the tree does not hold, and counts what arrives there; a
     // project that prints its own summary has printed nothing.
-    let mut test_step = plan.test.clone();
+    let mut test_steps: Vec<PlannedTest> = plan
+        .test
+        .clone()
+        .map(|step| vec![PlannedTest { step, family: plan.family, reporter: None }])
+        .unwrap_or_default();
     // The verifier runs the runner itself with a structured reporter when the tree
     // ships no dependencies, so the command that ran is not literally the one the
     // tree declared. Recorded here so a reader comparing the row with the tree's
     // package.json knows why the output does not match what the tree asked for.
-    if let Some((_, said)) = test_step
-        .as_ref()
-        .and_then(|t| t.env.iter().find(|(k, _)| k == "COVENANT_REPORTER_SUBSTITUTED"))
+    if let Some((_, said)) = test_steps
+        .first()
+        .and_then(|t| t.step.env.iter().find(|(k, _)| k == "COVENANT_REPORTER_SUBSTITUTED"))
     {
         metrics.insert("reporter_substituted".into(), said.clone().into());
     }
@@ -783,6 +787,21 @@ fn score(job: &Job) -> Result<Result_, String> {
     // the runner the same fd 3, or its first write throws EBADF and the refusal reads
     // as a suite that does not pass. The engine counts survivors on the same tree.
     let mut mutate_pipe: Option<(std::path::PathBuf, String)> = None;
+    // A command the plan could not resolve is refused by name before anything runs, and
+    // the reason is what the row carries: a tree whose script assembles other scripts is
+    // told what could not be resolved, not merely that its command was refused.
+    if let Some(reason) = &plan.test_refusal {
+        test_steps.clear();
+        refused = Some(reason.clone());
+        refusals.push(Refusal {
+            code: Box::leak("test_command_refused".to_string().into_boxed_str()),
+            detail: reason.clone(),
+            path: None,
+            line: None,
+        });
+        metrics.insert("test_command_refused".into(), reason.clone().into());
+    }
+
     if let Some(declared_evidence) = declaration.as_ref().filter(|_| !policy_accepts) {
         // A declared script runs only with the engine's conditions applied to what it
         // reports: the ids have to name test files this tree has, the claims have to
@@ -793,7 +812,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         let token = format!("{}{}", now_secs(), std::process::id());
         let evidence = evidence_dirs.make()?;
         let mut step_ = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
-        if let Some(original) = test_step.as_ref() {
+        if let Some(original) = test_steps.first().map(|t| &t.step) {
             step_.env = original.env.clone();
             step_.binds = original.binds.clone();
             step_.ro_binds = original.ro_binds.clone();
@@ -860,7 +879,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 }
     }
 
-    if !declaration_ran {
+    if !declaration_ran && plan.test_refusal.is_none() {
         if let Some(declared) = &plan.test_script {
         match plan_tests(declared, &tree) {
             None => {
@@ -869,7 +888,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 // rather than believed afterwards. A tree that ships a readable
                 // declaration never reaches this arm; one that does not has nothing
                 // but the script to go on.
-                test_step = None;
+                test_steps.clear();
                 refused = Some(declared.clone());
                 metrics.insert("test_command_refused".into(), declared.clone().into());
             }
@@ -928,12 +947,12 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     let tests_gate = match tests_gate {
         Some(gate) => gate,
-        None => match &test_step {
+        None => match test_steps.first() {
             Some(test) => {
-                let run = run_step(test, &tree, 300_000);
+                let run = run_step(&test.step, &tree, 300_000);
                 missing_mounts.extend(run.missing_binds.iter().cloned());
-                records.push(record("test", &test.label(), &run));
-                if plan.family == Family::GoJson {
+                records.push(record("test", &test.step.label(), &run));
+                if test.family == Family::GoJson {
                     let mut t = tally_go_json(&run.stdout);
                     // If the build gate already named a package that did not
                     // compile, that is the failure, whether or not this run's
@@ -984,7 +1003,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                     } else {
                         format!(
                             "{} -> exit {}, {} passed, {} skipped, 0 failed",
-                            test.label(),
+                            test.step.label(),
                             run.exit.unwrap_or(-1),
                             t.passed,
                             t.skipped
@@ -1016,7 +1035,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
-                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.label(), run.exit.unwrap_or(-1), ex, fa, tail),
+                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.step.label(), run.exit.unwrap_or(-1), ex, fa, tail),
                     }
                 }
             }
@@ -1092,7 +1111,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     // and "no step to mutate with" is a refusal, not evidence.
     if suite_passed {
         let evidence = {
-        match mutate_step.as_ref().or(test_step.as_ref()) {
+        match mutate_step.as_ref().or(test_steps.first().map(|t| &t.step)) {
             Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v, mutate_pipe.as_ref().map(|(d, t)| (d.as_path(), t.as_str()))),
             None => MutationEvidence {
                 attempted: 0,
@@ -1569,6 +1588,21 @@ impl Step {
     }
 }
 
+/// One test command, with the family and the reporter it is judged by.
+///
+/// A plan's test step used to be a single `Step`, and the family came from the plan.
+/// The shape is a list now so a command that resolves to several runs (a workspace
+/// chain) has somewhere to go without the test path assuming one - and every tree
+/// still produces a list of one, which is what makes this change inert.
+struct PlannedTest {
+    step: Step,
+    family: Family,
+    /// The reporter the verifier supplied for this command, when it supplied one. A
+    /// command that carries its own reporter is refused before it runs, so this is
+    /// always the verifier's.
+    reporter: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Family {
     NodeTap,
@@ -1594,6 +1628,10 @@ enum Family {
 }
 
 struct Plan {
+    /// A test command the plan could not resolve to something it will run, with the
+    /// reason. A refusal by name, so a tree whose script assembles other scripts is
+    /// told what could not be resolved rather than run blind.
+    test_refusal: Option<String>,
     ecosystem: &'static str,
     family: Family,
     install: Vec<Step>,
@@ -1664,7 +1702,8 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 test_script: None,
                 rejected_spec: None,
                 unsupported: Some(name.to_string()),
-                missing_toolchain: None,
+                test_refusal: None,
+        missing_toolchain: None,
                 dependencies_unavailable: None,
             };
         }
@@ -1691,7 +1730,8 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 test_script: Some("make test".into()),
                 rejected_spec: None,
                 unsupported: None,
-                missing_toolchain: None,
+                test_refusal: None,
+        missing_toolchain: None,
                 dependencies_unavailable: None,
             };
         }
@@ -1706,6 +1746,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         test_script: None,
         rejected_spec: None,
         unsupported: None,
+        test_refusal: None,
         missing_toolchain: None,
                 dependencies_unavailable: None,
     }
@@ -1748,6 +1789,42 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
 
     let build_script = pkg.as_ref().and_then(|p| script_of(p, "build"));
     let mut test_script = pkg.as_ref().and_then(|p| script_of(p, "test"));
+    // One hop of script resolution: `npm run test:unit` names a script, and that
+    // script's command is what runs - so the verifier supplies its reporter for the
+    // real runner instead of running npm blind. Resolution is exactly one hop. A
+    // second hop, a script that assembles other scripts, and a name that is not in
+    // package.json are each refused by name with what could not be resolved; a tree
+    // whose command cannot be read is not run on the strength of its exit code.
+    let mut test_refusal: Option<String> = None;
+    if let Some(script) = test_script.clone() {
+        if let Some(rest) = script.trim().strip_prefix("npm run ") {
+            let name = rest.split_whitespace().next().unwrap_or("").to_string();
+            if !name.is_empty() && name != "test" {
+                match pkg.as_ref().and_then(|p| script_of(p, &name)) {
+                    None => {
+                        test_refusal = Some(format!(
+                            "the test script runs `npm run {name}`, and package.json has no script named {name}"
+                        ));
+                    }
+                    Some(body) => {
+                        let trimmed = body.trim().to_string();
+                        if let Some(second) = trimmed.strip_prefix("npm run ") {
+                            let other = second.split_whitespace().next().unwrap_or("");
+                            test_refusal = Some(format!(
+                                "the test script runs `npm run {name}`, which runs `npm run {other}`: two hops of script resolution, and this verifier follows one"
+                            ));
+                        } else if trimmed.contains("&&") || trimmed.contains(';') {
+                            test_refusal = Some(format!(
+                                "the test script runs `npm run {name}`, whose body assembles other commands (`{trimmed}`), and this verifier does not follow a chain"
+                            ));
+                        } else {
+                            test_script = Some(trimmed);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // No suite at the root: a workspace package's own suite is still the
     // project's suite, so look one level down before giving up.
@@ -1778,7 +1855,8 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                     test_script: Some(t),
                     rejected_spec: None,
                     unsupported: None,
-                    missing_toolchain: None,
+                    test_refusal: None,
+        missing_toolchain: None,
                 dependencies_unavailable: None,
                 };
             }
@@ -1935,6 +2013,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         test_script,
         rejected_spec: None,
         unsupported: None,
+        test_refusal,
         missing_toolchain: None,
         dependencies_unavailable,
     }
@@ -2136,12 +2215,14 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         test_script: None,
         rejected_spec: None,
         unsupported: None,
+        test_refusal: None,
         missing_toolchain: None,
         dependencies_unavailable: Some(reason),
     };
     let Some(cargo) = cargo_toolchain() else {
         return Plan {
             ecosystem: "rust",
+            test_refusal: None,
             family: Family::Cargo,
             install: Vec::new(),
             build: None,
@@ -2225,6 +2306,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         test_script: Some("cargo test --offline".into()),
         rejected_spec: None,
         unsupported: None,
+        test_refusal: None,
         missing_toolchain: None,
         dependencies_unavailable: None,
     }
@@ -2257,6 +2339,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     let Some(go) = go_toolchain() else {
         return Plan {
             ecosystem: "go",
+            test_refusal: None,
             family: Family::Other,
             install: Vec::new(),
             build: None,
@@ -2330,6 +2413,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         test_script: Some("go test ./... -json".into()),
         rejected_spec: None,
         unsupported: None,
+        test_refusal: None,
         missing_toolchain: None,
                 dependencies_unavailable: None,
     }
@@ -2458,6 +2542,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         test_script: Some("pytest".into()),
         rejected_spec: rejected,
         unsupported: None,
+        test_refusal: None,
         missing_toolchain: None,
                 dependencies_unavailable: None,
     }
