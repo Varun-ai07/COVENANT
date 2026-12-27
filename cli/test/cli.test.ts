@@ -78,13 +78,22 @@ describe("covenant CLI", () => {
     expect(stdout + stderr).toContain("taskId must be a whole number");
   });
 
-  it("reads an id a double would round instead of reading the wrong task", async () => {
-    // 2^53 + 1 cannot be held in a JS number. The CLI must not reject it as bad
-    // input: it is a valid uint256 and has to reach the node unchanged.
-    const { code, stdout, stderr } = await run(["task", "get", "9007199254740993"]);
-    expect(code).not.toBe(2);
-    expect(stdout + stderr).not.toContain("taskId must be a whole number");
-  });
+  // The one case in this file that gets past argument validation: a valid id has to
+  // reach the node, so this waits for an RPC that is not there. The helper's own
+  // execFile timeout is 20s, which is longer than vitest's 5s default, and the test
+  // timed out at 5s on a runner and on a laptop while the command was still going -
+  // a red that said nothing about the CLI. Its own budget sits above the helper's.
+  it(
+    "reads an id a double would round instead of reading the wrong task",
+    async () => {
+      // 2^53 + 1 cannot be held in a JS number. The CLI must not reject it as bad
+      // input: it is a valid uint256 and has to reach the node unchanged.
+      const { code, stdout, stderr } = await run(["task", "get", "9007199254740993"]);
+      expect(code).not.toBe(2);
+      expect(stdout + stderr).not.toContain("taskId must be a whole number");
+    },
+    25_000
+  );
 
   it("rejects an invalid agent address before touching the network", async () => {
     const { code, stdout, stderr } = await run(["agent", "get", "0xnothex"]);
