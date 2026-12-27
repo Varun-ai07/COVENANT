@@ -788,7 +788,34 @@ fn score(job: &Job) -> Result<Result_, String> {
         BuildOutcome::Failed(build_diagnostic(&build_output_seen))
     };
     metrics.insert("build_diagnostic".into(), outcome.as_str().into());
+    let build_passed = build_gate.passed;
     gates.push(build_gate);
+
+    // A build that fails on a module the tree declares, on a run that did not install,
+    // is this run's limitation and not the tree's defect: the dependency exists in the
+    // manifest and was not fetched. It reads as the refusal the toolchain case already
+    // reads as, naming the module and the manifest, so a reader can tell "cannot build"
+    // from "cannot build without its dependencies".
+    //
+    // The other half is the control: a module the manifest does not declare stays a
+    // build failure, because a tree that imports something it never declared is broken.
+    // Without that half this rule would excuse any build failure that mentions a module.
+    if !build_passed && install_steps == 0 {
+        if let Some(missing) = missing_module_in(&build_output_seen) {
+            if let Some(manifest) = declared_dependency(&tree, &missing) {
+                metrics.insert("build_missing_declared_module".into(), missing.clone().into());
+                metrics.insert("build_missing_module_manifest".into(), manifest.clone().into());
+                return Ok(inconclusive(
+                    job,
+                    &tree,
+                    "dependencies_unavailable",
+                    &format!(
+                        "the build failed on `{missing}`, which {manifest} declares, and this run did not install dependencies; it is not scored rather than failed"
+                    ),
+                ));
+            }
+        }
+    }
 
     // ── the suite, and whether anything actually ran ─────────
     //
@@ -6952,6 +6979,121 @@ fn walk_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
 
 /// Every file in the tree, including the directories a walk for scoring skips:
 /// a snapshot of the build has to see what the build wrote.
+/// The module a failed build could not find, if its output names one.
+///
+/// One shape per ecosystem, because the message is the compiler's: tsc's cannot-find-module
+/// line, python's module-not-found error, Go's two spellings, and rustc's crate and import
+/// forms. The first match is enough: a build that fails on a missing module fails on the
+/// first one it reaches.
+fn missing_module_in(output: &str) -> Option<String> {
+    let patterns: [&str; 8] = [
+        "Cannot find module '",
+        "Cannot find module \"",
+        "ModuleNotFoundError: No module named '",
+        "No module named '",
+        "cannot find package \"",
+        "no required module provides package ",
+        "can't find crate for `",
+        "unresolved import `",
+    ];
+    for marker in patterns {
+        if let Some(at) = output.find(marker) {
+            let rest = &output[at + marker.len()..];
+            let closer = match marker.chars().last() {
+                Some('\'') => '\'',
+                Some('"') => '"',
+                Some('`') => '`',
+                _ => {
+                    // `no required module provides package X` ends at whitespace or a
+                    // semicolon.
+                    let end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+                    return Some(rest[..end].to_string());
+                }
+            };
+            if let Some(end) = rest.find(closer) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The manifest key for a module name: the package root, without a subpath.
+fn module_root(name: &str) -> String {
+    let parts: Vec<&str> = name.split('/').collect();
+    if name.starts_with('@') && parts.len() >= 2 {
+        return format!("{}/{}", parts[0], parts[1]);
+    }
+    parts[0].to_string()
+}
+
+/// Whether the tree's own manifest declares a dependency, and which manifest says so.
+///
+/// A build that fails on a module the tree declares, on a run that did not install, is the
+/// run's limitation: the dependency exists, it was not fetched. A build that fails on a
+/// module the tree never declares is the tree's own error, and that stays a build failure.
+/// Every ecosystem is read by its own manifest, and a workspace monorepo is read through
+/// its workspace manifests too: a dependency is often declared in a workspace package.json
+/// and not in the root, and a reader that only looked at the root would call a declared
+/// dependency undeclared.
+fn declared_dependency(tree: &Path, module_name: &str) -> Option<String> {
+    let root = module_root(module_name);
+    for rel in walk_all(tree) {
+        if rel.split('/').any(|part| part == "node_modules") {
+            continue;
+        }
+        let text = match std::fs::read_to_string(tree.join(&rel)) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        if rel.ends_with("package.json") {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                for field in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                    if let Some(map) = json.get(field).and_then(|v| v.as_object()) {
+                        if map.contains_key(&root) {
+                            return Some(rel);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if rel.ends_with("go.mod") {
+            let named = text.lines().any(|line| {
+                let line = line.trim();
+                let name = line.strip_prefix("require ").unwrap_or(line);
+                name.split_whitespace().next() == Some(root.as_str())
+            });
+            if named {
+                return Some(rel);
+            }
+            continue;
+        }
+        if rel.ends_with("Cargo.toml") {
+            let named = text.lines().any(|line| {
+                let line = line.trim();
+                line.strip_prefix(&root).map(|rest| rest.trim_start().starts_with('=')).unwrap_or(false)
+            });
+            if named {
+                return Some(rel);
+            }
+            continue;
+        }
+        if rel.ends_with("requirements.txt") || rel.ends_with("pyproject.toml") {
+            let name = root.to_lowercase().replace('-', "_");
+            let named = text.lines().any(|line| {
+                let line = line.trim().to_lowercase().replace('-', "_");
+                line.starts_with(&name)
+                    && line[name.len()..].chars().next().map(|c| !c.is_alphanumeric() && c != '_' && c != '.').unwrap_or(true)
+            });
+            if named {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 fn walk_all(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
