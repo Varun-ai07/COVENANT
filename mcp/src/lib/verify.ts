@@ -5270,7 +5270,7 @@ const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx
  * `default` in a class body, and they were refused for the same reason.
  */
 const PROPERTY_KEYWORD_BEFORE_NAME =
-  /(?:^|[^\w$.])(?:get|set|public|private|protected|static|async|readonly|abstract|final|virtual|override|inline|extern|synchronized|native)\s+$/;
+  /(?:^|[^\w$.])(?:(?:get|set|public|private|protected|static|async|readonly|abstract|final|virtual|override|inline|extern|synchronized|native)\s+|\*\s*)$/;
 function accessorBeforeName(matched: string, name: string, ext: string): boolean {
   if (!JS_METHOD_NAME_EXTS.has(ext)) return false;
   const at = matched.lastIndexOf(name);

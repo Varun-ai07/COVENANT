@@ -5465,6 +5465,28 @@ fn is_type_char(ch: char) -> bool {
 /// leading word, because the typed shape reads `else if (x) {` as a definition
 /// called `if`, and no language here allows that as an identifier.
 fn definition_name(c: &[char], start: usize, ext: &str) -> Option<String> {
+    // A generator's asterisk is part of the shape: `* default () {` names `default`.
+    // In the JavaScript family a property name may be any IdentifierName, so the
+    // asterisk makes the name a property name rather than an identifier behind a
+    // type - the same rule the accessor and modifier keywords get, one shape over.
+    // Without it the asterisk was skipped as punctuation and the name that followed
+    // was judged as an identifier, so a generator with a reserved name went uncounted
+    // in this binary and in the engine alike.
+    if is_js_method_name_ext(ext) {
+        let mut g = start;
+        while g < c.len() && (c[g] == ' ' || c[g] == '\t') {
+            g += 1;
+        }
+        if g < c.len() && c[g] == '*' {
+            let after = skip_blank(c, g + 1);
+            if let Some((name, k)) = ident_at(c, after) {
+                let k = skip_blank(c, k);
+                if k < c.len() && c[k] == '(' && may_name_definition(&name, ext, NamePosition::Method) {
+                    return Some(name);
+                }
+            }
+        }
+    }
     if let Some(name) = name_before_brace(c, start) {
         // A call whose argument is a function literal has the same shape as a
         // method: `hash({ password: pass }, function (err, pass) {`. The literal
@@ -8770,6 +8792,16 @@ mod accessor_name_tests {
                 );
                 assert_eq!(callable_scan(&source, file).2, vec![1], "and is a callable start in {}", file);
             }
+        }
+        // A generator's asterisk is the same shape one step further out.
+        for file in ["src/m.js", "src/m.ts"] {
+            let source = "class K {\n  * default () {\n    yield 2;\n  }\n  * each () {\n    yield 1;\n  }\n}\n";
+            assert_eq!(
+                callable_names(source, file),
+                vec!["default".to_string(), "each".to_string()],
+                "both generators are definitions in {file}, the reserved name included"
+            );
+            assert_eq!(callable_scan(source, file).2, vec![1, 4], "and both are callable starts in {file}");
         }
         // The identifier position still refuses the same word: the rule is about the
         // keyword in front of the name, not about the word.
