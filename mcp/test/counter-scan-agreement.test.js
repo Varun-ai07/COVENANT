@@ -201,6 +201,12 @@ test("a reserved word cannot be the name after a type, wrapped or not", () => {
         assert.deepEqual(names("get default () {", ext), ["default"], `a getter named default keeps its name in ${ext}`);
         assert.equal(starts("get class () {", ext), 1, `a getter named class is a start in ${ext}`);
         assert.deepEqual(names("get class () {", ext), ["class"], `a getter named class keeps its name in ${ext}`);
+        // A member modifier is the same keyword shape: `static default () {` and
+        // `async default () {` are methods named `default` in a class body.
+        assert.equal(starts("static default () {", ext), 1, `a static method named default is a start in ${ext}`);
+        assert.deepEqual(names("static default () {", ext), ["default"], `a static method named default keeps its name in ${ext}`);
+        assert.equal(starts("async default () {", ext), 1, `an async method named default is a start in ${ext}`);
+        assert.deepEqual(names("async default () {", ext), ["default"], `an async method named default keeps its name in ${ext}`);
         // And the identifier position still refuses the same words: the accessor rule is
         // about the keyword in front of the name, not about the word.
         assert.equal(starts("const default = 1", ext), 0, `an identifier named default is still refused in ${ext}`);

@@ -5260,16 +5260,22 @@ const JS_METHOD_NAME_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx
  * only hides which shape the line is. `get class () {` and `set delete (v) {` were
  * refused the same way.
  *
- * The keyword is the language's, not a guess: `get` and `set` open an accessor only
- * in the JavaScript family, so the check is scoped to it. In every other language a
- * word before a name is a type or a modifier, and the identifier position is right.
+ * The keyword is the language's, not a guess: only in the JavaScript family is a word
+ * before a name a property keyword - an accessor or a member modifier - so the check
+ * is scoped to it. In every other language that word is a type or a modifier in front
+ * of an identifier, and the identifier position is right there.
+ *
+ * The modifier list is the one the wrapped shape already strips, plus the two
+ * accessor keywords: `static default () {` and `async default () {` are methods named
+ * `default` in a class body, and they were refused for the same reason.
  */
-const ACCESSOR_BEFORE_NAME = /(?:^|[^\w$.])(?:get|set)\s+$/;
+const PROPERTY_KEYWORD_BEFORE_NAME =
+  /(?:^|[^\w$.])(?:get|set|public|private|protected|static|async|readonly|abstract|final|virtual|override|inline|extern|synchronized|native)\s+$/;
 function accessorBeforeName(matched: string, name: string, ext: string): boolean {
   if (!JS_METHOD_NAME_EXTS.has(ext)) return false;
   const at = matched.lastIndexOf(name);
   if (at <= 0) return false;
-  return ACCESSOR_BEFORE_NAME.test(matched.slice(0, at));
+  return PROPERTY_KEYWORD_BEFORE_NAME.test(matched.slice(0, at));
 }
 
 /** The C and C++ extensions that reserve `co_yield`. */

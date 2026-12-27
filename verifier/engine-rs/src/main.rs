@@ -5607,14 +5607,26 @@ fn is_js_method_name_ext(ext: &str) -> bool {
 /// only hides which shape the line is. `get class () {` was refused the same way,
 /// and so was a setter carrying a reserved word as its name.
 ///
-/// The keyword is the language's, not a guess: the get and set words open an accessor only
-/// in the JavaScript family, so the check is scoped to it. Everywhere else a word
-/// before a name is a type or a modifier, and the identifier position is right.
+/// The keyword is the language's, not a guess: only in the JavaScript family is a word
+/// before a name a property keyword, so the check is scoped to it. Everywhere else that
+/// word is a type or a modifier in front of an identifier, and the identifier position
+/// is right there.
+///
+/// The modifiers count as well as the accessors: a static or async method named with a
+/// reserved word is refused for exactly the same reason a getter is.
 fn accessor_before_name(previous: Option<&str>, ext: &str) -> bool {
     if !is_js_method_name_ext(ext) {
         return false;
     }
-    matches!(previous, Some("get") | Some("set"))
+    match previous {
+        // The two accessor keywords, which are not in the modifier list because no
+        // other language's definitions may be written behind them.
+        Some("get") | Some("set") => true,
+        // And the member modifiers the wrapped shape already strips: a static or async
+        // method may be named with a reserved word in the same way a getter may.
+        Some(word) => is_definition_modifier(word),
+        None => false,
+    }
 }
 
 /// Whether a word excludes the bare `NAME(...) {` shape in this language.
@@ -8734,8 +8746,10 @@ mod accessor_name_tests {
             !accessor_before_name(Some("get"), "py"),
             "`get` opens an accessor only in the JavaScript family, so a Python `get name (` is an identifier after a type"
         );
-        assert!(!accessor_before_name(Some("int"), "js"), "a return type is not an accessor keyword");
+        assert!(!accessor_before_name(Some("int"), "js"), "a return type is not a property keyword");
         assert!(!accessor_before_name(None, "js"));
+        assert!(accessor_before_name(Some("static"), "js"), "a member modifier makes the name a property name");
+        assert!(accessor_before_name(Some("async"), "ts"));
 
         for file in ["src/m.js", "src/m.ts"] {
             let source = "class K {\n  get default () {\n    return 1;\n  }\n}\n";
@@ -8745,6 +8759,17 @@ mod accessor_name_tests {
                 "a getter named default is a definition in {file}"
             );
             assert_eq!(callable_scan(source, file).2, vec![1], "and a callable start to the scan in {file}");
+
+            // The same shape behind a member modifier.
+            for line in ["static default () {", "async default () {"] {
+                let source = format!("class K {{\n  {}\n    return 1;\n  }}\n}}\n", line);
+                assert_eq!(
+                    callable_names(&source, file),
+                    vec!["default".to_string()],
+                    "`{}` names default in {}", line, file
+                );
+                assert_eq!(callable_scan(&source, file).2, vec![1], "and is a callable start in {}", file);
+            }
         }
         // The identifier position still refuses the same word: the rule is about the
         // keyword in front of the name, not about the word.
