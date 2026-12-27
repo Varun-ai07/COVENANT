@@ -928,8 +928,6 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // always the invocation that works: the evidence command is the one the suite
   // gate proved, so mutation runs the same thing.
   let mutationCommand: Command | undefined;
-  /** The suite that ran is a declared command: its evidence is its own. */
-  let selfReportingSuite = false;
   let executed = 0;
   let failedTests = 0;
   let buildOutput = "";
@@ -1145,12 +1143,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       testOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
       const tally = parseEvidence(run.evidence ?? "", token);
-      // The suite that ran is a script the tree wrote to describe itself. Its events
-      // can be counted, but its resistance to mutation cannot be measured: a script
-      // that hashes its own source reads as a kill and a hang reads as a kill too.
-      // So it is marked self-reporting and the mutation clause is refused by name
-      // rather than scored.
-      selfReportingSuite = true;
+      // The suite that ran is the declaration's command, so the probe measures that
+      // command and not plan.test, which is null on a tree that declares no test
+      // script. The number is reported beside the gates and fails nothing: a script
+      // the tree wrote can be made to look like it kills mutants, so its mutation
+      // resistance is not evidence either way.
+      mutationCommand = {
+        cmd: declaration.command[0]!,
+        args: declaration.command.slice(1),
+        cwd: dir,
+        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
+      };
       const decision = judgeDeclaredEvidence({
         declaration,
         tally,
@@ -1159,6 +1162,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         exists: (p: string) => existsSync(join(dir, p)),
       });
       if (decision.ok) {
+        // A heuristic bounded by text, and reported as one: the count it caps against
+        // comes from reading the test files, so a comment can move it. It carries no
+        // gate on its own, and instrumented coverage is the replacement.
+        //
         // A self-reporting suite cannot claim more tests than the tree declares. The
         // events are the tree's own, so a script that emits four hundred case lines
         // naming one real test file would otherwise satisfy the executed-test floor
@@ -1327,22 +1334,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
   const suiteCommand = mutationCommand ?? plan.test;
-  if (selfReportingSuite && tests.passed) {
-    // Strict rule, decided 27 Dec: mutation is scored only from a suite run by a
-    // runner the verifier controls. A clause that cannot be scored does not pass,
-    // and the reason says which of the two it was.
-    mutation = {
-      exercisedCallables: 0,
-      treeCallables: 0,
-      attempted: 0,
-      killed: 0,
-      survivors: [],
-      groups: [],
-      baselineMs: 0,
-      tooSlow:
-        "the suite is self-reporting: a declared command describes its own evidence, so mutation resistance could not be measured",
-    };
-  } else if (suiteCommand && tests.passed) {
+  if (suiteCommand && tests.passed) {
     mutation = await mutationEvidence(dir, suiteCommand, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
@@ -1368,15 +1360,14 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
   const publicOk = surface.exercised >= publicFloor;
 
-  // No mutation at all means the suite did not pass, and tests_execute already
-  // carries that: one fact, one failed gate. A sample that ran and came back weak
-  // is this gate's own finding.
-  const mutationOk =
-    (mutation === undefined && !nothingRanAtAll) ||
-    (mutation !== undefined &&
-      mutation.tooSlow === undefined &&
-      mutation.attempted > 0 &&
-      mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted));
+  // Mutation is reported, not gating. Decided 27 Dec, on measurement: the clause can
+  // be satisfied by an import statement, by a hash of the source, or by a hang, and
+  // it is refused for projects using runners this verifier does not carry. In both
+  // arms the kill criterion is a process exit code, so the fluent tree passes and the
+  // honest one fails - a clause that does that is worse than no clause, because it
+  // produces confident verdicts about the wrong trees. The numbers are still measured
+  // and printed beside the gate; they are not a verdict.
+  const mutationOk = true;
 
   // ── gates ─────────────────────────────────────────────────
   const gates: GateReport[] = [build, tests];
@@ -1410,8 +1401,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       mutation
         ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed, drawn from ${mutation.exercisedCallables ?? "?"} of ${mutation.treeCallables ?? "?"} callables the suite exercises`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
         : nothingRanAtAll
-          ? "; mutation: not run (nothing ran at all, so the clause is not satisfied)"
-          : "; mutation: not run (no suite to run)"
+          ? "; mutation: not run (nothing ran), reported and not gating"
+          : "; mutation: not run (no suite to run), reported and not gating"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
       ? undefined
@@ -1421,17 +1412,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           ? `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`
           : coupledTestFiles === 0
             ? "no test file touches the repository's own code, so nothing shows the suite exercises it"
-            : mutation === undefined
-              ? nothingRanAtAll
-                ? "no test script and no declaration, so nothing ran and no mutant could be attempted: the clause is not satisfied"
-                : "the suite did not pass, so no mutation could be attempted"
-              : mutation.tooSlow
-                ? mutation.tooSlow
-                : mutation.attempted === 0
-                  ? "no mutant could be attempted, so nothing shows the suite proves this logic"
-                  : mutation.exhausted && mutation.killed < MUTATION_REQUIRED
-                    ? `the mutation budget ran out after ${mutation.attempted} mutants with only ${mutation.killed} killed, so the suite is not shown to prove this logic`
-                  : `only ${mutation.killed} of ${mutation.attempted} mutants were killed: the suite passes while the logic is broken (survivors ${mutation.survivors.slice(0, 3).join(", ")}), so it does not exercise it`,
+            : "the logic this tree has does not clear the substance floor",
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -4680,6 +4661,13 @@ async function mutationEvidence(
           // A hang is not a mutant caught. A suite that never finishes has not
           // noticed the mutation, so the sample is neutral rather than a kill - a
           // script that sleeps would otherwise read as killing every mutant.
+          continue;
+        }
+        // A mutant that dies at module load is stillborn, not killed: the suite never
+        // ran a test, so it noticed nothing. Read from the events the run emitted
+        // rather than from its text: no case events at all is the definition.
+        const mutantToken = group.command.env?.COVENANT_EVIDENCE_TOKEN;
+        if (!run.ok && mutantToken && parseEvidence(run.evidence ?? "", mutantToken).cases.length === 0) {
           continue;
         }
         evidence.attempted += 1;

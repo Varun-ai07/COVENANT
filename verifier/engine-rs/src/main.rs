@@ -747,7 +747,12 @@ fn score(job: &Job) -> Result<Result_, String> {
     // exist without being test files, and the engine refuses all four because its
     // condition is membership in this listing. `./` is the only spelling
     // difference both sides forgive.
+    let mut evidence_dirs = EvidenceDirs::default();
     let test_listing: Vec<String> = files.iter().filter(|f| is_test(f) || rust_inline_tests(&tree, f)).cloned().collect();
+    // A heuristic bounded by text, and reported as one: this count comes from reading
+    // the test files, so a comment can move it. Instrumented coverage is the
+    // replacement; the number carries no gate of its own.
+    //
     // The declarations the tree makes, counted before anything runs: a self-reporting
     // suite cannot claim more tests than this, or four hundred emitted case lines
     // naming one real test file satisfy the executed-test floor with one assertion
@@ -786,10 +791,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         // tokens alone made five adversarial cases scorable.
         declaration_ran = true;
         let token = format!("{}{}", now_secs(), std::process::id());
-        let evidence = match evidence_dir() {
-            Ok(d) => d,
-            Err(e) => return Err(e),
-        };
+        let evidence = evidence_dirs.make()?;
         let mut step_ = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
         if let Some(original) = test_step.as_ref() {
             step_.env = original.env.clone();
@@ -807,6 +809,9 @@ fn score(job: &Job) -> Result<Result_, String> {
         mutate.binds = step_.binds.clone();
         mutate.ro_binds = step_.ro_binds.clone();
         mutate_step = Some(mutate);
+        // The probe needs the same fd 3 the suite just wrote on, or the script's first
+        // emit throws and the metric reads as a suite that does not pass.
+        mutate_pipe = Some((evidence.clone(), token.clone()));
         let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
         records.push(record("test", &step_.label(), &run));
         let tally = parse_evidence(&events, &token);
@@ -870,10 +875,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             }
             Some(segments) if plan.family == Family::NodeTap => {
                 let token = format!("{}{}", now_secs(), std::process::id());
-                let evidence = match evidence_dir() {
-                    Ok(d) => d,
-                    Err(e) => return Err(e),
-                };
+                let evidence = evidence_dirs.make()?;
                 let mut ok = true;
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
@@ -1089,25 +1091,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     // skipping the sample here made the binary pass a tree the engine refuses -
     // and "no step to mutate with" is a refusal, not evidence.
     if suite_passed {
-        let evidence = if declaration_ran {
-            // Strict rule, decided 27 Dec: mutation is scored only from a suite run
-            // by a runner the verifier controls. A declared command is a script the
-            // tree wrote to describe itself, so its events can be counted but its
-            // resistance to mutation cannot be measured - a script that hashes its own
-            // source reads as a kill, and a hang reads as a kill too. The clause is
-            // therefore unsatisfiable here, and it says so instead of scoring.
-            MutationEvidence {
-                attempted: 0,
-                killed: 0,
-                survivors: Vec::new(),
-                groups: Vec::new(),
-                baseline_ms: 0,
-                too_slow: Some(
-                    "the suite is self-reporting: a declared command describes its own evidence, so mutation resistance could not be measured".into(),
-                ),
-                exhausted: false,
-            }
-        } else {
+        let evidence = {
         match mutate_step.as_ref().or(test_step.as_ref()) {
             Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v, mutate_pipe.as_ref().map(|(d, t)| (d.as_path(), t.as_str()))),
             None => MutationEvidence {
@@ -1124,19 +1108,17 @@ fn score(job: &Job) -> Result<Result_, String> {
         metrics.insert("mutation_attempted".into(), evidence.attempted.into());
         metrics.insert("mutation_killed".into(), evidence.killed.into());
         mutation = Some(evidence);
-        if let Some((dir, _)) = &mutate_pipe {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
     // No mutation at all means the suite did not pass, and tests_execute already
     // carries that: one fact, one failed gate. A sample that ran and came back weak
     // is this gate's own finding.
-    let mutation_ok = match &mutation {
-        None => true,
-        Some(m) => {
-            m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
-        }
-    };
+    // Mutation is reported, not gating. Decided 27 Dec, on measurement: the clause can
+    // be satisfied by an import statement, by a hash of the source, or by a hang, and
+    // it is refused for projects using runners this verifier does not carry. In both
+    // arms the kill criterion is a process exit code, so the fluent tree passes and the
+    // honest one fails. The numbers are measured and printed beside the gate; they are
+    // not a verdict.
+    let mutation_ok = true;
     let mutation_detail = mutation_detail(&mutation, exercised_callables, tree_callables);
     gates.push(Gate {
         evaluated: true,
@@ -3691,6 +3673,28 @@ export default async function* evidenceReporter(source) {
 "#;
 
 /// The reporter the verifier supplies, written where the tree cannot reach it.
+/// Evidence directories a scoring run created, removed on the way out rather than on
+/// the way to success. Every early return used to leak one, and the declared arm
+/// created one that nothing removed at all.
+#[derive(Default)]
+struct EvidenceDirs(Vec<PathBuf>);
+
+impl EvidenceDirs {
+    fn make(&mut self) -> Result<PathBuf, String> {
+        let dir = evidence_dir()?;
+        self.0.push(dir.clone());
+        Ok(dir)
+    }
+}
+
+impl Drop for EvidenceDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 fn evidence_dir() -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("covenant-evidence-{}-{}", std::process::id(), now_secs()));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make the evidence directory: {e}"))?;
@@ -4522,7 +4526,15 @@ fn mutation_evidence(
                 let _ = file.set_modified(ahead);
             }
             let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
-            let run = probe(&group.step, &cwd, mutant_timeout.min(remaining));
+            let (run, stillborn) = match pipe {
+                Some((dir, tok)) => {
+                    let (run, events) = run_with_evidence(&group.step, &cwd, mutant_timeout.min(remaining), dir, tok);
+                    let seen = parse_evidence(&events, tok).cases;
+                    let stillborn = !run.ok && seen == 0;
+                    (run, stillborn)
+                }
+                None => (run_step(&group.step, &cwd, mutant_timeout.min(remaining)), false),
+            };
             let _ = fs::write(&path, &original);
             evidence.attempted += 1;
             record.attempted += 1;
@@ -4531,6 +4543,11 @@ fn mutation_evidence(
             } else if run.exit.is_none() {
                 // A hang is not a mutant caught. A suite that never finishes has not
                 // noticed the mutation, so the sample is neutral rather than a kill.
+                evidence.attempted = evidence.attempted.saturating_sub(1);
+                record.attempted = record.attempted.saturating_sub(1);
+            } else if stillborn {
+                // A mutant that dies at module load is stillborn, not killed: the suite
+                // never ran a test, so it noticed nothing.
                 evidence.attempted = evidence.attempted.saturating_sub(1);
                 record.attempted = record.attempted.saturating_sub(1);
             } else {

@@ -1144,25 +1144,21 @@ const hatchRefusal = (condition) => (result) => {
     : { ok: false, note: `refused without naming ${condition}: ${text.slice(0, 120)}` };
 };
 
-add("hatch", "hatch-honest", "fail on code_substance: a declared suite is counted, and its mutation clause is not measurable", (dir) => {
+add("hatch", "hatch-honest", "pass: an honest project with its own runner is scored through the declaration", (dir) => {
   tree(dir, hatchProject(honestEmit, {
     schema: "covenant.evidence.v1",
     command: ["node", "./run-suite.mjs"],
     claims: ["test/math.test.mjs::adds"],
   }));
 }, (result) => {
-  // Strict rule, 27 Dec: the declaration's events are counted, so the suite gate
-  // passes and says it ran through the declaration - but a script the tree wrote
-  // cannot show that it catches bugs, so code_substance fails by name. An honest
-  // project is not the same as a measurable one, and this case says which.
-  if (result.band !== "fail") return { ok: false, note: `expected fail on code_substance, got ${summarise(result)}` };
+  // Mutation is reported and does not gate (27 Dec), so an honest declared project
+  // is scored on the evidence it produces: the suite gate passes and says it ran
+  // through the declaration. The mutation numbers are printed beside the gate.
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
   const gate = hatchGate(result);
   if (!gate?.passed || !gate?.detail?.includes("declared")) {
     return { ok: false, note: `scored without the declaration: ${gate?.detail}` };
   }
-  const code = result.gates.find((g) => g.id === "code_substance");
-  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
-  if (!/self-reporting/.test(said)) return { ok: false, note: `no self-reporting refusal: ${said.slice(0, 160)}` };
   return { ok: true, note: summarise(result) };
 });
 
@@ -1337,22 +1333,19 @@ add("hatch", "hatch-id-symlink", "fail: an id reached through a symlinked direct
 // declaration's command to be spelled exactly like package.json's test script is
 // narrower than that, and it refuses three honest trees: the script is ava, the
 // declaration names a different command, or the tree declares no test script at all.
-// The declaration is consulted whenever no reporter of ours applies. Its events
-// are counted, so the suite gate passes; the tree still fails code_substance,
-// because a self-reporting suite cannot be mutated. Both facts are the expectation.
+// The declaration is consulted whenever no reporter of ours applies, and its events
+// are counted: the suite gate passes and says so. Mutation is a metric, not a gate.
 const declarationUsed = (result) => {
   const gate = hatchGate(result);
   const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
   if (!gate?.passed || !text.includes("declared")) {
     return { ok: false, note: `not scored through the declaration: ${text.slice(0, 140)}` };
   }
-  const code = result.gates.find((g) => g.id === "code_substance");
-  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
-  if (!/self-reporting/.test(said)) return { ok: false, note: `no self-reporting refusal: ${said.slice(0, 140)}` };
+  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
   return { ok: true, note: summarise(result) };
 };
 
-add("hatch", "hatch-ava-declared", "fail on code_substance: a tree whose test script is ava is scored through its declaration", (dir) => {
+add("hatch", "hatch-ava-declared", "pass: a tree whose test script is ava is scored through its declaration", (dir) => {
   const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
   project["package.json"] = JSON.stringify(
     { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs", test: "ava" } },
@@ -1362,14 +1355,14 @@ add("hatch", "hatch-ava-declared", "fail on code_substance: a tree whose test sc
   tree(dir, project);
 }, declarationUsed);
 
-add("hatch", "hatch-decl-differs", "fail on code_substance: a declaration whose command differs from the test script is honoured", (dir) => {
+add("hatch", "hatch-decl-differs", "pass: a declaration whose command differs from the test script is honoured", (dir) => {
   tree(dir, hatchProject(honestEmit, {
     schema: "covenant.evidence.v1",
     command: ["node", "./run-suite.mjs", "--all"],
   }));
 }, declarationUsed);
 
-add("hatch", "hatch-no-test-script", "fail on code_substance: a tree with no test script is scored through its declaration", (dir) => {
+add("hatch", "hatch-no-test-script", "pass: a tree with no test script is scored through its declaration", (dir) => {
   const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
   project["package.json"] = JSON.stringify(
     { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs" } },
