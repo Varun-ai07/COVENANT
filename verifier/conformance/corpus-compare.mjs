@@ -50,7 +50,7 @@ const OUT = join(WORK, "corpus-compare.jsonl");
  * row from before the C-tree fix and reported DIFF until it was deleted. A stored row
  * from another schema is measured again instead.
  */
-const ROW_SCHEMA = 2;
+const ROW_SCHEMA = 3;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -87,28 +87,33 @@ if (!fresh && existsSync(OUT)) {
 const reasonOf = (codes) => [...new Set((codes ?? []).filter(Boolean))].sort().join(",");
 
 /**
- * The code that says why a side refused, out of the codes it carries.
+ * The code that says why a side refused, and the codes that say what its host could
+ * not do. Both are recorded; only the first is compared, and the reason is measured
+ * rather than assumed.
  *
- * `toolchain_integrity` is pushed on every scored run that has a test command: it is
- * a limitation notice, not a refusal, so it cannot be the reason two rows differ.
- * Comparing it made a python row read as refused for a reason every honest tree
- * shares - the instrument repeating the defect it exists to expose.
+ * `toolchain_integrity` and `install_namespace_required` are host notices. They were
+ * excluded from the compared reason because a row would otherwise read as disagreed
+ * when one engine also mentioned the machine. The exclusion was written with an expiry:
+ * it existed because the notices sat on the refusals list, and moving them into their
+ * own field would let this set go.
  *
- * `install_namespace_required` is the same shape and was measured the same way: the
- * binary attaches it to every row on a host where it cannot create an install
- * namespace, so a first run of this comparison read 83 DIFF of 85 - not one of them
- * an engine disagreement, every one a host notice about the machine the comparison
- * ran on. A row where the two engines scored the same tree and got the same band,
- * gates and score has not disagreed because one of them also said its host was
- * limited.
+ * It cannot go yet, and the measurement says why: with the notices compared, three of
+ * three cases read DIFF on a host where the binary files them - assert-nothing-at-volume,
+ * empty-directory and python-src-layout - every one a row where both engines agreed on
+ * score, band and failed gates and the binary additionally reported
+ * `install_namespace_required,toolchain_integrity`. The engine does not file these
+ * notices at all: `toolchain_integrity` does not exist in its source. So the exclusion is
+ * not the comparison looking away from a disagreement between engines; it is the
+ * comparison declining to call one engine's silence a difference until the engine can
+ * say the same thing.
  *
- * These exclusions expire. They exist because the notices are on the refusals list
- * today; the queued item that moves them out of refusals and into an informational
- * field removes the reason for them, and this set goes with it. An exclusion with no
- * expiry is how a comparison stops meaning what its name says.
+ * What retires it: the engine files the same host notices the binary files. Then this
+ * set, and the filter below, go in one commit with no other change, and the notice
+ * comparison turns on with them. Recorded as its own item.
  */
-const NOTICES = new Set(["toolchain_integrity", "install_namespace_required"]);
-const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && !NOTICES.has(c)));
+const NOTICE_CODES = new Set(["toolchain_integrity", "install_namespace_required"]);
+const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && !NOTICE_CODES.has(c)));
+const noticeOf = (notices) => reasonOf((notices ?? []).map((n) => n && n.code));
 
 /**
  * What a failing side said, in its own words.
@@ -156,6 +161,7 @@ for (const id of cases) {
       // afternoon because an absent value was spelled as a passing one.
       diagnostic: String(r.metrics?.build_diagnostic ?? "unrecorded"),
       reason: refusalOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
+      notices: noticeOf(r.notices),
       why: firstFailedDetail(r.gates),
     };
   } catch (e) {
@@ -173,6 +179,7 @@ for (const id of cases) {
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
       diagnostic: String(got.metrics?.build_diagnostic ?? "unrecorded"),
       reason: refusalOf((got.refusals ?? []).map((x) => x.code)),
+      notices: noticeOf(got.notices),
       why: firstFailedDetail(got.gates),
     };
   } catch (e) {
@@ -209,7 +216,7 @@ for (const r of rows) {
   const fmt = (x) =>
     x.error
       ? `ERR ${x.error.slice(0, 40)}`
-      : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}`;
+      : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}${x.notices ? ` +${x.notices}` : ""}`;
   console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
   // A DIFF, or a row where either side refused, prints why in each side's own words.
   // A row that only says "build failed" cannot be diagnosed from the table.
