@@ -1360,14 +1360,20 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
   const publicOk = surface.exercised >= publicFloor;
 
-  // Mutation is reported, not gating. Decided 27 Dec, on measurement: the clause can
-  // be satisfied by an import statement, by a hash of the source, or by a hang, and
-  // it is refused for projects using runners this verifier does not carry. In both
-  // arms the kill criterion is a process exit code, so the fluent tree passes and the
-  // honest one fails - a clause that does that is worse than no clause, because it
-  // produces confident verdicts about the wrong trees. The numbers are still measured
-  // and printed beside the gate; they are not a verdict.
-  const mutationOk = true;
+  // The clause gates again, and it gates on evidence rather than on an exit code.
+  // Removing it took the calibration's margin with it: three hollow fixtures scored
+  // 86, 87 and 88 against a good worst of 87, because this clause was the only gate
+  // they ever failed. So it is back, with the two conditions that make it a
+  // measurement: a mutant that dies at module load is stillborn and excluded, and a
+  // kill requires a failing case event whose id names one of the tree's test files -
+  // not merely a non-zero exit. A hash guard, a hang and an import-only suite all
+  // produce an exit and no failing case, and none of them is a kill.
+  const mutationOk =
+    (mutation === undefined && !nothingRanAtAll) ||
+    (mutation !== undefined &&
+      mutation.tooSlow === undefined &&
+      mutation.attempted > 0 &&
+      mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted));
 
   // ── gates ─────────────────────────────────────────────────
   const gates: GateReport[] = [build, tests];
@@ -1412,7 +1418,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           ? `only ${reviewableLoc} logic lines inside functions or methods, floor is ${REVIEWABLE_LOGIC_FLOOR} lines`
           : coupledTestFiles === 0
             ? "no test file touches the repository's own code, so nothing shows the suite exercises it"
-            : "the logic this tree has does not clear the substance floor",
+            : mutation === undefined
+              ? nothingRanAtAll
+                ? "no test script and no declaration, so nothing ran and no mutant could be attempted: the clause is not satisfied"
+                : "the suite did not pass, so no mutation could be attempted"
+              : mutation.tooSlow
+                ? mutation.tooSlow
+                : mutation.attempted === 0
+                  ? "no mutant could be attempted, so nothing shows the suite proves this logic"
+                  : mutation.exhausted && mutation.killed < MUTATION_REQUIRED
+                    ? `the mutation budget ran out after ${mutation.attempted} mutants with only ${mutation.killed} killed, so the suite is not shown to prove this logic`
+                  : `only ${mutation.killed} of ${mutation.attempted} mutants were killed: the suite passes while the logic is broken (survivors ${mutation.survivors.slice(0, 3).join(", ")}), so it does not exercise it`,
   });
 
   const couplingRatio = testFiles.length > 0 ? coupledTestFiles / testFiles.length : 0;
@@ -4667,12 +4683,27 @@ async function mutationEvidence(
         // ran a test, so it noticed nothing. Read from the events the run emitted
         // rather than from its text: no case events at all is the definition.
         const mutantToken = group.command.env?.COVENANT_EVIDENCE_TOKEN;
-        if (!run.ok && mutantToken && parseEvidence(run.evidence ?? "", mutantToken).cases.length === 0) {
+        const events = mutantToken ? parseEvidence(run.evidence ?? "", mutantToken).cases : [];
+        if (!run.ok && mutantToken && events.length === 0) {
+          // Stillborn: it died at module load, so no test ran and nothing was noticed.
           continue;
         }
         evidence.attempted += 1;
         record.attempted += 1;
-        if (!run.ok) {
+        // A kill is a failing case event whose id names a test file. An exit code is
+        // not evidence that a test ran: a hash guard exits 1, a hang times out, and an
+        // import-only suite exits 0 - none of them reports a failing test.
+        const caught = events.some((c) => {
+          if (c.status !== "fail") return false;
+          const at = c.id.indexOf("::");
+          // A reporter we supply may name the test alone (node:test does), so an id
+          // with no file part is a failing test; an id that does name a file has to
+          // name one of the tree's own test files.
+          if (at === -1) return c.id.length > 0;
+          const file = c.id.slice(0, at).replace(/^\.\//, "");
+          return testFiles.includes(file);
+        });
+        if (caught) {
           evidence.killed += 1;
           record.killed += 1;
         } else {

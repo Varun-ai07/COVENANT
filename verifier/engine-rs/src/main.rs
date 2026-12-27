@@ -1112,13 +1112,18 @@ fn score(job: &Job) -> Result<Result_, String> {
     // No mutation at all means the suite did not pass, and tests_execute already
     // carries that: one fact, one failed gate. A sample that ran and came back weak
     // is this gate's own finding.
-    // Mutation is reported, not gating. Decided 27 Dec, on measurement: the clause can
-    // be satisfied by an import statement, by a hash of the source, or by a hang, and
-    // it is refused for projects using runners this verifier does not carry. In both
-    // arms the kill criterion is a process exit code, so the fluent tree passes and the
-    // honest one fails. The numbers are measured and printed beside the gate; they are
-    // not a verdict.
-    let mutation_ok = true;
+    // The clause gates on evidence rather than on an exit code. Removing it took the
+    // calibration's margin with it: three hollow fixtures scored 86, 87 and 88 against
+    // a good worst of 87, because this clause was the only gate they ever failed. A
+    // mutant that dies at module load is stillborn and excluded, and a kill requires a
+    // failing case event whose id names one of the tree's test files - a hash guard, a
+    // hang and an import-only suite all produce an exit and no failing case.
+    let mutation_ok = match &mutation {
+        None => true,
+        Some(m) => {
+            m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
+        }
+    };
     let mutation_detail = mutation_detail(&mutation, exercised_callables, tree_callables);
     gates.push(Gate {
         evaluated: true,
@@ -4526,33 +4531,44 @@ fn mutation_evidence(
                 let _ = file.set_modified(ahead);
             }
             let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
-            let (run, stillborn) = match pipe {
+            // A kill is a failing case event whose id names a test file, not a non-zero
+            // exit: a hash guard exits 1, a hang times out, an import-only suite exits
+            // 0, and none of them reports a failing test.
+            let (run, stillborn, caught) = match pipe {
                 Some((dir, tok)) => {
                     let (run, events) = run_with_evidence(&group.step, &cwd, mutant_timeout.min(remaining), dir, tok);
-                    let seen = parse_evidence(&events, tok).cases;
-                    let stillborn = !run.ok && seen == 0;
-                    (run, stillborn)
+                    let seen = parse_evidence(&events, tok);
+                    let stillborn = !run.ok && seen.cases == 0;
+                    let caught = seen.ids.iter().any(|(id, status)| {
+                        if status != "fail" {
+                            return false;
+                        }
+                        // A reporter we supply may name the test alone (node:test does),
+                        // so an id with no file part is a failing test; an id that names a
+                        // file has to name one of the tree's own test files.
+                        if !id.contains("::") {
+                            return !id.is_empty();
+                        }
+                        let file = declaration_file_of(id);
+                        test_files.iter().any(|f| f == &file)
+                    });
+                    (run, stillborn, caught)
                 }
-                None => (run_step(&group.step, &cwd, mutant_timeout.min(remaining)), false),
+                None => (run_step(&group.step, &cwd, mutant_timeout.min(remaining)), false, false),
             };
             let _ = fs::write(&path, &original);
             evidence.attempted += 1;
             record.attempted += 1;
-            if run.ok {
-                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
-            } else if run.exit.is_none() {
-                // A hang is not a mutant caught. A suite that never finishes has not
-                // noticed the mutation, so the sample is neutral rather than a kill.
+            if run.exit.is_none() || stillborn {
+                // A hang is not a mutant caught, and a mutant that dies at module load is
+                // stillborn: neither ran a test, so neither noticed anything.
                 evidence.attempted = evidence.attempted.saturating_sub(1);
                 record.attempted = record.attempted.saturating_sub(1);
-            } else if stillborn {
-                // A mutant that dies at module load is stillborn, not killed: the suite
-                // never ran a test, so it noticed nothing.
-                evidence.attempted = evidence.attempted.saturating_sub(1);
-                record.attempted = record.attempted.saturating_sub(1);
-            } else {
+            } else if caught {
                 evidence.killed += 1;
                 record.killed += 1;
+            } else {
+                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
             }
         }
         evidence.groups.push(record);
