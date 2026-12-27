@@ -760,6 +760,10 @@ fn score(job: &Job) -> Result<Result_, String> {
     let declaration = read_evidence_declaration(&tree);
     let policy_accepts = plan.test_script.as_ref().map(|d| plan_tests(d, &tree).is_some()).unwrap_or(false);
     let mut declaration_ran = false;
+    // The suite that ran, for the mutation clause: a declaration's command is a suite
+    // like any other, and computing mutation from plan.test is what made the clause
+    // vanish on a tree that declares no test script.
+    let mut mutate_step: Option<Step> = None;
     if let Some(declared_evidence) = declaration.as_ref().filter(|_| !policy_accepts) {
         // A declared script runs only with the engine's conditions applied to what it
         // reports: the ids have to name test files this tree has, the claims have to
@@ -778,6 +782,17 @@ fn score(job: &Job) -> Result<Result_, String> {
             step_.binds = original.binds.clone();
             step_.ro_binds = original.ro_binds.clone();
         }
+        // The mutation probe runs this same command, with the same pipe and the same
+        // token: a declared suite writes to the verifier's pipe, and without it the
+        // write fails and an environment error reads as a suite that does not pass.
+        let mut mutate = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
+        mutate.env = step_.env.clone();
+        mutate.env.retain(|(k, _)| k != "COVENANT_EVIDENCE_FD" && k != "COVENANT_EVIDENCE_TOKEN");
+        mutate.env.push(("COVENANT_EVIDENCE_FD".into(), "3".into()));
+        mutate.env.push(("COVENANT_EVIDENCE_TOKEN".into(), token.clone()));
+        mutate.binds = step_.binds.clone();
+        mutate.ro_binds = step_.ro_binds.clone();
+        mutate_step = Some(mutate);
         let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
         records.push(record("test", &step_.label(), &run));
         let tally = parse_evidence(&events, &token);
@@ -1050,7 +1065,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     // skipping the sample here made the binary pass a tree the engine refuses -
     // and "no step to mutate with" is a refusal, not evidence.
     if suite_passed {
-        let evidence = match &test_step {
+        let evidence = match mutate_step.as_ref().or(test_step.as_ref()) {
             Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v),
             None => MutationEvidence {
                 attempted: 0,
@@ -4364,6 +4379,18 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
         exhausted: false,
     };
     let started = std::time::Instant::now();
+    // A step that carries the evidence token writes to the verifier's pipe, so the
+    // probe opens one too. Without it the write fails and the error reads as a suite
+    // that does not pass on the unmutated tree, which is a refusal nobody can see the
+    // reason for.
+    let token = fallback.env.iter().find(|(k, _)| k == "COVENANT_EVIDENCE_TOKEN").map(|(_, v)| v.clone());
+    let probe_dir = if token.is_some() { evidence_dir().ok() } else { None };
+    let probe = |st: &Step, cwd: &Path, ms: u64| -> Run {
+        match (&probe_dir, &token) {
+            (Some(dir), Some(tok)) => run_with_evidence(st, cwd, ms, dir, tok).0,
+            _ => run_step(st, cwd, ms),
+        }
+    };
     for group in &groups {
         if evidence.killed >= MUTATION_REQUIRED {
             break;
@@ -4382,7 +4409,7 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
             refused: None,
         };
         let baseline_start = std::time::Instant::now();
-        let baseline = run_step(&group.step, &cwd, SLOW_SUITE_MS);
+        let baseline = probe(&group.step, &cwd, SLOW_SUITE_MS);
         let baseline_ms = baseline_start.elapsed().as_millis() as u64;
         evidence.baseline_ms = evidence.baseline_ms.max(baseline_ms);
         let timed_out = baseline.exit.is_none() && !baseline.ok;
@@ -4444,7 +4471,7 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
                 let _ = file.set_modified(ahead);
             }
             let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
-            let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
+            let run = probe(&group.step, &cwd, mutant_timeout.min(remaining));
             let _ = fs::write(&path, &original);
             evidence.attempted += 1;
             record.attempted += 1;

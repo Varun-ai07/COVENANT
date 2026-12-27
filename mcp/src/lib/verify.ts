@@ -1143,6 +1143,16 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       testOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
       const tally = parseEvidence(run.evidence ?? "", token);
+      // The suite that ran is the declaration's command, so the mutation clause
+      // measures that command and not plan.test - which is null on a tree that
+      // declares no test script, and that is how a clause that could have run
+      // vanished instead. Same command, same pipe, same env as the run above.
+      mutationCommand = {
+        cmd: declaration.command[0]!,
+        args: declaration.command.slice(1),
+        cwd: dir,
+        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
+      };
       const decision = judgeDeclaredEvidence({
         declaration,
         tally,
@@ -1310,11 +1320,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // only when the suite passed: a suite that already failed proves nothing about
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
-  if (plan.test && tests.passed) {
-    mutation = await mutationEvidence(dir, mutationCommand ?? plan.test, sourceFiles, testFiles);
+  const suiteCommand = mutationCommand ?? plan.test;
+  if (suiteCommand && tests.passed) {
+    mutation = await mutationEvidence(dir, suiteCommand, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
   }
+  // A tree with no test script and no declaration ran nothing, and a clause that
+  // never ran is not satisfied: a tree with no tests has not shown that its code is
+  // substantial. A tree whose suite ran and failed is a different fact, and
+  // tests_execute already carries it.
+  const nothingRanAtAll = suiteCommand === undefined;
 
   // The surface the suite is about, measured once for the report and read by
   // test_substance. Additive: the tree-wide fraction code_substance states is
@@ -1335,8 +1351,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // carries that: one fact, one failed gate. A sample that ran and came back weak
   // is this gate's own finding.
   const mutationOk =
-    mutation === undefined ||
-    (mutation.tooSlow === undefined &&
+    (mutation === undefined && !nothingRanAtAll) ||
+    (mutation !== undefined &&
+      mutation.tooSlow === undefined &&
       mutation.attempted > 0 &&
       mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted));
 
@@ -1371,7 +1388,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
         ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed, drawn from ${mutation.exercisedCallables ?? "?"} of ${mutation.treeCallables ?? "?"} callables the suite exercises`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
-        : "; mutation: not run (no suite to run)"
+        : nothingRanAtAll
+          ? "; mutation: not run (nothing ran at all, so the clause is not satisfied)"
+          : "; mutation: not run (no suite to run)"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
       ? undefined
@@ -1382,7 +1401,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : coupledTestFiles === 0
             ? "no test file touches the repository's own code, so nothing shows the suite exercises it"
             : mutation === undefined
-              ? "the suite did not pass, so no mutation could be attempted"
+              ? nothingRanAtAll
+                ? "no test script and no declaration, so nothing ran and no mutant could be attempted: the clause is not satisfied"
+                : "the suite did not pass, so no mutation could be attempted"
               : mutation.tooSlow
                 ? mutation.tooSlow
                 : mutation.attempted === 0
@@ -4598,8 +4619,16 @@ async function mutationEvidence(
       // Quote what it said. A refusal that only says "does not pass" hides the
       // difference between a suite that fails and a suite that never started, and
       // that difference has cost two CI runs already.
-      const said = firstFailure(`${baseline.stdout}\n${baseline.stderr}`) ?? "it printed no failure";
-      record.refused = `its suite does not pass on the unmutated tree: ${said.slice(0, 160)}`;
+      const said = `${baseline.stdout}\n${baseline.stderr}`;
+      const line = firstFailure(said) ?? "it printed no failure";
+      // An environment error is not a failing suite. A declared command writes to
+      // the verifier's pipe, and when the probe cannot give it that pipe the write
+      // fails and the error reads as a suite that does not pass - which is a refusal
+      // this gate cannot see the reason for. Named, so it is diagnosable.
+      const environment = /handleErrorFromBinding|EBADF|EACCES|EPERM|uv_spawn|spawn |ENOENT|bad file descriptor/i.test(said);
+      record.refused = environment
+        ? `the mutation probe could not run the suite as the suite gate ran it (an environment error, not a test failure): ${line.slice(0, 160)}`
+        : `its suite does not pass on the unmutated tree: ${line.slice(0, 160)}`;
       continue;
     }
     const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
