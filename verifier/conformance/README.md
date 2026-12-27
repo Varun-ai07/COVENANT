@@ -25,6 +25,36 @@ harness asserts guards, not just numbers:
   whose removal goes unnoticed is reported as MISSED, and MISSED is a failure of
   the harness, not of the engine.
 
+## What a green gate does not prove
+
+The corpus compares two engines. Agreement between them is evidence of consistency
+and no evidence at all of correctness: two implementations of one rule, written by
+the same hand from the same reading, share the same misreading and the corpus calls
+it MATCH.
+
+Every failure this gate has caught was a divergence - a refusal code one side filed
+and the other did not, a field present on one side and missing on the other, an
+allowlist one engine read as credentials. Neither of the two real errors it did not
+catch was a divergence, and both were the same mistake made twice:
+
+- `get default () {` was refused by both engines. A property name may be any
+  IdentifierName, so a getter named `default` is a definition - but the typed shape
+  reads the accessor as a return type and the name as an identifier, and `default` is
+  reserved as one. Both engines agreed, the row read MATCH, and the definition was
+  uncounted in the counter and in the scan alike.
+- `* default () {` was refused by both for the same reason, one shape over, while
+  `* each () {` counted. The asymmetry was the only visible symptom.
+
+Both were found by reading the code against the language, not by comparing two
+engines. A differential can only tell you the two agree; it cannot tell you they are
+right, and it is silent exactly when they are wrong together.
+
+So a green corpus gate is evidence that the rewrite did not change behaviour. It is
+not evidence that the behaviour is correct. What finds shared error in this tree is
+the independent reviewer, the language reference, and a case written from the outside
+in by someone who did not write the parser. That is why the reviewer is not optional,
+and why "it matches" is never the whole argument.
+
 ## Files
 
 | File | What it is |
