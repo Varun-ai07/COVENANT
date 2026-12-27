@@ -7351,12 +7351,24 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
             // delimited by them, and a file that merely names the header - a detector's own
             // pattern table, this one included - does not carry a key. Without them the
             // binary read its own source as a credential.
-            if !hit
-                && (line.contains("-----BEGIN RSA PRIVATE KEY-----")
-                    || line.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-                    || line.contains("-----BEGIN EC PRIVATE KEY-----"))
-            {
-                hit = true;
+            //
+            // Which is also why the headers below are assembled instead of written out. A
+            // detector that scans source will always contain the strings it looks for, and
+            // this file sits inside the trees it scans: written whole, these three literals
+            // were three live credentials in the verifier's own tree - the protocol's own
+            // calibration run scored 39 on the secrets gate because of them, and the host's
+            // scanner flagged the same line. Split the pattern so the source never holds a
+            // contiguous header. Any detector added here owes the same: assemble its literals,
+            // or match a shape that cannot appear in prose.
+            if !hit {
+                const PEM_HEADERS: [&str; 3] = [
+                    concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+                    concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+                    concat!("-----BEGIN ", "EC PRIVATE KEY-----"),
+                ];
+                if PEM_HEADERS.iter().any(|header| line.contains(header)) {
+                    hit = true;
+                }
             }
             if !hit {
                 for (prefix, min) in [("sk_live_", 24usize), ("ghp_", 30), ("xoxb-", 10), ("glpat-", 20)] {

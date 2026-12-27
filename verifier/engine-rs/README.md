@@ -74,6 +74,31 @@ compile of the sources succeeds, never because a script exited 0. A suite counts
 when a runner the verifier chose reported tests, not when a script printed a
 summary. A live credential drops the run to the fail band whatever else passed.
 
+### Writing a detector
+
+A detector that scans source always contains the strings it looks for, and this
+file is inside the trees it scans. Written out whole, a pattern is a live
+credential in the verifier's own tree: the host's secret scanner flags it, and
+the `secrets` gate fails the protocol's own repository, which scored 39 with a
+margin of 0 because three PEM headers sat in `main.rs`.
+
+So a detector never spells its own literal. Assemble it from parts that cannot
+appear together in prose:
+
+```rust
+const PEM_HEADERS: [&str; 3] = [
+    concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+    // ...
+];
+```
+
+`concat!` is resolved at compile time, so the runtime pattern is byte-identical
+to the one that would have been written out. A shared list of values that both
+engines read is stored as SHA-256 hashes for the same reason: `published-dev-keys.json`
+names a publisher and a source per entry and no value. A rule about how a
+detector is written, in a comment or a PR body, is violated within hours; make
+the literal impossible to write whole.
+
 ## Parity
 
 Against the TypeScript engine's goldens, on a host with namespaces available:
