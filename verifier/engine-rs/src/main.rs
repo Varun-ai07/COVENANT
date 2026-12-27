@@ -6575,8 +6575,21 @@ fn walk(dir: &Path) -> Vec<String> {
     out
 }
 
+/// How deep a walk goes. The scoring walk and the snapshot walk carry their own numbers,
+/// and both engines share them: a cap that differs between engines is the same class of
+/// defect as a directory list that differs between them, and a credential thirteen levels
+/// down was a finding in one engine and not the other under a rule that said they could
+/// not disagree about what they read.
+///
+/// The cap exists at all so a pathological tree cannot make a walk unbounded; 16 is the
+/// deeper of the two historical numbers, and the snapshot walk takes it because lowering
+/// it would quietly stop finding a credential at that depth, which is the wrong direction
+/// for a secrets scan.
+const SCORING_WALK_DEPTH: usize = 12;
+const SNAPSHOT_WALK_DEPTH: usize = 16;
+
 fn walk_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > 12 {
+    if depth > SCORING_WALK_DEPTH {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -6606,7 +6619,7 @@ fn walk_all(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, prefix, depth)) = stack.pop() {
-        if depth > 12 {
+        if depth > SNAPSHOT_WALK_DEPTH {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else { continue };

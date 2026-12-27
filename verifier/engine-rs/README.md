@@ -12,6 +12,19 @@ cargo build --release
 cargo test --release
 ```
 
+## Known limits of the mutation clause
+
+Two accuracy notes, both reported rather than hidden:
+
+- The mutation probe repeats the first segment of a multi-segment command, so a
+  `node --test a && node --test b` suite's mutation metric describes part of it.
+- Stillborn exclusion reads the events on the verifier's pipe, so it only fires where
+  the command carries the evidence token. A jest, mocha or vitest mutant that dies at
+  module load is still counted as a kill.
+
+Both become moot when instrumented coverage lands, because coverage does not care
+whether a mutant loaded.
+
 ## Two modes
 
 **Score a job.** Reads a JSON job on stdin:

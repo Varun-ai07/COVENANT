@@ -308,9 +308,27 @@ Binary. A failed gate drops the repository into the fail band and its weight is 
 | `build` | 10 | the build exited 0 **and** left a compiler artefact, or the verifier's own compile succeeded | fail band |
 | `tests_execute` | 10 | the runner the verifier invoked reported executed tests on the verifier's pipe, and none failed | fail band |
 | `assertions` | 5 | real assertions at or above the floor and executed tests at or above the floor | fail band |
-| `code_substance` | 5 | logic lines and files at or above the floor | fail band |
+| `code_substance` | 5 | logic lines and files at or above the floor, and the suite kills mutants | fail band |
 | `test_substance` | 4 | no empty suite, test cases at or above the floor, tests coupled to the repo's own code, and three public callables named by the suite (or the whole surface, when it is smaller than three) | fail band |
 | `criteria_required` | 5 | every `required` criterion is `satisfied` with evidence | fail band |
+
+### What `code_substance` measures, and what it does not
+
+The name reads like a behavioural claim and it is not one. The gate reads size and
+shape from text - enough logic lines inside functions and methods, at least one source
+file, at least one test file whose text names a callable the source defines - and one
+behavioural measure, mutation, whose scope is narrower than the gate's name suggests.
+
+Mutation is scored where the verifier runs the suite itself. There a kill is a failing
+case event whose id names one of the tree's test files, not a non-zero exit, and a
+mutant that dies at module load is stillborn and excluded: a suite that hashes its own
+source, hangs, or only imports the module kills nothing. Where the command carries no
+evidence token - jest, mocha, vitest, pytest, go and cargo - a mutant is still judged by
+its exit code, so those cheats read as kills there. That is a known limit, written down
+rather than assumed, and instrumented coverage is the measure that replaces it.
+
+A reader who takes this gate as a claim that the code works will believe a verdict it
+did not earn.
 
 Weights sum to 39. That is deliberate and must stay true: no repository that failed a gate can reach the undetermined band, let alone the threshold.
 

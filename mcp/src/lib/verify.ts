@@ -3644,8 +3644,23 @@ const TEST_DIR_NAMES = new Set([
 ]);
 
 /** Every tracked file, relative to the tree root, sorted so walks are deterministic. */
+/**
+ * How deep a walk goes. The scoring walk and the snapshot walk carry their own
+ * numbers, and both engines share them: a cap that differs between engines is the
+ * same class of defect as a directory list that differs between them, and a credential
+ * thirteen levels down was a finding in one engine and not the other under a rule that
+ * said they could not disagree about what they read.
+ *
+ * The cap exists at all so a pathological tree cannot make a walk unbounded; 16 is the
+ * deeper of the two historical numbers, and the snapshot walk takes it because lowering
+ * it would quietly stop finding a credential at that depth, which is the wrong
+ * direction for a secrets scan.
+ */
+const SCORING_WALK_DEPTH = 12;
+const SNAPSHOT_WALK_DEPTH = 16;
+
 export function walk(dir: string, prefix = "", depth = 0): string[] {
-  if (depth > 12) return [];
+  if (depth > SCORING_WALK_DEPTH) return [];
   let entries: string[];
   try {
     entries = readdirSync(dir).sort();
@@ -5597,7 +5612,7 @@ function hashTree(dir: string): string {
  * must not hash the same as the one that was scored.
  */
 function walkAll(dir: string, prefix = "", depth = 0): string[] {
-  if (depth > 16) return [];
+  if (depth > SNAPSHOT_WALK_DEPTH) return [];
   let entries: string[];
   try {
     entries = readdirSync(dir).sort();
