@@ -1037,12 +1037,97 @@ fn score(job: &Job) -> Result<Result_, String> {
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
                 for segment in &segments {
-                    // A runner this binary cannot attach a reporter to is refused by name
-                    // rather than run and counted as zero: an absence must not read as a
-                    // measurement, and a workspace whose suite ran nothing is exactly the
-                    // reading this whole item exists to remove.
+                    // A segment that resolved into a workspace runs there: the package's own
+                    // script expects its own directory, and a runner pointed at the tree root
+                    // would find no suite and count zero, which is the defect this closes.
+                    let segment_tree = match &segment.dir {
+                        Some(dir) => tree.join(dir),
+                        None => tree.clone(),
+                    };
+                    // A workspace suite is the workspace's own runner, in the workspace's
+                    // own directory. vitest is read from its JSON report, which the verifier
+                    // appends to the tree's own arguments rather than replacing them.
                     if segment.dir.is_some() && !runs_node_test(&segment.raw) {
-                        let runner = segment.raw.split_whitespace().next().unwrap_or("").to_string();
+                        let words: Vec<&str> = segment.raw.split_whitespace().collect();
+                        if words.iter().any(|w| *w == "vitest") {
+                            // npm hoists: the runner is usually in the tree's root
+                            // node_modules even when the workspace is the one that declares
+                            // it, so the workspace is looked in first and the root second.
+                            let mut runner = "vitest".to_string();
+                            for candidate in [
+                                segment_tree.join("node_modules").join(".bin").join("vitest"),
+                                tree.join("node_modules").join(".bin").join("vitest"),
+                            ] {
+                                if candidate.exists() {
+                                    runner = candidate.to_string_lossy().to_string();
+                                    break;
+                                }
+                            }
+                            if runner == "vitest" {
+                                if let Ok(dir) = js_toolchain() {
+                                    let candidate = dir.join("node_modules").join(".bin").join("vitest");
+                                    if candidate.exists() {
+                                        runner = candidate.to_string_lossy().to_string();
+                                    }
+                                }
+                            }
+                            let mut args: Vec<String> = Vec::new();
+                            let mut after = false;
+                            for w in &words {
+                                if *w == "vitest" {
+                                    after = true;
+                                    continue;
+                                }
+                                if after {
+                                    args.push((*w).to_string());
+                                }
+                            }
+                            if args.first().map(|a| a.as_str()) != Some("run") {
+                                args.insert(0, "run".into());
+                            }
+                            args.push("--reporter=json".into());
+                            // The sandbox starts with an empty environment, so the runner's
+                            // own shebang cannot find node: the entry point is resolved and
+                            // handed to node explicitly.
+                            let entry = fs::canonicalize(&runner).unwrap_or_else(|_| std::path::PathBuf::from(&runner));
+                            let mut node_args = vec![entry.to_string_lossy().to_string()];
+                            node_args.extend(args);
+                            let mut step = step("node", node_args);
+                            // npm hoists the runner into the tree's root node_modules, which is
+                            // outside the workspace the sandbox binds: without it the process
+                            // dies before it can print anything, and an empty exit 1 reads as a
+                            // failing suite rather than as a runner that never started.
+                            let hoisted = tree.join("node_modules");
+                            if hoisted.is_dir() && !step.ro_binds.contains(&hoisted) {
+                                step.ro_binds.push(hoisted);
+                            }
+                            let (run, _events) =
+                                run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
+                            records.push(record("test", &step.label(), &run));
+                            let (ws_executed, ws_failed) = tally_vitest_json(&run.stdout);
+                            executed += ws_executed;
+                            failed_tests += ws_failed;
+                            // A vitest JSON report is the count itself, so a segment that
+                            // counted is a segment that proved its suite ran: leaving this
+                            // false made a nine-case suite read as executed with no evidence.
+                            if ws_executed > 0 {
+                                any_events = true;
+                            }
+                            if !run.ok {
+                                ok = false;
+                            }
+                            detail.push(format!(
+                                "`{}` -> exit {}, {} executed, {} failed",
+                                segment.raw,
+                                run.exit.unwrap_or(-1),
+                                ws_executed,
+                                ws_failed
+                            ));
+                            continue;
+                        }
+                        // A runner this binary cannot read is refused by name rather than run
+                        // and counted as zero: an absence must not read as a measurement.
+                        let runner = words.first().copied().unwrap_or("").to_string();
                         let dir = segment.dir.clone().unwrap_or_default();
                         let refusal = format!(
                             "the workspace {dir} runs `{runner}`, and this verifier has no reporter it can attach to {runner}, so it cannot count that suite; the row says so rather than reading zero executed"
@@ -1088,13 +1173,6 @@ fn score(job: &Job) -> Result<Result_, String> {
                         mutate_pipe = Some((evidence.clone(), token.clone()));
                         mutate_step = Some(step.clone());
                     }
-                    // A segment that resolved into a workspace runs there: the package's own
-                    // script expects its own directory, and a runner pointed at the tree root
-                    // would find no suite and count zero, which is the defect this closes.
-                    let segment_tree = match &segment.dir {
-                        Some(dir) => tree.join(dir),
-                        None => tree.clone(),
-                    };
                     let (run, events) = run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
