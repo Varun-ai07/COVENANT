@@ -724,14 +724,18 @@ fn score(job: &Job) -> Result<Result_, String> {
     // stdout is a claim. For a Node suite the verifier supplies the reporter,
     // hands it a pipe the tree does not hold, and counts what arrives there; a
     // project that prints its own summary has printed nothing.
-    let mut test_step = plan.test.clone();
+    let mut test_steps: Vec<PlannedTest> = plan
+        .test
+        .clone()
+        .map(|step| vec![PlannedTest { step, family: plan.family, reporter: None }])
+        .unwrap_or_default();
     // The verifier runs the runner itself with a structured reporter when the tree
     // ships no dependencies, so the command that ran is not literally the one the
     // tree declared. Recorded here so a reader comparing the row with the tree's
     // package.json knows why the output does not match what the tree asked for.
-    if let Some((_, said)) = test_step
-        .as_ref()
-        .and_then(|t| t.env.iter().find(|(k, _)| k == "COVENANT_REPORTER_SUBSTITUTED"))
+    if let Some((_, said)) = test_steps
+        .first()
+        .and_then(|t| t.step.env.iter().find(|(k, _)| k == "COVENANT_REPORTER_SUBSTITUTED"))
     {
         metrics.insert("reporter_substituted".into(), said.clone().into());
     }
@@ -793,7 +797,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         let token = format!("{}{}", now_secs(), std::process::id());
         let evidence = evidence_dirs.make()?;
         let mut step_ = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
-        if let Some(original) = test_step.as_ref() {
+        if let Some(original) = test_steps.first().map(|t| &t.step) {
             step_.env = original.env.clone();
             step_.binds = original.binds.clone();
             step_.ro_binds = original.ro_binds.clone();
@@ -869,7 +873,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 // rather than believed afterwards. A tree that ships a readable
                 // declaration never reaches this arm; one that does not has nothing
                 // but the script to go on.
-                test_step = None;
+                test_steps.clear();
                 refused = Some(declared.clone());
                 metrics.insert("test_command_refused".into(), declared.clone().into());
             }
@@ -928,12 +932,12 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     let tests_gate = match tests_gate {
         Some(gate) => gate,
-        None => match &test_step {
+        None => match test_steps.first() {
             Some(test) => {
-                let run = run_step(test, &tree, 300_000);
+                let run = run_step(&test.step, &tree, 300_000);
                 missing_mounts.extend(run.missing_binds.iter().cloned());
-                records.push(record("test", &test.label(), &run));
-                if plan.family == Family::GoJson {
+                records.push(record("test", &test.step.label(), &run));
+                if test.family == Family::GoJson {
                     let mut t = tally_go_json(&run.stdout);
                     // If the build gate already named a package that did not
                     // compile, that is the failure, whether or not this run's
@@ -984,7 +988,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                     } else {
                         format!(
                             "{} -> exit {}, {} passed, {} skipped, 0 failed",
-                            test.label(),
+                            test.step.label(),
                             run.exit.unwrap_or(-1),
                             t.passed,
                             t.skipped
@@ -1016,7 +1020,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
-                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.label(), run.exit.unwrap_or(-1), ex, fa, tail),
+                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.step.label(), run.exit.unwrap_or(-1), ex, fa, tail),
                     }
                 }
             }
@@ -1092,7 +1096,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     // and "no step to mutate with" is a refusal, not evidence.
     if suite_passed {
         let evidence = {
-        match mutate_step.as_ref().or(test_step.as_ref()) {
+        match mutate_step.as_ref().or(test_steps.first().map(|t| &t.step)) {
             Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v, mutate_pipe.as_ref().map(|(d, t)| (d.as_path(), t.as_str()))),
             None => MutationEvidence {
                 attempted: 0,
@@ -1567,6 +1571,21 @@ impl Step {
             format!("{} {}", self.cmd, self.args.join(" "))
         }
     }
+}
+
+/// One test command, with the family and the reporter it is judged by.
+///
+/// A plan's test step used to be a single `Step`, and the family came from the plan.
+/// The shape is a list now so a command that resolves to several runs (a workspace
+/// chain) has somewhere to go without the test path assuming one - and every tree
+/// still produces a list of one, which is what makes this change inert.
+struct PlannedTest {
+    step: Step,
+    family: Family,
+    /// The reporter the verifier supplied for this command, when it supplied one. A
+    /// command that carries its own reporter is refused before it runs, so this is
+    /// always the verifier's.
+    reporter: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
