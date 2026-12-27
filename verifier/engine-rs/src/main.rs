@@ -1025,13 +1025,56 @@ fn score(job: &Job) -> Result<Result_, String> {
                 refused = Some(declared.clone());
                 metrics.insert("test_command_refused".into(), declared.clone().into());
             }
-            Some(segments) if plan.family == Family::NodeTap => {
+            // A segment that resolved into a workspace is a suite the plan could not name
+            // at plan time - the family was decided from the root script, which was a
+            // workspace command, and `names_a_js_runner` cannot read a script it has not
+            // resolved yet. The resolution already decided each segment is a runner this
+            // binary recognises, so the node branch is the one that can run them.
+            Some(segments) if plan.family == Family::NodeTap || segments.iter().any(|s| s.dir.is_some()) => {
                 let token = format!("{}{}", now_secs(), std::process::id());
                 let evidence = evidence_dirs.make()?;
                 let mut ok = true;
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
                 for segment in &segments {
+                    // A runner this binary cannot attach a reporter to is refused by name
+                    // rather than run and counted as zero: an absence must not read as a
+                    // measurement, and a workspace whose suite ran nothing is exactly the
+                    // reading this whole item exists to remove.
+                    if segment.dir.is_some() && !runs_node_test(&segment.raw) {
+                        let runner = segment.raw.split_whitespace().next().unwrap_or("").to_string();
+                        let dir = segment.dir.clone().unwrap_or_default();
+                        let refusal = format!(
+                            "the workspace {dir} runs `{runner}`, and this verifier has no reporter it can attach to {runner}, so it cannot count that suite; the row says so rather than reading zero executed"
+                        );
+                        metrics.insert("test_runner_unavailable".into(), runner.clone().into());
+                        metrics.insert("test_runner_workspace".into(), dir.clone().into());
+                        let gate = Gate {
+                            evaluated: true,
+                            id: "tests_execute",
+                            passed: false,
+                            weight: weight("tests_execute"),
+                            detail: refusal.clone(),
+                        };
+                        gates.push(gate);
+                        return Ok(finish(
+                            job,
+                            &tree,
+                            "",
+                            Band::Inconclusive,
+                            INCONCLUSIVE_SCORE,
+                            gates,
+                            Vec::new(),
+                            vec![Refusal {
+                                code: "runner_reporter_unavailable",
+                                detail: refusal,
+                                path: None,
+                                line: None,
+                            }],
+                            Vec::new(),
+                            metrics,
+                        ));
+                    }
                     let mut args: Vec<String> = segment.flags.clone();
                     args.push("--test".into());
                     // The reporter has to precede the files: node treats everything
@@ -4094,6 +4137,16 @@ fn workspace_script(root: &Path, workspace: &str, script: &str) -> Option<(Strin
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
     let body = json.get("scripts")?.get(script)?.as_str()?.to_string();
     Some((dir, body))
+}
+
+/// Whether a resolved segment is one this binary can run with its own reporter.
+///
+/// Only node's own test runner qualifies today: the evidence pipe is a node reporter, and a
+/// workspace script naming vitest or jest needs a reporter for that runner, which is a
+/// separate piece of work with its own number to prove it.
+fn runs_node_test(segment: &str) -> bool {
+    let first = segment.split_whitespace().next().unwrap_or("");
+    first == "node" && segment.contains("--test")
 }
 
 /// The workspace a test command names, and the script that workspace would run.
