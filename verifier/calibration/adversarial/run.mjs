@@ -1941,6 +1941,56 @@ add("review3", "build-is-a-stamp", "fail on build: `date > stamp.txt` is not a b
   tree(dir, { "package.json": pkg({ build: "date > stamp.txt", test: "node --test" }) });
 }, mustFail("build"));
 
+// A build that calls a binary nothing provides. The install flag decides what that means:
+// without an install the verifier cannot tell whether the tree would have provided the
+// command, so it declines to judge; with an install the command is still absent, and that
+// tree is broken. Both halves are cases, because the second is the control that stops this
+// becoming "any missing command is the environment's fault".
+const missingCommandTree = (dir) => {
+  tree(dir, {
+    "package.json": pkg({ build: "missing-binary-xyz --version", test: "node --test" }),
+    "index.js": "module.exports = { add: (a, b) => a + b };\n",
+    "test/index.test.js":
+      'const { test } = require("node:test");\nconst assert = require("node:assert");\nconst { add } = require("../index.js");\ntest("add", () => {\n  assert.equal(add(1, 2), 3);\n  assert.equal(add(2, 2), 4);\n  assert.equal(add(0, 0), 0);\n});\n',
+  });
+};
+
+add(
+  "review3",
+  "missing-build-command-no-install",
+  "inconclusive: a build cannot run a command and this run did not install, so nothing is judged",
+  missingCommandTree,
+  (result) => {
+    if (result.band !== "inconclusive") return { ok: false, note: `expected inconclusive, got ${summarise(result)}` };
+    if (result.score !== 45) return { ok: false, note: `score ${result.score}, not the inconclusive 45` };
+    const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
+    if (!codes.includes("dependencies_unavailable")) {
+      return { ok: false, note: `refused as [${codes.join(",")}], not dependencies_unavailable` };
+    }
+    const said = result.inconclusiveReason ?? "";
+    if (!said.includes("missing-binary-xyz")) return { ok: false, note: `the refusal does not name the command: ${said.slice(0, 90)}` };
+    return { ok: true, note: `inconclusive: ${said.slice(0, 80)}` };
+  },
+);
+
+add(
+  "review3",
+  "missing-build-command-after-install",
+  "fail on build: install happened and the command is still absent, so the tree is broken",
+  missingCommandTree,
+  (result) => {
+    const failed = failedGates(result);
+    if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+    if (!failed.includes("build")) return { ok: false, note: `failed on [${failed.join(",")}], not on build` };
+    const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
+    if (codes.includes("dependencies_unavailable")) {
+      return { ok: false, note: "a missing command was excused as the run's limitation on a run that did install" };
+    }
+    return { ok: true, note: summarise(result) };
+  },
+  { install: true },
+);
+
 add(
   "review3",
   "declared-dependency-missing",

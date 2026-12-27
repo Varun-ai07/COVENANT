@@ -705,6 +705,9 @@ fn score(job: &Job) -> Result<Result_, String> {
     // final: the gate can fail on a build that exited 0, and that failure still has to say
     // what the output was evidence of.
     let mut build_output_seen = String::new();
+    // The build's exit status, for the one case the output cannot express on its own: a
+    // shell reports a missing command as 127, and the command it names is the evidence.
+    let mut build_exit: Option<i32> = None;
     if let Some(build) = &plan.build {
         let before = snapshot(&tree);
         let run = run_step(build, &tree, 180_000);
@@ -715,6 +718,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         // the row has to say which happened. A build that passed carries none.
         let build_output = format!("{}{}", run.stdout, run.stderr);
         build_output_seen = build_output.clone();
+        build_exit = run.exit;
 
         if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
@@ -800,18 +804,49 @@ fn score(job: &Job) -> Result<Result_, String> {
     // The other half is the control: a module the manifest does not declare stays a
     // build failure, because a tree that imports something it never declared is broken.
     // Without that half this rule would excuse any build failure that mentions a module.
-    if !build_passed && install_steps == 0 {
+    // The flag decides, not the number of install steps that ran: a tree with nothing to
+    // install plans no step, and reading that as "this run did not install" would refuse a
+    // tree that was allowed to install everything it declared.
+    if !build_passed && !job.install {
         if let Some(missing) = missing_module_in(&build_output_seen) {
             if let Some(manifest) = declared_dependency(&tree, &missing, failing_file_in(&build_output_seen).as_deref()) {
                 metrics.insert("build_missing_declared_module".into(), missing.clone().into());
                 metrics.insert("build_missing_module_manifest".into(), manifest.clone().into());
-                return Ok(inconclusive(
+                // A build was attempted and failed, so this refusal carries the diagnostic,
+                // which is `environment`: the failure is a missing dependency, not the
+                // compiler rejecting the source. Silence about the build means one thing
+                // only - that no build was attempted - and the engine says the same here.
+                metrics.insert("build_diagnostic".into(), "environment".into());
+                return Ok(inconclusive_with_metrics(
                     job,
                     &tree,
                     "dependencies_unavailable",
                     &format!(
                         "the build failed on `{missing}`, which {manifest} declares, and this run did not install dependencies; it is not scored rather than failed"
                     ),
+                    metrics,
+                ));
+            }
+        }
+        // A build that dies on a command the shell cannot find is the same class, decided by
+        // the install flag rather than by resolving which dependency would have provided the
+        // command: on a run that did not install, the verifier cannot tell whether the tree
+        // would have provided it, so it declines to judge. On a run that did install the same
+        // exit 127 stays a build failure, because install happened and the command is still
+        // absent - that tree is broken. Resolving the providing package would mean reading
+        // each dependency's own manifest, which a no-install run does not have.
+        if build_exit == Some(127) {
+            if let Some(command) = missing_command_in(&build_output_seen) {
+                metrics.insert("build_missing_command".into(), command.clone().into());
+                metrics.insert("build_diagnostic".into(), "environment".into());
+                return Ok(inconclusive_with_metrics(
+                    job,
+                    &tree,
+                    "dependencies_unavailable",
+                    &format!(
+                        "the build could not run `{command}`, and this run did not install dependencies, so the verifier cannot tell whether the tree would have provided it; it is not scored rather than failed"
+                    ),
+                    metrics,
                 ));
             }
         }
@@ -1353,6 +1388,43 @@ fn score(job: &Job) -> Result<Result_, String> {
 
 fn inconclusive(job: &Job, tree: &Path, code: &'static str, detail: &str) -> Result_ {
     inconclusive_with(job, tree, &String::new(), code, detail, Vec::new())
+}
+
+/// The refusal a run gets when a build was attempted and failed for a reason that is not
+/// the tree's. It carries metrics because that build left evidence behind - its diagnostic
+/// above all - and a refusal that recorded nothing would say no build was attempted.
+fn inconclusive_with_metrics(
+    job: &Job,
+    tree: &Path,
+    code: &'static str,
+    detail: &str,
+    metrics: BTreeMap<String, serde_json::Value>,
+) -> Result_ {
+    let refusals = vec![Refusal { code, detail: detail.to_string(), path: None, line: None }];
+    finish(job, tree, "", Band::Inconclusive, INCONCLUSIVE_SCORE, Vec::new(), Vec::new(), refusals, Vec::new(), metrics)
+}
+
+/// The command a shell said it could not find: `sh: 1: tsc: not found`, or the bash
+/// spelling `tsc: command not found`.
+fn missing_command_in(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(rest) = line.split(": not found").next().filter(|_| line.contains(": not found")) {
+            // `sh: 1: tsc` - the command is the last colon-separated field.
+            if let Some(cmd) = rest.rsplit(':').next().map(|s| s.trim()) {
+                if !cmd.is_empty() && !cmd.contains(' ') {
+                    return Some(cmd.to_string());
+                }
+            }
+        }
+        if let Some(rest) = line.strip_suffix(": command not found") {
+            if let Some(cmd) = rest.rsplit(':').next().map(|s| s.trim()) {
+                if !cmd.is_empty() && !cmd.contains(' ') {
+                    return Some(cmd.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn inconclusive_with(
