@@ -93,6 +93,11 @@ const reasonOf = (codes) => [...new Set((codes ?? []).filter(Boolean))].sort().j
  * a limitation notice, not a refusal, so it cannot be the reason two rows differ.
  * Comparing it made a python row read as refused for a reason every honest tree
  * shares - the instrument repeating the defect it exists to expose.
+ *
+ * This exclusion expires. It exists because the notice is on the refusals list
+ * today; the queued item that moves `toolchain_integrity` out of refusals and into
+ * an informational field removes the reason for it, and the line goes with it. An
+ * exclusion with no expiry is how a comparison stops meaning what its name says.
  */
 const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && c !== "toolchain_integrity"));
 
