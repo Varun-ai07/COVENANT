@@ -125,6 +125,56 @@ const goDir = materialise("go-ledger");
   }
 }
 
+// 1b. The same condition for rust, and the case that makes the order of the two
+// refusals visible. `rust-ledger` declares a dependency, so on a run that does not
+// install, the engine's dependency branch answers first - "no crate could be
+// resolved offline" - which is a sentence about a build it never attempted. With
+// the toolchain hidden the honest answer is that the tree was not scored, and the
+// binary already answers that way (missing_toolchain is asked before
+// dependencies_unavailable); the engine has to agree or an inconclusive row is a
+// coincidence between two engines rather than a comparison of them.
+const rustDir = materialise("rust-ledger");
+{
+  const script = `
+    const { scoreRepository } = await import(${JSON.stringify(pathToFileURL(enginePath).href)});
+    const r = await scoreRepository(${JSON.stringify(rustDir)}, { repoUrl: "fixture:rust-ledger", install: false });
+    console.log(JSON.stringify({ score: r.score, band: r.band, refusal: r.refusalCode ?? "", gates: (r.gates ?? []).map((g) => g.id), reason: r.inconclusiveReason ?? "" }));
+  `;
+  const cargoHome = join(process.env.HOME ?? "/root", ".cargo");
+  let out;
+  let ran = true;
+  try {
+    out = execFileSync(
+      "bwrap",
+      [
+        "--die-with-parent",
+        "--bind", "/", "/",
+        "--tmpfs", cargoHome,
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--chdir", ROOT,
+        "--",
+        "env", "PATH=/usr/bin:/bin",
+        process.execPath,
+        "--input-type=module", "-e", script,
+      ],
+      { encoding: "utf-8", timeout: 180_000 }
+    );
+  } catch (error) {
+    ran = false;
+    check("rust-ledger (no toolchain)", "the engine refuses a rust tree on a host with no cargo", false, `the run did not finish: ${error.message}`);
+  }
+  if (ran) {
+    const parsed = JSON.parse(out.trim().split("\n").pop());
+    check(
+      "rust-ledger (no toolchain)",
+      "the engine refuses a rust tree on a host with no cargo: 45/inconclusive, ecosystem_toolchain_missing, no gates - and not dependencies_unavailable, which is a sentence about a build it never attempted",
+      parsed.score === 45 && parsed.band === "inconclusive" && parsed.refusal === "ecosystem_toolchain_missing" && parsed.gates.length === 0,
+      JSON.stringify(parsed)
+    );
+  }
+}
+
 // 2. A suite that ran seven tests and failed one. Both counts are the run's, not
 // the passes': six passing tests and one failing one is seven executed.
 {

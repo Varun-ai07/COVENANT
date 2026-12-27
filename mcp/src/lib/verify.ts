@@ -2120,6 +2120,19 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("Cargo.toml")) {
+    // The toolchain is asked for first, and the order is the point. A crate that
+    // names a dependency cannot be built offline with an empty CARGO_HOME, but on a
+    // host with no cargo at all that sentence is a misattribution: the tree was
+    // never read. The binary asks missing_toolchain before dependencies for this
+    // reason, and two engines that answer the same tree with different refusals
+    // make every inconclusive row a coincidence rather than a comparison.
+    // A toolchain installed under $HOME (rustup) is not on the sandbox PATH, so
+    // resolve it on the host and mount its directory read-only, as for node and go.
+    // cargo runs rustc from PATH, so both are the toolchain: with either one
+    // absent the crate cannot be checked, whatever the tree contains.
+    const cargoBin = resolveTool("cargo");
+    const rustc = resolveTool("rustc");
+    if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo", "Cargo.toml");
     // A crate that names a dependency cannot be built offline with an empty
     // CARGO_HOME. That is a fact about the run, not about the tree, so it is a
     // refusal with a name rather than a build failure - read from the manifest,
@@ -2142,13 +2155,6 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // empty home cannot resolve a single crate.
     const cargoHome = ensureCacheDir("cargo");
     const env = { CARGO_HOME: cargoHome };
-    // A toolchain installed under $HOME (rustup) is not on the sandbox PATH, so
-    // resolve it on the host and mount its directory read-only, as for node and go.
-    // cargo runs rustc from PATH, so both are the toolchain: with either one
-    // absent the crate cannot be checked, whatever the tree contains.
-    const cargoBin = resolveTool("cargo");
-    const rustc = resolveTool("rustc");
-    if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo", "Cargo.toml");
     // On a rustup install the `cargo` on PATH is a proxy that needs RUSTUP_HOME to
     // pick a toolchain; inside the sandbox HOME is empty, so it fails with "could
     // not choose a version of cargo to run" before it touches the crate.
