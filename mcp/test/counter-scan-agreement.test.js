@@ -206,6 +206,12 @@ test("a reserved word cannot be the name after a type, wrapped or not", () => {
         assert.equal(starts("static default () {", ext), 1, `a static method named default is a start in ${ext}`);
         assert.deepEqual(names("static default () {", ext), ["default"], `a static method named default keeps its name in ${ext}`);
         assert.equal(starts("async default () {", ext), 1, `an async method named default is a start in ${ext}`);
+        // And a generator: the asterisk is part of the shape, so the name behind it is a
+        // property name too. `* each () {` already counted, which is what made the
+        // asymmetry visible - the plain name passed and the reserved one did not.
+        assert.equal(starts("* default () {", ext), 1, `a generator named default is a start in ${ext}`);
+        assert.deepEqual(names("* default () {", ext), ["default"], `a generator named default keeps its name in ${ext}`);
+        assert.deepEqual(names("* each () {", ext), ["each"], `a generator named each keeps its name in ${ext}`);
         assert.deepEqual(names("async default () {", ext), ["default"], `an async method named default keeps its name in ${ext}`);
         // And the identifier position still refuses the same words: the accessor rule is
         // about the keyword in front of the name, not about the word.
