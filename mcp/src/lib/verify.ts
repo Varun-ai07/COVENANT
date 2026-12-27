@@ -360,6 +360,17 @@ export interface VerificationResult {
    * without throwing away the gates it did read.
    */
   refusals?: { code: string; detail: string }[];
+  /**
+   * What the run could not do, or did under a limitation, without declining to judge.
+   *
+   * The Rust binary's `notices`, and the same distinction: a refusal says the
+   * verifier would not score this tree, a notice says it scored it on a host that
+   * could not do something - it ran the host's toolchain, or it had no install
+   * namespace. The two were one list, which made every honest row look refused and
+   * left no way to say that a particular row was. Empty or absent when the run had
+   * no limitation to report.
+   */
+  notices?: { code: string; detail: string }[];
   timestamp: number;
 }
 

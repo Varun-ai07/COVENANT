@@ -142,6 +142,8 @@ struct Result_ {
     gates: Vec<Gate>,
     signals: Vec<Signal>,
     refusals: Vec<Refusal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notices: Vec<Notice>,
     #[serde(default)]
     commands: Vec<CommandRecord>,
     metrics: BTreeMap<String, serde_json::Value>,
@@ -196,6 +198,21 @@ struct Refusal {
     path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<u64>,
+}
+
+/// Something the run could not do, or did under a limitation, that is not a refusal.
+///
+/// A refusal says the verifier declined to judge. A notice says it judged, under a
+/// condition the reader has to know about - it ran the host's toolchain instead of an
+/// owned one, or it could not create an install namespace on this host. Both used to
+/// be pushed onto `refusals`, which made every honest row look refused and left no
+/// way to say that a particular row was. They are reported in `notices` instead, so a
+/// reader can tell "this tree was not scored" from "this tree was scored on a limited
+/// host".
+#[derive(Debug, Serialize)]
+struct Notice {
+    code: &'static str,
+    detail: String,
 }
 
 /// One command the verifier ran, with what it printed. A finding that cannot
@@ -523,6 +540,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 path: None,
                 line: None,
             }],
+            Vec::new(),
             metrics,
         ));
     }
@@ -530,6 +548,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     let files = walk(&tree);
     let tree_hash = hash_tree(&tree, &files);
     let mut refusals = Vec::new();
+    let mut notices: Vec<Notice> = Vec::new();
     let mut gates = Vec::new();
 
     // No sandbox, no score: without a namespace the deliverable would run with
@@ -1224,18 +1243,18 @@ fn score(job: &Job) -> Result<Result_, String> {
     });
 
     // The two guards the conformance harness cannot observe from a fixture are
-    // reported here, because this is the only surface they can appear on.
-    refusals.push(Refusal {
+    // reported here, because this is the only surface they can appear on - and they
+    // are notices, not refusals. Neither of them declines to judge this tree: the run
+    // judged it, with the host's toolchain and without an install namespace. On the
+    // refusals list they made every honest row look refused, and a row that says
+    // "refused" on every tree cannot say it on the one tree that was.
+    notices.push(Notice {
         code: "toolchain_integrity",
         detail: format!("the verifier ran {} with the host toolchain; the owned-toolchain check is not implemented", plan.test.as_ref().map(|t| t.label()).unwrap_or_else(|| "no runner".into())),
-        path: None,
-        line: None,
     });
-    refusals.push(Refusal {
+    notices.push(Notice {
         code: "install_namespace_required",
         detail: "no dependency installation ran, so no install namespace was needed".into(),
-        path: None,
-        line: None,
     });
 
     // ── signals: only meaningful inside the pass band ────────
@@ -1278,7 +1297,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             FAIL_BAND_MAX.min(gates.iter().filter(|g| g.passed).map(|g| g.weight as u16).sum()),
         )
     };
-    let mut result = finish(job, &tree, &tree_hash, band, score, gates, signals, refusals, metrics);
+    let mut result = finish(job, &tree, &tree_hash, band, score, gates, signals, refusals, notices, metrics);
     result.commands = records;
     Ok(result)
 }
@@ -1296,7 +1315,7 @@ fn inconclusive_with(
     gates: Vec<Gate>,
 ) -> Result_ {
     let refusals = vec![Refusal { code, detail: detail.to_string(), path: None, line: None }];
-    finish(job, tree, tree_hash, Band::Inconclusive, INCONCLUSIVE_SCORE, gates, Vec::new(), refusals, BTreeMap::new())
+    finish(job, tree, tree_hash, Band::Inconclusive, INCONCLUSIVE_SCORE, gates, Vec::new(), refusals, Vec::new(), BTreeMap::new())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1309,6 +1328,7 @@ fn finish(
     gates: Vec<Gate>,
     signals: Vec<Signal>,
     refusals: Vec<Refusal>,
+    notices: Vec<Notice>,
     metrics: BTreeMap<String, serde_json::Value>,
 ) -> Result_ {
     let deliverable_hash = if job.task.deliverable_hash.is_empty() {
@@ -1328,6 +1348,7 @@ fn finish(
         gates,
         signals,
         refusals,
+        notices,
         metrics,
     )
 }
@@ -1363,6 +1384,7 @@ pub(crate) fn refusal_document(
         Vec::new(),
         Vec::new(),
         vec![Refusal { code, detail: detail.to_string(), path: None, line: None }],
+        Vec::new(),
         BTreeMap::new(),
     );
     serde_json::to_value(result).expect("a result document serialises")
@@ -1383,6 +1405,7 @@ fn document(
     gates: Vec<Gate>,
     signals: Vec<Signal>,
     refusals: Vec<Refusal>,
+    notices: Vec<Notice>,
     metrics: BTreeMap<String, serde_json::Value>,
 ) -> Result_ {
     // The number and the verdict must never disagree with the on-chain threshold.
@@ -1413,6 +1436,7 @@ fn document(
         gates,
         signals,
         refusals,
+        notices,
         commands: Vec::new(),
         metrics,
         evidence: Evidence { tree_hash: tree_hash.to_string(), digest: String::new() },
