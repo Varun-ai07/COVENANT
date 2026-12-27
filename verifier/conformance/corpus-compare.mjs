@@ -41,6 +41,16 @@ const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
 const OUT = join(WORK, "corpus-compare.jsonl");
 
+/**
+ * What a row is allowed to claim, versioned.
+ *
+ * `same` compares what this number says it compares. A row recorded under an older
+ * schema was measured before a field existed, so replaying it would report agreement
+ * on something it never looked at - the same trap as the checkpoint that replayed a
+ * row from before the C-tree fix and reported DIFF until it was deleted. A stored row
+ * from another schema is measured again instead.
+ */
+const ROW_SCHEMA = 3;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -56,12 +66,69 @@ if (!fresh && existsSync(OUT)) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
-      if (row && typeof row.case === "string") checkpoint.set(row.case, row);
+      if (row && typeof row.case === "string" && row.schema === ROW_SCHEMA) checkpoint.set(row.case, row);
     } catch {
       /* a half-written line from a killed run */
     }
   }
 }
+
+/**
+ * Why a side refused, as one comparable value.
+ *
+ * A band and a failed-gate list cannot tell agreement from coincidence on an
+ * inconclusive row: two engines that both return 45/inconclusive read as MATCH
+ * whatever each of them said. The engine carries the reason as `refusalCode` plus a
+ * `refusals[]` of {code, detail}; the binary carries `refusals[]` of {code}. Both
+ * reduce to the sorted set of codes, joined - empty when neither refused, which is
+ * itself a fact worth comparing, because "both scored" and "both shrugged" are not
+ * the same agreement.
+ */
+const reasonOf = (codes) => [...new Set((codes ?? []).filter(Boolean))].sort().join(",");
+
+/**
+ * The code that says why a side refused, and the codes that say what its host could
+ * not do. Both are recorded; only the first is compared, and the reason is measured
+ * rather than assumed.
+ *
+ * `toolchain_integrity` and `install_namespace_required` are host notices. They were
+ * excluded from the compared reason because a row would otherwise read as disagreed
+ * when one engine also mentioned the machine. The exclusion was written with an expiry:
+ * it existed because the notices sat on the refusals list, and moving them into their
+ * own field would let this set go.
+ *
+ * It cannot go yet, and the measurement says why: with the notices compared, three of
+ * three cases read DIFF on a host where the binary files them - assert-nothing-at-volume,
+ * empty-directory and python-src-layout - every one a row where both engines agreed on
+ * score, band and failed gates and the binary additionally reported
+ * `install_namespace_required,toolchain_integrity`. The engine does not file these
+ * notices at all: `toolchain_integrity` does not exist in its source. So the exclusion is
+ * not the comparison looking away from a disagreement between engines; it is the
+ * comparison declining to call one engine's silence a difference until the engine can
+ * say the same thing.
+ *
+ * What retires it: the engine files the same host notices the binary files. Then this
+ * set, and the filter below, go in one commit with no other change, and the notice
+ * comparison turns on with them. Recorded as its own item.
+ */
+const NOTICE_CODES = new Set(["toolchain_integrity", "install_namespace_required"]);
+const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && !NOTICE_CODES.has(c)));
+const noticeOf = (notices) => reasonOf((notices ?? []).map((n) => n && n.code));
+
+/**
+ * What a failing side said, in its own words.
+ *
+ * The row has always carried the score, the band and the failed gate ids, so a DIFF
+ * said "build failed" and nothing more. A missing bind, a PATH without the tool, and
+ * a command that ran and returned non-zero are three different defects that produce
+ * that one line, and the engine already knows which one it was.
+ */
+const firstFailedDetail = (gates) => {
+  const gate = (gates ?? []).find((g) => !g.passed);
+  if (!gate) return null;
+  const said = String(gate.reason ?? gate.detail ?? "").replace(/\s+/g, " ").trim();
+  return said ? `${gate.id}: ${said.slice(0, 200)}` : gate.id;
+};
 
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
@@ -93,6 +160,9 @@ for (const id of cases) {
       // and "none" is a claim that the build passed. Five rows read MATCH-adjacent for an
       // afternoon because an absent value was spelled as a passing one.
       diagnostic: String(r.metrics?.build_diagnostic ?? "unrecorded"),
+      reason: refusalOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
+      notices: noticeOf(r.notices),
+      why: firstFailedDetail(r.gates),
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -108,6 +178,9 @@ for (const id of cases) {
       band: got.band,
       failed: got.gates.filter((g) => !g.passed).map((g) => g.id),
       diagnostic: String(got.metrics?.build_diagnostic ?? "unrecorded"),
+      reason: refusalOf((got.refusals ?? []).map((x) => x.code)),
+      notices: noticeOf(got.notices),
+      why: firstFailedDetail(got.gates),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -120,8 +193,12 @@ for (const id of cases) {
     JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
     // A MATCH on a failing build says what agreed: both engines saw a compiler
     // diagnostic, or both hit a wall. Without this the two read identically.
-    engineRow.diagnostic === binRow.diagnostic;
-  const row = { case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+    engineRow.diagnostic === binRow.diagnostic &&
+    // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
+    // a build diagnostic and a refusal reason are different questions about the same row,
+    // and either one alone lets a row agree on one and disagree on the other.
+    engineRow.reason === binRow.reason;
+  const row = { schema: ROW_SCHEMA, case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -136,8 +213,18 @@ const source = (r) => {
 console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
 console.log("-".repeat(150));
 for (const r of rows) {
-  const fmt = (x) => (x.error ? `ERR ${x.error.slice(0, 40)}` : `${x.score}/${x.band} [${x.failed.join(",")}]`);
+  const fmt = (x) =>
+    x.error
+      ? `ERR ${x.error.slice(0, 40)}`
+      : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}${x.notices ? ` +${x.notices}` : ""}`;
   console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  // A DIFF, or a row where either side refused, prints why in each side's own words.
+  // A row that only says "build failed" cannot be diagnosed from the table.
+  const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");
+  if (!r.same || r.engine.reason || r.binary.reason) {
+    if (why(r.engine)) console.log(`${" ".repeat(34)}engine: ${why(r.engine).slice(0, 220)}`);
+    if (why(r.binary)) console.log(`${" ".repeat(34)}binary: ${why(r.binary).slice(0, 220)}`);
+  }
 }
 const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);

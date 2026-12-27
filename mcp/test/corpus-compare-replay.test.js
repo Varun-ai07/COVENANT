@@ -23,6 +23,14 @@ const test = (name, fn) => nodeTest(name, async () => { await fn(); });
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const SCRIPT = join(ROOT, "verifier", "conformance", "corpus-compare.mjs");
+/**
+ * The row schema the script writes today. A fixture that claims a row from an older
+ * schema is not replayed, which is the point of versioning it - a row recorded before a
+ * compared field existed is not evidence about the comparison that has it. So this
+ * fixture tracks the current version, and bumping the schema means changing this line,
+ * deliberately, rather than leaving a test that replays rows the gate would re-measure.
+ */
+const CURRENT_SCHEMA = 3;
 function run(home, args) {
     return execFileSync("node", [SCRIPT, ...args], {
         cwd: ROOT,
@@ -37,6 +45,7 @@ test("a replayed row says when it was recorded and at which commit", () => {
         const work = join(home, ".covenant-conformance", "corpus");
         mkdirSync(work, { recursive: true });
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
+            schema: CURRENT_SCHEMA,
             case: "c-public-surface-unread",
             same: false,
             engine: { score: 30, band: "fail", failed: ["code_substance", "test_substance"] },
@@ -59,6 +68,7 @@ test("--fresh measures the case again and says every row is from this run", () =
         const work = join(home, ".covenant-conformance", "corpus");
         mkdirSync(work, { recursive: true });
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
+            schema: CURRENT_SCHEMA,
             case: "c-public-surface-unread",
             same: false,
             engine: { score: 30, band: "fail", failed: ["code_substance"] },
@@ -97,6 +107,7 @@ test("a replayed row with no recorded commit says so, not \"a different commit\"
         const work = join(home, ".covenant-conformance", "corpus");
         mkdirSync(work, { recursive: true });
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
+            schema: CURRENT_SCHEMA,
             case: "c-public-surface-unread",
             same: false,
             engine: { score: 30, band: "fail", failed: [] },
@@ -106,6 +117,31 @@ test("a replayed row with no recorded commit says so, not \"a different commit\"
         const out = run(home, ["--only", "c-public-surface-unread"]);
         assert.match(out, /1 has no recorded commit/, "a row without a commit is counted as unknown, not as a different commit");
         assert.doesNotMatch(out, /recorded at a different commit/, "and is not described as a different commit");
+    }
+    finally {
+        rmSync(home, { recursive: true, force: true });
+    }
+});
+test("a row recorded before the row schema carried a reason is measured again", () => {
+    // The schema covers what `same` compares. A row written before the reason was part of
+    // the row cannot be replayed as evidence about a comparison that now looks at the
+    // reason: it would report agreement on a field it never recorded, which is the same
+    // failure as replaying a row from before the C-tree fix.
+    const home = mkdtempSync(join(tmpdir(), "covenant-replay-"));
+    try {
+        const work = join(home, ".covenant-conformance", "corpus");
+        mkdirSync(work, { recursive: true });
+        writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
+            case: "c-public-surface-unread",
+            same: true,
+            engine: { score: 45, band: "inconclusive", failed: [] },
+            binary: { score: 45, band: "inconclusive", failed: [] },
+            recordedAt: "2026-12-24T22:47:00.000Z",
+            head: "2fc1d36",
+        }) + "\n");
+        const out = run(home, ["--only", "c-public-surface-unread"]);
+        assert.doesNotMatch(out, /REPLAY/, "a row from an older schema is not replayed");
+        assert.match(out, /every row was measured in this run, at /, "it was measured again instead");
     }
     finally {
         rmSync(home, { recursive: true, force: true });
