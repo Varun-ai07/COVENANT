@@ -975,6 +975,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   let executed = 0;
   let failedTests = 0;
   let buildOutput = "";
+  // The build's exit status, for the one case the output cannot express on its own: a shell
+  // reports a missing command as 127, and the command it names is the evidence.
+  let buildExitCode: number | null = null;
   let beforeBuild: Map<string, string> = new Map();
   let testOutput = "";
   /**
@@ -1108,6 +1111,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       beforeBuild = snapshotTree(dir);
       const run = await runInSandbox(plan.build, BUILD_TIMEOUT_MS);
       buildOutput = `${run.stdout}\n${run.stderr}`;
+      buildExitCode = run.exitCode ?? null;
       commands.push(commandEvidence("build", plan.build, run));
       const exited = run.ok && !run.timedOut;
       // An exit code proves a process ran, not that anything was built. A build
@@ -1173,9 +1177,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // build failure, because a tree that imports something it never declared is
     // broken. Without that half this rule would excuse any build failure that
     // mentions a module.
-    // A run installed dependencies only if installation was allowed and a step ran.
-    const installedDependencies = options.install !== false && Number(metrics.install_steps ?? 0) > 0;
-    if (!build.passed && !installedDependencies) {
+    // The flag decides, not the number of install steps that ran: a tree with nothing to
+    // install plans no step, and reading that as "this run did not install" would refuse a
+    // tree that was allowed to install everything it declared.
+    const installWasAllowed = options.install !== false;
+    if (!build.passed && !installWasAllowed) {
       const missing = missingModuleIn(buildOutput);
       const manifest = missing === null ? null : declaredDependency(dir, missing, failingFileIn(buildOutput));
       if (missing !== null && manifest !== null) {
@@ -1185,6 +1191,31 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           code: "dependencies_unavailable",
           detail: `the build failed on \`${missing}\`, which ${manifest} declares, and this run did not install dependencies`,
           recommendation: "Run the verifier with dependency installation enabled, or vendor the dependencies into the tree",
+          repoUrl,
+          commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+          deliverableHash,
+          metrics,
+          commands: [],
+          secretFindings,
+        });
+      }
+    }
+
+    // A build that dies on a command the shell cannot find is the same class, decided by
+    // the install flag rather than by resolving which dependency would have provided the
+    // command: on a run that did not install, the verifier cannot tell whether the tree
+    // would have provided it, so it declines to judge. On a run that did install the same
+    // exit 127 stays a build failure, because install happened and the command is still
+    // absent - that tree is broken.
+    if (!build.passed && !installWasAllowed && buildExitCode === 127) {
+      const command = missingCommandIn(buildOutput);
+      if (command !== null) {
+        metrics.build_missing_command = command;
+        metrics.build_diagnostic = "environment";
+        return refusalResult({
+          code: "dependencies_unavailable",
+          detail: `the build could not run \`${command}\`, and this run did not install dependencies, so the verifier cannot tell whether the tree would have provided it`,
+          recommendation: "Run the verifier with dependency installation enabled",
           repoUrl,
           commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
           deliverableHash,
@@ -1956,6 +1987,31 @@ function failingFileIn(output: string): string | null {
   for (const pattern of patterns) {
     const match = pattern.exec(output);
     if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * The command a shell said it could not find.
+ *
+ * A shell reports a missing command as exit 127 and names it: `sh: 1: tsc: not found`, or
+ * bash's `tsc: command not found`. The command is the evidence, so it is read out and put
+ * in the refusal rather than the exit code alone.
+ */
+function missingCommandIn(output: string): string | null {
+  for (const line of output.split("\n")) {
+    const notFound = /: not found\s*$/.exec(line);
+    if (notFound) {
+      const head = line.slice(0, notFound.index);
+      const command = head.slice(head.lastIndexOf(":") + 1).trim();
+      if (command && !command.includes(" ")) return command;
+    }
+    const commandNotFound = /: command not found\s*$/.exec(line);
+    if (commandNotFound) {
+      const head = line.slice(0, commandNotFound.index);
+      const command = head.slice(head.lastIndexOf(":") + 1).trim();
+      if (command && !command.includes(" ")) return command;
+    }
   }
   return null;
 }
