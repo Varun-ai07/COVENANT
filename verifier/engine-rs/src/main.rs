@@ -742,6 +742,82 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     if let Some(declared) = &plan.test_script {
         match plan_tests(declared, &tree) {
+            None if declared_evidence_applies(declared, &tree) => {
+                // A declared script that the command policy would refuse on its own
+                // is executed when the tree declares it and the declaration is
+                // readable - and then only with the conditions applied to what it
+                // reports. Without the conditions this arm was withdrawn once already.
+                
+                // A declared script runs only with the engine's conditions applied to
+                // what it reports: the ids have to name test files this tree has, the
+                // claims have to exist, the command has to exit zero, and the count
+                // has to come from the pipe. Without this the arm was withdrawn once
+                // already, because running the tokens alone made five adversarial
+                // cases scorable.
+                let token = format!("{}{}", now_secs(), std::process::id());
+                let evidence = match evidence_dir() {
+                    Ok(d) => d,
+                    Err(e) => return Err(e),
+                };
+                let tokens: Vec<String> = declared.split_whitespace().map(|t| t.to_string()).collect();
+                let mut step_ = step(&tokens[0], tokens[1..].to_vec());
+                if let Some(original) = test_step.as_ref() {
+                    step_.env = original.env.clone();
+                    step_.binds = original.binds.clone();
+                    step_.ro_binds = original.ro_binds.clone();
+                }
+                let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
+                records.push(record("test", &step_.label(), &run));
+                let tally = parse_evidence(&events, &token);
+                let declaration = read_evidence_declaration(&tree);
+                let judged = match &declaration {
+                    Some(d) => judge_declared_evidence(d, &tally, &tally.ids, run.ok, &tree),
+                    None => Err((
+                        "declaration_invalid".to_string(),
+                        "the tree declares a script but no readable declaration, so the verifier cannot say how its evidence is produced".to_string(),
+                    )),
+                };
+                executed = tally.executed;
+                failed_tests = tally.failed;
+                metrics.insert("execution_evidence".into(), "pipe".into());
+                metrics.insert("evidence_events".into(), executed.into());
+                match judged {
+                    Ok(()) => {
+                        let passed = run.ok && failed_tests == 0 && executed > 0;
+                        tests_gate = Some(Gate {
+                            evaluated: true,
+                            id: "tests_execute",
+                            passed,
+                            weight: weight("tests_execute"),
+                            detail: format!(
+                                "{} -> exit {}, {} executed, {} failed",
+                                step_.label(),
+                                run.exit.unwrap_or(-1),
+                                executed,
+                                failed_tests
+                            ),
+                        });
+                    }
+                    Err((code, reason)) => {
+                        // A refused declaration leaves nothing counted: the events were
+                        // not evidence, so the assertions gate must not be satisfied by
+                        // the same events the refusal just threw out.
+                        executed = 0;
+                        failed_tests = 0;
+                        metrics.insert("executed_tests".into(), 0.into());
+                        refusals.push(Refusal { code: Box::leak(code.into_boxed_str()), detail: reason.clone(), path: None, line: None });
+                        metrics.insert("declaration_refused".into(), reason.clone().into());
+                        tests_gate = Some(Gate {
+                            evaluated: true,
+                            id: "tests_execute",
+                            passed: false,
+                            weight: weight("tests_execute"),
+                            detail: format!("test command refused: {reason}"),
+                        });
+                    }
+                }
+            
+            }
             None => {
                 // Text is not proof of execution: a script that is not a suite run
                 // can print any summary it likes, so it is refused before it runs
@@ -3692,6 +3768,9 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
 }
 
 struct EvidenceTally {
+    /// Every case the reporter announced, with its status. The declared-evidence
+    /// conditions are about these ids, not about the count.
+    ids: Vec<(String, String)>,
     executed: usize,
     failed: usize,
     cases: usize,
@@ -3701,8 +3780,141 @@ struct EvidenceTally {
 
 /// Only a line that parses and carries this run's token counts. A line written by
 /// anything else is discarded rather than believed.
+/// Whether the tree declares this exact command in a readable declaration, and the
+/// command is a runtime pointed at one of the tree's own scripts.
+fn declared_evidence_applies(declared: &str, root: &Path) -> bool {
+    let Some(declaration) = read_evidence_declaration(root) else { return false };
+    if declaration.command.join(" ") != declared.trim() {
+        return false;
+    }
+    let tokens: Vec<&str> = declared.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let Some(first) = tokens.first() else { return false };
+    if !RUNTIME_TOKENS.contains(first) {
+        return false;
+    }
+    let files: Vec<&str> = tokens[1..].iter().copied().filter(|t| !t.starts_with('-')).collect();
+    files.len() == 1 && root.join(files[0].trim_start_matches("./")).is_file()
+}
+
+/// The declaration file a tree may ship to say how its evidence is produced.
+const DECLARATION_PATH: &str = "covenant.evidence.json";
+
+/// Keys a declaration may not carry: the result is the verifier's to decide.
+const DECLARATION_FORBIDDEN_KEYS: &[&str] =
+    &["result", "score", "status", "passed", "pass", "verdict", "exitCode", "ok"];
+
+struct EvidenceDeclaration {
+    command: Vec<String>,
+    claims: Vec<String>,
+}
+
+/// The file an id names, before the `::` that separates it from the test name.
+fn declaration_file_of(id: &str) -> String {
+    let at = id.find("::").unwrap_or(id.len());
+    id[..at].trim_start_matches("./").to_string()
+}
+
+/// Read a tree's declaration, and refuse anything that is not exactly that file.
+///
+/// The engine refuses a symlink, a directory and a link chain pointing at the file
+/// from elsewhere, and the binary has to refuse them for the same reason: a
+/// declaration chooses how evidence is produced, never what it says.
+fn read_evidence_declaration(root: &Path) -> Option<EvidenceDeclaration> {
+    let declared = root.join(DECLARATION_PATH);
+    let meta = fs::symlink_metadata(&declared).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let real = fs::canonicalize(&declared).ok()?;
+    let root_real = fs::canonicalize(root).ok()?;
+    if real != root_real.join(DECLARATION_PATH) {
+        return None;
+    }
+    let raw = fs::read_to_string(&declared).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = value.as_object()?;
+    for key in DECLARATION_FORBIDDEN_KEYS {
+        if obj.contains_key(*key) {
+            return None;
+        }
+    }
+    if obj.get("schema").and_then(|v| v.as_str()) != Some("covenant.evidence.v1") {
+        return None;
+    }
+    let command: Vec<String> = obj
+        .get("command")?
+        .as_array()?
+        .iter()
+        .map(|c| c.as_str().map(|s| s.to_string()))
+        .collect::<Option<Vec<String>>>()?;
+    if command.is_empty() || command.len() > 32 {
+        return None;
+    }
+    let claims: Vec<String> = match obj.get("claims") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()?
+            .iter()
+            .map(|c| c.as_str().map(|s| s.to_string()))
+            .collect::<Option<Vec<String>>>()?,
+    };
+    Some(EvidenceDeclaration { command, claims })
+}
+
+/// The conditions a declared run has to satisfy, in the engine's order and words.
+fn judge_declared_evidence(
+    declaration: &EvidenceDeclaration,
+    tally: &EvidenceTally,
+    cases: &[(String, String)],
+    exit_ok: bool,
+    root: &Path,
+) -> Result<(), (String, String)> {
+    if cases.is_empty() {
+        return Err((
+            "declaration_silent".into(),
+            "the declared command emitted no evidence events on the verifier's pipe, so nothing was executed that the verifier can see".into(),
+        ));
+    }
+    for (id, _status) in cases {
+        let file = declaration_file_of(id);
+        let path = root.join(&file);
+        let ok = fs::symlink_metadata(&path).map(|m| m.file_type().is_file()).unwrap_or(false);
+        if !ok {
+            return Err((
+                "declaration_foreign_ids".into(),
+                format!("the run reported \"{id}\", and {file} is not a test file this tree has"),
+            ));
+        }
+    }
+    for claim in &declaration.claims {
+        let file = declaration_file_of(claim);
+        let path = root.join(&file);
+        let ok = fs::symlink_metadata(&path).map(|m| m.file_type().is_file()).unwrap_or(false);
+        if !ok {
+            return Err((
+                "declaration_missing_file".into(),
+                format!("the declaration claims \"{claim}\", and {file} does not exist in the tree"),
+            ));
+        }
+    }
+    if !exit_ok || tally.failed > 0 || tally.executed == 0 {
+        return Err((
+            "declaration_contradicts".into(),
+            if exit_ok {
+                format!(
+                    "{} of {} executed tests failed; the declaration does not change that",
+                    tally.failed, tally.executed
+                )
+            } else {
+                "the declared command exited non-zero; the declaration does not change that".into()
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
-    let mut tally = EvidenceTally { executed: 0, failed: 0, cases: 0, end_seen: false, rejected: 0 };
+    let mut tally = EvidenceTally { ids: Vec::new(), executed: 0, failed: 0, cases: 0, end_seen: false, rejected: 0 };
     let mut passed = 0;
     let mut skipped = 0;
     for line in raw.lines() {
@@ -3718,7 +3930,13 @@ fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
             continue;
         }
         match value.get("t").and_then(|v| v.as_str()) {
-            Some("case") => match value.get("status").and_then(|v| v.as_str()) {
+            Some("case") => {
+                let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !id.is_empty() && !status.is_empty() {
+                    tally.ids.push((id, status));
+                }
+                match value.get("status").and_then(|v| v.as_str()) {
                 Some("pass") => {
                     tally.cases += 1;
                     passed += 1;
@@ -3731,8 +3949,9 @@ fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
                     tally.cases += 1;
                     tally.failed += 1;
                 }
-                _ => tally.rejected += 1,
-            },
+                    _ => tally.rejected += 1,
+                }
+            }
             Some("end") => {
                 tally.end_seen = true;
                 let n = |k: &str| value.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
