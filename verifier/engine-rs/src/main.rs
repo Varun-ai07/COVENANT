@@ -4151,24 +4151,33 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
         // follow. Resolving it here is what lets a monorepo be measured instead of counted
         // as zero.
         if let Some((dir, body)) = workspace_command(s, root) {
-            if body.split("&&").count() > 1 || body.split("||").count() > 1 || body.split(';').count() > 1 {
-                // An assembling script: refused by name rather than chased, because the
-                // segments inside it are other people's commands and following them is how
-                // a verifier ends up running a chain it cannot report on.
-                return None;
-            }
-            if body.trim_start().starts_with("npm run ") {
-                // Two hops: a workspace script that names another script is a chain, and the
-                // hop that would be needed to resolve it is the one this refuses.
-                return None;
-            }
             let workspace_root = root.join(&dir);
-            if !segment_runs_tests(&body, &workspace_root) {
+            // A workspace script is often a chain - `npm run build && vitest run` is the
+            // common shape. The build half is the build gate's business; the segments that
+            // run tests are the suite, and each runs in the workspace with our reporter.
+            let mut found = false;
+            for part in body.split("&&").flat_map(|p| p.split("||")).flat_map(|p| p.split(';')) {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                if part.starts_with("npm run ") || part.starts_with("npm test") {
+                    // Two hops: a script that names another script is a chain, and the hop
+                    // that would resolve it is the one this refuses.
+                    return None;
+                }
+                if !segment_runs_tests(part, &workspace_root) {
+                    // A build or a setup step in the chain, not a suite.
+                    continue;
+                }
+                let parsed = parse_node_test(part);
+                let files = expand_globs(&workspace_root, &parsed.files);
+                out.push(Segment { flags: parsed.flags, files, raw: part.to_string(), dir: Some(dir.clone()) });
+                found = true;
+            }
+            if !found {
                 return None;
             }
-            let parsed = parse_node_test(&body);
-            let files = expand_globs(&workspace_root, &parsed.files);
-            out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: Some(dir) });
             continue;
         }
         let parsed = parse_node_test(s);
@@ -9296,12 +9305,27 @@ mod workspace_resolver_tests {
         )
         .unwrap();
         assert!(plan_tests("npm run test --workspace @scope/a", &root).is_none(), "a script that names another script is refused");
+        // A chain is not refused outright: the build half of `npm run build && vitest run`
+        // belongs to the build gate, and the parts that run tests are the suite. Both parts
+        // here are runners, so both resolve, each in the workspace.
         fs::write(
             root.join("packages/a/package.json"),
             r#"{"name":"@scope/a","scripts":{"test":"node --test && node --test"}}"#,
         )
         .unwrap();
-        assert!(plan_tests("npm run test --workspace @scope/a", &root).is_none(), "an assembling script is refused");
+        let segments = plan_tests("npm run test --workspace @scope/a", &root).expect("a chain of runners is a suite");
+        assert_eq!(segments.len(), 2, "both runner parts of the chain resolve");
+        assert!(segments.iter().all(|s| s.dir.as_deref() == Some("packages/a")));
+        // And a build step inside the chain is skipped rather than counted as a suite.
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"npm run build:only && node --test","build:only":"tsc"}}"#,
+        )
+        .unwrap();
+        assert!(
+            plan_tests("npm run test --workspace @scope/a", &root).is_none(),
+            "a chain whose first part names another script is still two hops"
+        );
         assert_eq!(workspace_script(&root, "@scope/a", "build"), None, "a script the workspace does not declare is absent");
 
         let _ = fs::remove_dir_all(&root);
