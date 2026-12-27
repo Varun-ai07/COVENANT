@@ -6202,11 +6202,12 @@ fn count_assertions(text: &str) -> (usize, usize) {
             hits = 1;
         }
         if hits == 0 {
+            // Every occurrence, not one per line: `assert_eq!(a, b); assert_eq!(c, d);`
+            // is two assertions, and counting the line as one made the assertion floor
+            // depend on whether someone pressed enter between two asserts. The engine
+            // has counted occurrences since it grew this function; this is the same rule.
             for needle in ["assertEqual(", "assertTrue(", "assertFalse(", "assertIn(", "assertRaises(", "t.Error(", "t.Errorf(", "t.Fatal(", "t.Fatalf(", "EXPECT_", "ASSERT_", "assert_eq!", "assert_ne!", "assert!"] {
-                if line.contains(needle) {
-                    hits = 1;
-                    break;
-                }
+                hits += count_occurrences(line, needle);
             }
         }
         if hits == 0 {
@@ -7176,6 +7177,22 @@ mod tests {
     /// under a gate that said "0 executed", because Family::Other sends everything to
     /// the TAP reader, which looks for "# pass N". The TypeScript engine has read
     /// this shape since it grew a cargo plan, so the two disagreed on the same output.
+    #[test]
+    fn assertions_are_counted_per_occurrence_not_per_line() {
+        // The same twelve assertions, written one per line and two per line. A floor
+        // that reads 12 for the first and 6 for the second is a gate deciding on
+        // whitespace, and it is the under-count direction.
+        let one_per_line = (0..12).map(|i| format!("assert_eq!(f({i}), {i});")).collect::<Vec<_>>().join("\n");
+        let two_per_line = (0..6)
+            .map(|i| format!("assert_eq!(f({i}), {i}); assert_eq!(f({}), {});", i + 6, i + 6))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (a, _) = count_assertions(&one_per_line);
+        let (b, _) = count_assertions(&two_per_line);
+        assert_eq!(a, 12, "one assertion per line");
+        assert_eq!(b, 12, "two assertions per line read the same as one: got {b}");
+    }
+
     #[test]
     fn a_cargo_test_summary_is_a_tally() {
         assert_eq!(tally("test result: ok. 3 passed; 0 failed; 0 ignored\n", Family::Cargo), (3, 0));
