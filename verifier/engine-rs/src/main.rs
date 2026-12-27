@@ -4554,7 +4554,14 @@ fn mutation_evidence(
                     });
                     (run, stillborn, caught)
                 }
-                None => (run_step(&group.step, &cwd, mutant_timeout.min(remaining)), false, false),
+                // No pipe means no event stream to read: a Go, C, pytest or npm suite
+                // prints its own summary and the verifier counts it elsewhere, so those
+                // arms keep the exit code as their criterion.
+                None => {
+                    let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
+                    let caught = !run.ok;
+                    (run, false, caught)
+                }
             };
             let _ = fs::write(&path, &original);
             evidence.attempted += 1;

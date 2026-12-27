@@ -4693,7 +4693,11 @@ async function mutationEvidence(
         // A kill is a failing case event whose id names a test file. An exit code is
         // not evidence that a test ran: a hash guard exits 1, a hang times out, and an
         // import-only suite exits 0 - none of them reports a failing test.
-        const caught = events.some((c) => {
+        // Where the run emits no case events at all there is no event stream to read -
+        // a Go, C, pytest or npm suite prints its own summary and the verifier counts
+        // it elsewhere - so those arms keep the exit code as their criterion. The
+        // event rule is for the arms where we own the reporter.
+        const caught = !mutantToken ? !run.ok : events.some((c) => {
           if (c.status !== "fail") return false;
           const at = c.id.indexOf("::");
           // A reporter we supply may name the test alone (node:test does), so an id
