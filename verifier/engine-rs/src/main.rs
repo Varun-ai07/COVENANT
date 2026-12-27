@@ -596,7 +596,21 @@ fn score(job: &Job) -> Result<Result_, String> {
         ));
     }
 
-    let secrets = scan_secrets(&tree, &secret_files(&tree));
+    let secret_file_list = secret_files(&tree);
+    let secrets = scan_secrets(&tree, &secret_file_list);
+    // A hardcoded development default is reported, not failed: the tool that ships it
+    // publishes it, so the tree is not leaking a secret, and the row says plainly that
+    // the tree does this. Adding a value to the shared list only ever downgrades a
+    // finding to this notice - it never makes anything invisible.
+    for (_value, path, publisher, files_with_it) in published_dev_keys_in(&tree, &secret_file_list) {
+        notices.push(Notice {
+            code: "published_development_key",
+            detail: format!(
+                "the tree hardcodes a development key that {publisher} publishes as a default, first at {path}{}; it is not a live credential and does not fail the tree, but a reader should know it is there",
+                if files_with_it > 1 { format!(" and {} other file(s)", files_with_it - 1) } else { String::new() }
+            ),
+        });
+    }
     metrics.insert("secrets".into(), secrets.len().into());
 
     // ── execution: install, build, test ───────────────────────
@@ -7192,6 +7206,98 @@ fn committed_env_files(root: &Path) -> Vec<String> {
 /// It is one function rather than an argument at the call site so the tests read
 /// the same list the scorer does. The defect this fixes was two lists disagreeing
 /// about which files exist.
+/// Values that tools publish as development defaults, read from the one file both
+/// engines share so the list cannot drift between them.
+const PUBLISHED_DEV_KEYS_JSON: &str = include_str!("../../shared/published-dev-keys.json");
+
+/// The listed values, or none when the file cannot be read - a list that fails to parse
+/// must not turn every finding into a notice.
+fn published_dev_values() -> Vec<(String, String)> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(PUBLISHED_DEV_KEYS_JSON) else {
+        return Vec::new();
+    };
+    parsed
+        .get("values")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    let hash = r.get("sha256").and_then(|v| v.as_str())?;
+                    let publisher = r.get("publisher").and_then(|v| v.as_str()).unwrap_or("a tool");
+                    Some((hash.to_lowercase(), publisher.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The sha256 of a candidate value, hex, lowercased.
+///
+/// The list stores hashes rather than values: a file that names credentials is a file a
+/// secret scan has to excuse, and an excuse in the scanner is a place a real key can hide.
+/// A hash is public by construction and nothing in it can be read back into a key.
+fn value_hash(value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// The listed hashes this line carries, if any.
+///
+/// Candidates are the line's alphanumeric runs: a key is one run, and hashing the run is
+/// exact - there is no pattern to widen and nothing to false-positive on. A value that is
+/// not a single run (a mnemonic phrase) is not matched this way and stays a plain finding.
+fn published_hash_in(line: &str) -> Option<String> {
+    let values = published_dev_values();
+    if values.is_empty() {
+        return None;
+    }
+    for token in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.len() < 32 {
+            continue;
+        }
+        let hash = value_hash(token);
+        if values.iter().any(|(h, _)| h == &hash) {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+/// The listed values this tree actually contains, with the file that holds each.
+fn published_dev_keys_in(root: &Path, files: &[String]) -> Vec<(String, String, String, usize)> {
+    let values = published_dev_values();
+    if values.is_empty() {
+        return Vec::new();
+    }
+    // One notice per value, not per file: a tree that hardcodes a development key in a
+    // test helper and in twenty fixtures has done one thing worth reporting, and a
+    // hundred notices for it is noise a reader learns to skip.
+    let mut found: Vec<(String, String, String, usize)> = Vec::new();
+    for rel in files {
+        // The allowlist names the values it permits, so it "contains" all of them by
+        // construction and a notice per value would be a notice about the file that says
+        // which values are allowed - the same circularity the secrets scan skips it for.
+        if rel.to_lowercase().ends_with(".gitleaks.toml") || rel.to_lowercase() == "gitleaks.toml" {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
+        for line in text.lines() {
+            let Some(hash) = published_hash_in(line) else { continue };
+            let publisher = values
+                .iter()
+                .find(|(h, _)| h == &hash)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| "a tool".into());
+            match found.iter_mut().find(|(h, _, _, _)| h == &hash) {
+                Some(entry) => entry.3 += 1,
+                None => found.push((hash, rel.clone(), publisher, 1)),
+            }
+        }
+    }
+    found
+}
+
 fn secret_files(root: &Path) -> Vec<String> {
     walk_all(root)
 }
@@ -7225,6 +7331,12 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
             if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
                 continue;
             }
+            // A listed development default is a notice, not a credential: the tool that
+            // ships it publishes it, so a tree that hardcodes it is not leaking anything.
+            // It is reported in `notices` by the caller and never counted here.
+            if published_hash_in(line).is_some() {
+                continue;
+            }
             let mut hit = false;
             // A provider key has a shape, not just a prefix: the prefix alone is
             // what a pattern's own source text looks like.
@@ -7235,7 +7347,15 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
                     }
                 }
             }
-            if !hit && (line.contains("BEGIN RSA PRIVATE KEY") || line.contains("BEGIN OPENSSH PRIVATE KEY") || line.contains("BEGIN EC PRIVATE KEY")) {
+            // The dashes are part of the pattern, not decoration: a real PEM block is
+            // delimited by them, and a file that merely names the header - a detector's own
+            // pattern table, this one included - does not carry a key. Without them the
+            // binary read its own source as a credential.
+            if !hit
+                && (line.contains("-----BEGIN RSA PRIVATE KEY-----")
+                    || line.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
+                    || line.contains("-----BEGIN EC PRIVATE KEY-----"))
+            {
                 hit = true;
             }
             if !hit {
@@ -7843,6 +7963,42 @@ mod secrets_tests {
         assert_eq!(BuildOutcome::Passed.as_str(), "none");
     }
 
+    #[test]
+    /// Every published default names where it is published.
+    ///
+    /// The list exists so a value that a tool prints on every start is a notice rather
+    /// than a refusal, and the cost of that is real: a live key added to the list would
+    /// stop failing trees. What makes that hard to do by accident is this test - an entry
+    /// without a publisher and a source URL is a remembered string, and a remembered
+    /// string is how a list like this rots into an exclusion nobody can check.
+    fn every_published_default_names_its_publisher_and_source() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(PUBLISHED_DEV_KEYS_JSON).expect("the shared list parses");
+        let values = parsed.get("values").and_then(|v| v.as_array()).expect("the list has values");
+        assert!(!values.is_empty(), "an empty list would make every finding a refusal again");
+        for entry in values {
+            let hash = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+            let publisher = entry.get("publisher").and_then(|v| v.as_str()).unwrap_or("");
+            let source = entry.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+                "every entry is a sha256 in hex, got {hash:?}"
+            );
+            assert!(!publisher.is_empty(), "every entry names the tool that publishes it: {hash:?}");
+            assert!(
+                source.starts_with("http"),
+                "every entry names where its tool publishes it: {hash:?} has {source:?}"
+            );
+            // The file must hold no credential: an entry carrying the value itself would be
+            // the thing this shape exists to avoid.
+            assert!(
+                entry.get("value").is_none(),
+                "the list stores hashes, not values: {hash:?} carries a value"
+            );
+        }
+    }
+
+    #[test]
     fn a_committed_dotenv_is_a_credential() {
         let dir = std::env::temp_dir().join("covenant-dotenv-secret-test");
         let _ = fs::remove_dir_all(&dir);

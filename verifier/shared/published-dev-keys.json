@@ -1,0 +1,110 @@
+{
+  "note": "Values that tools publish as development defaults, stored as sha256 of the value's canonical text. The file holds no credential, so it is public by construction and nothing here can be read back into a key; matching stays exact - hash the candidate, compare to the set. Every entry names the tool that publishes it and the page where that tool prints it, because that is what stops the list rotting and what makes a wrong entry reviewable. A value that cannot name its publisher does not belong here. Adding an entry only ever downgrades a finding to a visible notice; it never makes anything invisible.",
+  "values": [
+    {
+      "sha256": "60a09e4357868c1e9b801052726d061c370429f723db84523ed58ac354f6eb8a",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "095101cf732c298a0ce0320b9de704209cdd8640b70d8fdf4e5be51aa2eb272e",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "bb4978fbe7638de8e6ee13d9a59a5fb047beb0f0ee059fe166541b1f96b6af63",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "f02322197a196ceb746aa52cee2a869abf0fe231c4d6d050a8a5f02c6625a1d4",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "5de22089c247b9b2722ec5c33498e6bc481b1faba85f4da957f8b84679fcf88c",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "59feecfa04eb096ba44eed297e4239fa32d8840cbc1ffb8ff2f7fd8e8e0edd38",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "b69d88ff1ad5834ab1d8ed45f20d72b6ccf3429c9ccc75b93d14ca0ee00dec16",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "b6b9ee08c38f62da71fa150a8ada4a7a09c7d3c4a9f6445e51e5a4b2c6395368",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "be394de37f9d6cf6682434e9f15a4f891eca9b614bf79da2da22a8e48a658fcd",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "dd0102d1cd0c6ac702573e3e7551fc6cec26596b6287348804c1b0f9544b5bf9",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "bc695e76adbd4ba589f63b5522e4cff1617857f6255c87950e52ef51c2d18000",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "f08cf7b46c09669b731db4160bd42c7327126eac2caf35ba299cd92bf086aef4",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "7112de5abbaaf6185c02a8af80086678d3bd7cfae2b692e1f06e07d2bf95f063",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "c9af1927cd58e92d438303f3f1d4b1ed246b01060b2abdbca149d2321a2d04bd",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "9ebbe88c52f8681820a94a6501aa00fa230094dfc40147a908f53538e8cfa3a6",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "9794bae81f0d5dd24f7025d1bfbb9f5541f685d6903a2a0a8267c9c6e57f8487",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "89fdd4bd49fc0e2a4b08d8379d7906d328c871b1399680e16d1008de30b16ed2",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "97bc0c40d645cfaa2f3b3eb6527201816192c0f3056fd4ec191da8c1db901b02",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "609101d4dd3170f57ff777c34aff90d822bb450ad30ef420017137b8625a8c28",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "7d2c370c3a5748fad23c20a93abaa2b19badc0c8a0e7d6336b529170645011c0",
+      "publisher": "hardhat",
+      "source": "https://hardhat.org/hardhat-network/docs/reference#default-accounts - the default accounts `npx hardhat node` prints on every start"
+    },
+    {
+      "sha256": "f79cd64f9cea237897b8133e4b905b361c6f166faa5a1c64c32280938f5b707e",
+      "publisher": "foundry / anvil",
+      "source": "https://book.getfoundry.sh/reference/anvil/ - the default mnemonic `anvil` prints on every start"
+    }
+  ]
+}
