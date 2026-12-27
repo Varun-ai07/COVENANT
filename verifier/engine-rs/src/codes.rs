@@ -197,6 +197,12 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // "`include_str` embeds it" - the Rust macro named in the bind-list comment, not
     // a refusal code.
     "include_str",
+    // "pushed onto `refusals`" - the field name on the result document, named in the
+    // Notice comment to say what the notices are not, not a code.
+    "refusals",
+    // The field the notices moved to, named in the same comment: `notices` is what a
+    // limited run reports and `refusals` is what a declined one reports.
+    "notices",
     // "its own `cc` script satisfies this rule with no compiler at all" - the
     // compiler name in the Makefile rule's residual, not a code.
     "cc",

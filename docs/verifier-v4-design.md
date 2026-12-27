@@ -661,6 +661,14 @@ This is the list the rewrite must not lose. It is derived from the current engin
 | G21 | sandbox environment built from scratch | key leakage into worker code | `env_scrubbed` |
 | G22 | 70-79 unreachable | a verdict flipping on jitter | `band_gap` |
 
+The third column names the code a violation is reported under. Not every code in it
+is a refusal: G16 and the owned-toolchain check report a **notice**, because the run
+judged the tree and only the host was limited. A refusal says the verifier would not
+score a tree; a notice says it scored one it could not fully exercise. They are
+separate fields on the result document - `refusals` and `notices` - so a row that
+was refused can be told from a row that was scored on a limited host, which it could
+not be while both were pushed onto `refusals`.
+
 Two checks keep this list alive. **Guard coverage**: a guard with no case fails the harness, so a new guard must arrive with its fixture. **Guard mutation**: a meta-test removes one guard at a time from the Rust engine and asserts that the harness fails. A harness that cannot detect a deliberately removed guard is not a harness.
 
 ### Two modes, and the delta policy
