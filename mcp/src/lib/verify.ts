@@ -58,7 +58,9 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
-import { dirname, extname, join, posix, resolve, sep } from "path";
+import { dirname, extname, join, posix, resolve, sep,
+  isAbsolute,
+} from "path";
 import { fileURLToPath } from "url";
 import { randomBytes } from "crypto";
 import { parseEvidence } from "./evidence.js";
@@ -879,8 +881,23 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
 
   // ── the tree itself: deliverable hash and live credentials ─
   const deliverableHash = hashTree(dir);
+  // A hardcoded development default is reported, not failed: the tool that ships it
+  // publishes it, so the tree is not leaking a secret, and the row says plainly that the
+  // tree does this. The list is shared with the binary - one file, so the two engines
+  // cannot drift - and adding a value to it only ever downgrades a finding to this
+  // notice, never makes anything invisible.
   const secretFindings = await scanForSecrets(dir, files);
   metrics.secrets = secretFindings.length;
+  // A listed development default is reported in `notices` as well as being an "info"
+  // finding: the same fact in the same field the binary puts it in, so the two documents
+  // can be read the same way.
+  // The same walk the secrets scan uses, not the scorer's file list: the key that
+  // prompted this was in `audit/`, which the scorer's list does not carry, and a notice
+  // that only looks where the score looks is a notice that misses the file.
+  const publishedNotices = publishedDevKeysIn(dir, walkAll(dir)).map((k) => ({
+    code: "published_development_key",
+    detail: `${k.path} hardcodes a development key that ${k.publisher} publishes as a default; it is not a live credential and does not fail the tree, but a reader should know it is there`,
+  }));
 
   // ── execution: install, build, test ───────────────────────
   const plan = await detectPlan(dir, files, options.install !== false);
@@ -1658,6 +1675,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     commands,
     secretFindings,
     briefReview,
+    ...(publishedNotices.length > 0 ? { notices: publishedNotices } : {}),
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
@@ -5820,28 +5838,7 @@ function entropy(s: string): number {
  * class of keys ("starts with 0xac09", "looks like a test key") would accept the
  * next leaked key that happened to look like one, so the list is exact.
  */
-const HARDHAT_DEFAULT_KEYS = new Set<string>([
-  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
-  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
-  "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
-  "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
-  "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",
-  "0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e",
-  "0x4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356",
-  "0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97",
-  "0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6",
-  "0xf214f2b2cd398c806f84e317254e0f0b801d0643303237d97a22a48e01628897",
-  "0x701b615bbdfb9de65240bc28bd21bbc0d996645a3dd57e7b12bc2bdf6f192c82",
-  "0xa267530f49f8280200edf313ee7af6b827f2a8bce2897751d06a843f644967b1",
-  "0x47c99abed3324a2707c28affff1267e45918ec8c3f20b8aa892e8b065d2942dd",
-  "0xc526ee95bf44d8fc405a158bb884d9d1238d99f0612e9f33d006bb0789009aaa",
-  "0x8166f546bab6da521a8369cab06c5d2b9e46670292d85c875ee9ec20e84ffb61",
-  "0xea6c44ac03bff858b476bba40716402b03e41b8e97e276d1baec7c37d42484a0",
-  "0x689af8efa8c651a91ad287602527f3af2fe9f6501a7ac4b061667b5a93e037fd",
-  "0xde9be858da4a475276426320d5e9262ecfc3ba460bfac56360bfa6c4c28b4ee0",
-  "0xdf57089febbacf7ba0bc227dafbffa9fc08a93fdc68e1e42411a14efcf23656e",
-]);
+const HARDHAT_DEFAULT_KEY_HASHES = new Set<string>(publishedDevKeyList().filter((e) => e.publisher.startsWith("hardhat")).map((e) => e.sha256));
 
 function isPlaceholder(value: string): boolean {
   return (
@@ -5913,7 +5910,7 @@ export async function scanForSecrets(dir: string, files: string[]): Promise<Secr
           // A commented-out line is an example, not a live value.
           if (/^\s*(?:\/\/|#|\*)/.test(line)) continue;
         }
-        const knownTestKey = HARDHAT_DEFAULT_KEYS.has(captured.toLowerCase());
+        const knownTestKey = HARDHAT_DEFAULT_KEY_HASHES.has(createHash("sha256").update(captured).digest("hex"));
         findings.push({
           file,
           line: i + 1,
@@ -6114,4 +6111,74 @@ export function resolveReview(taskId: string, approved: boolean): boolean {
   entry.reviewStatus = approved ? "approved" : "rejected";
   saveStore("review_queue", queue);
   return true;
+}
+
+/**
+ * The listed development defaults this tree contains, with the file that holds each.
+ *
+ * The list lives in one file both engines read, so a value added for one is added for
+ * both: the binary used to catch a hardhat key the engine did not, which read as a
+ * divergence on a tree where the two agreed about everything else.
+ */
+function publishedDevKeyList(): { sha256: string; publisher: string; source: string }[] {
+  // Found by walking up from the working directory rather than from this module's URL:
+  // the compiled file is loaded from dist/, and a path derived from its own location
+  // resolves against the build output instead of the repository. Both engines read the
+  // same file, so it has to be found the same way from wherever the engine is run.
+  let listPath = "";
+  let here = process.cwd();
+  for (let up = 0; up < 6; up += 1) {
+    const candidate = join(here, "verifier", "shared", "published-dev-keys.json");
+    if (existsSync(candidate)) {
+      listPath = candidate;
+      break;
+    }
+    here = dirname(here);
+  }
+  if (!listPath) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(listPath, "utf-8")) as {
+      values?: { sha256?: string; publisher?: string; source?: string }[];
+    };
+    return (parsed.values ?? [])
+      .filter((e) => typeof e.sha256 === "string" && e.sha256.length === 64)
+      .map((e) => ({ sha256: e.sha256!, publisher: e.publisher ?? "a tool", source: e.source ?? "" }));
+  } catch {
+    // A list that cannot be read must not turn every finding into a notice.
+    return [];
+  }
+}
+
+function publishedDevKeysIn(dir: string, files: string[]): { value: string; path: string; publisher: string }[] {
+  const entries = publishedDevKeyList();
+  const found: { value: string; path: string; publisher: string }[] = [];
+  const seen = new Set<string>();
+  for (const rel of files) {
+    // The allowlist names the values it permits, so it contains all of them by
+    // construction: a notice per value there would be a notice about the file that says
+    // which values are allowed, the same circularity the secrets scan skips it for.
+    const lowerRel = rel.toLowerCase();
+    if (lowerRel.endsWith(".gitleaks.toml") || lowerRel === "gitleaks.toml") continue;
+    // walkAll answers with paths rooted at the tree; the scorer's own file list is
+    // relative. Both callers use this, so the join has to cope with either.
+    const text = readText(isAbsolute(rel) ? rel : join(dir, rel));
+    if (!text) continue;
+    // Candidates are the line's alphanumeric runs: a key is one run, and hashing it is
+    // exact - no pattern to widen, nothing to false-positive on. A value that is not a
+    // single run (a mnemonic phrase) is not matched this way and stays a plain finding.
+    for (const line of text.split("\n")) {
+      for (const token of line.split(/[^0-9A-Za-z]+/)) {
+        if (token.length < 32) continue;
+        const hash = createHash("sha256").update(token).digest("hex");
+        const entry = entries.find((e) => e.sha256 === hash);
+        // One notice per value, not per file: a tree that hardcodes a development key in
+        // a test helper and in twenty fixtures has done one thing worth reporting.
+        if (entry && !seen.has(hash)) {
+          seen.add(hash);
+          found.push({ value: hash, path: rel, publisher: entry.publisher });
+        }
+      }
+    }
+  }
+  return found;
 }
