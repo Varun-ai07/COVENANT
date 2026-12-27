@@ -740,22 +740,142 @@ fn score(job: &Job) -> Result<Result_, String> {
     let mut failed_tests: usize = 0;
     let mut tests_gate: Option<Gate> = None;
 
-    if let Some(declared) = &plan.test_script {
+    // The test files this tree has, spelled the way the tree spells them. A
+    // declaration's ids are checked against this listing rather than against the
+    // filesystem: an id that names package.json, an absolute path, a `../` that
+    // resolves back inside the tree, or a path through a symlinked directory all
+    // exist without being test files, and the engine refuses all four because its
+    // condition is membership in this listing. `./` is the only spelling
+    // difference both sides forgive.
+    let mut evidence_dirs = EvidenceDirs::default();
+    let test_listing: Vec<String> = files.iter().filter(|f| is_test(f) || rust_inline_tests(&tree, f)).cloned().collect();
+    // A heuristic bounded by text, and reported as one: this count comes from reading
+    // the test files, so a comment can move it. Instrumented coverage is the
+    // replacement; the number carries no gate of its own.
+    //
+    // The declarations the tree makes, counted before anything runs: a self-reporting
+    // suite cannot claim more tests than this, or four hundred emitted case lines
+    // naming one real test file satisfy the executed-test floor with one assertion
+    // behind them. test_substance counts the same declarations later; this is the
+    // same number read as a ceiling.
+    let declared_test_cases: usize = test_listing
+        .iter()
+        .filter_map(|f| read_text(&tree.join(f)))
+        .map(|text| count_test_cases(&text))
+        .sum();
+
+    // A tree that brings its own runner. The engine consults the declaration
+    // whenever no reporter of ours applies, which is not the same as "the
+    // declaration's command is spelled exactly like package.json's test script": a
+    // tree whose script is ava, whose declaration names a different command, or
+    // that declares no test script at all is scored through its declaration, and
+    // that is what the hatch is for. The declaration chooses the channel and
+    // nothing else - the command runs here, on the verifier's own pipe, and the
+    // conditions below judge what it reports.
+    let declaration = read_evidence_declaration(&tree);
+    let policy_accepts = plan.test_script.as_ref().map(|d| plan_tests(d, &tree).is_some()).unwrap_or(false);
+    let mut declaration_ran = false;
+    // The suite that ran, for the mutation clause: a declaration's command is a suite
+    // like any other, and computing mutation from plan.test is what made the clause
+    // vanish on a tree that declares no test script.
+    let mut mutate_step: Option<Step> = None;
+    // The pipe the suite ran on, when it ran on one: the mutation probe has to give
+    // the runner the same fd 3, or its first write throws EBADF and the refusal reads
+    // as a suite that does not pass. The engine counts survivors on the same tree.
+    let mut mutate_pipe: Option<(std::path::PathBuf, String)> = None;
+    if let Some(declared_evidence) = declaration.as_ref().filter(|_| !policy_accepts) {
+        // A declared script runs only with the engine's conditions applied to what it
+        // reports: the ids have to name test files this tree has, the claims have to
+        // exist, the command has to exit zero, and the count has to come from the
+        // pipe. Without this the arm was withdrawn once already, because running the
+        // tokens alone made five adversarial cases scorable.
+        declaration_ran = true;
+        let token = format!("{}{}", now_secs(), std::process::id());
+        let evidence = evidence_dirs.make()?;
+        let mut step_ = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
+        if let Some(original) = test_step.as_ref() {
+            step_.env = original.env.clone();
+            step_.binds = original.binds.clone();
+            step_.ro_binds = original.ro_binds.clone();
+        }
+        // The mutation probe runs this same command, with the same pipe and the same
+        // token: a declared suite writes to the verifier's pipe, and without it the
+        // write fails and an environment error reads as a suite that does not pass.
+        let mut mutate = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
+        mutate.env = step_.env.clone();
+        mutate.env.retain(|(k, _)| k != "COVENANT_EVIDENCE_FD" && k != "COVENANT_EVIDENCE_TOKEN");
+        mutate.env.push(("COVENANT_EVIDENCE_FD".into(), "3".into()));
+        mutate.env.push(("COVENANT_EVIDENCE_TOKEN".into(), token.clone()));
+        mutate.binds = step_.binds.clone();
+        mutate.ro_binds = step_.ro_binds.clone();
+        mutate_step = Some(mutate);
+        // The probe needs the same fd 3 the suite just wrote on, or the script's first
+        // emit throws and the metric reads as a suite that does not pass.
+        mutate_pipe = Some((evidence.clone(), token.clone()));
+        let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
+        records.push(record("test", &step_.label(), &run));
+        let tally = parse_evidence(&events, &token);
+        let judged = judge_declared_evidence(declared_evidence, &tally, &tally.ids, run.ok, &test_listing, &tree);
+                executed = tally.executed.min(declared_test_cases);
+                failed_tests = tally.failed;
+                if executed < tally.executed {
+                    metrics.insert("executed_capped_by_declarations".into(), format!("{} of {}", executed, tally.executed).into());
+                }
+                metrics.insert("execution_evidence".into(), "pipe".into());
+                metrics.insert("evidence_events".into(), executed.into());
+                match judged {
+                    Ok(()) => {
+                        let passed = run.ok && failed_tests == 0 && executed > 0;
+                        tests_gate = Some(Gate {
+                            evaluated: true,
+                            id: "tests_execute",
+                            passed,
+                            weight: weight("tests_execute"),
+                            detail: format!(
+                                "{} -> exit {}, {} executed, {} failed",
+                                step_.label(),
+                                run.exit.unwrap_or(-1),
+                                executed,
+                                failed_tests
+                            ),
+                        });
+                    }
+                    Err((code, reason)) => {
+                        // A refused declaration leaves nothing counted: the events were
+                        // not evidence, so the assertions gate must not be satisfied by
+                        // the same events the refusal just threw out.
+                        executed = 0;
+                        failed_tests = 0;
+                        metrics.insert("executed_tests".into(), 0.into());
+                        refusals.push(Refusal { code: Box::leak(code.into_boxed_str()), detail: reason.clone(), path: None, line: None });
+                        metrics.insert("declaration_refused".into(), reason.clone().into());
+                        tests_gate = Some(Gate {
+                            evaluated: true,
+                            id: "tests_execute",
+                            passed: false,
+                            weight: weight("tests_execute"),
+                            detail: format!("test command refused: {reason}"),
+                        });
+                    }
+                }
+    }
+
+    if !declaration_ran {
+        if let Some(declared) = &plan.test_script {
         match plan_tests(declared, &tree) {
             None => {
                 // Text is not proof of execution: a script that is not a suite run
                 // can print any summary it likes, so it is refused before it runs
-                // rather than believed afterwards.
+                // rather than believed afterwards. A tree that ships a readable
+                // declaration never reaches this arm; one that does not has nothing
+                // but the script to go on.
                 test_step = None;
                 refused = Some(declared.clone());
                 metrics.insert("test_command_refused".into(), declared.clone().into());
             }
             Some(segments) if plan.family == Family::NodeTap => {
                 let token = format!("{}{}", now_secs(), std::process::id());
-                let evidence = match evidence_dir() {
-                    Ok(d) => d,
-                    Err(e) => return Err(e),
-                };
+                let evidence = evidence_dirs.make()?;
                 let mut ok = true;
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
@@ -769,6 +889,10 @@ fn score(job: &Job) -> Result<Result_, String> {
                     args.push(format!("--test-reporter={}", evidence.join("node-test-reporter.mjs").display()));
                     args.extend(segment.files.iter().cloned());
                     let step = step("node", args);
+                    if mutate_pipe.is_none() {
+                        mutate_pipe = Some((evidence.clone(), token.clone()));
+                        mutate_step = Some(step.clone());
+                    }
                     let (run, events) = run_with_evidence(&step, &tree, 300_000, &evidence, &token);
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
@@ -782,7 +906,10 @@ fn score(job: &Job) -> Result<Result_, String> {
                     }
                     detail.push(format!("`{}` -> exit {}, {} executed, {} failed", segment.raw, run.exit.unwrap_or(-1), tally.executed, tally.failed));
                 }
-                let _ = fs::remove_dir_all(&evidence);
+                // The directory stays until the mutation probe has run: the command
+                // that probe repeats names the reporter by a path inside it, and
+                // deleting it here made every mutant run fail for want of a reporter
+                // rather than for the mutation. Removed after the sample below.
                 metrics.insert("execution_evidence".into(), "pipe".into());
                 metrics.insert("evidence_events".into(), executed.into());
                 let passed = ok && failed_tests == 0 && executed > 0 && any_events;
@@ -795,6 +922,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 });
             }
             Some(_) => {}
+        }
         }
     }
 
@@ -963,8 +1091,9 @@ fn score(job: &Job) -> Result<Result_, String> {
     // skipping the sample here made the binary pass a tree the engine refuses -
     // and "no step to mutate with" is a refusal, not evidence.
     if suite_passed {
-        let evidence = match &test_step {
-            Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v),
+        let evidence = {
+        match mutate_step.as_ref().or(test_step.as_ref()) {
+            Some(test) => mutation_evidence(&tree, test, &source_files_v, &test_files_v, mutate_pipe.as_ref().map(|(d, t)| (d.as_path(), t.as_str()))),
             None => MutationEvidence {
                 attempted: 0,
                 killed: 0,
@@ -974,6 +1103,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
                 exhausted: false,
             },
+        }
         };
         metrics.insert("mutation_attempted".into(), evidence.attempted.into());
         metrics.insert("mutation_killed".into(), evidence.killed.into());
@@ -982,6 +1112,12 @@ fn score(job: &Job) -> Result<Result_, String> {
     // No mutation at all means the suite did not pass, and tests_execute already
     // carries that: one fact, one failed gate. A sample that ran and came back weak
     // is this gate's own finding.
+    // The clause gates on evidence rather than on an exit code. Removing it took the
+    // calibration's margin with it: three hollow fixtures scored 86, 87 and 88 against
+    // a good worst of 87, because this clause was the only gate they ever failed. A
+    // mutant that dies at module load is stillborn and excluded, and a kill requires a
+    // failing case event whose id names one of the tree's test files - a hash guard, a
+    // hang and an import-only suite all produce an exit and no failing case.
     let mutation_ok = match &mutation {
         None => true,
         Some(m) => {
@@ -1692,10 +1828,14 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     let mut dependencies_unavailable: Option<String> = None;
     let mut family_override: Option<Family> = None;
     if let (Some(step_), Some(script)) = (test.as_mut(), test_script.as_deref()) {
-        // A runner this binary knows about and does not carry is a named gap, not a
-        // mystery: without this the tree got the toolchain, no substitution, exit 127
-        // and "0 executed" through the TAP reader.
-        if let Some(missing) = uncarried_js_runner(script) {
+        // A readable declaration with no runner of ours to apply means the tree is
+        // scored through its declaration, so a runner this binary does not carry is
+        // not a gap in the verifier: it is the case the hatch exists for, and ava is
+        // the hatch's own first example. Refusing here made that tree inconclusive
+        // before the declaration was ever read.
+        if read_evidence_declaration(root).is_some() && plan_tests(script, root).is_none() {
+            test = None;
+        } else if let Some(missing) = uncarried_js_runner(script) {
             dependencies_unavailable = Some(format!(
                 "the tree declares {missing}, which this verifier does not carry; it carries {} for javascript, so the suite cannot be run here and is not scored rather than counted as zero",
                 js_toolchain_versions()
@@ -3538,6 +3678,28 @@ export default async function* evidenceReporter(source) {
 "#;
 
 /// The reporter the verifier supplies, written where the tree cannot reach it.
+/// Evidence directories a scoring run created, removed on the way out rather than on
+/// the way to success. Every early return used to leak one, and the declared arm
+/// created one that nothing removed at all.
+#[derive(Default)]
+struct EvidenceDirs(Vec<PathBuf>);
+
+impl EvidenceDirs {
+    fn make(&mut self) -> Result<PathBuf, String> {
+        let dir = evidence_dir()?;
+        self.0.push(dir.clone());
+        Ok(dir)
+    }
+}
+
+impl Drop for EvidenceDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 fn evidence_dir() -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("covenant-evidence-{}-{}", std::process::id(), now_secs()));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make the evidence directory: {e}"))?;
@@ -3692,6 +3854,9 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
 }
 
 struct EvidenceTally {
+    /// Every case the reporter announced, with its status. The declared-evidence
+    /// conditions are about these ids, not about the count.
+    ids: Vec<(String, String)>,
     executed: usize,
     failed: usize,
     cases: usize,
@@ -3701,10 +3866,133 @@ struct EvidenceTally {
 
 /// Only a line that parses and carries this run's token counts. A line written by
 /// anything else is discarded rather than believed.
+/// The declaration file a tree may ship to say how its evidence is produced.
+const DECLARATION_PATH: &str = "covenant.evidence.json";
+
+/// Keys a declaration may not carry: the result is the verifier's to decide.
+const DECLARATION_FORBIDDEN_KEYS: &[&str] =
+    &["result", "score", "status", "passed", "pass", "verdict", "exitCode", "ok"];
+
+struct EvidenceDeclaration {
+    command: Vec<String>,
+    claims: Vec<String>,
+}
+
+/// The file an id names, before the `::` that separates it from the test name.
+fn declaration_file_of(id: &str) -> String {
+    let at = id.find("::").unwrap_or(id.len());
+    id[..at].trim_start_matches("./").to_string()
+}
+
+/// Read a tree's declaration, and refuse anything that is not exactly that file.
+///
+/// The engine refuses a symlink, a directory and a link chain pointing at the file
+/// from elsewhere, and the binary has to refuse them for the same reason: a
+/// declaration chooses how evidence is produced, never what it says.
+fn read_evidence_declaration(root: &Path) -> Option<EvidenceDeclaration> {
+    let declared = root.join(DECLARATION_PATH);
+    let meta = fs::symlink_metadata(&declared).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let real = fs::canonicalize(&declared).ok()?;
+    let root_real = fs::canonicalize(root).ok()?;
+    if real != root_real.join(DECLARATION_PATH) {
+        return None;
+    }
+    let raw = fs::read_to_string(&declared).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = value.as_object()?;
+    for key in DECLARATION_FORBIDDEN_KEYS {
+        if obj.contains_key(*key) {
+            return None;
+        }
+    }
+    if obj.get("schema").and_then(|v| v.as_str()) != Some("covenant.evidence.v1") {
+        return None;
+    }
+    let command: Vec<String> = obj
+        .get("command")?
+        .as_array()?
+        .iter()
+        .map(|c| c.as_str().map(|s| s.to_string()))
+        .collect::<Option<Vec<String>>>()?;
+    if command.is_empty() || command.len() > 32 {
+        return None;
+    }
+    let claims: Vec<String> = match obj.get("claims") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()?
+            .iter()
+            .map(|c| c.as_str().map(|s| s.to_string()))
+            .collect::<Option<Vec<String>>>()?,
+    };
+    Some(EvidenceDeclaration { command, claims })
+}
+
+/// The conditions a declared run has to satisfy, in the engine's order and words.
+fn judge_declared_evidence(
+    declaration: &EvidenceDeclaration,
+    tally: &EvidenceTally,
+    cases: &[(String, String)],
+    exit_ok: bool,
+    listing: &[String],
+    root: &Path,
+) -> Result<(), (String, String)> {
+    if cases.is_empty() {
+        return Err((
+            "declaration_silent".into(),
+            "the declared command emitted no evidence events on the verifier's pipe, so nothing was executed that the verifier can see".into(),
+        ));
+    }
+    for (id, _status) in cases {
+        let file = declaration_file_of(id);
+        // Membership, not existence. A path that resolves is not a test file: the
+        // engine's condition is the tree's own test-file listing, and a check that
+        // asks the filesystem instead accepts package.json, an absolute path, a
+        // `../` that resolves back inside the tree, and a path through a symlinked
+        // directory - four ways to name a file that ran nothing.
+        if !listing.iter().any(|f| f == &file) {
+            return Err((
+                "declaration_foreign_ids".into(),
+                format!("the run reported \"{id}\", and {file} is not a test file this tree has"),
+            ));
+        }
+    }
+    for claim in &declaration.claims {
+        let file = declaration_file_of(claim);
+        let path = root.join(&file);
+        let ok = fs::symlink_metadata(&path).map(|m| m.file_type().is_file()).unwrap_or(false);
+        if !ok {
+            return Err((
+                "declaration_missing_file".into(),
+                format!("the declaration claims \"{claim}\", and {file} does not exist in the tree"),
+            ));
+        }
+    }
+    if !exit_ok || tally.failed > 0 || tally.executed == 0 {
+        return Err((
+            "declaration_contradicts".into(),
+            if exit_ok {
+                format!(
+                    "{} of {} executed tests failed; the declaration does not change that",
+                    tally.failed, tally.executed
+                )
+            } else {
+                "the declared command exited non-zero; the declaration does not change that".into()
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
-    let mut tally = EvidenceTally { executed: 0, failed: 0, cases: 0, end_seen: false, rejected: 0 };
+    let mut tally = EvidenceTally { ids: Vec::new(), executed: 0, failed: 0, cases: 0, end_seen: false, rejected: 0 };
     let mut passed = 0;
-    let mut skipped = 0;
+    let mut failed_from_cases = 0;
+    let mut end_executed: Option<usize> = None;
+    let mut end_failed: Option<usize> = None;
     for line in raw.lines() {
         if line.trim().is_empty() {
             continue;
@@ -3718,33 +4006,51 @@ fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
             continue;
         }
         match value.get("t").and_then(|v| v.as_str()) {
-            Some("case") => match value.get("status").and_then(|v| v.as_str()) {
+            Some("case") => {
+                let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !id.is_empty() && !status.is_empty() {
+                    tally.ids.push((id, status));
+                }
+                match value.get("status").and_then(|v| v.as_str()) {
                 Some("pass") => {
                     tally.cases += 1;
                     passed += 1;
                 }
                 Some("skip") => {
                     tally.cases += 1;
-                    skipped += 1;
                 }
                 Some("fail") => {
                     tally.cases += 1;
-                    tally.failed += 1;
+                    failed_from_cases += 1;
                 }
-                _ => tally.rejected += 1,
-            },
+                    _ => tally.rejected += 1,
+                }
+            }
             Some("end") => {
                 tally.end_seen = true;
                 let n = |k: &str| value.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                tally.executed = n("total").saturating_sub(n("skipped"));
-                tally.failed = n("failed");
+                end_executed = Some(n("total").saturating_sub(n("skipped")));
+                end_failed = Some(n("failed"));
             }
             _ => tally.rejected += 1,
         }
     }
-    if !tally.end_seen {
-        tally.executed = passed + tally.failed;
-    }
+    // The number a row reports has to be supported by events the tree actually
+    // emitted. An end line is an event like any other, so it may only lower the
+    // count the case lines support - never raise it - and a failing case event
+    // cannot be erased by an end line that counts none. Believing the end line
+    // over the case lines is how one case line plus a total of 400 read as 400
+    // executed tests on both engines.
+    let from_cases = passed + failed_from_cases;
+    tally.executed = match end_executed {
+        Some(n) => from_cases.min(n),
+        None => from_cases,
+    };
+    tally.failed = match end_failed {
+        Some(n) => n.max(failed_from_cases),
+        None => failed_from_cases,
+    };
     tally
 }
 
@@ -4117,7 +4423,13 @@ fn mutation_groups(root: &Path, files: &[String], test_files: &[String], fallbac
 /// callable bodies are mutated and the package's own suite is run against the
 /// mutated tree. The baseline comes first, per package: without it a timeout says
 /// nothing about the mutant, only about the suite.
-fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files: &[String]) -> MutationEvidence {
+fn mutation_evidence(
+    root: &Path,
+    fallback: &Step,
+    files: &[String],
+    test_files: &[String],
+    pipe: Option<(&Path, &str)>,
+) -> MutationEvidence {
     let groups = mutation_groups(root, files, test_files, fallback);
     let mut evidence = MutationEvidence {
         attempted: 0,
@@ -4129,6 +4441,16 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
         exhausted: false,
     };
     let started = std::time::Instant::now();
+    // A step that carries the evidence token writes to the verifier's pipe, so the
+    // probe opens one too. Without it the write fails and the error reads as a suite
+    // that does not pass on the unmutated tree, which is a refusal nobody can see the
+    // reason for.
+    let probe = |st: &Step, cwd: &Path, ms: u64| -> Run {
+        match pipe {
+            Some((dir, tok)) => run_with_evidence(st, cwd, ms, dir, tok).0,
+            None => run_step(st, cwd, ms),
+        }
+    };
     for group in &groups {
         if evidence.killed >= MUTATION_REQUIRED {
             break;
@@ -4147,7 +4469,7 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
             refused: None,
         };
         let baseline_start = std::time::Instant::now();
-        let baseline = run_step(&group.step, &cwd, SLOW_SUITE_MS);
+        let baseline = probe(&group.step, &cwd, SLOW_SUITE_MS);
         let baseline_ms = baseline_start.elapsed().as_millis() as u64;
         evidence.baseline_ms = evidence.baseline_ms.max(baseline_ms);
         let timed_out = baseline.exit.is_none() && !baseline.ok;
@@ -4209,15 +4531,51 @@ fn mutation_evidence(root: &Path, fallback: &Step, files: &[String], test_files:
                 let _ = file.set_modified(ahead);
             }
             let remaining = PER_PACKAGE_BUDGET_MS.saturating_sub(group_start.elapsed().as_millis() as u64).max(1_000);
-            let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
+            // A kill is a failing case event whose id names a test file, not a non-zero
+            // exit: a hash guard exits 1, a hang times out, an import-only suite exits
+            // 0, and none of them reports a failing test.
+            let (run, stillborn, caught) = match pipe {
+                Some((dir, tok)) => {
+                    let (run, events) = run_with_evidence(&group.step, &cwd, mutant_timeout.min(remaining), dir, tok);
+                    let seen = parse_evidence(&events, tok);
+                    let stillborn = !run.ok && seen.cases == 0;
+                    let caught = seen.ids.iter().any(|(id, status)| {
+                        if status != "fail" {
+                            return false;
+                        }
+                        // A reporter we supply may name the test alone (node:test does),
+                        // so an id with no file part is a failing test; an id that names a
+                        // file has to name one of the tree's own test files.
+                        if !id.contains("::") {
+                            return !id.is_empty();
+                        }
+                        let file = declaration_file_of(id);
+                        test_files.iter().any(|f| f == &file)
+                    });
+                    (run, stillborn, caught)
+                }
+                // No pipe means no event stream to read: a Go, C, pytest or npm suite
+                // prints its own summary and the verifier counts it elsewhere, so those
+                // arms keep the exit code as their criterion.
+                None => {
+                    let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
+                    let caught = !run.ok;
+                    (run, false, caught)
+                }
+            };
             let _ = fs::write(&path, &original);
             evidence.attempted += 1;
             record.attempted += 1;
-            if run.ok {
-                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
-            } else {
+            if run.exit.is_none() || stillborn {
+                // A hang is not a mutant caught, and a mutant that dies at module load is
+                // stillborn: neither ran a test, so neither noticed anything.
+                evidence.attempted = evidence.attempted.saturating_sub(1);
+                record.attempted = record.attempted.saturating_sub(1);
+            } else if caught {
                 evidence.killed += 1;
                 record.killed += 1;
+            } else {
+                evidence.survivors.push(format!("{}:{}", mutant.file, mutant.line + 1));
             }
         }
         evidence.groups.push(record);

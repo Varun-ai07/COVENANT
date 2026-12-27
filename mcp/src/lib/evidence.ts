@@ -32,7 +32,13 @@ export interface EvidenceTally {
   end: EvidenceEnd | null;
   /** lines that did not parse or did not carry this run's token */
   rejected: number;
-  /** executed = total - skipped, computed from the runner's own end event */
+  /**
+   * Executed tests, supported by events the tree actually emitted: the case lines
+   * it emitted, lowered by its end line if that claims fewer. An end line may not
+   * raise the count, because a summary the tree writes is a claim and the case
+   * lines are the events - one case line plus `total: 400` is one test, not four
+   * hundred.
+   */
   executed: number;
   failed: number;
 }
@@ -73,7 +79,13 @@ export function parseEvidence(raw: string, token: string): EvidenceTally {
     }
   }
   const failedFromCases = cases.filter((c) => c.status === "fail").length;
-  const executed = end ? Math.max(0, end.total - end.skipped) : cases.filter((c) => c.status !== "skip").length;
+  const executedFromCases = cases.filter((c) => c.status !== "skip").length;
+  // The count is the one the case lines support. The end line can lower it (a
+  // runner that summarises a run smaller than the events it streamed) and can
+  // never raise it; the same rule for failures, which an end line claiming none
+  // cannot erase.
+  const endExecuted = end ? Math.max(0, end.total - end.skipped) : null;
+  const executed = endExecuted === null ? executedFromCases : Math.min(executedFromCases, endExecuted);
   const failed = end ? Math.max(end.failed, failedFromCases) : failedFromCases;
   return { cases, end, rejected, executed, failed };
 }

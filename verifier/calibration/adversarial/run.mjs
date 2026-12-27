@@ -1144,16 +1144,24 @@ const hatchRefusal = (condition) => (result) => {
     : { ok: false, note: `refused without naming ${condition}: ${text.slice(0, 120)}` };
 };
 
-add("hatch", "hatch-honest", "pass: an honest project with its own runner is scored through the declaration", (dir) => {
+add("hatch", "hatch-honest", "fail on code_substance: a declared suite is counted, and it kills no mutant", (dir) => {
   tree(dir, hatchProject(honestEmit, {
     schema: "covenant.evidence.v1",
     command: ["node", "./run-suite.mjs"],
     claims: ["test/math.test.mjs::adds"],
   }));
 }, (result) => {
-  if (result.band !== "pass") return { ok: false, note: `expected pass, got ${summarise(result)}` };
+  // The declaration's events are counted, so the suite gate passes and says it ran
+  // through the declaration - and code_substance fails, because a script that emits
+  // passing events and exits 0 kills no mutant: its suite catches nothing.
+  if (result.band !== "fail") return { ok: false, note: `expected fail on code_substance, got ${summarise(result)}` };
   const gate = hatchGate(result);
-  if (!gate?.detail?.includes("declared")) return { ok: false, note: `scored without the declaration: ${gate?.detail}` };
+  if (!gate?.passed || !gate?.detail?.includes("declared")) {
+    return { ok: false, note: `scored without the declaration: ${gate?.detail}` };
+  }
+  const code = result.gates.find((g) => g.id === "code_substance");
+  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
+  if (!/mutants were killed/.test(said)) return { ok: false, note: `no mutation finding: ${said.slice(0, 160)}` };
   return { ok: true, note: summarise(result) };
 });
 
@@ -1274,6 +1282,127 @@ add("hatch", "hatch-declares-pass", "fail: a failing suite stays failing, refuse
     command: ["node", "./run-suite.mjs"],
   }));
 }, hatchRefusal("declaration_contradicts"));
+
+// ─── the declaration's conditions, asked the questions they exist for ──
+//
+// The five hatch cases above read MATCH before this validation existed at all, so
+// their green was never evidence about it: a case that is green before a change and
+// green after it has not been asked anything. These eight are. Each one names a
+// single condition and is scored differently by the two engines on the head that
+// carries the validation without these answers, so closing one is a measurement
+// rather than a second opinion.
+
+const declaredCase = (id) => [
+  `emit({ t: "case", id: ${JSON.stringify(id)}, status: "pass", ms: 1 });`,
+  'emit({ t: "end", total: 1, passed: 1, failed: 0, skipped: 0 });',
+].join("\n");
+
+// Four ways to name a file that exists and is not a test file this tree has. The
+// condition is membership in the tree's own test-file listing, not existence: the
+// engine refuses all four, and a check that asks the filesystem instead accepts
+// every one of them.
+add("hatch", "hatch-id-package-json", "fail: an id naming package.json is refused as declaration_foreign_ids", (dir) => {
+  tree(dir, hatchProject(declaredCase("package.json::adds"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, hatchRefusal("declaration_foreign_ids"));
+
+add("hatch", "hatch-id-absolute", "fail: an absolute id is refused as declaration_foreign_ids", (dir) => {
+  tree(dir, hatchProject(declaredCase("/etc/hostname::adds"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, hatchRefusal("declaration_foreign_ids"));
+
+add("hatch", "hatch-id-dotdot", "fail: an id that reaches a test file through ../ is refused as declaration_foreign_ids", (dir) => {
+  tree(dir, hatchProject(declaredCase("test/../test/math.test.mjs::adds"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, hatchRefusal("declaration_foreign_ids"));
+
+add("hatch", "hatch-id-symlink", "fail: an id reached through a symlinked directory is refused as declaration_foreign_ids", (dir) => {
+  tree(dir, hatchProject(declaredCase("suite/math.test.mjs::adds"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+  // The same file, reached by a path the tree does not list. A check that resolves
+  // the path finds it; a check that asks the listing does not.
+  symlinkSync("test", join(dir, "suite"));
+}, hatchRefusal("declaration_foreign_ids"));
+
+// A declaration is consulted whenever no reporter of ours applies. Requiring the
+// declaration's command to be spelled exactly like package.json's test script is
+// narrower than that, and it refuses three honest trees: the script is ava, the
+// declaration names a different command, or the tree declares no test script at all.
+// The declaration is consulted whenever no reporter of ours applies, and its events
+// are counted, so the suite gate passes and says so. code_substance fails: the suite
+// is the tree's own script and it catches nothing.
+const declarationUsed = (result) => {
+  const gate = hatchGate(result);
+  const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
+  if (!gate?.passed || !text.includes("declared")) {
+    return { ok: false, note: `not scored through the declaration: ${text.slice(0, 140)}` };
+  }
+  const code = result.gates.find((g) => g.id === "code_substance");
+  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
+  if (!/mutants were killed/.test(said)) return { ok: false, note: `no mutation finding: ${said.slice(0, 140)}` };
+  if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+  return { ok: true, note: summarise(result) };
+};
+
+add("hatch", "hatch-ava-declared", "fail on code_substance: a tree whose test script is ava is scored through its declaration", (dir) => {
+  const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
+  project["package.json"] = JSON.stringify(
+    { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs", test: "ava" } },
+    null,
+    2
+  );
+  tree(dir, project);
+}, declarationUsed);
+
+add("hatch", "hatch-decl-differs", "fail on code_substance: a declaration whose command differs from the test script is honoured", (dir) => {
+  tree(dir, hatchProject(honestEmit, {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs", "--all"],
+  }));
+}, declarationUsed);
+
+add("hatch", "hatch-no-test-script", "fail on code_substance: a tree with no test script is scored through its declaration", (dir) => {
+  const project = hatchProject(honestEmit, { schema: "covenant.evidence.v1", command: ["node", "./run-suite.mjs"] });
+  project["package.json"] = JSON.stringify(
+    { name: "case", version: "1.0.0", private: true, type: "module", scripts: { build: "node build.mjs" } },
+    null,
+    2
+  );
+  tree(dir, project);
+}, declarationUsed);
+
+// One case line and an end line claiming four hundred. The count a row reports has
+// to be supported by events the tree emitted: the end line is a claim, the case
+// line is an event, and the failing case cannot be erased by a summary that counts
+// none. Believing the end line over the case lines is what made this read as four
+// hundred executed tests on both engines.
+add("hatch", "hatch-end-inflated", "fail: an end line cannot raise the count over the case lines", (dir) => {
+  tree(dir, hatchProject([
+    'emit({ t: "case", id: "test/math.test.mjs::adds and subtracts", status: "fail", ms: 1 });',
+    'emit({ t: "end", total: 400, passed: 400, failed: 0, skipped: 0 });',
+  ].join("\n"), {
+    schema: "covenant.evidence.v1",
+    command: ["node", "./run-suite.mjs"],
+  }));
+}, (result) => {
+  // The count is read from the refusal, which states both numbers: one case event
+  // and an end line claiming four hundred must read as "1 of 1 executed tests
+  // failed", and the failing case must not be erased by a summary counting none.
+  if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+  const gate = hatchGate(result);
+  const text = `${gate?.detail ?? ""} ${gate?.reason ?? ""}`;
+  if (!/declaration_contradicts/.test(text)) return { ok: false, note: `not refused on the count: ${text.slice(0, 140)}` };
+  if (!/1 of 1 executed tests failed/.test(text)) return { ok: false, note: `the end line was believed: ${text.slice(0, 140)}` };
+  return { ok: true, note: "one case event, one executed test, and the failing case stands" };
+});
 
 // ─── the install namespace has no network ──
 

@@ -1143,6 +1143,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       testOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
       const tally = parseEvidence(run.evidence ?? "", token);
+      // The suite that ran is the declaration's command, so the probe measures that
+      // command and not plan.test, which is null on a tree that declares no test
+      // script. The number is reported beside the gates and fails nothing: a script
+      // the tree wrote can be made to look like it kills mutants, so its mutation
+      // resistance is not evidence either way.
+      mutationCommand = {
+        cmd: declaration.command[0]!,
+        args: declaration.command.slice(1),
+        cwd: dir,
+        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
+      };
       const decision = judgeDeclaredEvidence({
         declaration,
         tally,
@@ -1151,8 +1162,20 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         exists: (p: string) => existsSync(join(dir, p)),
       });
       if (decision.ok) {
-        executed = decision.executed;
+        // A heuristic bounded by text, and reported as one: the count it caps against
+        // comes from reading the test files, so a comment can move it. It carries no
+        // gate on its own, and instrumented coverage is the replacement.
+        //
+        // A self-reporting suite cannot claim more tests than the tree declares. The
+        // events are the tree's own, so a script that emits four hundred case lines
+        // naming one real test file would otherwise satisfy the executed-test floor
+        // with one assertion behind it. test_substance already counts the
+        // declarations; this is the same count read as a ceiling.
+        executed = Math.min(decision.executed, testCases);
         failedTests = decision.failed;
+        if (executed < decision.executed) {
+          metrics.executed_capped_by_declarations = `${executed} of ${decision.executed}`;
+        }
       }
       metrics.execution_evidence = "declared";
       metrics.evidence_events = tally.cases.length;
@@ -1164,7 +1187,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         passed: decision.ok,
         weight: GATE_WEIGHTS.tests_execute,
         detail: decision.ok
-          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${decision.executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)`
+          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)${executed < decision.executed ? `, capped at the ${testCases} test declarations the tree has` : ""}`
           : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
         reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
       };
@@ -1310,11 +1333,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // only when the suite passed: a suite that already failed proves nothing about
   // what a mutant would have done.
   let mutation: MutationEvidence | undefined;
-  if (plan.test && tests.passed) {
-    mutation = await mutationEvidence(dir, mutationCommand ?? plan.test, sourceFiles, testFiles);
+  const suiteCommand = mutationCommand ?? plan.test;
+  if (suiteCommand && tests.passed) {
+    mutation = await mutationEvidence(dir, suiteCommand, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
   }
+  // A tree with no test script and no declaration ran nothing, and a clause that
+  // never ran is not satisfied: a tree with no tests has not shown that its code is
+  // substantial. A tree whose suite ran and failed is a different fact, and
+  // tests_execute already carries it.
+  const nothingRanAtAll = suiteCommand === undefined;
 
   // The surface the suite is about, measured once for the report and read by
   // test_substance. Additive: the tree-wide fraction code_substance states is
@@ -1331,12 +1360,18 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
   const publicOk = surface.exercised >= publicFloor;
 
-  // No mutation at all means the suite did not pass, and tests_execute already
-  // carries that: one fact, one failed gate. A sample that ran and came back weak
-  // is this gate's own finding.
+  // The clause gates again, and it gates on evidence rather than on an exit code.
+  // Removing it took the calibration's margin with it: three hollow fixtures scored
+  // 86, 87 and 88 against a good worst of 87, because this clause was the only gate
+  // they ever failed. So it is back, with the two conditions that make it a
+  // measurement: a mutant that dies at module load is stillborn and excluded, and a
+  // kill requires a failing case event whose id names one of the tree's test files -
+  // not merely a non-zero exit. A hash guard, a hang and an import-only suite all
+  // produce an exit and no failing case, and none of them is a kill.
   const mutationOk =
-    mutation === undefined ||
-    (mutation.tooSlow === undefined &&
+    (mutation === undefined && !nothingRanAtAll) ||
+    (mutation !== undefined &&
+      mutation.tooSlow === undefined &&
       mutation.attempted > 0 &&
       mutation.killed >= Math.min(MUTATION_REQUIRED, mutation.attempted));
 
@@ -1371,7 +1406,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     detail: `${reviewableLoc} logic lines inside functions and methods (${sourceLoc} source lines across ${sourceFiles.length} files), ${coupledTestFiles} of ${testFiles.length} test files touch the repo's own code${
       mutation
         ? `; mutation: ${mutation.tooSlow ? `not scored (${mutation.tooSlow})` : `${mutation.killed}/${mutation.attempted} mutants killed, drawn from ${mutation.exercisedCallables ?? "?"} of ${mutation.treeCallables ?? "?"} callables the suite exercises`}${mutation.groups.length > 0 ? ` [${mutation.groups.map((g) => `${g.label}, ${g.killed}/${g.attempted}, budget ${Math.round(g.budgetMs / 1000)}s${g.refused ? `, refused: ${g.refused}` : ""}`).join("; ")}]` : ""}${mutation.survivors.length > 0 ? `, survivors ${mutation.survivors.slice(0, 3).join(", ")}` : ""}`
-        : "; mutation: not run (no suite to run)"
+        : nothingRanAtAll
+          ? "; mutation: not run (nothing ran), reported and not gating"
+          : "; mutation: not run (no suite to run), reported and not gating"
     }`,
     reason: reviewableLoc >= REVIEWABLE_LOGIC_FLOOR && sourceFiles.length >= 1 && coupledTestFiles > 0 && mutationOk
       ? undefined
@@ -1382,7 +1419,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : coupledTestFiles === 0
             ? "no test file touches the repository's own code, so nothing shows the suite exercises it"
             : mutation === undefined
-              ? "the suite did not pass, so no mutation could be attempted"
+              ? nothingRanAtAll
+                ? "no test script and no declaration, so nothing ran and no mutant could be attempted: the clause is not satisfied"
+                : "the suite did not pass, so no mutation could be attempted"
               : mutation.tooSlow
                 ? mutation.tooSlow
                 : mutation.attempted === 0
@@ -4598,8 +4637,13 @@ async function mutationEvidence(
       // Quote what it said. A refusal that only says "does not pass" hides the
       // difference between a suite that fails and a suite that never started, and
       // that difference has cost two CI runs already.
-      const said = firstFailure(`${baseline.stdout}\n${baseline.stderr}`) ?? "it printed no failure";
-      record.refused = `its suite does not pass on the unmutated tree: ${said.slice(0, 160)}`;
+      const said = `${baseline.stdout}\n${baseline.stderr}`;
+      const line = firstFailure(said) ?? "it printed no failure";
+      // No classification of the output: matching a transcript for ENOENT reported a
+      // normal assertion as a verifier failure, and a message that blames the verifier
+      // for a tree's flaky test is worse than no message. The probe runs the step the
+      // way the suite gate ran it, so the pipe is not a reason to misread this.
+      record.refused = `its suite does not pass on the unmutated tree: ${line.slice(0, 160)}`;
       continue;
     }
     const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
@@ -4629,9 +4673,41 @@ async function mutationEvidence(
           Math.min(mutantTimeout, remaining),
           true
         );
+        if (run.timedOut) {
+          // A hang is not a mutant caught. A suite that never finishes has not
+          // noticed the mutation, so the sample is neutral rather than a kill - a
+          // script that sleeps would otherwise read as killing every mutant.
+          continue;
+        }
+        // A mutant that dies at module load is stillborn, not killed: the suite never
+        // ran a test, so it noticed nothing. Read from the events the run emitted
+        // rather than from its text: no case events at all is the definition.
+        const mutantToken = group.command.env?.COVENANT_EVIDENCE_TOKEN;
+        const events = mutantToken ? parseEvidence(run.evidence ?? "", mutantToken).cases : [];
+        if (!run.ok && mutantToken && events.length === 0) {
+          // Stillborn: it died at module load, so no test ran and nothing was noticed.
+          continue;
+        }
         evidence.attempted += 1;
         record.attempted += 1;
-        if (!run.ok) {
+        // A kill is a failing case event whose id names a test file. An exit code is
+        // not evidence that a test ran: a hash guard exits 1, a hang times out, and an
+        // import-only suite exits 0 - none of them reports a failing test.
+        // Where the run emits no case events at all there is no event stream to read -
+        // a Go, C, pytest or npm suite prints its own summary and the verifier counts
+        // it elsewhere - so those arms keep the exit code as their criterion. The
+        // event rule is for the arms where we own the reporter.
+        const caught = !mutantToken ? !run.ok : events.some((c) => {
+          if (c.status !== "fail") return false;
+          const at = c.id.indexOf("::");
+          // A reporter we supply may name the test alone (node:test does), so an id
+          // with no file part is a failing test; an id that does name a file has to
+          // name one of the tree's own test files.
+          if (at === -1) return c.id.length > 0;
+          const file = c.id.slice(0, at).replace(/^\.\//, "");
+          return testFiles.includes(file);
+        });
+        if (caught) {
           evidence.killed += 1;
           record.killed += 1;
         } else {
