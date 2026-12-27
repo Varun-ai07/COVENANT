@@ -13,6 +13,27 @@ name: Corpus compare
 # clause is marked not evaluated, and this tree fails test_substance on its own
 # numbers, so it does not exercise that clause. The corpus compare is what holds it.
 #
+# Where it runs, and what green means here.
+#
+# It runs on a push to main, because a merge is the only event that can put a
+# divergence on main, and one run per merge is affordable: the concurrency group
+# below cancels an older run on the same ref, and the run that survives measures a
+# tree containing every earlier merge, so a cancelled intermediate run is not a
+# hole in the coverage.
+#
+# The rule that goes with the trigger: main is not green until a corpus run on the
+# merge commit has completed green. A cancelled run counts as neither green nor
+# red - if the last run on main is cancelled and nothing superseded it, dispatch
+# one. Before this trigger existed, every corpus run on main was a hand dispatch,
+# so "main is green" meant "CI is green" and the gate had not seen the merge.
+#
+# A merge that only touches prose cannot move a score, so `paths-ignore` skips
+# documentation. The list is deliberately short and it is the whole exclusion: a
+# gate that fires on a README is a gate people learn to skip, and a longer list is
+# a gate that misses the change that mattered. It never runs on a PR branch - the
+# pull_request trigger below is for a label, not for a push - so the queue does not
+# fill with work nobody is waiting on.
+#
 # Not per-PR, and the cost is measured rather than assumed:
 #   - every case listCases() returns (74 today, and the gate below reads that
 #     live count rather than this line), two materialised trees each, both
@@ -28,6 +49,11 @@ name: Corpus compare
 # fast subset to put in ci.yml today. What runs there instead is the recorded
 # golden parity: 29 cases, minutes.
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   schedule:
     # Nightly. A divergence found here is a day old at worst, and by definition it
     # is one the golden does not cover, so nothing else is looking for it.
