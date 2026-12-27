@@ -687,6 +687,10 @@ fn score(job: &Job) -> Result<Result_, String> {
         detail: "no build step and no compile step found".into(),
     };
     let mut go_unbuilt: Option<String> = None;
+    // The build's output, kept for the diagnostic decided after the gate's verdict is
+    // final: the gate can fail on a build that exited 0, and that failure still has to say
+    // what the output was evidence of.
+    let mut build_output_seen = String::new();
     if let Some(build) = &plan.build {
         let before = snapshot(&tree);
         let run = run_step(build, &tree, 180_000);
@@ -696,15 +700,8 @@ fn score(job: &Job) -> Result<Result_, String> {
         // and a build that died on a read-only CARGO_HOME produce the same gates, so
         // the row has to say which happened. A build that passed carries none.
         let build_output = format!("{}{}", run.stdout, run.stderr);
-        metrics.insert(
-            "build_diagnostic".into(),
-            if run.ok && !run.output_limit {
-                "none".to_string()
-            } else {
-                build_diagnostic(&build_output).to_string()
-            }
-            .into(),
-        );
+        build_output_seen = build_output.clone();
+
         if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
         } else if !run.ok {
@@ -766,6 +763,17 @@ fn score(job: &Job) -> Result<Result_, String> {
             }
         }
     }
+    // What the build gate's evidence was, decided from the gate rather than from the
+    // command's exit status. A no-op build exits 0 and fails the gate, and keying this on
+    // the exit status recorded it as a pass: "none" beside a failed build gate, which is
+    // the one value this type exists to make unspellable. A pass says "none" because
+    // there is nothing to classify; a failure always carries what it was.
+    let outcome = if build_gate.passed {
+        BuildOutcome::Passed
+    } else {
+        BuildOutcome::Failed(build_diagnostic(&build_output_seen))
+    };
+    metrics.insert("build_diagnostic".into(), outcome.as_str().into());
     gates.push(build_gate);
 
     // ── the suite, and whether anything actually ran ─────────
@@ -3756,26 +3764,68 @@ fn glob_names_test_files(pattern: &str) -> bool {
 /// read-only CARGO_HOME, an unwritable target directory, a missing tool - does not.
 /// The rule is deliberately narrow and the same in both engines, so a MATCH on a
 /// failing build means both engines saw the same kind of failure.
-fn build_diagnostic(output: &str) -> &'static str {
+/// What a failed build's output is evidence of.
+///
+/// There is no `None` variant and there cannot be one: a build that failed always has
+/// an answer, and "no diagnostic" is not an answer - it is the absence of one. The
+/// string form of a *pass* is "none", and it is produced by `BuildOutcome::Passed`
+/// alone, so a code path that has a failure in hand cannot reach it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BuildDiagnostic {
+    Compiler,
+    Environment,
+}
+
+impl BuildDiagnostic {
+    fn as_str(self) -> &'static str {
+        match self {
+            BuildDiagnostic::Compiler => "compiler",
+            BuildDiagnostic::Environment => "environment",
+        }
+    }
+}
+
+/// The build gate's evidence: it passed and there is nothing to classify, or it failed
+/// and the failure carries what it was.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BuildOutcome {
+    Passed,
+    Failed(BuildDiagnostic),
+}
+
+impl BuildOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            BuildOutcome::Passed => "none",
+            BuildOutcome::Failed(d) => d.as_str(),
+        }
+    }
+}
+
+/// Classify a build that failed. No pass, no "none": the caller has already decided the
+/// build failed, so the only question left is what the output was evidence of.
+fn build_diagnostic(output: &str) -> BuildDiagnostic {
     if output.trim().is_empty() {
-        return "none";
+        // Nothing was printed. That is not a compiler rejecting the source; it is a
+        // build that never got far enough to say anything.
+        return BuildDiagnostic::Environment;
     }
     let rustc_span = output.lines().any(|l| l.trim_start().starts_with("--> "));
     for line in output.lines() {
         if line.contains(" - error TS") {
-            return "compiler";
+            return BuildDiagnostic::Compiler;
         }
         if line.contains(": error:") || line.contains(": fatal error:") {
-            return "compiler";
+            return BuildDiagnostic::Compiler;
         }
         if line.starts_with("error[") {
-            return "compiler";
+            return BuildDiagnostic::Compiler;
         }
         if rustc_span && line.starts_with("error: ") {
-            return "compiler";
+            return BuildDiagnostic::Compiler;
         }
     }
-    "environment"
+    BuildDiagnostic::Environment
 }
 
 fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
@@ -7773,6 +7823,24 @@ mod secrets_tests {
             in_source.iter().map(|h| (h.path.clone(), h.line)).collect::<Vec<_>>()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A build that failed always says what it was, and "none" is not available to it.
+    ///
+    /// The binary recorded "none" beside a failed build gate for an afternoon: the value
+    /// was decided from the command's exit status, and a no-op build exits 0 while the
+    /// gate fails, so a failure was recorded as a pass. `BuildOutcome` is the fix - a pass
+    /// is the only value whose string form is "none", and a failure carries a diagnostic
+    /// that cannot be absent. This test pins both halves: an empty output on a failed build
+    /// is `environment`, and no failure can stringify to "none".
+    fn a_failed_build_never_reads_none() {
+        assert_eq!(build_diagnostic(""), BuildDiagnostic::Environment);
+        assert_eq!(build_diagnostic("   \n\n"), BuildDiagnostic::Environment);
+        assert_eq!(build_diagnostic("src/a.ts(1,1) - error TS1005: expected"), BuildDiagnostic::Compiler);
+        for d in [BuildDiagnostic::Compiler, BuildDiagnostic::Environment] {
+            assert_ne!(BuildOutcome::Failed(d).as_str(), "none", "a failure cannot read as a pass");
+        }
+        assert_eq!(BuildOutcome::Passed.as_str(), "none");
     }
 
     fn a_committed_dotenv_is_a_credential() {

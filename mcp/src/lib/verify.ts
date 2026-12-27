@@ -1085,7 +1085,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       // rust-broken-build reads the same gates whether rustc rejected the source or
       // the build died on a read-only CARGO_HOME. A build that passed carries none,
       // because there is nothing to discriminate.
-      metrics.build_diagnostic = passed ? "none" : buildDiagnostic(buildOutput);
+      // A pass says "none" because there is nothing to classify; a failure carries what
+      // it was. Written as one value so a failure cannot be recorded as a pass.
+      const buildOutcome: { passed: true } | { passed: false; diagnostic: BuildDiagnostic } = passed
+        ? { passed: true }
+        : { passed: false, diagnostic: buildDiagnostic(buildOutput) };
+      metrics.build_diagnostic = buildOutcome.passed ? "none" : buildOutcome.diagnostic;
       build = {
         id: "build",
         passed,
@@ -3332,8 +3337,23 @@ function noopBuildScript(dir: string): string | null {
  * The rule is deliberately narrow and the same in both engines, so a MATCH on a
  * failing build means both engines saw the same kind of failure.
  */
-function buildDiagnostic(output: string): "compiler" | "environment" | "none" {
-  if (!output.trim()) return "none";
+/**
+ * What a failed build's output is evidence of.
+ *
+ * The return type has no "none" and cannot: a build that failed always has an answer,
+ * and "no diagnostic" is not one - it is the absence of one. The string "none" is
+ * produced for a *pass* at the one call site that knows the build passed, so a code path
+ * holding a failure cannot reach it. That is the whole point of the type: the binary
+ * said "none" for a failed build for an afternoon because the wrong value was spellable.
+ */
+type BuildDiagnostic = "compiler" | "environment";
+
+function buildDiagnostic(output: string): BuildDiagnostic {
+  if (!output.trim()) {
+    // Nothing was printed. That is not a compiler rejecting the source; it is a build
+    // that never got far enough to say anything.
+    return "environment";
+  }
   const lines = output.split("\n");
   const rustcSpan = lines.some((l) => l.trimStart().startsWith("--> "));
   for (const line of lines) {
