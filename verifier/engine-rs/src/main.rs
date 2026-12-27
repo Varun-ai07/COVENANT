@@ -4006,6 +4006,85 @@ fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
 /// A chain is fine when every command in it runs a suite. What is refused is a
 /// chain with a segment that is not a suite run, because then the numbers could
 /// be the project's own.
+/// Every workspace package in the tree, by the name its own manifest declares.
+///
+/// npm resolves `--workspace <name>` through the workspace globs in the root manifest, so a
+/// resolver that means to run a workspace's own script has to resolve the same way: read
+/// the globs, expand them to directories, read each one's package.json for its name, and
+/// answer by name. Nothing is guessed from a directory name - a package's name is what its
+/// manifest says, and `@scope/pkg` living in `packages/pkg` is the ordinary case.
+///
+/// The globs are the two shapes npm documents: a directory (`packages/a`) and a wildcard
+/// over one level (`packages/*`). A deeper wildcard is not expanded, and a caller that
+/// needs one gets no answer rather than a wrong one.
+fn workspace_packages(root: &Path) -> Vec<(String, String)> {
+    let manifest = match std::fs::read_to_string(root.join("package.json")) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let json: serde_json::Value = match serde_json::from_str(&manifest) {
+        Ok(json) => json,
+        Err(_) => return Vec::new(),
+    };
+    let patterns: Vec<String> = match json.get("workspaces") {
+        Some(serde_json::Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        Some(serde_json::Value::Object(map)) => map
+            .get("packages")
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut dirs: Vec<String> = Vec::new();
+    for pattern in patterns {
+        if let Some(parent) = pattern.strip_suffix("/*") {
+            if let Ok(entries) = std::fs::read_dir(root.join(parent)) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            dirs.push(format!("{parent}/{name}"));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if root.join(&pattern).is_dir() {
+            dirs.push(pattern);
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for dir in dirs {
+        let text = match std::fs::read_to_string(root.join(&dir).join("package.json")) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let json: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(json) => json,
+            Err(_) => continue,
+        };
+        if let Some(name) = json.get("name").and_then(|v| v.as_str()) {
+            out.push((name.to_string(), dir));
+        }
+    }
+    out
+}
+
+/// The script a workspace declares for a name, as it is written in that workspace.
+///
+/// One hop, read and not followed: the caller decides whether the script is a runner it
+/// can drive or a name that points at another script, which is the difference between
+/// running a suite and chasing a chain.
+fn workspace_script(root: &Path, workspace: &str, script: &str) -> Option<(String, String)> {
+    let (_, dir) = workspace_packages(root).into_iter().find(|(name, _)| name == workspace)?;
+    let text = std::fs::read_to_string(root.join(&dir).join("package.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let body = json.get("scripts")?.get(script)?.as_str()?.to_string();
+    Some((dir, body))
+}
+
 fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     let segments: Vec<String> = script
         .split("&&")
@@ -9081,5 +9160,58 @@ mod accessor_name_tests {
             callable_names("const default = 1;\n", "src/m.js").is_empty(),
             "an identifier named default is still refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_resolver_tests {
+    use super::*;
+    use std::fs;
+
+    /// A workspace resolves by the name its own manifest declares, not by its directory.
+    ///
+    /// npm resolves `--workspace <name>` through the globs in the root manifest, and the name
+    /// is whatever the workspace's package.json says: `@scope/a` living in `packages/a` is
+    /// the ordinary case, and a resolver that matched directory names would miss it. The
+    /// script is read from that workspace and returned with the directory it lives in, so
+    /// the caller can run it there with its own reporter.
+    #[test]
+    fn a_workspace_resolves_by_its_manifest_name() {
+        let root = std::env::temp_dir().join(format!("covenant-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("cli")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","cli"],"scripts":{"test":"npm run test --workspace @scope/a"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("cli/package.json"), r#"{"name":"the-cli","scripts":{"test":"vitest run"}}"#).unwrap();
+
+        let packages = workspace_packages(&root);
+        assert_eq!(
+            packages,
+            // In directory order, which is what makes the answer stable.
+            vec![
+                ("the-cli".to_string(), "cli".to_string()),
+                ("@scope/a".to_string(), "packages/a".to_string()),
+            ],
+            "both glob shapes resolve, and each workspace is named by its own manifest"
+        );
+
+        assert_eq!(
+            workspace_script(&root, "@scope/a", "test"),
+            Some(("packages/a".to_string(), "node --test".to_string())),
+            "the script is read from the workspace it belongs to, with the directory to run it in"
+        );
+        assert_eq!(workspace_script(&root, "no-such-workspace", "test"), None, "an unknown workspace is not guessed at");
+        assert_eq!(workspace_script(&root, "@scope/a", "build"), None, "a script the workspace does not declare is absent");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
