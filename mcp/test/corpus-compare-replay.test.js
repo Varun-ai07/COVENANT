@@ -23,6 +23,14 @@ const test = (name, fn) => nodeTest(name, async () => { await fn(); });
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const SCRIPT = join(ROOT, "verifier", "conformance", "corpus-compare.mjs");
+/**
+ * The row schema the script writes today. A fixture that claims a row from an older
+ * schema is not replayed, which is the point of versioning it - a row recorded before a
+ * compared field existed is not evidence about the comparison that has it. So this
+ * fixture tracks the current version, and bumping the schema means changing this line,
+ * deliberately, rather than leaving a test that replays rows the gate would re-measure.
+ */
+const CURRENT_SCHEMA = 3;
 function run(home, args) {
     return execFileSync("node", [SCRIPT, ...args], {
         cwd: ROOT,
@@ -37,7 +45,7 @@ test("a replayed row says when it was recorded and at which commit", () => {
         const work = join(home, ".covenant-conformance", "corpus");
         mkdirSync(work, { recursive: true });
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
-            schema: 2,
+            schema: CURRENT_SCHEMA,
             case: "c-public-surface-unread",
             same: false,
             engine: { score: 30, band: "fail", failed: ["code_substance", "test_substance"] },
@@ -60,7 +68,7 @@ test("--fresh measures the case again and says every row is from this run", () =
         const work = join(home, ".covenant-conformance", "corpus");
         mkdirSync(work, { recursive: true });
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
-            schema: 2,
+            schema: CURRENT_SCHEMA,
             case: "c-public-surface-unread",
             same: false,
             engine: { score: 30, band: "fail", failed: ["code_substance"] },
@@ -99,7 +107,7 @@ test("a replayed row with no recorded commit says so, not \"a different commit\"
         const work = join(home, ".covenant-conformance", "corpus");
         mkdirSync(work, { recursive: true });
         writeFileSync(join(work, "corpus-compare.jsonl"), JSON.stringify({
-            schema: 2,
+            schema: CURRENT_SCHEMA,
             case: "c-public-surface-unread",
             same: false,
             engine: { score: 30, band: "fail", failed: [] },
