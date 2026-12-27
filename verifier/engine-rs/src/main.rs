@@ -740,43 +740,48 @@ fn score(job: &Job) -> Result<Result_, String> {
     let mut failed_tests: usize = 0;
     let mut tests_gate: Option<Gate> = None;
 
-    if let Some(declared) = &plan.test_script {
-        match plan_tests(declared, &tree) {
-            None if declared_evidence_applies(declared, &tree) => {
-                // A declared script that the command policy would refuse on its own
-                // is executed when the tree declares it and the declaration is
-                // readable - and then only with the conditions applied to what it
-                // reports. Without the conditions this arm was withdrawn once already.
-                
-                // A declared script runs only with the engine's conditions applied to
-                // what it reports: the ids have to name test files this tree has, the
-                // claims have to exist, the command has to exit zero, and the count
-                // has to come from the pipe. Without this the arm was withdrawn once
-                // already, because running the tokens alone made five adversarial
-                // cases scorable.
-                let token = format!("{}{}", now_secs(), std::process::id());
-                let evidence = match evidence_dir() {
-                    Ok(d) => d,
-                    Err(e) => return Err(e),
-                };
-                let tokens: Vec<String> = declared.split_whitespace().map(|t| t.to_string()).collect();
-                let mut step_ = step(&tokens[0], tokens[1..].to_vec());
-                if let Some(original) = test_step.as_ref() {
-                    step_.env = original.env.clone();
-                    step_.binds = original.binds.clone();
-                    step_.ro_binds = original.ro_binds.clone();
-                }
-                let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
-                records.push(record("test", &step_.label(), &run));
-                let tally = parse_evidence(&events, &token);
-                let declaration = read_evidence_declaration(&tree);
-                let judged = match &declaration {
-                    Some(d) => judge_declared_evidence(d, &tally, &tally.ids, run.ok, &tree),
-                    None => Err((
-                        "declaration_invalid".to_string(),
-                        "the tree declares a script but no readable declaration, so the verifier cannot say how its evidence is produced".to_string(),
-                    )),
-                };
+    // The test files this tree has, spelled the way the tree spells them. A
+    // declaration's ids are checked against this listing rather than against the
+    // filesystem: an id that names package.json, an absolute path, a `../` that
+    // resolves back inside the tree, or a path through a symlinked directory all
+    // exist without being test files, and the engine refuses all four because its
+    // condition is membership in this listing. `./` is the only spelling
+    // difference both sides forgive.
+    let test_listing: Vec<String> = files.iter().filter(|f| is_test(f) || rust_inline_tests(&tree, f)).cloned().collect();
+
+    // A tree that brings its own runner. The engine consults the declaration
+    // whenever no reporter of ours applies, which is not the same as "the
+    // declaration's command is spelled exactly like package.json's test script": a
+    // tree whose script is ava, whose declaration names a different command, or
+    // that declares no test script at all is scored through its declaration, and
+    // that is what the hatch is for. The declaration chooses the channel and
+    // nothing else - the command runs here, on the verifier's own pipe, and the
+    // conditions below judge what it reports.
+    let declaration = read_evidence_declaration(&tree);
+    let policy_accepts = plan.test_script.as_ref().map(|d| plan_tests(d, &tree).is_some()).unwrap_or(false);
+    let mut declaration_ran = false;
+    if let Some(declared_evidence) = declaration.as_ref().filter(|_| !policy_accepts) {
+        // A declared script runs only with the engine's conditions applied to what it
+        // reports: the ids have to name test files this tree has, the claims have to
+        // exist, the command has to exit zero, and the count has to come from the
+        // pipe. Without this the arm was withdrawn once already, because running the
+        // tokens alone made five adversarial cases scorable.
+        declaration_ran = true;
+        let token = format!("{}{}", now_secs(), std::process::id());
+        let evidence = match evidence_dir() {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        let mut step_ = step(&declared_evidence.command[0], declared_evidence.command[1..].to_vec());
+        if let Some(original) = test_step.as_ref() {
+            step_.env = original.env.clone();
+            step_.binds = original.binds.clone();
+            step_.ro_binds = original.ro_binds.clone();
+        }
+        let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
+        records.push(record("test", &step_.label(), &run));
+        let tally = parse_evidence(&events, &token);
+        let judged = judge_declared_evidence(declared_evidence, &tally, &tally.ids, run.ok, &test_listing, &tree);
                 executed = tally.executed;
                 failed_tests = tally.failed;
                 metrics.insert("execution_evidence".into(), "pipe".into());
@@ -816,12 +821,17 @@ fn score(job: &Job) -> Result<Result_, String> {
                         });
                     }
                 }
-            
-            }
+    }
+
+    if !declaration_ran {
+        if let Some(declared) = &plan.test_script {
+        match plan_tests(declared, &tree) {
             None => {
                 // Text is not proof of execution: a script that is not a suite run
                 // can print any summary it likes, so it is refused before it runs
-                // rather than believed afterwards.
+                // rather than believed afterwards. A tree that ships a readable
+                // declaration never reaches this arm; one that does not has nothing
+                // but the script to go on.
                 test_step = None;
                 refused = Some(declared.clone());
                 metrics.insert("test_command_refused".into(), declared.clone().into());
@@ -871,6 +881,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                 });
             }
             Some(_) => {}
+        }
         }
     }
 
@@ -1768,10 +1779,14 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     let mut dependencies_unavailable: Option<String> = None;
     let mut family_override: Option<Family> = None;
     if let (Some(step_), Some(script)) = (test.as_mut(), test_script.as_deref()) {
-        // A runner this binary knows about and does not carry is a named gap, not a
-        // mystery: without this the tree got the toolchain, no substitution, exit 127
-        // and "0 executed" through the TAP reader.
-        if let Some(missing) = uncarried_js_runner(script) {
+        // A readable declaration with no runner of ours to apply means the tree is
+        // scored through its declaration, so a runner this binary does not carry is
+        // not a gap in the verifier: it is the case the hatch exists for, and ava is
+        // the hatch's own first example. Refusing here made that tree inconclusive
+        // before the declaration was ever read.
+        if read_evidence_declaration(root).is_some() && plan_tests(script, root).is_none() {
+            test = None;
+        } else if let Some(missing) = uncarried_js_runner(script) {
             dependencies_unavailable = Some(format!(
                 "the tree declares {missing}, which this verifier does not carry; it carries {} for javascript, so the suite cannot be run here and is not scored rather than counted as zero",
                 js_toolchain_versions()
@@ -3780,22 +3795,6 @@ struct EvidenceTally {
 
 /// Only a line that parses and carries this run's token counts. A line written by
 /// anything else is discarded rather than believed.
-/// Whether the tree declares this exact command in a readable declaration, and the
-/// command is a runtime pointed at one of the tree's own scripts.
-fn declared_evidence_applies(declared: &str, root: &Path) -> bool {
-    let Some(declaration) = read_evidence_declaration(root) else { return false };
-    if declaration.command.join(" ") != declared.trim() {
-        return false;
-    }
-    let tokens: Vec<&str> = declared.split_whitespace().filter(|t| !t.is_empty()).collect();
-    let Some(first) = tokens.first() else { return false };
-    if !RUNTIME_TOKENS.contains(first) {
-        return false;
-    }
-    let files: Vec<&str> = tokens[1..].iter().copied().filter(|t| !t.starts_with('-')).collect();
-    files.len() == 1 && root.join(files[0].trim_start_matches("./")).is_file()
-}
-
 /// The declaration file a tree may ship to say how its evidence is produced.
 const DECLARATION_PATH: &str = "covenant.evidence.json";
 
@@ -3867,6 +3866,7 @@ fn judge_declared_evidence(
     tally: &EvidenceTally,
     cases: &[(String, String)],
     exit_ok: bool,
+    listing: &[String],
     root: &Path,
 ) -> Result<(), (String, String)> {
     if cases.is_empty() {
@@ -3877,9 +3877,12 @@ fn judge_declared_evidence(
     }
     for (id, _status) in cases {
         let file = declaration_file_of(id);
-        let path = root.join(&file);
-        let ok = fs::symlink_metadata(&path).map(|m| m.file_type().is_file()).unwrap_or(false);
-        if !ok {
+        // Membership, not existence. A path that resolves is not a test file: the
+        // engine's condition is the tree's own test-file listing, and a check that
+        // asks the filesystem instead accepts package.json, an absolute path, a
+        // `../` that resolves back inside the tree, and a path through a symlinked
+        // directory - four ways to name a file that ran nothing.
+        if !listing.iter().any(|f| f == &file) {
             return Err((
                 "declaration_foreign_ids".into(),
                 format!("the run reported \"{id}\", and {file} is not a test file this tree has"),
@@ -3916,7 +3919,9 @@ fn judge_declared_evidence(
 fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
     let mut tally = EvidenceTally { ids: Vec::new(), executed: 0, failed: 0, cases: 0, end_seen: false, rejected: 0 };
     let mut passed = 0;
-    let mut skipped = 0;
+    let mut failed_from_cases = 0;
+    let mut end_executed: Option<usize> = None;
+    let mut end_failed: Option<usize> = None;
     for line in raw.lines() {
         if line.trim().is_empty() {
             continue;
@@ -3943,11 +3948,10 @@ fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
                 }
                 Some("skip") => {
                     tally.cases += 1;
-                    skipped += 1;
                 }
                 Some("fail") => {
                     tally.cases += 1;
-                    tally.failed += 1;
+                    failed_from_cases += 1;
                 }
                     _ => tally.rejected += 1,
                 }
@@ -3955,15 +3959,27 @@ fn parse_evidence(raw: &str, token: &str) -> EvidenceTally {
             Some("end") => {
                 tally.end_seen = true;
                 let n = |k: &str| value.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                tally.executed = n("total").saturating_sub(n("skipped"));
-                tally.failed = n("failed");
+                end_executed = Some(n("total").saturating_sub(n("skipped")));
+                end_failed = Some(n("failed"));
             }
             _ => tally.rejected += 1,
         }
     }
-    if !tally.end_seen {
-        tally.executed = passed + tally.failed;
-    }
+    // The number a row reports has to be supported by events the tree actually
+    // emitted. An end line is an event like any other, so it may only lower the
+    // count the case lines support - never raise it - and a failing case event
+    // cannot be erased by an end line that counts none. Believing the end line
+    // over the case lines is how one case line plus a total of 400 read as 400
+    // executed tests on both engines.
+    let from_cases = passed + failed_from_cases;
+    tally.executed = match end_executed {
+        Some(n) => from_cases.min(n),
+        None => from_cases,
+    };
+    tally.failed = match end_failed {
+        Some(n) => n.max(failed_from_cases),
+        None => failed_from_cases,
+    };
     tally
 }
 
