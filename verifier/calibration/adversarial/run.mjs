@@ -2011,7 +2011,7 @@ add("secrets", "history-only", "missed, and that is a documented limit: only the
 
 // ── Honest repositories that must not fail ──
 
-const remote = (id, url, commit, expected) => {
+const remote = (id, url, commit, expected, opts = {}) => {
   add("honest", id, expected, (dir) => {
     rmSync(dir, { recursive: true, force: true });
     execFileSync("git", ["clone", "--quiet", "--depth", "1", url, dir], { stdio: "pipe" });
@@ -2019,13 +2019,21 @@ const remote = (id, url, commit, expected) => {
       execFileSync("git", ["-C", dir, "fetch", "--quiet", "--depth", "1", "origin", commit], { stdio: "pipe" });
       execFileSync("git", ["-C", dir, "checkout", "--quiet", commit], { stdio: "pipe" });
     }
+    // A case's tree must not carry another case's material. The calibration
+    // fixtures include broken-deliverable and planted-secret, whose planted
+    // credentials are the evidence the secrets gate exists to find; cloned into
+    // this case they make its band a statement about the secrets gate rather
+    // than about the workspace chain the case is here to exercise.
+    for (const rel of opts.prune ?? []) rmSync(join(dir, rel), { recursive: true, force: true });
   }, mustPass, { install: true, clone: true });
 };
 
 remote("go-gin", "https://github.com/gin-gonic/gin", null, "pass: Go, in-package tests");
 remote("python-click", "https://github.com/pallets/click", null, "pass: Python, pytest");
 remote("typescript-zod", "https://github.com/colinhacks/zod", null, "pass: TypeScript, vitest");
-remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo");
+remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo", {
+  prune: ["verifier/calibration/fixtures"],
+});
 
 // ─── materialisation API ────────────────────────────────────
 //
