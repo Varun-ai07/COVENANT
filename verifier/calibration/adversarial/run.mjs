@@ -2191,6 +2191,17 @@ remote("python-click", "https://github.com/pallets/click", null, "pass: Python, 
 remote("typescript-zod", "https://github.com/colinhacks/zod", null, "pass: TypeScript, vitest");
 remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo", {
   prune: ["verifier/calibration/fixtures"],
+  // The dependency-free reading: does the tree build with nothing installed. The
+  // workspace chain is measured by the sibling case below, which installs first.
+  install: false,
+});
+// The same tree, scored in the mode where its workspaces can actually run. The
+// install:false case above is the dependency-free reading: it answers whether the tree
+// builds without its dependencies, which is a different question from whether its
+// workspaces' suites run and how many cases they run. One row cannot be both, and a row
+// that did not install must never be read as one that installed and chose not to use it.
+remote("monorepo-covenant-installed", ROOT, null, "pass: npm workspaces monorepo, dependencies installed", {
+  prune: ["verifier/calibration/fixtures"],
 });
 
 // ─── materialisation API ────────────────────────────────────
@@ -2201,6 +2212,17 @@ remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo", {
 //
 //   node -e 'import("./verifier/calibration/adversarial/run.mjs").then(m => console.log(m.listCases()))'
 //   node -e 'import("./verifier/calibration/adversarial/run.mjs").then(m => m.materialiseCase("build-is-a-stamp", "/tmp/case"))'
+
+/**
+ * The cases scored with their dependencies present, in both harnesses.
+ *
+ * The expectation run and the comparison must agree about a case, or a case can be green
+ * on its expectation and never measured that way in its row. One list, read by both: the
+ * comparison imports it from here rather than keeping its own copy.
+ */
+export function installModeCases() {
+  return new Set(["monorepo-covenant-installed"]);
+}
 
 /** Every case, in the order the matrix runs them. */
 export function listCases() {
@@ -2308,6 +2330,10 @@ for (const c of selected) {
     if (!c.opts?.clone) materialiseCase(c.id, dir);
     const result = c.opts?.skipScore
       ? null
+      // The expectation run measures each case as it declares itself, which is how every
+      // golden in the tree was recorded. The comparison measures the narrower list until
+      // the twenty-two deferred cases are switched on together - the two are not the same
+      // instrument, and this comment is the record of that until they are.
       : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;

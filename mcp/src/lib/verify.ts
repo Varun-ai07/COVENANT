@@ -1331,6 +1331,74 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
         reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
       };
+    } else if (plan.workspaceSuites?.length) {
+      // A workspace chain is one suite per workspace, each with its own runner, so it is
+      // run as such: the reporter that workspace's script calls for, in that workspace's
+      // directory, counts summed. Running the chain as one npm command reads whichever
+      // summary reaches stdout first and credits the tree with that much of its suite.
+      const lines: string[] = [];
+      const refusedSuites: string[] = [];
+      let anyOk = true;
+      for (const suite of plan.workspaceSuites) {
+        const suiteDir = join(dir, suite.dir);
+        if (suite.script.startsWith("refused:")) {
+          const named = suite.script.slice("refused:".length);
+          refusedSuites.push(suite.name);
+          lines.push(`${suite.name}: runs \`${named}\`, which names another script, and this verifier follows one hop; named here rather than counted`);
+          continue;
+        }
+        const suitePlan: Plan = {
+          ...plan,
+          family: nodeFamily(suite.script),
+          test: { cmd: "npm", args: ["test"], cwd: suiteDir },
+          testScript: suite.script,
+        };
+        const kind = reporterFor(suitePlan);
+        if (!kind) {
+          refusedSuites.push(suite.name);
+          lines.push(`${suite.name}: runs \`${suite.script}\`, and the verifier has no reporter it can attach to that runner; named here rather than read as zero`);
+          continue;
+        }
+        const suiteToken = randomBytes(16).toString("hex");
+        const command = await evidenceCommand(suitePlan, kind, suiteToken);
+        const run = await runIsolatedAsync(command.cmd, command.args, {
+          cwd: command.cwd,
+          timeoutMs: TEST_TIMEOUT_MS,
+          ...(command.binds ? { extraBinds: command.binds } : {}),
+          ...(command.roBinds ? { extraRoBinds: command.roBinds } : {}),
+          evidence: true,
+          ...(command.env ? { env: command.env } : {}),
+        });
+        commands.push(commandEvidence("test", command, run));
+        const tally = parseEvidence(run.evidence ?? "", suiteToken);
+        executed += tally.executed;
+        failedTests += tally.failed;
+        if (!run.ok) anyOk = false;
+        const said = !run.ok && (run.stderr.trim() || run.stdout.trim())
+          ? `, said: ${(run.stderr.trim() || run.stdout.trim()).slice(-300).replace(/\n/g, " ")}`
+          : "";
+        lines.push(`${suite.name}: ${suite.script} -> exit ${run.exitCode}, ${tally.executed} executed, ${tally.failed} failed${said}`);
+      }
+      metrics.executed_tests = executed;
+      metrics.failed_tests = failedTests;
+      metrics.execution_evidence = "pipe";
+      metrics.workspace_suites = plan.workspaceSuites.length;
+      if (refusedSuites.length > 0) metrics.workspace_suites_named = refusedSuites.join(", ");
+      const ran = executed > 0;
+      const passed = anyOk && failedTests === 0 && ran;
+      tests = {
+        id: "tests_execute",
+        passed,
+        weight: GATE_WEIGHTS.tests_execute,
+        detail: lines.join("; "),
+        reason: passed
+          ? undefined
+          : !ran
+            ? "no workspace suite executed a single test"
+            : failedTests > 0
+              ? `${failedTests} executed tests failed across the workspace chain`
+              : "a workspace suite did not exit 0",
+      };
     } else if (plan.test) {
       // Execution is proven by a file our own invocation of the runner wrote,
       // outside the tree. stdout is a claim; the reporter file is evidence.
@@ -1497,8 +1565,16 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // satisfy a gate whose whole job is to ask whether the suite exercises the code.
   const surfaceUnmeasured = surface.unread.length > 0;
   if (surfaceUnmeasured) metrics.public_surface_unread = surface.unread.join(",");
+  if (surface.files === 0 || surface.total === 0) metrics.public_surface_absent = true;
+  // A denominator of zero is not a satisfied fraction: `0 >= min(FLOOR, 0)` is true,
+  // which made "the suite reaches every callable the tree offers" out of "the tree
+  // offers nothing to reach". The binary carried the same expression and the same
+  // vacuous pass.
   const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
-  const publicOk = surface.exercised >= publicFloor;
+  const publicOk = surface.total > 0 && surface.exercised >= publicFloor;
+  // A tree with nothing to exercise is a state, not a pass and not a failure: the
+  // clause cannot be judged, and the row says so by name.
+  const surfaceAbsent = surface.files === 0 || surface.total === 0;
 
   // The clause gates again, and it gates on evidence rather than on an exit code.
   // Removing it took the calibration's margin with it: three hollow fixtures scored
@@ -1586,7 +1662,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     emptyRatio <= 0.2 &&
     testCases >= EXECUTED_TEST_FLOOR &&
     couplingRatio >= 0.5;
-  const substance = testSubstanceOutcome(surfaceUnmeasured, restOk, publicOk);
+  const substance = testSubstanceOutcome(surfaceUnmeasured || surfaceAbsent, restOk, publicOk || surfaceAbsent);
+  // The refusal belongs to the case where the clause is the only thing between the tree
+  // and a pass, which is the binary's condition. Filing it on every tree with no surface
+  // made eleven corpus rows differ: the binary stays silent when something else already
+  // failed, and the two documents described one state in two shapes.
+  const surfaceAbsentBlocker = substance.evaluated === false && surfaceAbsent;
   gates.push({
     id: "test_substance",
     ...(substance.evaluated === false ? { evaluated: false } : {}),
@@ -1600,6 +1681,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : ""
     }`,
     reason: (() => {
+      if (substance.evaluated === false && surfaceAbsent)
+        return "the tree exposes no public callable, so the clause is not evaluated (public_surface_absent)";
       if (substance.evaluated === false)
         return `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the clause is not evaluated (public_surface_not_measured)`;
       if (testFiles.length === 0) return "no test files anywhere in the tree";
@@ -1704,6 +1787,14 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   } else if (unmeasuredRefusal) {
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
+  } else if (surfaceAbsentBlocker && gates.every((g) => g.passed || g.evaluated === false)) {
+    // The binary's rule, and it is the whole point of the state: a gate that could not be
+    // judged does not fail the tree. Without this branch the engine read the same tree as
+    // 35/fail where the binary read 45/inconclusive - the words matched and the band did
+    // not, which is the divergence the corpus is here to catch and it caught this one
+    // only because the reviewer read both.
+    band = "inconclusive";
+    score = INCONCLUSIVE_SCORE;
   } else if (gatesPassed) {
     band = "pass";
     score = Math.max(PASS_BAND_MIN, Math.min(100, PASS_BAND_MIN + Math.round(signalTotal)));
@@ -1771,9 +1862,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
-    ...(surfaceUnmeasured || ruleRefusals.length > 0
+    ...(surfaceUnmeasured || surfaceAbsentBlocker || ruleRefusals.length > 0
       ? {
           refusals: [
+            ...(surfaceAbsentBlocker
+              ? [
+                  {
+                    code: "public_surface_absent",
+                    detail: "the tree exposes no public callable, so whether the suite reaches its surface cannot be judged; the clauses that can be judged were",
+                  },
+                ]
+              : []),
             ...(surfaceUnmeasured
               ? [
                   {
@@ -1926,6 +2025,15 @@ interface Plan {
   testScript?: string;
   /** A test command the plan could not resolve, with the reason it could not. */
   testRefusal?: string;
+  /**
+   * The suites a workspace chain names, resolved into the workspace each one runs in.
+   *
+   * `npm run test --workspace a && npm run test --workspace b` is two suites in two
+   * directories with two runners, and running it as one npm command reads whichever
+   * summary happens to appear on stdout. Each entry is one workspace's own script, and
+   * the run executes them one at a time with the reporter that script calls for.
+   */
+  workspaceSuites?: { name: string; dir: string; script: string }[];
 }
 
 /**
@@ -2619,6 +2727,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
     .sort()
     .slice(0, 200);
 
+  const workspaceSuites = resolveWorkspaceChain(testScript ? (root?.scripts?.test ?? "") : "", dir, files);
   const resolved = resolveOneHop(
     (root?.scripts ?? undefined) as Record<string, string> | undefined,
     root?.scripts?.test
@@ -2627,6 +2736,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
     ecosystem: "node",
     family: nodeFamily(resolved.script ?? root?.scripts?.test ?? ""),
     testScript: resolved.script ?? root?.scripts?.test ?? "",
+    ...(workspaceSuites ? { workspaceSuites } : {}),
     ...(resolved.refusal ? { testRefusal: resolved.refusal } : {}),
     install,
     build: buildScript
@@ -2645,6 +2755,46 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
         : null,
     test: testScript ? { cmd: "npm", args: ["test"], cwd: dir } : null,
   };
+}
+
+/**
+ * A root test script that runs its workspaces one by one, resolved into the suites it
+ * names. `undefined` means the script is not a pure workspace chain and the caller keeps
+ * its single-command behaviour: a mixed script is not half-resolved.
+ */
+function resolveWorkspaceChain(
+  script: string,
+  dir: string,
+  files: string[]
+): { name: string; dir: string; script: string }[] | undefined {
+  const raw = script.trim();
+  if (!raw.includes("--workspace") && !/\s-w\s/.test(raw)) return undefined;
+  const parts = raw.split(/&&|\|\||;/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return undefined;
+  const manifests = files
+    .filter((f) => f.endsWith("package.json") && f.split("/").length <= 3 && !f.startsWith("node_modules/"))
+    .map((f) => ({ rel: f, pkg: readPackageJson(join(dir, f)) }));
+  const out: { name: string; dir: string; script: string }[] = [];
+  for (const part of parts) {
+    const m = part.match(/^npm\s+(?:run\s+)?([A-Za-z0-9:_.-]+)\s+(?:--workspace[=\s]+|-w\s+)(\S+)$/);
+    if (!m) return undefined;
+    const [, scriptName, workspaceName] = m as unknown as [string, string, string];
+    const found = manifests.find((entry) => (entry.pkg as { name?: string } | null)?.name === workspaceName);
+    if (!found) return undefined;
+    const body = found.pkg?.scripts?.[scriptName];
+    if (typeof body !== "string" || body.trim() === "") return undefined;
+    const trimmed = body.trim();
+    // One hop, the same rule as the single-script resolver: a workspace script that
+    // names another script is refused rather than chased, and the refusal is per
+    // workspace so the others in the chain still count.
+    if (/^npm\s+(run\s+)?/.test(trimmed)) {
+      out.push({ name: workspaceName, dir: dirname(found.rel), script: `refused:${trimmed}` });
+      continue;
+    }
+    out.push({ name: workspaceName, dir: dirname(found.rel), script: trimmed });
+  }
+  if (!out.some((suite) => !suite.script.startsWith("refused:"))) return undefined;
+  return out;
 }
 
 /** Which runner the declared test script drives, so its output can be read. */

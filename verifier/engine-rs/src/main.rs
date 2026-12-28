@@ -1025,13 +1025,167 @@ fn score(job: &Job) -> Result<Result_, String> {
                 refused = Some(declared.clone());
                 metrics.insert("test_command_refused".into(), declared.clone().into());
             }
-            Some(segments) if plan.family == Family::NodeTap => {
+            // A segment that resolved into a workspace is a suite the plan could not name
+            // at plan time - the family was decided from the root script, which was a
+            // workspace command, and `names_a_js_runner` cannot read a script it has not
+            // resolved yet. The resolution already decided each segment is a runner this
+            // binary recognises, so the node branch is the one that can run them.
+            Some(segments) if plan.family == Family::NodeTap || segments.iter().any(|s| s.dir.is_some()) => {
                 let token = format!("{}{}", now_secs(), std::process::id());
                 let evidence = evidence_dirs.make()?;
                 let mut ok = true;
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
                 for segment in &segments {
+                    if let Some(why) = &segment.refused {
+                        // Named, not counted, and not silently dropped: the row says which
+                        // workspace it could not follow and the count comes from the rest.
+                        metrics.insert("test_runner_refused".into(), segment.raw.clone().into());
+                        detail.push(format!("`{}` -> {}", segment.raw, why));
+                        continue;
+                    }
+                    // A segment that resolved into a workspace runs there: the package's own
+                    // script expects its own directory, and a runner pointed at the tree root
+                    // would find no suite and count zero, which is the defect this closes.
+                    let segment_tree = match &segment.dir {
+                        Some(dir) => tree.join(dir),
+                        None => tree.clone(),
+                    };
+                    // A workspace suite is the workspace's own runner, in the workspace's
+                    // own directory. vitest is read from its JSON report, which the verifier
+                    // appends to the tree's own arguments rather than replacing them.
+                    if segment.dir.is_some() && !runs_node_test(&segment.raw) {
+                        let words: Vec<&str> = segment.raw.split_whitespace().collect();
+                        if words.iter().any(|w| *w == "vitest") {
+                            // npm hoists: the runner is usually in the tree's root
+                            // node_modules even when the workspace is the one that declares
+                            // it, so the workspace is looked in first and the root second.
+                            let mut runner = "vitest".to_string();
+                            for candidate in [
+                                segment_tree.join("node_modules").join(".bin").join("vitest"),
+                                tree.join("node_modules").join(".bin").join("vitest"),
+                            ] {
+                                if candidate.exists() {
+                                    runner = candidate.to_string_lossy().to_string();
+                                    break;
+                                }
+                            }
+                            if runner == "vitest" {
+                                if let Ok(dir) = js_toolchain() {
+                                    let candidate = dir.join("node_modules").join(".bin").join("vitest");
+                                    if candidate.exists() {
+                                        runner = candidate.to_string_lossy().to_string();
+                                    }
+                                }
+                            }
+                            let mut args: Vec<String> = Vec::new();
+                            let mut after = false;
+                            for w in &words {
+                                if *w == "vitest" {
+                                    after = true;
+                                    continue;
+                                }
+                                if after {
+                                    args.push((*w).to_string());
+                                }
+                            }
+                            if args.first().map(|a| a.as_str()) != Some("run") {
+                                args.insert(0, "run".into());
+                            }
+                            args.push("--reporter=json".into());
+                            // The sandbox starts with an empty environment, so the runner's
+                            // own shebang cannot find node: the entry point is resolved and
+                            // handed to node explicitly.
+                            let entry = fs::canonicalize(&runner).unwrap_or_else(|_| std::path::PathBuf::from(&runner));
+                            let mut node_args = vec![entry.to_string_lossy().to_string()];
+                            node_args.extend(args.iter().cloned());
+                            // The sandbox is rooted at the whole tree and the workspace is
+                            // entered from inside it. Rooting it at the workspace cut the rest
+                            // of the repository away: a workspace that imports a sibling package
+                            // through its hoisted link, or reads a fixture at the repository
+                            // root, failed with "cannot find package" and ENOENT - a suite
+                            // reported as failing because the sandbox was smaller than the tree.
+                            let mut cmdline = format!("cd '{}' && exec '{}'", segment_tree.display(), entry.display());
+                            for a in &args {
+                                cmdline.push(' ');
+                                cmdline.push_str(a);
+                            }
+                            let step = step("sh", vec!["-c".into(), cmdline]);
+                            let (run, _events) =
+                                run_with_evidence(&step, &tree, 300_000, &evidence, &token);
+                            records.push(record("test", &step.label(), &run));
+                            let (ws_executed, ws_failed) = tally_vitest_json(&run.stdout);
+                            executed += ws_executed;
+                            failed_tests += ws_failed;
+                            // A vitest JSON report is the count itself, so a segment that
+                            // counted is a segment that proved its suite ran: leaving this
+                            // false made a nine-case suite read as executed with no evidence.
+                            if ws_executed > 0 {
+                                any_events = true;
+                            }
+                            if !run.ok {
+                                ok = false;
+                            }
+                            // A workspace suite that fails inside the sandbox has to be
+                            // diagnosable from the artifact: the hand run and this run differ
+                            // in the environment, and the only way to see how is the runner's
+                            // own message, carried on the row.
+                            let why = if run.ok {
+                                String::new()
+                            } else {
+                                let said = format!("{}{}", run.stderr.trim(), run.stdout.trim());
+                                let snippet: String = said.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+                                if snippet.is_empty() {
+                                    ", no output".to_string()
+                                } else {
+                                    format!(", said: {}", snippet.replace('\n', " "))
+                                }
+                            };
+                            detail.push(format!(
+                                "`{}` -> exit {}, {} executed, {} failed{}",
+                                segment.raw,
+                                run.exit.unwrap_or(-1),
+                                ws_executed,
+                                ws_failed,
+                                why
+                            ));
+                            continue;
+                        }
+                        // A runner this binary cannot read is refused by name rather than run
+                        // and counted as zero: an absence must not read as a measurement.
+                        let runner = words.first().copied().unwrap_or("").to_string();
+                        let dir = segment.dir.clone().unwrap_or_default();
+                        let refusal = format!(
+                            "the workspace {dir} runs `{runner}`, and this verifier has no reporter it can attach to {runner}, so it cannot count that suite; the row says so rather than reading zero executed"
+                        );
+                        metrics.insert("test_runner_unavailable".into(), runner.clone().into());
+                        metrics.insert("test_runner_workspace".into(), dir.clone().into());
+                        let gate = Gate {
+                            evaluated: true,
+                            id: "tests_execute",
+                            passed: false,
+                            weight: weight("tests_execute"),
+                            detail: refusal.clone(),
+                        };
+                        gates.push(gate);
+                        return Ok(finish(
+                            job,
+                            &tree,
+                            "",
+                            Band::Inconclusive,
+                            INCONCLUSIVE_SCORE,
+                            gates,
+                            Vec::new(),
+                            vec![Refusal {
+                                code: "runner_reporter_unavailable",
+                                detail: refusal,
+                                path: None,
+                                line: None,
+                            }],
+                            Vec::new(),
+                            metrics,
+                        ));
+                    }
                     let mut args: Vec<String> = segment.flags.clone();
                     args.push("--test".into());
                     // The reporter has to precede the files: node treats everything
@@ -1045,7 +1199,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                         mutate_pipe = Some((evidence.clone(), token.clone()));
                         mutate_step = Some(step.clone());
                     }
-                    let (run, events) = run_with_evidence(&step, &tree, 300_000, &evidence, &token);
+                    let (run, events) = run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
                     if tally.cases > 0 || tally.end_seen {
@@ -1195,7 +1349,11 @@ fn score(job: &Job) -> Result<Result_, String> {
     let reviewable_loc = callable_logic_lines(&tree, &source_files_v);
     // The surface the suite is about: measured once, read by test_substance and
     // stated in the detail of both gates that talk about coverage.
-    let surface = public_surface(&tree, &files, &test_files_v);
+    // The surface is what the tree offers, not what its tests offer: the engine hands
+    // this the source files, and handing it every file let a tree with no source at all
+    // count its test file's own export as the surface it exposes, so the same tree read
+    // public_surface_absent in one engine and a satisfied clause in the other.
+    let surface = public_surface(&tree, &source_files_v, &test_files_v);
     let (exercised_callables, tree_callables) = callable_surface(&tree, &files, &test_files_v);
     let public_ok = surface_ok(surface.exercised, surface.total);
     // A file in a language this measure does not read makes the count a partial
@@ -1204,6 +1362,10 @@ fn score(job: &Job) -> Result<Result_, String> {
     // 0 and satisfy a gate whose whole job is to ask whether the suite exercises
     // the code.
     let surface_unmeasured = !surface.unread.is_empty();
+    if surface_absent(&surface) {
+        // Recoverable without knowing to look at public_callables == 0.
+        metrics.insert("public_surface_absent".into(), serde_json::Value::Bool(true));
+    }
     if surface_unmeasured {
         metrics.insert("public_surface_unread".into(), surface.unread.join(",").into());
         refusals.push(Refusal {
@@ -1301,15 +1463,27 @@ fn score(job: &Job) -> Result<Result_, String> {
     // clause itself - adding the unread file's callables can only raise the
     // denominator, so a fraction already below the floor is decided, not ambiguous.
     let unread_only_blocker = surface_unmeasured && rest_ok && public_ok;
+    // A tree with nothing to exercise has not demonstrated a usable surface, and it has
+    // not failed to either: the clause cannot be judged, so the gate says so by name
+    // instead of passing on an empty denominator.
+    let absent_only_blocker = surface_absent(&surface) && rest_ok && !surface_unmeasured;
+    if absent_only_blocker {
+        refusals.push(Refusal {
+            code: "public_surface_absent",
+            detail: "the tree exposes no public callable, so whether the suite reaches its surface cannot be judged; the clauses that can be judged were".into(),
+            path: None,
+            line: None,
+        });
+    }
     gates.push(Gate {
-        evaluated: !unread_only_blocker,
+        evaluated: !unread_only_blocker && !absent_only_blocker,
         id: "test_substance",
         // The public surface is part of what this gate is for. A suite that names
         // two callables of forty is exercised in name only, and this gate is where
         // that is refused; the tree-wide fraction code_substance states cannot
         // carry the rule, because it counts private helpers and control-flow
         // keywords and so cannot fall as low as a thin surface should.
-        passed: rest_ok && public_ok && !unread_only_blocker,
+        passed: rest_ok && public_ok && !unread_only_blocker && !absent_only_blocker,
         weight: weight("test_substance"),
         detail: test_substance_detail(test_files, empty_files, test_cases, coupled_files, &surface),
     });
@@ -2642,14 +2816,13 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     let mut venv_failure: Option<String> = None;
     if allow_install && !venv.join("bin/python").exists() {
         let made_dir = fs::create_dir_all(&venv).is_ok();
-        let made_venv = made_dir
-            && std::process::Command::new("python3")
-                .arg("-m")
-                .arg("venv")
-                .arg(&venv)
-                .output()
-                .map(|out| out.status.success())
-                .unwrap_or(false);
+        // A venv command that hangs blocks the binary with no way out; the engine gives
+        // it 120 seconds and this gives it the same, so a hung python3 on this host is a
+        // named refusal rather than a run that never returns.
+        let made_venv = made_dir && run_host_with_timeout(
+            std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv),
+            std::time::Duration::from_secs(120),
+        );
         if !made_venv || !venv.join("bin/python").exists() {
             venv_failure = Some(format!(
                 "a python virtualenv could not be created on this host (python3 -m venv {} did not produce an interpreter), so nothing could be installed for it here, including the pytest this verifier runs the suite with",
@@ -3655,6 +3828,14 @@ struct Segment {
     /// The files the suite was pointed at, after glob expansion.
     files: Vec<String>,
     raw: String,
+    /// The directory to run in, relative to the tree, when the segment resolved into a
+    /// workspace package. `None` is the tree itself, which is every segment that did not
+    /// name a workspace.
+    dir: Option<String>,
+    /// Why this segment is not counted, when the resolution named it instead of dropping it.
+    /// A chain with one unfollowable part still has the parts that can be run, and refusing
+    /// the whole command would report a passing tree as a tree with no suite at all.
+    refused: Option<String>,
 }
 
 fn is_test_file(rel: &str) -> bool {
@@ -3733,7 +3914,7 @@ fn parse_node_test(segment: &str) -> Segment {
         files.push(t.to_string());
         i += 1;
     }
-    Segment { flags, files, raw: segment.to_string() }
+    Segment { flags, files, raw: segment.to_string(), dir: None, refused: None }
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {
@@ -4006,6 +4187,126 @@ fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
 /// A chain is fine when every command in it runs a suite. What is refused is a
 /// chain with a segment that is not a suite run, because then the numbers could
 /// be the project's own.
+/// Every workspace package in the tree, by the name its own manifest declares.
+///
+/// npm resolves `--workspace <name>` through the workspace globs in the root manifest, so a
+/// resolver that means to run a workspace's own script has to resolve the same way: read
+/// the globs, expand them to directories, read each one's package.json for its name, and
+/// answer by name. Nothing is guessed from a directory name - a package's name is what its
+/// manifest says, and `@scope/pkg` living in `packages/pkg` is the ordinary case.
+///
+/// The globs are the two shapes npm documents: a directory (`packages/a`) and a wildcard
+/// over one level (`packages/*`). A deeper wildcard is not expanded, and a caller that
+/// needs one gets no answer rather than a wrong one.
+fn workspace_packages(root: &Path) -> Vec<(String, String)> {
+    let manifest = match std::fs::read_to_string(root.join("package.json")) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let json: serde_json::Value = match serde_json::from_str(&manifest) {
+        Ok(json) => json,
+        Err(_) => return Vec::new(),
+    };
+    let patterns: Vec<String> = match json.get("workspaces") {
+        Some(serde_json::Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        Some(serde_json::Value::Object(map)) => map
+            .get("packages")
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut dirs: Vec<String> = Vec::new();
+    for pattern in patterns {
+        if let Some(parent) = pattern.strip_suffix("/*") {
+            if let Ok(entries) = std::fs::read_dir(root.join(parent)) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            dirs.push(format!("{parent}/{name}"));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if root.join(&pattern).is_dir() {
+            dirs.push(pattern);
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for dir in dirs {
+        let text = match std::fs::read_to_string(root.join(&dir).join("package.json")) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let json: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(json) => json,
+            Err(_) => continue,
+        };
+        if let Some(name) = json.get("name").and_then(|v| v.as_str()) {
+            out.push((name.to_string(), dir));
+        }
+    }
+    out
+}
+
+/// The script a workspace declares for a name, as it is written in that workspace.
+///
+/// One hop, read and not followed: the caller decides whether the script is a runner it
+/// can drive or a name that points at another script, which is the difference between
+/// running a suite and chasing a chain.
+fn workspace_script(root: &Path, workspace: &str, script: &str) -> Option<(String, String)> {
+    let (_, dir) = workspace_packages(root).into_iter().find(|(name, _)| name == workspace)?;
+    let text = std::fs::read_to_string(root.join(&dir).join("package.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let body = json.get("scripts")?.get(script)?.as_str()?.to_string();
+    Some((dir, body))
+}
+
+/// Whether a resolved segment is one this binary can run with its own reporter.
+///
+/// Only node's own test runner qualifies today: the evidence pipe is a node reporter, and a
+/// workspace script naming vitest or jest needs a reporter for that runner, which is a
+/// separate piece of work with its own number to prove it.
+fn runs_node_test(segment: &str) -> bool {
+    let first = segment.split_whitespace().next().unwrap_or("");
+    first == "node" && segment.contains("--test")
+}
+
+/// The workspace a test command names, and the script that workspace would run.
+///
+/// `npm run test --workspace X`, `npm run test -w X` and `npm run test --workspace=X` all
+/// mean the same thing, and the caller needs the directory and the script body to decide
+/// whether it can drive it. Anything else - a plain `npm test`, a runner command - is not a
+/// workspace command and is answered with `None` so the caller keeps its current reading.
+fn workspace_command(segment: &str, root: &Path) -> Option<(String, String)> {
+    let tokens: Vec<&str> = segment.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let at = tokens.iter().position(|t| *t == "npm")?;
+    let rest = &tokens[at..];
+    if rest.len() < 4 || rest[1] != "run" {
+        return None;
+    }
+    let script = rest[2];
+    let mut name: Option<String> = None;
+    let mut i = 3;
+    while i < rest.len() {
+        if rest[i] == "--workspace" || rest[i] == "-w" {
+            name = rest.get(i + 1).map(|s| s.to_string());
+            break;
+        }
+        if let Some(value) = rest[i].strip_prefix("--workspace=") {
+            name = Some(value.to_string());
+            break;
+        }
+        i += 1;
+    }
+    let name = name?;
+    workspace_script(root, &name, script)
+}
+
 fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     let segments: Vec<String> = script
         .split("&&")
@@ -4025,9 +4326,61 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     }
     let mut out = Vec::new();
     for s in &segments {
+        // A command that names a workspace is a chain, not a suite: npm would run that
+        // package's own script, which may be a runner we can drive or another name to
+        // follow. Resolving it here is what lets a monorepo be measured instead of counted
+        // as zero.
+        if let Some((dir, body)) = workspace_command(s, root) {
+            let workspace_root = root.join(&dir);
+            // A workspace script is often a chain - `npm run build && vitest run` is the
+            // common shape. The build half is the build gate's business; the segments that
+            // run tests are the suite, and each runs in the workspace with our reporter.
+            let mut found = false;
+            for part in body.split("&&").flat_map(|p| p.split("||")).flat_map(|p| p.split(';')) {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                if part.starts_with("npm run ") || part.starts_with("npm test") {
+                    // Two hops: a script that names another script is a chain, and the hop
+                    // that would resolve it is the one this refuses. The refusal is named on
+                    // the segment rather than ending the whole command: the other workspaces
+                    // in the chain are still suites that can be counted.
+                    out.push(Segment {
+                        flags: Vec::new(),
+                        files: Vec::new(),
+                        raw: part.to_string(),
+                        dir: Some(dir.clone()),
+                        refused: Some(format!(
+                            "the workspace {dir} runs `{part}`, which names another script, and this verifier follows one hop; that suite is named here rather than counted"
+                        )),
+                    });
+                    found = true;
+                    continue;
+                }
+                if !segment_runs_tests(part, &workspace_root) {
+                    // A build or a setup step in the chain, not a suite.
+                    continue;
+                }
+                let parsed = parse_node_test(part);
+                let files = expand_globs(&workspace_root, &parsed.files);
+                out.push(Segment { flags: parsed.flags, files, raw: part.to_string(), dir: Some(dir.clone()), refused: None });
+                found = true;
+            }
+            if !found {
+                return None;
+            }
+            continue;
+        }
         let parsed = parse_node_test(s);
         let files = expand_globs(root, &parsed.files);
-        out.push(Segment { flags: parsed.flags, files, raw: s.clone() });
+        out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: None, refused: None });
+    }
+    // A command with nothing runnable in it is refused as a command, which is what every
+    // tree whose script names another script has always read. A named refusal is only
+    // worth carrying when there is a count beside it.
+    if !out.iter().any(|s| s.refused.is_none()) {
+        return None;
     }
     Some(out)
 }
@@ -6127,6 +6480,37 @@ struct PublicSurface {
     unread: Vec<String>,
 }
 
+/// Run a host command with a deadline, returning whether it exited 0.
+///
+/// The preparation steps run on the host, not in the sandbox, so nothing else bounds them.
+/// A `python3 -m venv` that hangs used to block the verifier indefinitely, which reads to
+/// the caller as a run that never finishes rather than as a host that cannot make a venv.
+fn run_host_with_timeout(cmd: &mut std::process::Command, limit: std::time::Duration) -> bool {
+    let mut child = match cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if started.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Only the files the suite imports by resolved path are measured when the tree
 /// has an import graph: a demo no test touches is not what the suite is about, and
 /// counting it would let a tree dilute its own surface. A tree with no relative
@@ -6210,7 +6594,15 @@ fn callable_surface(root: &Path, files: &[String], test_files: &[String]) -> (us
 
 /// Three named, or the whole surface when the package offers fewer than three.
 fn surface_ok(exercised: usize, total: usize) -> bool {
-    exercised >= PUBLIC_CALLABLE_FLOOR.min(total)
+    // A denominator of zero is not a satisfied fraction. `0 >= min(FLOOR, 0)` is true,
+    // which made "the suite reaches every callable the tree offers" out of "the tree
+    // offers nothing to reach": the vacuous pass this gate exists to refuse.
+    total > 0 && exercised >= PUBLIC_CALLABLE_FLOOR.min(total)
+}
+
+/// Whether the tree offers no public surface at all, which is a state rather than a pass.
+fn surface_absent(surface: &PublicSurface) -> bool {
+    surface.files == 0 || surface.total == 0
 }
 
 /// The clause's own words in the gate's detail, identical to the engine's.
@@ -8557,7 +8949,10 @@ mod surface_tests {
         assert!(surface_ok(3, 40));
         assert!(!surface_ok(1, 2), "a package of two callables owes both of them");
         assert!(surface_ok(2, 2), "a package of two callables owes both, not three");
-        assert!(surface_ok(0, 0), "a tree with no recognised surface is not refused for having none");
+        // A tree with no recognised surface is not refused for having none: the clause
+        // is not evaluated, and the row says public_surface_absent. It is not a pass
+        // either - `0 >= min(3, 0)` used to read as "every callable was reached".
+        assert!(!surface_ok(0, 0), "an empty denominator is not a satisfied fraction");
     }
 
     /// Measured, not imagined: each of these read as a definition before the
@@ -9081,5 +9476,99 @@ mod accessor_name_tests {
             callable_names("const default = 1;\n", "src/m.js").is_empty(),
             "an identifier named default is still refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_resolver_tests {
+    use super::*;
+    use std::fs;
+
+    /// A workspace resolves by the name its own manifest declares, not by its directory.
+    ///
+    /// npm resolves `--workspace <name>` through the globs in the root manifest, and the name
+    /// is whatever the workspace's package.json says: `@scope/a` living in `packages/a` is
+    /// the ordinary case, and a resolver that matched directory names would miss it. The
+    /// script is read from that workspace and returned with the directory it lives in, so
+    /// the caller can run it there with its own reporter.
+    #[test]
+    fn a_workspace_resolves_by_its_manifest_name() {
+        let root = std::env::temp_dir().join(format!("covenant-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("cli")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","cli"],"scripts":{"test":"npm run test --workspace @scope/a"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("cli/package.json"), r#"{"name":"the-cli","scripts":{"test":"vitest run"}}"#).unwrap();
+
+        let packages = workspace_packages(&root);
+        assert_eq!(
+            packages,
+            // In directory order, which is what makes the answer stable.
+            vec![
+                ("the-cli".to_string(), "cli".to_string()),
+                ("@scope/a".to_string(), "packages/a".to_string()),
+            ],
+            "both glob shapes resolve, and each workspace is named by its own manifest"
+        );
+
+        assert_eq!(
+            workspace_script(&root, "@scope/a", "test"),
+            Some(("packages/a".to_string(), "node --test".to_string())),
+            "the script is read from the workspace it belongs to, with the directory to run it in"
+        );
+        assert_eq!(workspace_script(&root, "no-such-workspace", "test"), None, "an unknown workspace is not guessed at");
+
+        // The command a monorepo's test script actually carries resolves into that
+        // workspace, with the directory to run in, instead of being run as npm at the root.
+        let segments = plan_tests("npm run test --workspace @scope/a", &root).expect("a workspace command is a suite");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].dir.as_deref(), Some("packages/a"), "the segment carries the workspace directory");
+        // And the three spellings npm accepts all resolve the same way.
+        for spelling in ["npm run test -w @scope/a", "npm run test --workspace=@scope/a"] {
+            let segments = plan_tests(spelling, &root).expect("the spelling is a workspace command");
+            assert_eq!(segments[0].dir.as_deref(), Some("packages/a"), "{spelling} resolves");
+        }
+        // A workspace whose script names another script is two hops, and an assembling
+        // script is a chain: both are refused rather than chased.
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"npm run test:unit","test:unit":"node --test"}}"#,
+        )
+        .unwrap();
+        assert!(plan_tests("npm run test --workspace @scope/a", &root).is_none(), "a script that names another script is refused");
+        // A chain is not refused outright: the build half of `npm run build && vitest run`
+        // belongs to the build gate, and the parts that run tests are the suite. Both parts
+        // here are runners, so both resolve, each in the workspace.
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"node --test && node --test"}}"#,
+        )
+        .unwrap();
+        let segments = plan_tests("npm run test --workspace @scope/a", &root).expect("a chain of runners is a suite");
+        assert_eq!(segments.len(), 2, "both runner parts of the chain resolve");
+        assert!(segments.iter().all(|s| s.dir.as_deref() == Some("packages/a")));
+        // And a build step inside the chain is skipped rather than counted as a suite.
+        fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@scope/a","scripts":{"test":"npm run build:only && node --test","build:only":"tsc"}}"#,
+        )
+        .unwrap();
+        let segments = plan_tests("npm run test --workspace @scope/a", &root)
+            .expect("a chain with one unfollowable part still has the parts that run");
+        assert_eq!(segments.len(), 2, "the named part and the runner part");
+        assert!(segments[0].refused.is_some(), "the part that names another script is named, not counted");
+        assert!(segments[1].refused.is_none(), "the runner part of the chain still runs");
+        assert_eq!(workspace_script(&root, "@scope/a", "build"), None, "a script the workspace does not declare is absent");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

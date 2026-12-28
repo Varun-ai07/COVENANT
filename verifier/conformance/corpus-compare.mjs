@@ -130,6 +130,18 @@ const firstFailedDetail = (gates) => {
   return said ? `${gate.id}: ${said.slice(0, 200)}` : gate.id;
 };
 
+const CASE_META = new Map(CORPUS.listCases().map((c) => [c.id, c]));
+/**
+ * The cases scored with their dependencies present.
+ *
+ * Twenty-three cases declare install: true and the comparison has never honoured it, so
+ * every one of them has been a row about a tree that never installed. Turning them on is
+ * its own item - each needs its dependencies and its honest reading, and a batch that
+ * moves twenty rows at once buries the row that change exists to measure. Until then this
+ * list is the whole truth about which rows installed, and a row carries both what its
+ * case declared and what the run did.
+ */
+const INSTALL_MODE_CASES = CORPUS.installModeCases();
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
@@ -140,6 +152,13 @@ for (const id of cases) {
   }
   // Two trees: a build leaves artefacts behind, and a tree that has already been
   // built is not the tree the other side is asked to score.
+  // One input - what the case declares - and one explicit list of the cases scored in
+  // that mode. A second per-case field said "no-install" about cases that declared an
+  // install and were measured without one, which is the same label as a case that never
+  // asked for one; the row carries both facts instead of one ambiguous one. Declared here
+  // because the row is built outside the scoring block.
+  const wantsInstall = CASE_META.get(id)?.install === true;
+  const installed = wantsInstall && INSTALL_MODE_CASES.has(id);
   const tree = join(WORK, `${id}-engine`);
   const binTree = join(WORK, `${id}-bin`);
   for (const t of [tree, binTree]) {
@@ -150,7 +169,11 @@ for (const id of cases) {
   try {
     CORPUS.materialiseCase(id, tree);
     CORPUS.materialiseCase(id, binTree);
-    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: false });
+    // The case says which mode it is scored in, and the row carries it: a tree measured
+    // without installing is a different question from one measured with its dependencies,
+    // and reading the first as the second is how a workspace chain went unmeasured for a
+    // day while its row read MATCH.
+    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: installed });
     engineRow = {
       score: r.score,
       band: r.band,
@@ -171,7 +194,7 @@ for (const id of cases) {
   const out = join(WORK, `${id}.json`);
   rmSync(out, { force: true });
   try {
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out], { stdio: "pipe" });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe" });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -198,7 +221,7 @@ for (const id of cases) {
     // a build diagnostic and a refusal reason are different questions about the same row,
     // and either one alone lets a row agree on one and disagree on the other.
     engineRow.reason === binRow.reason;
-  const row = { schema: ROW_SCHEMA, case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
