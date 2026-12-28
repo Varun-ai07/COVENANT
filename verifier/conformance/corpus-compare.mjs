@@ -130,6 +130,7 @@ const firstFailedDetail = (gates) => {
   return said ? `${gate.id}: ${said.slice(0, 200)}` : gate.id;
 };
 
+const CASE_META = new Map(CORPUS.listCases().map((c) => [c.id, c]));
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
@@ -150,7 +151,12 @@ for (const id of cases) {
   try {
     CORPUS.materialiseCase(id, tree);
     CORPUS.materialiseCase(id, binTree);
-    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: false });
+    // The case says which mode it is scored in, and the row carries it: a tree measured
+    // without installing is a different question from one measured with its dependencies,
+    // and reading the first as the second is how a workspace chain went unmeasured for a
+    // day while its row read MATCH.
+    const installed = CASE_META.get(id)?.mode === "install";
+    const r = await ENGINE.scoreRepository(tree, { repoUrl: `case:${id}`, install: installed });
     engineRow = {
       score: r.score,
       band: r.band,
@@ -171,7 +177,7 @@ for (const id of cases) {
   const out = join(WORK, `${id}.json`);
   rmSync(out, { force: true });
   try {
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out], { stdio: "pipe" });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe" });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -198,7 +204,7 @@ for (const id of cases) {
     // a build diagnostic and a refusal reason are different questions about the same row,
     // and either one alone lets a row agree on one and disagree on the other.
     engineRow.reason === binRow.reason;
-  const row = { schema: ROW_SCHEMA, case: id, same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const row = { schema: ROW_SCHEMA, case: id, mode: installed ? "install" : "no-install", same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }

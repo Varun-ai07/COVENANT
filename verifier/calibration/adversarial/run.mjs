@@ -2183,7 +2183,7 @@ const remote = (id, url, commit, expected, opts = {}) => {
     // this case they make its band a statement about the secrets gate rather
     // than about the workspace chain the case is here to exercise.
     for (const rel of opts.prune ?? []) rmSync(join(dir, rel), { recursive: true, force: true });
-  }, mustPass, { install: true, clone: true });
+  }, mustPass, { install: true, clone: true, ...(opts.mode ? { mode: opts.mode } : {}) });
 };
 
 remote("go-gin", "https://github.com/gin-gonic/gin", null, "pass: Go, in-package tests");
@@ -2191,6 +2191,21 @@ remote("python-click", "https://github.com/pallets/click", null, "pass: Python, 
 remote("typescript-zod", "https://github.com/colinhacks/zod", null, "pass: TypeScript, vitest");
 remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo", {
   prune: ["verifier/calibration/fixtures"],
+  // The dependency-free reading: does the tree build with nothing installed. The
+  // workspace chain is measured by the sibling case below, which installs first.
+  install: false,
+});
+// The same tree, scored in the mode where its workspaces can actually run. The
+// install:false case above is the dependency-free reading: it answers whether the tree
+// builds without its dependencies, which is a different question from whether its
+// workspaces' suites run and how many cases they run. One row cannot be both, and a row
+// that did not install must never be read as one that installed and chose not to use it.
+remote("monorepo-covenant-installed", ROOT, null, "pass: npm workspaces monorepo, dependencies installed", {
+  prune: ["verifier/calibration/fixtures"],
+  // The one case the comparison scores with install enabled. Twenty-three cases carry
+  // install: true and the harness has never honoured it - a separate item, because
+  // turning all of them on at once buries the row this case exists to measure.
+  mode: "install",
 });
 
 // ─── materialisation API ────────────────────────────────────
@@ -2209,6 +2224,7 @@ export function listCases() {
     group: c.group,
     expected: c.expected,
     install: c.opts?.install === true,
+    mode: c.opts?.mode === "install" ? "install" : "no-install",
     clone: c.opts?.clone === true,
     skip: c.opts?.skip ? c.opts.skip() : null,
   }));
