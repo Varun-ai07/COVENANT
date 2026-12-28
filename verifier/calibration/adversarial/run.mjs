@@ -2213,6 +2213,17 @@ remote("monorepo-covenant-installed", ROOT, null, "pass: npm workspaces monorepo
 //   node -e 'import("./verifier/calibration/adversarial/run.mjs").then(m => console.log(m.listCases()))'
 //   node -e 'import("./verifier/calibration/adversarial/run.mjs").then(m => m.materialiseCase("build-is-a-stamp", "/tmp/case"))'
 
+/**
+ * The cases scored with their dependencies present, in both harnesses.
+ *
+ * The expectation run and the comparison must agree about a case, or a case can be green
+ * on its expectation and never measured that way in its row. One list, read by both: the
+ * comparison imports it from here rather than keeping its own copy.
+ */
+export function installModeCases() {
+  return new Set(["monorepo-covenant-installed"]);
+}
+
 /** Every case, in the order the matrix runs them. */
 export function listCases() {
   return cases.map((c) => ({
@@ -2319,7 +2330,7 @@ for (const c of selected) {
     if (!c.opts?.clone) materialiseCase(c.id, dir);
     const result = c.opts?.skipScore
       ? null
-      : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
+      : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: installModeCases().has(c.id) && c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
     // A check that asserts evidence rather than a number still ran a scoring

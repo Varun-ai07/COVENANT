@@ -1787,7 +1787,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   } else if (unmeasuredRefusal) {
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
-  } else if (surfaceAbsentBlocker && gates.every((g) => g.passed || g.id === "test_substance")) {
+  } else if (surfaceAbsentBlocker && gates.every((g) => g.passed || g.evaluated === false)) {
     // The binary's rule, and it is the whole point of the state: a gate that could not be
     // judged does not fail the tree. Without this branch the engine read the same tree as
     // 35/fail where the binary read 45/inconclusive - the words matched and the band did

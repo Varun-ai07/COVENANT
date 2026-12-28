@@ -1349,7 +1349,11 @@ fn score(job: &Job) -> Result<Result_, String> {
     let reviewable_loc = callable_logic_lines(&tree, &source_files_v);
     // The surface the suite is about: measured once, read by test_substance and
     // stated in the detail of both gates that talk about coverage.
-    let surface = public_surface(&tree, &files, &test_files_v);
+    // The surface is what the tree offers, not what its tests offer: the engine hands
+    // this the source files, and handing it every file let a tree with no source at all
+    // count its test file's own export as the surface it exposes, so the same tree read
+    // public_surface_absent in one engine and a satisfied clause in the other.
+    let surface = public_surface(&tree, &source_files_v, &test_files_v);
     let (exercised_callables, tree_callables) = callable_surface(&tree, &files, &test_files_v);
     let public_ok = surface_ok(surface.exercised, surface.total);
     // A file in a language this measure does not read makes the count a partial
@@ -1360,7 +1364,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     let surface_unmeasured = !surface.unread.is_empty();
     if surface_absent(&surface) {
         // Recoverable without knowing to look at public_callables == 0.
-        metrics.insert("public_surface_absent".into(), "true".into());
+        metrics.insert("public_surface_absent".into(), serde_json::Value::Bool(true));
     }
     if surface_unmeasured {
         metrics.insert("public_surface_unread".into(), surface.unread.join(",").into());

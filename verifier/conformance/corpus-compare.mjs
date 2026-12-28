@@ -141,7 +141,7 @@ const CASE_META = new Map(CORPUS.listCases().map((c) => [c.id, c]));
  * list is the whole truth about which rows installed, and a row carries both what its
  * case declared and what the run did.
  */
-const INSTALL_MODE_CASES = new Set(["monorepo-covenant-installed"]);
+const INSTALL_MODE_CASES = CORPUS.installModeCases();
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
