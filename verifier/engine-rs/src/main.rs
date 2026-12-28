@@ -2789,6 +2789,15 @@ fn crate_declares_dependencies(root: &Path) -> bool {
 /// Only the tree's own root config is read: cargo also reads config from the working
 /// directory and its ancestors, and the fetch runs with the tree as its working
 /// directory, so the root files are the ones that would take effect here.
+///
+/// Two other keys name a program, and neither is refused here. `build.rustc-wrapper`
+/// and `target.<triple>.runner` are read by cargo during the build and the test, not
+/// the fetch - and those steps run without a network namespace: every step is
+/// `--unshare-all` and `--share-net` is added only for the four sites that fetch or
+/// install (cargo fetch, go mod download, npm ci, pip download). So a tree's own
+/// build.rs already runs there, by design, with no network to reach. The fetch is
+/// the one step that has both the network and a reason to run something the tree
+/// named, which is why the refusal is here and not there.
 fn cargo_config_command(root: &Path) -> Option<(String, String)> {
     for name in [".cargo/config.toml", ".cargo/config"] {
         let path = root.join(name);
