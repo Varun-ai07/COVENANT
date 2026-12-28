@@ -224,6 +224,13 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
     continue;
   }
   const got = JSON.parse(readFileSync(out, "utf-8"));
+  // A measurement commit has to be readable on the runner, and the parity table prints a
+  // score and a band. With --metrics the row's own metrics are printed beside it, so a
+  // reading like "which venv path did the plan compute, and was it there" does not need a
+  // second harness to answer.
+  if (argv.includes("--metrics")) {
+    console.log(`${caseId} metrics ${JSON.stringify(got.metrics ?? {})}`);
+  }
   const failedGates = got.gates.filter((g) => !g.passed).map((g) => g.id);
   const scoreSame =
     want.score === null ||
