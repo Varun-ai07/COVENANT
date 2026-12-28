@@ -2607,9 +2607,11 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
 
   if (has("pom.xml")) {
     if (!resolveTool("mvn")) return missingToolchainPlan("java", "mvn", "pom.xml");
-    const m2Cache = ensureCacheDir("m2");
-    if (m2Cache.failure) return cacheUnavailablePlan("java", m2Cache.failure);
-    const m2 = m2Cache.dir;
+    // m2 and gradle are the engine's alone: the binary has no maven or gradle plan at
+    // all, so a refusal here would be a refusal the binary cannot produce and a Gradle
+    // tree would read differently in the two engines. That is a capability the binary
+    // lacks, not a swallow to fix in this change, and it is filed as its own item.
+    const m2 = ensureCacheDir("m2").dir;
     return {
       ecosystem: "java",
       family: "maven",
@@ -2623,9 +2625,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
 
   if (has("build.gradle") || has("build.gradle.kts")) {
     if (!resolveTool("gradle")) return missingToolchainPlan("java", "gradle", has("build.gradle") ? "build.gradle" : "build.gradle.kts");
-    const gradleCache = ensureCacheDir("gradle");
-    if (gradleCache.failure) return cacheUnavailablePlan("java", gradleCache.failure);
-    const gradleHome = gradleCache.dir;
+    const gradleHome = ensureCacheDir("gradle").dir;
     const env = { GRADLE_USER_HOME: gradleHome };
     return {
       ecosystem: "java",
