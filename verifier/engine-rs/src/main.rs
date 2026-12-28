@@ -1455,15 +1455,27 @@ fn score(job: &Job) -> Result<Result_, String> {
     // clause itself - adding the unread file's callables can only raise the
     // denominator, so a fraction already below the floor is decided, not ambiguous.
     let unread_only_blocker = surface_unmeasured && rest_ok && public_ok;
+    // A tree with nothing to exercise has not demonstrated a usable surface, and it has
+    // not failed to either: the clause cannot be judged, so the gate says so by name
+    // instead of passing on an empty denominator.
+    let absent_only_blocker = surface_absent(&surface) && rest_ok && !surface_unmeasured;
+    if absent_only_blocker {
+        refusals.push(Refusal {
+            code: "public_surface_absent",
+            detail: "the tree exposes no public callable, so whether the suite reaches its surface cannot be judged; the clauses that can be judged were".into(),
+            path: None,
+            line: None,
+        });
+    }
     gates.push(Gate {
-        evaluated: !unread_only_blocker,
+        evaluated: !unread_only_blocker && !absent_only_blocker,
         id: "test_substance",
         // The public surface is part of what this gate is for. A suite that names
         // two callables of forty is exercised in name only, and this gate is where
         // that is refused; the tree-wide fraction code_substance states cannot
         // carry the rule, because it counts private helpers and control-flow
         // keywords and so cannot fall as low as a thin surface should.
-        passed: rest_ok && public_ok && !unread_only_blocker,
+        passed: rest_ok && public_ok && !unread_only_blocker && !absent_only_blocker,
         weight: weight("test_substance"),
         detail: test_substance_detail(test_files, empty_files, test_cases, coupled_files, &surface),
     });
@@ -6544,7 +6556,15 @@ fn callable_surface(root: &Path, files: &[String], test_files: &[String]) -> (us
 
 /// Three named, or the whole surface when the package offers fewer than three.
 fn surface_ok(exercised: usize, total: usize) -> bool {
-    exercised >= PUBLIC_CALLABLE_FLOOR.min(total)
+    // A denominator of zero is not a satisfied fraction. `0 >= min(FLOOR, 0)` is true,
+    // which made "the suite reaches every callable the tree offers" out of "the tree
+    // offers nothing to reach": the vacuous pass this gate exists to refuse.
+    total > 0 && exercised >= PUBLIC_CALLABLE_FLOOR.min(total)
+}
+
+/// Whether the tree offers no public surface at all, which is a state rather than a pass.
+fn surface_absent(surface: &PublicSurface) -> bool {
+    surface.files == 0 || surface.total == 0
 }
 
 /// The clause's own words in the gate's detail, identical to the engine's.
@@ -8891,7 +8911,10 @@ mod surface_tests {
         assert!(surface_ok(3, 40));
         assert!(!surface_ok(1, 2), "a package of two callables owes both of them");
         assert!(surface_ok(2, 2), "a package of two callables owes both, not three");
-        assert!(surface_ok(0, 0), "a tree with no recognised surface is not refused for having none");
+        // A tree with no recognised surface is not refused for having none: the clause
+        // is not evaluated, and the row says public_surface_absent. It is not a pass
+        // either - `0 >= min(3, 0)` used to read as "every callable was reached".
+        assert!(!surface_ok(0, 0), "an empty denominator is not a satisfied fraction");
     }
 
     /// Measured, not imagined: each of these read as a definition before the

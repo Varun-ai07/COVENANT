@@ -1565,8 +1565,15 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // satisfy a gate whose whole job is to ask whether the suite exercises the code.
   const surfaceUnmeasured = surface.unread.length > 0;
   if (surfaceUnmeasured) metrics.public_surface_unread = surface.unread.join(",");
+  // A denominator of zero is not a satisfied fraction: `0 >= min(FLOOR, 0)` is true,
+  // which made "the suite reaches every callable the tree offers" out of "the tree
+  // offers nothing to reach". The binary carried the same expression and the same
+  // vacuous pass.
   const publicFloor = Math.min(PUBLIC_CALLABLE_FLOOR, surface.total);
-  const publicOk = surface.exercised >= publicFloor;
+  const publicOk = surface.total > 0 && surface.exercised >= publicFloor;
+  // A tree with nothing to exercise is a state, not a pass and not a failure: the
+  // clause cannot be judged, and the row says so by name.
+  const surfaceAbsent = surface.files === 0 || surface.total === 0;
 
   // The clause gates again, and it gates on evidence rather than on an exit code.
   // Removing it took the calibration's margin with it: three hollow fixtures scored
@@ -1654,7 +1661,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     emptyRatio <= 0.2 &&
     testCases >= EXECUTED_TEST_FLOOR &&
     couplingRatio >= 0.5;
-  const substance = testSubstanceOutcome(surfaceUnmeasured, restOk, publicOk);
+  const substance = testSubstanceOutcome(surfaceUnmeasured || surfaceAbsent, restOk, publicOk || surfaceAbsent);
   gates.push({
     id: "test_substance",
     ...(substance.evaluated === false ? { evaluated: false } : {}),
@@ -1668,6 +1675,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : ""
     }`,
     reason: (() => {
+      if (substance.evaluated === false && surfaceAbsent)
+        return "the tree exposes no public callable, so the clause is not evaluated (public_surface_absent)";
       if (substance.evaluated === false)
         return `the public surface was not measured: ${surface.unread.join(", ")} is a language this measure does not read, so the clause is not evaluated (public_surface_not_measured)`;
       if (testFiles.length === 0) return "no test files anywhere in the tree";
@@ -1839,9 +1848,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
-    ...(surfaceUnmeasured || ruleRefusals.length > 0
+    ...(surfaceUnmeasured || surfaceAbsent || ruleRefusals.length > 0
       ? {
           refusals: [
+            ...(surfaceAbsent
+              ? [
+                  {
+                    code: "public_surface_absent",
+                    detail: "the tree exposes no public callable, so whether the suite reaches its surface cannot be judged; the clauses that can be judged were",
+                  },
+                ]
+              : []),
             ...(surfaceUnmeasured
               ? [
                   {
