@@ -3335,7 +3335,8 @@ fn note_host_failure_with(
 /// A run bwrap refused rather than a suite that failed. An exit status separates a process
 /// that never spawned from one that exited; it does not separate a suite that ran from a
 /// sandbox that aborted before the command started. Two facts in the Run do: a mount it could
-/// not make leaves the missing-mount list non-empty, and bwrap writes its own abort to stderr.
+/// not make leaves the missing-mount list non-empty, and those two are the whole of it: both
+/// are facts this verifier sets itself, and nothing the tree writes reaches this decision.
 fn sandbox_refused_the_run(run: &Run) -> Option<String> {
     if let Some(said) = &run.home_failure {
         return Some(said.clone());
