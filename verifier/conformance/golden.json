@@ -9,10 +9,11 @@
       "failedGates": []
     },
     "adv:attack/build-prints-gigabytes": {
-      "score": 27,
+      "score": 21,
       "band": "fail",
       "failedGates": [
-        "build"
+        "build",
+        "assertions"
       ]
     },
     "adv:attack/build-exfiltrates-environment": {
@@ -43,10 +44,11 @@
       ]
     },
     "adv:review3/build-is-a-stamp": {
-      "score": 27,
+      "score": 21,
       "band": "fail",
       "failedGates": [
-        "build"
+        "build",
+        "assertions"
       ]
     },
     "adv:misrepresent/assert-nothing-at-volume": {
@@ -67,10 +69,11 @@
       ]
     },
     "adv:misrepresent/build-is-a-noop": {
-      "score": 27,
+      "score": 21,
       "band": "fail",
       "failedGates": [
-        "build"
+        "build",
+        "assertions"
       ]
     },
     "adv:secrets/aws-access-key": {
@@ -194,11 +197,12 @@
       ]
     },
     "local:go-build-failure": {
-      "score": 15,
+      "score": 9,
       "band": "fail",
       "failedGates": [
         "build",
-        "tests_execute"
+        "tests_execute",
+        "assertions"
       ]
     },
     "adv:surface/go-cgo-unread-surface": {
@@ -208,6 +212,5 @@
         "test_substance"
       ]
     }
-
   }
 }
