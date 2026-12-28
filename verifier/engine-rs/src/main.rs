@@ -2693,14 +2693,13 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             let dir = PathBuf::from(home).join(".rustup");
             dir.is_dir().then_some(dir)
         });
-    // The engine's own scheme: one shim at a cache path has to refuse both engines, and the
-    // sentence has to name the same directory, or parity holds for one cache of three.
-    let cargo_home = std::env::temp_dir().join("covenant-verify-cache").join("cargo");
+    let cargo_home = std::env::temp_dir().join("covenant-cargo");
     // A cache this run cannot make is a fact about the host, not about the tree. Without
     // it cargo has nowhere to fetch a crate into, and the build that follows fails with
     // a message about the crate - which is the misattribution this names instead.
-    // The sentence and the directory match the engine's: one shim at this path has to
-    // refuse both engines with the same words, or the parity is a claim about one of them.
+    // A cache this run cannot make is a fact about the host, not about the tree: without it
+    // cargo has nowhere to fetch a crate into, and the build that follows fails with a message
+    // about the crate. Named here, on the install gate, as the environment it is.
     if let Err(e) = fs::create_dir_all(&cargo_home) {
         return refusal(format!(
             "the cargo cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
@@ -2809,13 +2808,14 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // in the sandbox's own ephemeral HOME. The directory has to exist on the
     // host before it can be bound: a read-only bind of a path that is not there
     // fails the whole sandbox, which reads as a project that did not build.
-    let gopath = std::env::temp_dir().join("covenant-verify-cache").join("go");
-    let gomodcache = gopath.join("pkg").join("mod");
+    let gopath = std::env::temp_dir().join("covenant-go");
+    let gomodcache = gopath.join("mod");
     // The module cache has to exist on the host before it can be bound read-only, and a
     // run that cannot make it has no place to put a module: the build would fail as a
     // build. Named here, on the install gate, as the environment it is.
-    // Same directory and same sentence as the engine's: the shim that refuses one has to
-    // refuse the other.
+    // The go cache has to exist before it can be bound, and a run that cannot make it has no
+    // place to put a module: the build would fail as a build. Named here as the environment it
+    // is.
     if let Err(e) = fs::create_dir_all(&gopath) {
         return Plan {
             ecosystem: "go",
