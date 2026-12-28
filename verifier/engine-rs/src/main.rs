@@ -2855,6 +2855,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // is.
     if let Err(e) = fs::create_dir_all(&gopath) {
         return Plan {
+            make_file: None,
             ecosystem: "go",
             test_refusal: None,
             family: Family::Other,
