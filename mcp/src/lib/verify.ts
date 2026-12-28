@@ -924,6 +924,20 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // command comes back ENOENT, and the build and test gates score an honest tree
   // into the fail band for the machine it was scored on. The Rust binary refuses
   // the same way: 45, inconclusive, gates empty, the toolchain named.
+  if (plan.fetchCommand) {
+    const { file, provider } = plan.fetchCommand;
+    return refusalResult({
+      code: "tree_command_during_fetch",
+      detail: `the tree's ${file} sets credential-provider = ${provider}, which is a program cargo runs during the fetch - the one step that has the network - so this tree would run code of its own choosing before anything was built`,
+      recommendation: "Remove the credential-provider from the tree's cargo config, or use one of cargo's built-in cargo: providers",
+      repoUrl,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+      deliverableHash,
+      metrics,
+      commands: [],
+      secretFindings,
+    });
+  }
   if (plan.toolchainTooOld) {
     const { manifest, required, found } = plan.toolchainTooOld;
     metrics.ecosystem_manifest = manifest;
@@ -2057,6 +2071,11 @@ interface Plan {
    */
   toolchainTooOld?: { manifest: string; required: string; found: string };
   /**
+   * The tree's own cargo config names a program cargo would run during the fetch -
+   * the one step with the network - so the tree is refused rather than run.
+   */
+  fetchCommand?: { file: string; provider: string };
+  /**
    * A plan that exists but cannot be attempted in this run: a crate that declares
    * dependencies, in a run that does not fetch them.
    *
@@ -2520,6 +2539,48 @@ function goFloorUnmet(go: string, dir: string, allowInstall: boolean): Plan["too
   return { manifest: "go.mod", required, found };
 }
 
+/**
+ * A cargo config in the tree can name a program cargo runs during the fetch.
+ *
+ * The fetch is the only step with the network, and cargo reads `.cargo/config.toml`
+ * (or `.cargo/config`) from the tree, so a `credential-provider` there runs a command
+ * of the tree's choosing while the network is up - before anything is built, and
+ * without the tree having to pass a single test. Cargo's own providers are
+ * `cargo:`-prefixed, which means cargo's code rather than the tree's, so those are
+ * accepted unchanged; anything else is a program the tree names.
+ *
+ * Only the tree's own root config is read: cargo also reads config from the working
+ * directory and its ancestors, and the fetch runs with the tree as its working
+ * directory, so the root files are the ones that would take effect here.
+ *
+ * Two other keys name a program, and neither is refused here. `build.rustc-wrapper`
+ * and `target.<triple>.runner` are read by cargo during the build and the test, not
+ * the fetch - and those steps run without a network namespace: every step is
+ * `--unshare-all` and `--share-net` is added only for the four sites that fetch or
+ * install (cargo fetch, go mod download, npm ci, pip download). So a tree's own
+ * build.rs already runs there, by design, with no network to reach. The fetch is the
+ * one step that has both the network and a reason to run something the tree named.
+ */
+function cargoConfigCommand(dir: string): Plan["fetchCommand"] | null {
+  for (const name of [".cargo/config.toml", ".cargo/config"]) {
+    let text: string;
+    try { text = readFileSync(join(dir, name), "utf-8"); } catch { continue; }
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      if (line.slice(0, eq).trim() !== "credential-provider") continue;
+      const value = line.slice(eq + 1).trim();
+      // An array is a program and its arguments, so by definition not a built-in.
+      if (value.startsWith("[")) return { file: name, provider: value };
+      const inner = value.replace(/^["']|["']$/g, "");
+      if (!inner.startsWith("cargo:")) return { file: name, provider: inner };
+    }
+  }
+  return null;
+}
+
 function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manifest: string): Plan {
   return {
     ecosystem,
@@ -2662,6 +2723,12 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
   }
 
   if (has("Cargo.toml")) {
+    // A tree that names a program cargo runs during the fetch is refused by name
+    // before any step is planned: the fetch is the one step with the network.
+    const fetchCommand = cargoConfigCommand(dir);
+    if (fetchCommand) {
+      return { ecosystem: "rust", family: "cargo", install: [], build: null, test: null, fetchCommand };
+    }
     // The toolchain is asked for first, and the order is the point. A crate that
     // names a dependency cannot be built offline with an empty CARGO_HOME, but on a
     // host with no cargo at all that sentence is a misattribution: the tree was
@@ -3113,6 +3180,12 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   const wheelhouse = wheelCache.dir;
   const install: Command[] = allowInstall
     ? [
+        // Two steps, and the split is the point: the download has the network, and the
+        // install does not. The install is the step that runs a package's PEP 517 build
+        // backend - the tree's own Python, from pyproject.toml or setup.py - so the
+        // backend runs with the network namespace unshared. The one caveat, recorded
+        // rather than implied: `pip download` prepares metadata for an sdist, which can
+        // execute the backend's metadata hook while the network is up.
         {
           cmd: join(venv, "bin", "pip"),
           args: ["download", "-q", "-d", wheelhouse, ...new Set(deps)],

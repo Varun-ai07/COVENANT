@@ -64,6 +64,11 @@ pub const CODES: &[Code] = &[
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     Code {
+        code: "tree_command_during_fetch",
+        raised: Raised::Here("main.rs"),
+        documented_in: &["engine-rs/README.md", "conformance/README.md"],
+    },
+    Code {
         code: "ecosystem_toolchain_too_old",
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],

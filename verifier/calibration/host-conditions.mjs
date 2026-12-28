@@ -226,6 +226,54 @@ const floorDir = join(WORK, "go-floor-above-host");
   }
 }
 
+// 1d. The fetch window. A tree's own `.cargo/config.toml` can name a program cargo
+// runs during the fetch - the one step with the network - so the tree would run code
+// of its choosing before anything was built. Refused by name; cargo's own
+// `cargo:`-prefixed providers are cargo's code and are accepted unchanged.
+const cargoEvil = join(WORK, "cargo-config-runs-a-command");
+const cargoBuiltin = join(WORK, "cargo-config-builtin-provider");
+{
+  for (const [dir, provider] of [[cargoEvil, '"/bin/sh"'], [cargoBuiltin, '"cargo:token"']]) {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, ".cargo"), { recursive: true });
+    writeFileSync(join(dir, "Cargo.toml"), '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n');
+    writeFileSync(join(dir, "src", "main.rs"), "fn main() {}\n");
+    writeFileSync(join(dir, ".cargo", "config.toml"), `[registries.corp]\ncredential-provider = ${provider}\n`);
+  }
+  const script = `
+    const { scoreRepository } = await import(${JSON.stringify(pathToFileURL(enginePath).href)});
+    const out = {};
+    for (const [key, dir] of [["evil", ${JSON.stringify(cargoEvil)}], ["builtin", ${JSON.stringify(cargoBuiltin)}]]) {
+      const r = await scoreRepository(dir, { repoUrl: "fixture:" + key, install: false });
+      out[key] = { score: r.score, band: r.band, refusal: r.refusalCode ?? "", reason: r.inconclusiveReason ?? "" };
+    }
+    console.log(JSON.stringify(out));
+  `;
+  let out;
+  let ran = true;
+  try {
+    out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf-8", timeout: 180_000 });
+  } catch (error) {
+    ran = false;
+    check("cargo-config", "the engine refuses a tree whose cargo config runs a command during fetch", false, `the run did not finish: ${error.message}`);
+  }
+  if (ran) {
+    const parsed = JSON.parse(out.trim().split("\n").pop());
+    check(
+      "cargo-config (command)",
+      "a cargo config naming a credential-provider is refused by name: 45/inconclusive, tree_command_during_fetch, naming the file and the program",
+      parsed.evil.score === 45 && parsed.evil.band === "inconclusive" && parsed.evil.refusal === "tree_command_during_fetch" && /credential-provider/.test(parsed.evil.reason),
+      JSON.stringify(parsed.evil)
+    );
+    check(
+      "cargo-config (built-in)",
+      "the same config with cargo's own cargo:token provider takes no refusal - the tree is scored on its merits",
+      parsed.builtin.refusal !== "tree_command_during_fetch",
+      JSON.stringify(parsed.builtin)
+    );
+  }
+}
+
 // 2. A suite that ran seven tests and failed one. Both counts are the run's, not
 // the passes': six passing tests and one failing one is seven executed.
 {
