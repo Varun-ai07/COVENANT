@@ -713,7 +713,9 @@ fn score(job: &Job) -> Result<Result_, String> {
                 continue;
             }
             if environment_error.is_none() {
-                environment_error = Some(format!("dependency install failed ({} exit {})", install.label(), run.exit.unwrap_or(-1)));
+                let said = format!("dependency install failed ({} exit {})", install.label(), run.exit.unwrap_or(-1));
+                environment_error = Some(said.clone());
+                refusals.push(Refusal { code: "dependency_install_failed", detail: said, path: None, line: None });
             }
             installs_truncated = Some(install.label());
             break;
@@ -1466,11 +1468,13 @@ fn score(job: &Job) -> Result<Result_, String> {
                 baseline_ms: 0,
                 too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
                 exhausted: false,
+                cut_short: None,
             },
         }
         };
         metrics.insert("mutation_attempted".into(), evidence.attempted.into());
         metrics.insert("mutation_killed".into(), evidence.killed.into());
+        note_host_failure(evidence.cut_short.as_ref(), &mut environment_error, &mut refusals);
         mutation = Some(evidence);
     }
     // No mutation at all means the suite did not pass, and tests_execute already
@@ -1584,6 +1588,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     // fail band and its real partial credit, because the unread clause did not
     // change that outcome and discarding the verdict would throw away what was
     // measured.
+    if let Some(label) = &installs_truncated {
+        let note = format!(
+            " (the install was truncated at `{label}`, so dependencies it would have installed were not present when this ran)"
+        );
+        for gate in gates.iter_mut() {
+            if gate.id == "build" || gate.id == "tests_execute" {
+                gate.detail.push_str(&note);
+            }
+        }
+    }
     let unevaluated = gates.iter().any(|g| !g.evaluated);
     let judged_all_pass = gates.iter().filter(|g| g.evaluated).all(|g| g.passed);
     if !missing_mounts.is_empty() && environment_error.is_none() {
@@ -2962,13 +2976,14 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // and pip would create it only inside the namespace, where the next step cannot see
     // it - so the directory is made here, and its failure is named here.
     let mut prep_failure: Option<String> = None;
-    if allow_install {
-        if let Err(e) = fs::create_dir_all(&wheelhouse) {
-            prep_failure = Some(format!(
-                "the wheel cache at {} could not be created on this host ({e}), so a dependency could not be downloaded for it here",
-                wheelhouse.display()
-            ));
-        }
+    // Made whether or not this run may install, because the engine makes it either way:
+    // gating it here meant a poisoned wheels path refused the engine and left the binary
+    // running the tree normally, which is one shim and two documents.
+    if let Err(e) = fs::create_dir_all(&wheelhouse) {
+        prep_failure = Some(format!(
+            "the wheels cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
+            wheelhouse.display()
+        ));
     }
     // A bind whose source does not exist makes bwrap refuse the whole run:
     // "Can't find source path /tmp/covenant-venv-..." and exit 1 with nothing
@@ -5106,6 +5121,9 @@ struct MutationEvidence {
     too_slow: Option<String>,
     /// Set when the sample stopped on the budget before it had enough mutants.
     exhausted: bool,
+    /// Set when a probe could not run because the host could not prepare it. A mutant
+    /// nobody ran is not a mutant caught, and it is not one that survived either.
+    cut_short: Option<String>,
 }
 
 struct MutationGroup {
@@ -5378,6 +5396,7 @@ fn mutation_evidence(
         baseline_ms: 0,
         too_slow: None,
         exhausted: false,
+        cut_short: None,
     };
     let started = std::time::Instant::now();
     // A step that carries the evidence token writes to the verifier's pipe, so the
@@ -5498,11 +5517,22 @@ fn mutation_evidence(
                 // arms keep the exit code as their criterion.
                 None => {
                     let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
-                    let caught = !run.ok;
+                    // A run the host could not prepare exits with no status at all: reading
+                    // `!run.ok` alone counted it as a mutant caught, which handed the tree
+                    // credit for a failure it could arrange itself by filling the temp
+                    // filesystem. No exit means nothing ran, so nothing was caught.
+                    let caught = !run.ok && run.exit.is_some();
                     (run, false, caught)
                 }
             };
             let _ = fs::write(&path, &original);
+            if let Some(said) = &run.home_failure {
+                // The row says the probe was cut short rather than that the tree survived
+                // every mutant, and the plan hears the same sentence as every other site.
+                if evidence.cut_short.is_none() {
+                    evidence.cut_short = Some(said.clone());
+                }
+            }
             evidence.attempted += 1;
             record.attempted += 1;
             if run.exit.is_none() || stillborn {
@@ -8356,6 +8386,48 @@ mod tests {
     /// The refusal this guards: a host that cannot make the sandbox home must say so, not
     /// run the step in a namespace with no HOME and let the tree take the blame. Reached
     /// by passing a path under a regular file, which no host can create.
+    /// One prepared home for both runners, as a value rather than a side effect: the check
+    /// that was two copies is this one function, and a home the host can make is not a
+    /// refusal.
+    #[test]
+    fn a_home_is_prepared_or_refused_with_its_sentence() {
+        let good = std::env::temp_dir().join(format!("covtest-home-{}", now_secs()));
+        match prepared_home(&good) {
+            Ok(made) => assert_eq!(made, good, "the prepared home is the one asked for"),
+            Err(run) => panic!("a home the host can make is prepared, not refused: {:?}", run.home_failure),
+        }
+        let _ = fs::remove_dir_all(&good);
+        let refused = match prepared_home(Path::new("/dev/null/nope")) {
+            Ok(_) => panic!("a home no host can make must be refused"),
+            Err(run) => run,
+        };
+        assert!(!refused.ok, "a run that could not start is not ok");
+        let said = refused.home_failure.expect("the refusal carries its sentence");
+        assert!(said.contains("/dev/null/nope"), "{said}");
+    }
+
+    /// The runner that carries the evidence pipe prepares its home the same way. Without
+    /// this the parameter could be dropped from one runner and the other would still pass.
+    #[test]
+    fn the_evidence_runner_refuses_a_home_the_host_cannot_make() {
+        let tree = std::env::temp_dir().join(format!("covtest-evidence-{}", now_secs()));
+        fs::create_dir_all(&tree).expect("a scratch tree");
+        let (run, events) = run_with_evidence(
+            &step("true", vec![]),
+            &tree,
+            5_000,
+            &std::env::temp_dir(),
+            "token",
+            Path::new("/dev/null/nope"),
+        );
+        assert!(!run.ok, "a step that could not run is not ok");
+        assert!(run.exit.is_none(), "nothing ran, so there is no exit status to read as a failure");
+        assert!(events.is_empty(), "a refused run has no events: {events}");
+        let said = run.home_failure.expect("the host's failure is recorded on the run");
+        assert!(said.contains("/dev/null/nope"), "{said}");
+        let _ = fs::remove_dir_all(&tree);
+    }
+
     #[test]
     fn a_sandbox_home_the_host_cannot_make_is_a_refusal_not_a_failed_step() {
         let tree = std::env::temp_dir().join(format!("covtest-{}", now_secs()));
@@ -9618,6 +9690,7 @@ mod surface_tests {
             baseline_ms: 100,
             too_slow: None,
             exhausted: false,
+            cut_short: None,
         };
         let line = mutation_detail(&Some(evidence), 2, 40);
         assert!(

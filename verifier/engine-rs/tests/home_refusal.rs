@@ -49,9 +49,17 @@ fn a_host_that_cannot_make_a_temp_path_refuses_the_run_and_not_the_tree() {
     // Which code depends on how far the run gets: a cargo tree's cache check is part of
     // the plan and refuses first, so the code here is the cache's. What matters for this
     // test is that the row is a refusal with a code at all, not an uncoded inconclusive.
+    // The path, not only the band: at the head before the caches were unified this same
+    // case refused with the same code and the same band, and the sentence named
+    // <temp root>/covenant-cargo instead. The temp root here is /dev/null/nope, so the
+    // scheme is what is asserted, not /tmp.
     assert!(
-        flat.contains("\"code\":\"dependencies_unavailable\"") || flat.contains("sandbox_home_unavailable"),
-        "the refusal carries a code, so a consumer keying on codes sees it: {text}"
+        text.contains("/covenant-verify-cache/cargo"),
+        "the sentence names the cache the engine names: {text}"
+    );
+    assert!(
+        flat.contains("\"code\":\"dependencies_unavailable\""),
+        "the refusal carries its code, so a consumer keying on codes sees it: {text}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

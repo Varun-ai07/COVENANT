@@ -56,6 +56,7 @@ sentence in `refusals`:
 | code | when |
 | --- | --- |
 | `sandbox_home_unavailable` | the temp root, a sandbox home, an evidence directory or a compile check's sandbox could not be created on this host; the sentence names the path |
+| `dependency_install_failed` | a planned install step ran and failed; the gates after it ran against a plan whose dependencies are incomplete, and `metrics.install_truncated` names the step |
 
 **Score a tree** (conformance only): `--tree <dir>` in the job, or
 
