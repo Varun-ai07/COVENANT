@@ -32,7 +32,7 @@ const SCRIPT = join(ROOT, "verifier", "conformance", "corpus-compare.mjs");
  * fixture tracks the current version, and bumping the schema means changing this line,
  * deliberately, rather than leaving a test that replays rows the gate would re-measure.
  */
-const CURRENT_SCHEMA = 3;
+const CURRENT_SCHEMA = 4;
 
 function run(home: string, args: string[]): string {
   return execFileSync("node", [SCRIPT, ...args], {
