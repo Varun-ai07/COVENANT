@@ -3925,8 +3925,19 @@ async function compileSources(dir: string, plan: Plan): Promise<boolean | null> 
   }
   const py = sources.filter((f) => f.endsWith(".py") && !/^tests?\//.test(f)).slice(0, 200);
   if (py.length > 0) {
+    // The interpreter that will run the tree is the one that should check it. This is
+    // the plan's own build step with different arguments, cloned rather than assembled
+    // field by field, so it carries the venv's python, the venv bind, the read-only
+    // binds and the environment. A bare `python3` here resolved to the host's
+    // interpreter and ignored the venv, so a tree whose syntax needs the venv's python
+    // passed the suite and failed the compile proof - and on a host without
+    // /usr/bin/python3 the proof execs nothing and the tree is told it does not
+    // compile. Assembling a step from the fields you remember is how the venv got
+    // dropped the first time; a clone cannot forget a field the next one gains.
+    const args = ["-m", "py_compile", ...py.map((f) => join(dir, f))];
+    const base = plan.build && existsSync(plan.build.cmd) ? plan.build : null;
     const run = await runInSandbox(
-      { cmd: "python3", args: ["-m", "py_compile", ...py.map((f) => join(dir, f))], cwd: dir, binds: [dir] },
+      base ? { ...base, args, cwd: dir } : { cmd: "python3", args, cwd: dir, binds: [dir] },
       120_000
     );
     return run.ok;
