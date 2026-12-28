@@ -1733,6 +1733,23 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             .join(", ")}`,
   });
 
+  // A gate that depends on the build's output cannot pass when the build gate failed.
+  //
+  // Assertions are a claim about what the tests established. A build that failed did not
+  // produce the thing under test, so nothing was established, whatever the test output
+  // contained. The gate is built from a static scan of the source plus a count from the
+  // test step, and a count from a process that never produced a build is not evidence -
+  // it also made the answer depend on which compiler printed the output.
+  if (!build.passed) {
+    for (const g of gates) {
+      if (g.id === "assertions" && g.passed) {
+        g.passed = false;
+        g.detail = `${g.detail}; the build failed, so nothing under test was built and assertions are not credited`;
+        g.reason = "the build failed, so the suite proved nothing about the tree";
+      }
+    }
+  }
+
   const gatesPassed = gates.every((g) => g.passed);
 
   // ── signals: only meaningful inside the pass band ─────────

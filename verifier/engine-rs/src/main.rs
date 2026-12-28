@@ -1562,6 +1562,29 @@ fn score(job: &Job) -> Result<Result_, String> {
         },
     });
 
+    // A gate that depends on the build's output cannot pass when the build gate failed.
+    //
+    // Assertions are a claim about what the tests established. A build that failed did
+    // not produce the thing under test, so nothing was established, whatever the test
+    // output contained. The assertions gate is built from a static scan of the source
+    // plus a count from the test step - `real_assertions >= floor && executed >= floor`
+    // - and a count from a process that never produced a build is not evidence. It also
+    // made the answer depend on which compiler printed the output: the same tree scored
+    // 27 with one go and 21 with another, and a verdict that moves with the toolchain is
+    // not a verdict.
+    let build_failed = gates.iter().any(|g| g.id == "build" && !g.passed);
+    if build_failed {
+        for g in gates.iter_mut() {
+            if g.id == "assertions" && g.passed {
+                g.passed = false;
+                g.detail = format!(
+                    "{}; the build failed, so nothing under test was built and assertions are not credited",
+                    g.detail
+                );
+            }
+        }
+    }
+
     // The two guards the conformance harness cannot observe from a fixture are
     // reported here, because this is the only surface they can appear on - and they
     // are notices, not refusals. Neither of them declines to judge this tree: the run
