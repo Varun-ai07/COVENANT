@@ -626,6 +626,20 @@ fn score(job: &Job) -> Result<Result_, String> {
             ),
         ));
     }
+    if let Some(old) = &plan.toolchain_too_old {
+        // The toolchain is here and the tree's own manifest says it is not enough,
+        // and this run cannot fetch a newer one. Naming both versions is the whole
+        // point: a reader has to be able to check the comparison rather than trust it.
+        return Ok(inconclusive(
+            job,
+            &tree,
+            "ecosystem_toolchain_too_old",
+            &format!(
+                "this tree declares {} as its minimum, and the go toolchain on this host is {}, so it cannot be built here and this run cannot fetch a newer one; it is not scored rather than failed",
+                old.required, old.found
+            ),
+        ));
+    }
     if let Some(reason) = &plan.dependencies_unavailable {
         // The plan is real and the toolchain is here; what is missing is the
         // network this run does not have. A build that could not be attempted is
@@ -2148,10 +2162,23 @@ struct Plan {
     unsupported: Option<String>,
     /// An ecosystem it can build, but the toolchain is not on this host.
     missing_toolchain: Option<String>,
+    /// The host has this ecosystem's toolchain, but the tree's own manifest
+    /// proves it needs a newer one and this run cannot fetch it.
+    toolchain_too_old: Option<ToolchainTooOld>,
     /// A plan that exists but cannot be attempted in this run: a crate that
     /// declares dependencies, in a run that does not install them. The tree is
     /// not at fault and neither is the toolchain, so it is not a failure.
     dependencies_unavailable: Option<String>,
+}
+
+/// A toolchain the host has but which is provably older than the floor the tree
+/// declares. Both versions are recorded, because the refusal is only honest if a
+/// reader can see the comparison it rests on.
+#[derive(Clone, Debug)]
+struct ToolchainTooOld {
+    manifest: String,
+    required: String,
+    found: String,
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -2226,6 +2253,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 unsupported: Some(name.to_string()),
                 test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
             };
         }
@@ -2255,6 +2283,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 unsupported: None,
                 test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
             };
         }
@@ -2272,6 +2301,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
     }
 }
@@ -2382,6 +2412,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                     unsupported: None,
                     test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
                 };
             }
@@ -2541,6 +2572,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal,
         missing_toolchain: None,
+        toolchain_too_old: None,
         dependencies_unavailable,
     }
 }
@@ -2744,6 +2776,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
         dependencies_unavailable: Some(reason),
     };
     let Some(cargo) = cargo_toolchain() else {
@@ -2760,6 +2793,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: Some("cargo".into()),
+            toolchain_too_old: None,
             dependencies_unavailable: None,
         };
     };
@@ -2854,6 +2888,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
         dependencies_unavailable: None,
     }
 }
@@ -2881,6 +2916,64 @@ fn go_toolchain_root(go: &Path) -> Option<PathBuf> {
     Some(root)
 }
 
+/// The `go` directive in go.mod is a floor, not a preference: the module will not
+/// build with an older toolchain than the one it names, and go's own remedy is to
+/// download a newer one, which a run without network cannot do. When the host's go
+/// is provably below that floor the build cannot succeed here for a reason the tree
+/// did not cause, so it is refused by name instead of reported as a build failure.
+///
+/// The comparison happens only when both versions are read exactly, and only when
+/// the run cannot fetch a toolchain (no install phase): a directive this code cannot
+/// parse, or a run that could download one, falls through to the build and lets the
+/// build answer. A host that meets the floor is never refused, so a tree that fails
+/// on a satisfied requirement still reads as an ordinary build failure.
+fn go_floor_unmet(go: &std::path::Path, root: &Path, allow_install: bool) -> Option<ToolchainTooOld> {
+    if allow_install {
+        return None;
+    }
+    let manifest = fs::read_to_string(root.join("go.mod")).ok()?;
+    let required = manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("go ").map(|v| v.trim().to_string()))
+        .filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))?;
+    let out = std::process::Command::new(go).arg("version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).to_string();
+    let found = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("go").filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).map(|v| v.to_string()))?;
+    if version_at_least(&found, &required) {
+        return None;
+    }
+    Some(ToolchainTooOld { manifest: "go.mod".into(), required, found })
+}
+
+/// Numeric component comparison, padded to three parts. An unreadable version on
+/// either side answers "at least", because the only safe direction for a refusal is
+/// to not make one.
+fn version_at_least(found: &str, required: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.split(|c: char| c == '.' || c == '-' || c == '+')
+            .map_while(|p| p.parse::<u64>().ok())
+            .collect()
+    }
+    let f = parts(found);
+    let r = parts(required);
+    if f.is_empty() || r.is_empty() {
+        return true;
+    }
+    for i in 0..3 {
+        let a = *f.get(i).unwrap_or(&0);
+        let b = *r.get(i).unwrap_or(&0);
+        if a != b {
+            return a > b;
+        }
+    }
+    true
+}
+
 fn go_plan(root: &Path, allow_install: bool) -> Plan {
     let Some(go) = go_toolchain() else {
         return Plan {
@@ -2896,9 +2989,28 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: Some("go".into()),
+            toolchain_too_old: None,
             dependencies_unavailable: None,
         };
     };
+    if let Some(old) = go_floor_unmet(&go, root, allow_install) {
+        return Plan {
+            make_file: None,
+            ecosystem: "go",
+            test_refusal: None,
+            family: Family::Other,
+            install: Vec::new(),
+            build: None,
+            test: None,
+            build_script: None,
+            test_script: None,
+            rejected_spec: None,
+            unsupported: None,
+            missing_toolchain: None,
+            toolchain_too_old: Some(old),
+            dependencies_unavailable: None,
+        };
+    }
     // GOPATH and the module cache are verifier-owned and read-only while the
     // build runs; the build cache is not, because go must write it, so it stays
     // in the sandbox's own ephemeral HOME. The directory has to exist on the
@@ -2926,6 +3038,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: None,
+            toolchain_too_old: None,
             dependencies_unavailable: Some(format!(
                 "the go cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
                 gopath.display()
@@ -2946,6 +3059,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: None,
+            toolchain_too_old: None,
             dependencies_unavailable: Some(format!(
                 "the go module cache at {} could not be created on this host ({e}), so a module could not be fetched for it here",
                 gomodcache.display()
@@ -3008,6 +3122,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
     }
 }
@@ -3194,6 +3309,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
         // Either the virtualenv or the wheel cache could not be made on this host.
         // Both are the same refusal with a different sentence, so whichever failed first
         // is the one the row names.

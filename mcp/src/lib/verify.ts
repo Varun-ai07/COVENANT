@@ -924,6 +924,21 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // command comes back ENOENT, and the build and test gates score an honest tree
   // into the fail band for the machine it was scored on. The Rust binary refuses
   // the same way: 45, inconclusive, gates empty, the toolchain named.
+  if (plan.toolchainTooOld) {
+    const { manifest, required, found } = plan.toolchainTooOld;
+    metrics.ecosystem_manifest = manifest;
+    return refusalResult({
+      code: "ecosystem_toolchain_too_old",
+      detail: `this tree declares ${required} as its minimum in ${manifest}, and the go toolchain on this host is ${found}, so it cannot be built here and this run cannot fetch a newer one`,
+      recommendation: "Install a newer go toolchain on the verifier host, or run the verifier with dependency installation enabled so the toolchain can be fetched",
+      repoUrl,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+      deliverableHash,
+      metrics,
+      commands: [],
+      secretFindings,
+    });
+  }
   if (plan.dependenciesUnavailable) {
     const { ecosystem, reason } = plan.dependenciesUnavailable;
     if (ecosystem === "rust") metrics.ecosystem_manifest = "Cargo.toml";
@@ -2036,6 +2051,12 @@ interface Plan {
    */
   missingToolchain?: { ecosystem: string; tool: string; manifest: string };
   /**
+   * The host has this ecosystem's toolchain, but the tree's own manifest proves it
+   * needs a newer one and this run cannot fetch it. Both versions are carried,
+   * because the refusal is only honest if a reader can check the comparison.
+   */
+  toolchainTooOld?: { manifest: string; required: string; found: string };
+  /**
    * A plan that exists but cannot be attempted in this run: a crate that declares
    * dependencies, in a run that does not fetch them.
    *
@@ -2454,6 +2475,51 @@ function crateDeclaresDependencies(dir: string): boolean {
   return false;
 }
 
+/**
+ * Numeric component comparison, padded to three parts. An unreadable version on
+ * either side answers "at least", because the only safe direction for a refusal is
+ * to not make one.
+ */
+function versionAtLeast(found: string, required: string): boolean {
+  const parts = (v: string) => v.split(/[.\-+]/).map((p) => /^\d+$/.test(p) ? Number(p) : NaN).filter((n) => !Number.isNaN(n));
+  const f = parts(found);
+  const r = parts(required);
+  if (!f.length || !r.length) return true;
+  for (let i = 0; i < 3; i++) {
+    const a = f[i] ?? 0;
+    const b = r[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
+
+/**
+ * The `go` directive in go.mod is a floor, not a preference: the module will not
+ * build with an older toolchain than the one it names, and go's own remedy is to
+ * download a newer one, which a run without network cannot do. When the host's go is
+ * provably below that floor the build cannot succeed here for a reason the tree did
+ * not cause, so it is refused by name instead of reported as a build failure.
+ *
+ * The comparison happens only when both versions are read exactly, and only when the
+ * run cannot fetch a toolchain (no install phase): a directive this code cannot
+ * parse, or a run that could download one, falls through to the build and lets the
+ * build answer. A host that meets the floor is never refused, so a tree that fails
+ * on a satisfied requirement still reads as an ordinary build failure.
+ */
+function goFloorUnmet(go: string, dir: string, allowInstall: boolean): Plan["toolchainTooOld"] | null {
+  if (allowInstall) return null;
+  let manifest: string;
+  try { manifest = readFileSync(join(dir, "go.mod"), "utf-8"); } catch { return null; }
+  const required = manifest.split("\n").map((l) => l.trim()).find((l) => l.startsWith("go "))?.slice(3).trim();
+  if (!required || !/^\d/.test(required)) return null;
+  const r = spawnSync(go, ["version"], { encoding: "utf-8", timeout: 15000 });
+  if (r.status !== 0 || !r.stdout) return null;
+  const found = String(r.stdout).split(/\s+/).map((w) => w.startsWith("go") ? w.slice(2) : "").find((v) => /^\d/.test(v));
+  if (!found) return null;
+  if (versionAtLeast(found, required)) return null;
+  return { manifest: "go.mod", required, found };
+}
+
 function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manifest: string): Plan {
   return {
     ecosystem,
@@ -2548,6 +2614,13 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // No go on this host: refusing here is the difference between "this tree was
     // not scored" and "this tree failed", and the difference is the worker's pay.
     if (!go) return missingToolchainPlan("go", "go", "go.mod");
+    // The toolchain is here but the tree's own manifest proves it is not enough, and
+    // this run cannot fetch a newer one. Refused by name, with both versions, rather
+    // than left to fail as a build the worker caused.
+    const tooOld = goFloorUnmet(go, dir, allowInstall);
+    if (tooOld) {
+      return { ecosystem: "go", family: "go", install: [], build: null, test: null, toolchainTooOld: tooOld };
+    }
     // The module cache is verifier-owned and filled before the build. Without
     // the fetch step the build ran `-mod=mod` with no network and no cache, so a
     // module with any dependency failed for a reason the worker did not cause.
