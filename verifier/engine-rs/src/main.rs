@@ -910,7 +910,11 @@ fn score(job: &Job) -> Result<Result_, String> {
     // nothing else - the command runs here, on the verifier's own pipe, and the
     // conditions below judge what it reports.
     let declaration = read_evidence_declaration(&tree);
-    let policy_accepts = plan.test_script.as_ref().map(|d| plan_tests(d, &tree).is_some()).unwrap_or(false);
+    let policy_accepts = plan
+        .test_script
+        .as_ref()
+        .map(|d| plan_tests(d, &tree, plan.make_file).is_some())
+        .unwrap_or(false);
     let mut declaration_ran = false;
     // The suite that ran, for the mutation clause: a declaration's command is a suite
     // like any other, and computing mutation from plan.test is what made the clause
@@ -1014,7 +1018,7 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     if !declaration_ran && plan.test_refusal.is_none() {
         if let Some(declared) = &plan.test_script {
-        match plan_tests(declared, &tree) {
+        match plan_tests(declared, &tree, plan.make_file) {
             None => {
                 // Text is not proof of execution: a script that is not a suite run
                 // can print any summary it likes, so it is refused before it runs
@@ -1981,6 +1985,13 @@ struct Plan {
     /// reason. A refusal by name, so a tree whose script assembles other scripts is
     /// told what could not be resolved rather than run blind.
     test_refusal: Option<String>,
+    /// The make file this plan was built from, when it is a make plan.
+    ///
+    /// Carried rather than looked up again: the recipe gate has to read the file make
+    /// would build, and a second lookup agrees with the first only by where the code
+    /// sits. A tree with more than one make file is judged against the one the plan
+    /// was built from, whatever else is beside it.
+    make_file: Option<&'static str>,
     ecosystem: &'static str,
     family: Family,
     install: Vec<Step>,
@@ -2059,6 +2070,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 _ => "java",
             };
             return Plan {
+                make_file: None,
                 ecosystem,
                 family: Family::Other,
                 install: Vec::new(),
@@ -2087,6 +2099,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         if text.lines().any(|l| l.starts_with("test:")) {
             let has_build = text.lines().any(|l| l.starts_with("build:"));
             return Plan {
+                make_file: Some(make_file),
                 ecosystem: "make",
                 family: Family::Other,
                 install: Vec::new(),
@@ -2103,6 +2116,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         }
     }
     Plan {
+        make_file: None,
         ecosystem: "none",
         family: Family::Other,
         install: Vec::new(),
@@ -2208,6 +2222,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 let sub_build = subpkg.as_ref().and_then(|p| script_of(p, "build"));
                 let sub_s = sub.to_string_lossy().to_string();
                 return Plan {
+                    make_file: None,
                     ecosystem: "node",
                     family: family_of(&t),
                     install,
@@ -2277,7 +2292,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         // not a gap in the verifier: it is the case the hatch exists for, and ava is
         // the hatch's own first example. Refusing here made that tree inconclusive
         // before the declaration was ever read.
-        if read_evidence_declaration(root).is_some() && plan_tests(script, root).is_none() {
+        if read_evidence_declaration(root).is_some() && plan_tests(script, root, make_file_name(root)).is_none() {
             test = None;
         } else if let Some(missing) = uncarried_js_runner(script) {
             dependencies_unavailable = Some(format!(
@@ -2370,6 +2385,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     }
 
     Plan {
+        make_file: None,
         ecosystem: "node",
         family: family_override.unwrap_or_else(|| family_of(test_script.as_deref().unwrap_or(""))),
         install,
@@ -2572,6 +2588,7 @@ fn crate_declares_dependencies(root: &Path) -> bool {
 /// run that does not install them is refused by name instead.
 fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
     let refusal = |reason: String| Plan {
+        make_file: None,
         ecosystem: "rust",
         family: Family::Cargo,
         install: Vec::new(),
@@ -2587,6 +2604,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
     };
     let Some(cargo) = cargo_toolchain() else {
         return Plan {
+            make_file: None,
             ecosystem: "rust",
             test_refusal: None,
             family: Family::Cargo,
@@ -2671,6 +2689,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         install.push(fetch);
     }
     Plan {
+        make_file: None,
         ecosystem: "rust",
         family: Family::Cargo,
         install,
@@ -2712,6 +2731,7 @@ fn go_toolchain_root(go: &Path) -> Option<PathBuf> {
 fn go_plan(root: &Path, allow_install: bool) -> Plan {
     let Some(go) = go_toolchain() else {
         return Plan {
+            make_file: None,
             ecosystem: "go",
             test_refusal: None,
             family: Family::Other,
@@ -2738,6 +2758,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // build. Named here, on the install gate, as the environment it is.
     if let Err(e) = fs::create_dir_all(&gomodcache) {
         return Plan {
+            make_file: None,
             ecosystem: "go",
             test_refusal: None,
             family: Family::Other,
@@ -2799,6 +2820,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         install.push(fetch);
     }
     Plan {
+        make_file: None,
         ecosystem: "go",
         family: Family::GoJson,
         install,
@@ -2954,6 +2976,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         }
     }
     Plan {
+        make_file: None,
         ecosystem: "python",
         family: Family::Pytest,
         install,
@@ -4139,10 +4162,7 @@ fn build_diagnostic(output: &str) -> BuildDiagnostic {
     BuildDiagnostic::Environment
 }
 
-fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
-    let Some(make_file) = make_file_name(root) else {
-        return false;
-    };
+fn makefile_test_runs_a_built_suite(root: &Path, make_file: &str) -> bool {
     let Ok(text) = fs::read_to_string(root.join(make_file)) else {
         return false;
     };
@@ -4327,7 +4347,7 @@ fn workspace_command(segment: &str, root: &Path) -> Option<(String, String)> {
     workspace_script(root, &name, script)
 }
 
-fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
+fn plan_tests(script: &str, root: &Path, make_file: Option<&str>) -> Option<Vec<Segment>> {
     let segments: Vec<String> = script
         .split("&&")
         .flat_map(|s| s.split("||"))
@@ -4340,7 +4360,11 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
     }
     if !segments
         .iter()
-        .all(|s| segment_runs_tests(s, root) || (s == "make test" && makefile_test_runs_a_built_suite(root)))
+        .all(|s| {
+            segment_runs_tests(s, root)
+                || (s == "make test"
+                    && make_file.map(|name| makefile_test_runs_a_built_suite(root, name)).unwrap_or(false))
+        })
     {
         return None;
     }
@@ -8549,33 +8573,33 @@ mod tests {
         let write = |body: &str| fs::write(dir.join("Makefile"), body).unwrap();
 
         write("build:\n\tcc -c -o calc.o src/calc.c\n\ntest: build\n\tcc -o calc_test test/calc_test.c calc.o\n\t./calc_test\n");
-        assert!(makefile_test_runs_a_built_suite(&dir), "the C shape is accepted");
+        assert!(makefile_test_runs_a_built_suite(&dir, "Makefile"), "the C shape is accepted");
 
         write("test:\n\techo ok\n");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "a recipe that only prints is not a suite");
+        assert!(!makefile_test_runs_a_built_suite(&dir, "Makefile"), "a recipe that only prints is not a suite");
 
         write("test:\n\t./run.sh\n");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "a script the recipe did not build is not evidence");
+        assert!(!makefile_test_runs_a_built_suite(&dir, "Makefile"), "a script the recipe did not build is not evidence");
 
         // The reviewer's attack: a line that prints `-o calc_test`, a shell script at
         // that name, and a real source file with asserts in it. Nothing is compiled.
         write("test:\n\techo -o calc_test\n\t./calc_test\n\tcp /etc/passwd ./leaked.txt\n");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "`echo -o NAME` is not a build");
+        assert!(!makefile_test_runs_a_built_suite(&dir, "Makefile"), "`echo -o NAME` is not a build");
 
         write("test:\n\tcc -o calc_test test/calc_test.c\n\t./calc_test --verbose\n");
-        assert!(makefile_test_runs_a_built_suite(&dir), "arguments after the name still run the program built");
+        assert!(makefile_test_runs_a_built_suite(&dir, "Makefile"), "arguments after the name still run the program built");
 
         write("CC ?= cc\ntest:\n\t$(CC) -o calc_test test/calc_test.c\n\t./calc_test\n");
-        assert!(makefile_test_runs_a_built_suite(&dir), "`$(CC)` is the commonest compiler line in a real Makefile");
+        assert!(makefile_test_runs_a_built_suite(&dir, "Makefile"), "`$(CC)` is the commonest compiler line in a real Makefile");
 
         write("test:\n\tcc -o calc_test test/calc_test.c && ./calc_test\n");
-        assert!(makefile_test_runs_a_built_suite(&dir), "a build and a run on one line is honest");
+        assert!(makefile_test_runs_a_built_suite(&dir, "Makefile"), "a build and a run on one line is honest");
 
         write("test:\n\tclang -o calc_test test/calc_test.c\n\t./calc_test 2>&1 | tee out.txt\n");
-        assert!(makefile_test_runs_a_built_suite(&dir), "a piped run still runs the program built");
+        assert!(makefile_test_runs_a_built_suite(&dir, "Makefile"), "a piped run still runs the program built");
 
         write("test:\n\tcc -o calc_test test/calc_test.c\n");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "building without running proves nothing");
+        assert!(!makefile_test_runs_a_built_suite(&dir, "Makefile"), "building without running proves nothing");
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -8595,15 +8619,15 @@ mod tests {
 
         fs::write(dir.join("Makefile"), refused).unwrap();
         assert_eq!(make_file_name(&dir), Some("Makefile"), "the last of the three names is still found");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "a Makefile that only prints is refused");
+        assert!(!makefile_test_runs_a_built_suite(&dir, "Makefile"), "a Makefile that only prints is refused");
 
         fs::write(dir.join("makefile"), honest).unwrap();
         assert_eq!(make_file_name(&dir), Some("makefile"), "makefile wins over Makefile");
-        assert!(makefile_test_runs_a_built_suite(&dir), "the recipe is read from the file make would build");
+        assert!(makefile_test_runs_a_built_suite(&dir, "makefile"), "the recipe is read from the file make would build");
 
         fs::write(dir.join("GNUmakefile"), refused).unwrap();
         assert_eq!(make_file_name(&dir), Some("GNUmakefile"), "GNUmakefile wins over makefile");
-        assert!(!makefile_test_runs_a_built_suite(&dir), "and the other two names are not read at all");
+        assert!(!makefile_test_runs_a_built_suite(&dir, "GNUmakefile"), "and the other two names are not read at all");
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -9577,12 +9601,12 @@ mod workspace_resolver_tests {
 
         // The command a monorepo's test script actually carries resolves into that
         // workspace, with the directory to run in, instead of being run as npm at the root.
-        let segments = plan_tests("npm run test --workspace @scope/a", &root).expect("a workspace command is a suite");
+        let segments = plan_tests("npm run test --workspace @scope/a", &root, None).expect("a workspace command is a suite");
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].dir.as_deref(), Some("packages/a"), "the segment carries the workspace directory");
         // And the three spellings npm accepts all resolve the same way.
         for spelling in ["npm run test -w @scope/a", "npm run test --workspace=@scope/a"] {
-            let segments = plan_tests(spelling, &root).expect("the spelling is a workspace command");
+            let segments = plan_tests(spelling, &root, None).expect("the spelling is a workspace command");
             assert_eq!(segments[0].dir.as_deref(), Some("packages/a"), "{spelling} resolves");
         }
         // A workspace whose script names another script is two hops, and an assembling
@@ -9592,7 +9616,7 @@ mod workspace_resolver_tests {
             r#"{"name":"@scope/a","scripts":{"test":"npm run test:unit","test:unit":"node --test"}}"#,
         )
         .unwrap();
-        assert!(plan_tests("npm run test --workspace @scope/a", &root).is_none(), "a script that names another script is refused");
+        assert!(plan_tests("npm run test --workspace @scope/a", &root, None).is_none(), "a script that names another script is refused");
         // A chain is not refused outright: the build half of `npm run build && vitest run`
         // belongs to the build gate, and the parts that run tests are the suite. Both parts
         // here are runners, so both resolve, each in the workspace.
@@ -9601,7 +9625,7 @@ mod workspace_resolver_tests {
             r#"{"name":"@scope/a","scripts":{"test":"node --test && node --test"}}"#,
         )
         .unwrap();
-        let segments = plan_tests("npm run test --workspace @scope/a", &root).expect("a chain of runners is a suite");
+        let segments = plan_tests("npm run test --workspace @scope/a", &root, None).expect("a chain of runners is a suite");
         assert_eq!(segments.len(), 2, "both runner parts of the chain resolve");
         assert!(segments.iter().all(|s| s.dir.as_deref() == Some("packages/a")));
         // And a build step inside the chain is skipped rather than counted as a suite.
@@ -9610,7 +9634,7 @@ mod workspace_resolver_tests {
             r#"{"name":"@scope/a","scripts":{"test":"npm run build:only && node --test","build:only":"tsc"}}"#,
         )
         .unwrap();
-        let segments = plan_tests("npm run test --workspace @scope/a", &root)
+        let segments = plan_tests("npm run test --workspace @scope/a", &root, None)
             .expect("a chain with one unfollowable part still has the parts that run");
         assert_eq!(segments.len(), 2, "the named part and the runner part");
         assert!(segments[0].refused.is_some(), "the part that names another script is named, not counted");

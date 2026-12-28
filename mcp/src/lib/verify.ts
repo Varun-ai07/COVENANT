@@ -1250,9 +1250,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // program and runs the program it built, it is refused by name, exactly like an
     // unrecognised test script - the same rule the binary applies, so the two
     // engines judge a Makefile the same way.
-    if (plan.test && plan.ecosystem === "make" && !makefileTestRunsABuiltSuite(readMakeFile(dir))) {
-      plan.test = null;
-      metrics.test_command_refused = "make test";
+    if (plan.test && plan.ecosystem === "make") {
+      const makeFile = plan.makeFile;
+      if (!makeFile || !makefileTestRunsABuiltSuite(readText(join(dir, makeFile)) ?? "")) {
+        plan.test = null;
+        metrics.test_command_refused = "make test";
+      }
     }
 
     // A tree that brings its own runner declares it at the root, but only when no
@@ -1995,6 +1998,15 @@ type TestFamily = "node-tap" | "vitest" | "jest" | "mocha" | "pytest" | "unittes
 
 interface Plan {
   ecosystem: "node" | "python" | "go" | "rust" | "java" | "make" | "none";
+  /**
+   * The make file this plan was built from, when it is a make plan.
+   *
+   * Carried rather than looked up again: the recipe gate has to read the file make
+   * would build, and a second lookup agrees with the first only by where the code
+   * sits. A tree with more than one make file is judged against the one the plan was
+   * built from, whatever else is beside it.
+   */
+  makeFile?: string;
   /** A dependency spec that is not a bare package name, refused before pip sees it. */
   rejectedSpec?: string;
   /**
@@ -2457,12 +2469,6 @@ function makeFileName(dir: string): string | null {
   return null;
 }
 
-/** The text of this tree's make file, whichever of make's names it uses. */
-function readMakeFile(dir: string): string {
-  const name = makeFileName(dir);
-  return name ? (readText(join(dir, name)) ?? "") : "";
-}
-
 /**
  * Whether a Makefile's `test` target builds a program and then runs it.
  *
@@ -2680,6 +2686,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
       if (!resolveTool("make")) return missingToolchainPlan("make", "make", makeFile);
       return {
         ecosystem: "make",
+        makeFile,
         family: "node-tap",
         install: [],
         build: /^build:/m.test(makefile) ? { cmd: "make", args: ["build"], cwd: dir } : null,

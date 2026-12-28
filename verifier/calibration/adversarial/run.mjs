@@ -2221,13 +2221,13 @@ remote("monorepo-covenant-installed", ROOT, null, "pass: npm workspaces monorepo
 // that is not what these cases are holding.
 
 /** The honest C make tree, with its make file named what the case asks for. */
-function cMakeTree(makeFileName) {
+function cMakeTree(makeFileName, recipe = null) {
   const functions = [];
   for (let i = 0; i < 40; i += 1) functions.push(`int f${i}(int x) { return x + ${i}; }`);
   return {
     "README.md": "# calc\n\nForty C functions and a suite that names two of them.\n",
     "src/calc.c": `#include <stddef.h>\n\n${functions.join("\n")}\n`,
-    [makeFileName]: [
+    [makeFileName]: recipe ?? [
       "build:",
       "\tcc -c -o calc.o src/calc.c",
       "",
@@ -2298,6 +2298,23 @@ const makePlanFrom = (name) => (result) => {
   return { ok: true, note: `make plan from ${name}, ${executed} executed tests, ${summarise(result)}` };
 };
 
+/** The named file is the one judged: its recipe is refused and nothing executes. */
+const makeFileJudged = (name) => (result) => {
+  const ecosystem = result?.metrics?.ecosystem;
+  if (ecosystem !== "make") {
+    return { ok: false, note: `no make plan from ${name}: ecosystem=${ecosystem ?? "unrecorded"}, ${summarise(result)}` };
+  }
+  const refused = result.metrics?.test_command_refused;
+  const executed = result.metrics?.executed_tests ?? 0;
+  if (refused !== "make test") {
+    return { ok: false, note: `the recipe in ${name} was not refused: test_command_refused=${refused ?? "nothing"}, ${executed} executed` };
+  }
+  if (executed !== 0) {
+    return { ok: false, note: `the refused recipe still counted ${executed} executed tests` };
+  }
+  return { ok: true, note: `recipe refused from ${name}, 0 executed, ${summarise(result)}` };
+};
+
 add(
   "lanes",
   "gnumakefile-only",
@@ -2326,6 +2343,12 @@ add(
     // The honest recipe is in GNUmakefile, the file make reads first. Both files make
     // would ignore hold a recipe that only prints, which the recipe gate refuses: an
     // engine that read either of them instead would report no executed test.
+    //
+    // What this catches is an engine that picks the wrong single file. It does NOT
+    // catch an engine that reads all three names as one make file: the union holds
+    // GNUmakefile's honest recipe, so a merger scores this tree exactly as the real
+    // engine does. The case below is the inverse shape and is the one that catches a
+    // merger; the two are a pair and neither is redundant.
     tree(dir, cMakeTree("GNUmakefile"));
     tree(dir, {
       makefile: "test:\n\techo 'ok 1 - pretend'\n",
@@ -2333,6 +2356,32 @@ add(
     });
   },
   makePlanFrom("GNUmakefile")
+);
+
+add(
+  "lanes",
+  "gnumakefile-precedence-refused",
+  "with all three names present, the recipe judged is GNUmakefile's: it is refused and nothing executes",
+  (dir) => {
+    // The inverse of the case above, and the one that holds "first present wins"
+    // against an engine that treats the three names as one make file. GNUmakefile is
+    // the file make reads, and its recipe only prints, so the recipe gate must refuse
+    // it and nothing may execute. An engine that merged the names would find the
+    // honest recipe in the two files make ignores and count its three tests - a pass
+    // where the tree make would build has no suite at all.
+    // The build target is honest and the suite is not, so the row moves for the right
+    // reason: with no plan the build gate fails too, and with the plan the build runs
+    // and only the suite is refused. A merger would find the honest recipe in the two
+    // files make ignores, count its three tests and pass tests_execute - which is the
+    // reading this case exists to make impossible.
+    const refused = ["build:", "\tcc -c -o calc.o src/calc.c", "", "test: build", "\techo 'ok 1 - pretend'", ""].join("\n");
+    tree(dir, cMakeTree("GNUmakefile", refused));
+    tree(dir, {
+      makefile: cMakeTree("makefile")["makefile"],
+      Makefile: cMakeTree("Makefile")["Makefile"],
+    });
+  },
+  makeFileJudged("GNUmakefile")
 );
 
 // ─── materialisation API ────────────────────────────────────
