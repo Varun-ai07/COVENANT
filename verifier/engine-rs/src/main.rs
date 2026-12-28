@@ -652,6 +652,17 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     // An environment the verifier could not reproduce is not the worker's
     // failure: the run is undetermined, whatever the gates say.
+    // The temp root holds every evidence directory, sandbox home and cache this run uses.
+    // A host that cannot write it can run nothing here, so the row says that rather than
+    // the tree's tests failing. This is the condition the evidence paths would raise at
+    // their own three sites as a job error; caught once, before anything is created, it is
+    // a band with a sentence, which is what every other host condition in this branch is.
+    if let Err(said) = probe_temp_root() {
+        let mut host_metrics: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        host_metrics.insert("environment_error".into(), said.clone().into());
+        return Ok(inconclusive_with_metrics(job, &tree, "sandbox_home_unavailable", &said, host_metrics));
+    }
+
     let mut environment_error: Option<String> = None;
     // A mount this run needs and the host does not have. Collected rather than
     // ignored: the alternative was bwrap aborting with "Can't find source path",
@@ -664,11 +675,21 @@ fn score(job: &Job) -> Result<Result_, String> {
     }
     let mut records: Vec<CommandRecord> = Vec::new();
     let mut install_steps = 0;
+    // What was planned, so `install_steps` can be read as k of n: the loop stops on a host
+    // condition, and a bare count of successes cannot say whether one of three ran or all
+    // three did.
+    let install_planned = plan.install.len();
+    let mut installs_truncated: Option<String> = None;
     for install in &plan.install {
         let run = run_step(install, &tree, 240_000);
         missing_mounts.extend(run.missing_binds.iter().cloned());
-        if let Some(said) = &run.home_failure {
-            environment_error = Some(said.clone());
+        if run.home_failure.is_some() {
+            // Recorded before the break: a step that stopped the loop is still a step that
+            // was attempted, and a row whose commands[] omits it leaves the sentence in
+            // metrics as the only trace of what happened.
+            records.push(record("install", &install.label(), &run));
+            note_home_failure(&run, &mut environment_error, &mut refusals);
+            installs_truncated = Some(install.label());
             break;
         }
         records.push(record("install", &install.label(), &run));
@@ -676,6 +697,13 @@ fn score(job: &Job) -> Result<Result_, String> {
             environment_error = Some(
                 "dependency install cannot run without the install namespace (bubblewrap is unavailable)".into(),
             );
+            refusals.push(Refusal {
+                code: "install_namespace_required",
+                detail: environment_error.clone().unwrap_or_default(),
+                path: None,
+                line: None,
+            });
+            installs_truncated = Some(install.label());
             break;
         }
         if !run.ok {
@@ -687,11 +715,23 @@ fn score(job: &Job) -> Result<Result_, String> {
             if environment_error.is_none() {
                 environment_error = Some(format!("dependency install failed ({} exit {})", install.label(), run.exit.unwrap_or(-1)));
             }
+            installs_truncated = Some(install.label());
             break;
         }
         install_steps += 1;
     }
     metrics.insert("install_steps".into(), install_steps.into());
+    metrics.insert("install_planned".into(), install_planned.into());
+    if let Some(label) = &installs_truncated {
+        // The gates after this point ran against a plan whose dependencies were not all
+        // installed, so a build or test failure is not the tree's until someone reads
+        // this marker.
+        metrics.insert("install_truncated".into(), label.clone().into());
+        metrics.insert(
+            "install_steps_detail".into(),
+            format!("{install_steps} of {install_planned} installed, stopped at `{label}`").into(),
+        );
+    }
 
     let mut executed: usize = 0;
     let mut failed_tests: usize = 0;
@@ -716,9 +756,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         let before = snapshot(&tree);
         let run = run_step(build, &tree, 180_000);
         missing_mounts.extend(run.missing_binds.iter().cloned());
-        if let Some(said) = &run.home_failure {
-            environment_error = Some(said.clone());
-        }
+        note_home_failure(&run, &mut environment_error, &mut refusals);
         records.push(record("build", &build.label(), &run));
         // What a failed build's output is evidence of. A crate that does not compile
         // and a build that died on a read-only CARGO_HOME produce the same gates, so
@@ -768,7 +806,8 @@ fn score(job: &Job) -> Result<Result_, String> {
             // the verifier compiled the sources itself.
             let artefacts = new_artefacts(&tree, &before);
             let trivial = plan.build_script.as_ref().map(|d| is_trivial_build(d)).unwrap_or(false);
-            let (compiled, compile_error) = compile_sources(&tree, &files, &plan);
+            let (compiled, compile_error, compile_home) = compile_sources(&tree, &files, &plan);
+            note_host_failure(compile_home.as_ref(), &mut environment_error, &mut refusals);
             let proven = compiled == Some(true) || (compiled.is_none() && !artefacts.is_empty());
             if trivial {
                 build_gate.detail = format!("{} exited 0 but its script only prints text or stamps a file", build.label());
@@ -971,8 +1010,8 @@ fn score(job: &Job) -> Result<Result_, String> {
         // The probe needs the same fd 3 the suite just wrote on, or the script's first
         // emit throws and the metric reads as a suite that does not pass.
         mutate_pipe = Some((evidence.clone(), token.clone()));
-        let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
-                if let Some(said) = &run.home_failure { environment_error = Some(said.clone()); }
+        let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token, &sandbox_home());
+        note_home_failure(&run, &mut environment_error, &mut refusals);
         records.push(record("test", &step_.label(), &run));
         let tally = parse_evidence(&events, &token);
         let judged = judge_declared_evidence(declared_evidence, &tally, &tally.ids, run.ok, &test_listing, &tree);
@@ -1120,7 +1159,8 @@ fn score(job: &Job) -> Result<Result_, String> {
                             }
                             let step = step("sh", vec!["-c".into(), cmdline]);
                             let (run, _events) =
-                                run_with_evidence(&step, &tree, 300_000, &evidence, &token);
+                                run_with_evidence(&step, &tree, 300_000, &evidence, &token, &sandbox_home());
+                            note_home_failure(&run, &mut environment_error, &mut refusals);
                             records.push(record("test", &step.label(), &run));
                             let (ws_executed, ws_failed) = tally_vitest_json(&run.stdout);
                             executed += ws_executed;
@@ -1207,8 +1247,8 @@ fn score(job: &Job) -> Result<Result_, String> {
                         mutate_pipe = Some((evidence.clone(), token.clone()));
                         mutate_step = Some(step.clone());
                     }
-                    let (run, events) = run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
-                if let Some(said) = &run.home_failure { environment_error = Some(said.clone()); }
+                    let (run, events) = run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token, &sandbox_home());
+                note_home_failure(&run, &mut environment_error, &mut refusals);
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
                     if tally.cases > 0 || tally.end_seen {
@@ -1247,6 +1287,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             Some(test) => {
                 let run = run_step(&test.step, &tree, 300_000);
                 missing_mounts.extend(run.missing_binds.iter().cloned());
+                note_home_failure(&run, &mut environment_error, &mut refusals);
                 records.push(record("test", &test.step.label(), &run));
                 if test.family == Family::GoJson {
                     let mut t = tally_go_json(&run.stdout);
@@ -1551,6 +1592,12 @@ fn score(job: &Job) -> Result<Result_, String> {
             missing_mounts.join(", ")
         ));
     }
+    // Note the order: a host condition raised after a genuine failure still wins, so a tree
+    // that failed its own install and then met a broken host reads inconclusive/45 where the
+    // `unevaluated` branch below keeps the fail band and its partial credit. A tree's own
+    // failed install also sets environment_error, so this channel is not reserved for host
+    // conditions. That asymmetry needs its own measurement; do not read the two branches as
+    // behaving the same.
     let (band, score) = if let Some(reason) = &environment_error {
         metrics.insert("environment_error".into(), reason.clone().into());
         (Band::Inconclusive, INCONCLUSIVE_SCORE)
@@ -2617,10 +2664,20 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             let dir = PathBuf::from(home).join(".rustup");
             dir.is_dir().then_some(dir)
         });
-    let cargo_home = std::env::temp_dir().join("covenant-cargo");
+    // The engine's own scheme: one shim at a cache path has to refuse both engines, and the
+    // sentence has to name the same directory, or parity holds for one cache of three.
+    let cargo_home = std::env::temp_dir().join("covenant-verify-cache").join("cargo");
     // A cache this run cannot make is a fact about the host, not about the tree. Without
     // it cargo has nowhere to fetch a crate into, and the build that follows fails with
     // a message about the crate - which is the misattribution this names instead.
+    // The sentence and the directory match the engine's: one shim at this path has to
+    // refuse both engines with the same words, or the parity is a claim about one of them.
+    if let Err(e) = fs::create_dir_all(&cargo_home) {
+        return refusal(format!(
+            "the cargo cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
+            cargo_home.display()
+        ));
+    }
     if let Err(e) = fs::create_dir_all(cargo_home.join("registry")) {
         return refusal(format!(
             "the cargo registry cache at {} could not be created on this host ({e}), so a crate could not be fetched for it here",
@@ -2723,11 +2780,32 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // in the sandbox's own ephemeral HOME. The directory has to exist on the
     // host before it can be bound: a read-only bind of a path that is not there
     // fails the whole sandbox, which reads as a project that did not build.
-    let gopath = std::env::temp_dir().join("covenant-go");
-    let gomodcache = gopath.join("mod");
+    let gopath = std::env::temp_dir().join("covenant-verify-cache").join("go");
+    let gomodcache = gopath.join("pkg").join("mod");
     // The module cache has to exist on the host before it can be bound read-only, and a
     // run that cannot make it has no place to put a module: the build would fail as a
     // build. Named here, on the install gate, as the environment it is.
+    // Same directory and same sentence as the engine's: the shim that refuses one has to
+    // refuse the other.
+    if let Err(e) = fs::create_dir_all(&gopath) {
+        return Plan {
+            ecosystem: "go",
+            test_refusal: None,
+            family: Family::Other,
+            install: Vec::new(),
+            build: None,
+            test: None,
+            build_script: None,
+            test_script: None,
+            rejected_spec: None,
+            unsupported: None,
+            missing_toolchain: None,
+            dependencies_unavailable: Some(format!(
+                "the go cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
+                gopath.display()
+            )),
+        };
+    }
     if let Err(e) = fs::create_dir_all(&gomodcache) {
         return Plan {
             ecosystem: "go",
@@ -3196,18 +3274,65 @@ fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
     }
 }
 
+/// One host condition, one document. Every site that scores a step's result routes the run
+/// through this: without it the same host failure read as inconclusive at one site, a
+/// failed tests gate at another and a syntax error at a third, which is three verdicts
+/// about a tree that never ran.
+fn note_home_failure(run: &Run, environment_error: &mut Option<String>, refusals: &mut Vec<Refusal>) {
+    note_host_failure(run.home_failure.as_ref(), environment_error, refusals);
+}
+
+/// The same, for a host failure that came back as a sentence rather than as a Run.
+fn note_host_failure(said: Option<&String>, environment_error: &mut Option<String>, refusals: &mut Vec<Refusal>) {
+    let Some(said) = said else { return };
+    if environment_error.is_none() {
+        *environment_error = Some(said.clone());
+        refusals.push(Refusal {
+            code: "sandbox_home_unavailable",
+            detail: said.clone(),
+            path: None,
+            line: None,
+        });
+    }
+}
+
+fn probe_temp_root() -> Result<(), String> {
+    let root = std::env::temp_dir();
+    let probe = root.join(format!("covenant-probe-{}-{}", std::process::id(), now_secs()));
+    match fs::create_dir_all(&probe) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "the temp root at {} cannot be written on this host ({e}), so no sandbox home, cache or evidence directory could be made there and nothing could be run",
+            root.display()
+        )),
+    }
+}
+
 fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
     run_step_in(step, tree, timeout_ms, &sandbox_home())
 }
 
-fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
-    if let Err(e) = fs::create_dir_all(home) {
-        return home_failure_run(home, &e);
+/// The sandbox home, made or refused. Both runners go through this: two copies of the
+/// check is one copy that gets forgotten, and the check is the half that gets forgotten.
+fn prepared_home(home: &Path) -> Result<std::path::PathBuf, Run> {
+    match fs::create_dir_all(home) {
+        Ok(()) => Ok(home.to_path_buf()),
+        Err(e) => Err(home_failure_run(home, &e)),
     }
+}
+
+fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
+    let home = match prepared_home(home) {
+        Ok(dir) => dir,
+        Err(run) => return run,
+    };
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
-    let (mut args, missing_binds) = sandbox_args(tree, home, step.network, node_dir.as_deref(), &step.binds, &ro);
+    let (mut args, missing_binds) = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -3220,9 +3345,14 @@ fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
     let esink = fs::File::create(&errlog).map(std::process::Stdio::from).ok();
     let sink = match fs::File::create(&log) {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) => {
             let _ = fs::remove_dir_all(&home);
-            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new(), home_failure: None };
+            let mut run = home_failure_run(&home, &e);
+            run.home_failure = Some(format!(
+                "the sandbox at {} could not be given its log files on this host ({e}), so nothing could be run in it here",
+                home.display()
+            ));
+            return run;
         }
     };
     let mut child = match std::process::Command::new("bwrap")
@@ -3233,9 +3363,14 @@ fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
             let _ = fs::remove_dir_all(&home);
-            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new(), home_failure: None };
+            let mut run = home_failure_run(&home, &e);
+            run.home_failure = Some(format!(
+                "the sandbox at {} could not be started on this host ({e}), so nothing could be run in it here",
+                home.display()
+            ));
+            return run;
         }
     };
 
@@ -3596,7 +3731,10 @@ fn new_artefacts(root: &Path, before: &BTreeMap<String, String>) -> Vec<String> 
 /// The verifier compiling the sources itself, for the case where the project's
 /// build writes nothing to the tree. `None` means the verifier has no compiler
 /// for this ecosystem, and only then may an artefact carry the gate.
-fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>, String) {
+/// The verdict, the diagnostic, and a host failure when the check itself could not run: a
+/// sandbox this host could not prepare is not a syntax error, and reading it as one told a
+/// tree its code did not parse when nothing had parsed it.
+fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>, String, Option<String>) {
     let skipped = |f: &str| {
         ["node_modules/", ".git/", "dist/", "build/", "out/", "target/", "coverage/"]
             .iter()
@@ -3631,7 +3769,7 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
         args.extend(js.iter().map(|f| root.join(f).to_string_lossy().to_string()));
         let run = run_step(&step("node", args), root, 90_000);
         if run.ok {
-            return (Some(true), String::new());
+            return (Some(true), String::new(), None);
         }
         // A .js file using `export` fails --check under CommonJS, so parse the
         // same bytes again as modules before calling it a syntax error.
@@ -3648,28 +3786,28 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
         args.extend(copies);
         let retry = run_step(&step("node", args), root, 90_000);
         let _ = fs::remove_dir_all(&shadow);
-        return (Some(retry.ok), retry.stderr.clone());
+        return (Some(retry.ok), retry.stderr.clone(), retry.home_failure.clone());
     }
     if root.join("go.mod").is_file() {
         // `go build ./...` writes nothing to the tree, so the artefact scan sees
         // nothing; the verifier compiles it itself and the exit status is the proof.
         let mut check = match &plan.build {
             Some(build) => build.clone(),
-            None => return (None, String::new()),
+            None => return (None, String::new(), None),
         };
         check.args = vec!["build".into(), "./...".into()];
         let run = run_step(&check, root, 240_000);
-        return (Some(run.ok), format!("{}{}", run.stdout, run.stderr));
+        return (Some(run.ok), format!("{}{}", run.stdout, run.stderr), run.home_failure.clone());
     }
     // Rust compiles through its own toolchain, which this port does not drive;
     // say so rather than claim a compile it did not run.
     if root.join("Cargo.toml").is_file() {
-        return (None, String::new());
+        return (None, String::new(), None);
     }
     let tsc = root.join("node_modules/.bin/tsc");
     if root.join("tsconfig.json").is_file() && tsc.is_file() {
         let run = run_step(&step(&tsc.to_string_lossy(), vec!["--noEmit".into()]), root, 180_000);
-        return (Some(run.ok), run.stderr.clone());
+        return (Some(run.ok), run.stderr.clone(), run.home_failure.clone());
     }
     let py: Vec<String> = files
         .iter()
@@ -3698,9 +3836,9 @@ fn compile_sources(root: &Path, files: &[String], plan: &Plan) -> (Option<bool>,
         };
         check.args = args;
         let run = run_step(&check, root, 120_000);
-        return (Some(run.ok), run.stderr.clone());
+        return (Some(run.ok), run.stderr.clone(), run.home_failure.clone());
     }
-    (None, String::new())
+    (None, String::new(), None)
 }
 
 // ─── the verifier's own reporter ────────────────────────────
@@ -4501,17 +4639,25 @@ fn evidence_dir() -> Result<PathBuf, String> {
 
 /// Run a command with the verifier's pipe on descriptor 3, and read what the
 /// reporter wrote to it.
-fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path, token: &str) -> (Run, String) {
+fn run_with_evidence(
+    step: &Step,
+    tree: &Path,
+    timeout_ms: u64,
+    evidence: &Path,
+    token: &str,
+    home: &Path,
+) -> (Run, String) {
+    // Prepared before the pipe exists: a run that cannot be prepared must not return with
+    // two descriptors open on nothing.
+    let home = match prepared_home(home) {
+        Ok(dir) => dir,
+        Err(run) => return (run, String::new()),
+    };
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return (run_step(step, tree, timeout_ms), String::new());
+        return (run_step_in(step, tree, timeout_ms, &home), String::new());
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
-
-    let home = sandbox_home();
-    if let Err(e) = fs::create_dir_all(&home) {
-        return (home_failure_run(&home, &e), String::new());
-    }
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
@@ -5240,7 +5386,7 @@ fn mutation_evidence(
     // reason for.
     let probe = |st: &Step, cwd: &Path, ms: u64| -> Run {
         match pipe {
-            Some((dir, tok)) => run_with_evidence(st, cwd, ms, dir, tok).0,
+            Some((dir, tok)) => run_with_evidence(st, cwd, ms, dir, tok, &sandbox_home()).0,
             None => run_step(st, cwd, ms),
         }
     };
@@ -5329,7 +5475,7 @@ fn mutation_evidence(
             // 0, and none of them reports a failing test.
             let (run, stillborn, caught) = match pipe {
                 Some((dir, tok)) => {
-                    let (run, events) = run_with_evidence(&group.step, &cwd, mutant_timeout.min(remaining), dir, tok);
+                    let (run, events) = run_with_evidence(&group.step, &cwd, mutant_timeout.min(remaining), dir, tok, &sandbox_home());
                     let seen = parse_evidence(&events, tok);
                     let stillborn = !run.ok && seen.cases == 0;
                     let caught = seen.ids.iter().any(|(id, status)| {

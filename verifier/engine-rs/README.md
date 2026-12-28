@@ -49,6 +49,14 @@ A job it will not fetch is refused with a code, not an exception:
 | `commit_not_found` | the sha is not in that repository |
 | `repo_unreachable` | git could not fetch it, with git's own reason |
 
+A host that cannot prepare the run is a refusal with its own code, not a verdict about the
+tree. It is 45/inconclusive with the sentence in `metrics.environment_error` and the same
+sentence in `refusals`:
+
+| code | when |
+| --- | --- |
+| `sandbox_home_unavailable` | the temp root, a sandbox home, an evidence directory or a compile check's sandbox could not be created on this host; the sentence names the path |
+
 **Score a tree** (conformance only): `--tree <dir>` in the job, or
 
 ```
