@@ -3346,11 +3346,18 @@ fn sandbox_refused_the_run(run: &Run) -> Option<String> {
             run.missing_binds.join(", ")
         ));
     }
-    let stderr = run.stderr.trim_start();
-    if stderr.starts_with("bwrap:") {
-        let first = stderr.lines().next().unwrap_or("").trim().to_string();
+    // Not stderr: bwrap's abort and the command's own output are the same stream, both
+    // inherited by the child, so a tree can print whatever it likes there. Treating a
+    // "bwrap:" prefix as a refusal let a hollow tree turn every mutant run into a host
+    // condition and leave with 45 for the price of one string. A marker the sandbox itself
+    // creates before it execs the command would be unforgeable; that is a payload change to
+    // every sandboxed run, not a line here.
+    //
+    // What is left is the shape the build gate already detects: a command that is not in the
+    // namespace exits as "not found", and a mutant run that never started is not a kill.
+    if let Some(cmd) = missing_command_in(&run.stderr) {
         return Some(format!(
-            "the sandbox refused to start this run on this host ({first}), so the command did not run"
+            "the command `{cmd}` was not found inside the sandbox on this host, so nothing ran"
         ));
     }
     None
@@ -3402,7 +3409,18 @@ fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
 
     let log = home.join("out.log");
     let errlog = home.join("err.log");
-    let esink = fs::File::create(&errlog).map(std::process::Stdio::from).ok();
+    let esink = match fs::File::create(&errlog) {
+        Ok(f) => Some(std::process::Stdio::from(f)),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&home);
+            let mut run = home_failure_run(&home, &e);
+            run.home_failure = Some(format!(
+                "the sandbox at {} could not be given its error log on this host ({e}), so nothing could be run in it here",
+                home.display()
+            ));
+            return run;
+        }
+    };
     let sink = match fs::File::create(&log) {
         Ok(f) => f,
         Err(e) => {
@@ -4748,7 +4766,21 @@ fn run_with_evidence(
 
     let log = home.join("out.log");
     let errlog = home.join("err.log");
-    let esink = fs::File::create(&errlog).map(std::process::Stdio::from).ok();
+    let esink = match fs::File::create(&errlog) {
+        Ok(f) => Some(std::process::Stdio::from(f)),
+        Err(e) => {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            let mut run = home_failure_run(&home, &e);
+            run.home_failure = Some(format!(
+                "the sandbox at {} could not be given its error log on this host ({e}), so nothing could be run in it here",
+                home.display()
+            ));
+            return (run, String::new());
+        }
+    };
     let sink = match fs::File::create(&log) {
         Ok(f) => std::process::Stdio::from(f),
         Err(e) => {
@@ -6928,6 +6960,11 @@ fn mutation_detail(mutation: &Option<MutationEvidence>, exercised: usize, tree_c
             } else {
                 format!(", survivors {}", m.survivors.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
             };
+            // The cut-short arm comes first: a probe the host stopped emits no measurement, and
+            // "0/0 mutants killed" on an unevaluated gate reads as one.
+            if let Some(why) = &m.cut_short {
+                return format!("; mutation: not scored (the probe was cut short: {why})");
+            }
             match &m.too_slow {
                 Some(why) => format!("; mutation: not scored ({why})"),
                 None => format!(
@@ -8453,7 +8490,7 @@ mod tests {
     /// by passing a path under a regular file, which no host can create.
     /// The classifier the mutation probe uses: a sandbox that aborted is not a suite that
     /// ran, and a suite that failed is not a sandbox that aborted. Constructed Runs, because
-    /// the three shapes are what the probe branches on.
+    /// these shapes are what the probe branches on - and the one it deliberately does not.
     #[test]
     fn a_sandbox_refusal_is_told_apart_from_a_suite_that_failed() {
         let exited = |stderr: &str, missing: Vec<String>| Run {
@@ -8468,8 +8505,12 @@ mod tests {
             host_code: None,
         };
         assert!(
-            sandbox_refused_the_run(&exited("bwrap: Can't find source path /tmp/covenant-venv-x", Vec::new())).is_some(),
-            "bwrap's own abort means the command did not run"
+            sandbox_refused_the_run(&exited("bwrap: Can't find source path /tmp/covenant-venv-x", Vec::new())).is_none(),
+            "stderr is the tree's stream too, so a bwrap-shaped line there proves nothing"
+        );
+        assert!(
+            sandbox_refused_the_run(&exited("sh: 1: vitest: not found", Vec::new())).is_some(),
+            "a command that is not in the namespace did not run"
         );
         assert!(
             sandbox_refused_the_run(&exited("", vec!["/opt/toolchain".into()])).is_some(),
