@@ -2816,14 +2816,13 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     let mut venv_failure: Option<String> = None;
     if allow_install && !venv.join("bin/python").exists() {
         let made_dir = fs::create_dir_all(&venv).is_ok();
-        let made_venv = made_dir
-            && std::process::Command::new("python3")
-                .arg("-m")
-                .arg("venv")
-                .arg(&venv)
-                .output()
-                .map(|out| out.status.success())
-                .unwrap_or(false);
+        // A venv command that hangs blocks the binary with no way out; the engine gives
+        // it 120 seconds and this gives it the same, so a hung python3 on this host is a
+        // named refusal rather than a run that never returns.
+        let made_venv = made_dir && run_host_with_timeout(
+            std::process::Command::new("python3").arg("-m").arg("venv").arg(&venv),
+            std::time::Duration::from_secs(120),
+        );
         if !made_venv || !venv.join("bin/python").exists() {
             venv_failure = Some(format!(
                 "a python virtualenv could not be created on this host (python3 -m venv {} did not produce an interpreter), so nothing could be installed for it here, including the pytest this verifier runs the suite with",
@@ -6517,6 +6516,37 @@ struct PublicSurface {
 /// counting it would let a tree dilute its own surface. A tree with no relative
 /// imports (Go, Python, Rust) keeps the whole tree, which is how those
 /// ecosystems' own test commands work.
+/// Run a host command with a deadline, returning whether it exited 0.
+///
+/// The preparation steps run on the host, not in the sandbox, so nothing else bounds them.
+/// A `python3 -m venv` that hangs used to block the verifier indefinitely, which reads to
+/// the caller as a run that never finishes rather than as a host that cannot make a venv.
+fn run_host_with_timeout(cmd: &mut std::process::Command, limit: std::time::Duration) -> bool {
+    let mut child = match cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if started.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 fn public_surface(root: &Path, files: &[String], test_files: &[String]) -> PublicSurface {
     let imported = imported_source_files(root, files, test_files);
     let considered: Vec<&String> = if imported.is_empty() {
