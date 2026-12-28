@@ -26,13 +26,21 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const SCRIPT = join(ROOT, "verifier", "conformance", "corpus-compare.mjs");
 /**
- * The row schema the script writes today. A fixture that claims a row from an older
- * schema is not replayed, which is the point of versioning it - a row recorded before a
- * compared field existed is not evidence about the comparison that has it. So this
- * fixture tracks the current version, and bumping the schema means changing this line,
- * deliberately, rather than leaving a test that replays rows the gate would re-measure.
+ * The row schema the script writes today, read from the script rather than written here.
+ *
+ * A fixture that claims a row from an older schema is not replayed, which is the point of
+ * versioning it - a row recorded before a compared field existed is not evidence about the
+ * comparison that has it. This constant used to be a literal with a comment saying to change
+ * it on every bump, which is a rule enforced by whoever remembers: the bump to 4 left it at 3
+ * and two tests failed on a runner rather than here. The test's claim is "an old row is not
+ * reused as a new one", so what it needs is a relationship to the current value, not a number.
  */
-const CURRENT_SCHEMA = 3;
+const CURRENT_SCHEMA = (() => {
+  const source = readFileSync(SCRIPT, "utf-8");
+  const found = /const ROW_SCHEMA = (\d+);/.exec(source);
+  if (!found) throw new Error(`the row schema could not be read from ${SCRIPT}, so this fixture cannot say what an old row is`);
+  return Number(found[1]);
+})();
 
 function run(home: string, args: string[]): string {
   return execFileSync("node", [SCRIPT, ...args], {
