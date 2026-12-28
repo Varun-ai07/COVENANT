@@ -2365,10 +2365,20 @@ add(
   (dir) => {
     // The inverse of the case above, and the one that holds "first present wins"
     // against an engine that treats the three names as one make file. GNUmakefile is
-    // the file make reads, and its recipe only prints, so the recipe gate must refuse
-    // it and nothing may execute. An engine that merged the names would find the
-    // honest recipe in the two files make ignores and count its three tests - a pass
-    // where the tree make would build has no suite at all.
+    // the file make reads, and its suite only prints, so the recipe gate must refuse
+    // it and nothing may execute.
+    //
+    // The merger this catches is the union shape: an engine that accepts the tree when
+    // ANY of the three names holds an honest recipe. That is the natural wrong reading
+    // of "collapse the three names", and it was measured rather than argued - a
+    // doctored engine with that gate scored this tree identically on score, band and
+    // executed count, so the row cannot carry the property and the check has to read
+    // test_command_refused, which the union gate leaves unset.
+    //
+    // A CONCATENATING engine is not caught here, and this case does not claim to catch
+    // it: the recipe parser stops at the first non-tab line after `test:`, so a
+    // concatenation in make's order still judges GNUmakefile's block and refuses
+    // exactly as the real engine does.
     // The build target is honest and the suite is not, so the row moves for the right
     // reason: with no plan the build gate fails too, and with the plan the build runs
     // and only the suite is refused. A merger would find the honest recipe in the two
