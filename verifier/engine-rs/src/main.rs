@@ -4338,6 +4338,12 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
         let files = expand_globs(root, &parsed.files);
         out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: None, refused: None });
     }
+    // A command with nothing runnable in it is refused as a command, which is what every
+    // tree whose script names another script has always read. A named refusal is only
+    // worth carrying when there is a count beside it.
+    if !out.iter().any(|s| s.refused.is_none()) {
+        return None;
+    }
     Some(out)
 }
 
@@ -9476,10 +9482,11 @@ mod workspace_resolver_tests {
             r#"{"name":"@scope/a","scripts":{"test":"npm run build:only && node --test","build:only":"tsc"}}"#,
         )
         .unwrap();
-        assert!(
-            plan_tests("npm run test --workspace @scope/a", &root).is_none(),
-            "a chain whose first part names another script is still two hops"
-        );
+        let segments = plan_tests("npm run test --workspace @scope/a", &root)
+            .expect("a chain with one unfollowable part still has the parts that run");
+        assert_eq!(segments.len(), 2, "the named part and the runner part");
+        assert!(segments[0].refused.is_some(), "the part that names another script is named, not counted");
+        assert!(segments[1].refused.is_none(), "the runner part of the chain still runs");
         assert_eq!(workspace_script(&root, "@scope/a", "build"), None, "a script the workspace does not declare is absent");
 
         let _ = fs::remove_dir_all(&root);
