@@ -663,6 +663,30 @@ fn score(job: &Job) -> Result<Result_, String> {
         return Ok(inconclusive_with_metrics(job, &tree, "sandbox_home_unavailable", &said, host_metrics));
     }
 
+    // The venv item's first commit is the measurement, not the fix: what the python plan
+    // computed, whether it is on disk at the moment the bind list is assembled, and the bind
+    // list itself. The defect this exists to explain is a bind that names a path the sandbox
+    // cannot find, and that is not diagnosable from the row without these three facts.
+    {
+        let mut binds: Vec<String> = Vec::new();
+        for step in plan.install.iter().chain(plan.build.iter()).chain(plan.test.iter()) {
+            for b in step.binds.iter().chain(step.ro_binds.iter()) {
+                let text = b.to_string_lossy().to_string();
+                if !binds.contains(&text) {
+                    binds.push(text);
+                }
+            }
+        }
+        let venv: Vec<String> = binds.iter().filter(|b| b.contains("covenant-venv-")).cloned().collect();
+        if !binds.is_empty() {
+            metrics.insert("python_binds".into(), binds.join(",").into());
+        }
+        metrics.insert("python_venv_binds".into(), venv.join(",").into());
+        let exists = venv.iter().any(|b| Path::new(b).exists());
+        metrics.insert("python_venv_exists_at_plan".into(), exists.into());
+        metrics.insert("python_install_steps".into(), plan.install.len().into());
+    }
+
     let mut environment_error: Option<String> = None;
     // A mount this run needs and the host does not have. Collected rather than
     // ignored: the alternative was bwrap aborting with "Can't find source path",
