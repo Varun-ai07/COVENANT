@@ -186,9 +186,10 @@ is built. Cargo's own `cargo:`-prefixed providers are accepted unchanged.
 
 A host that has the toolchain and is too old for the tree is a third fact:
 `ecosystem_toolchain_too_old`, 45/inconclusive, naming the version the tree's
-manifest declares and the version the host has. It is only raised when the
-comparison is exact and the run cannot fetch a newer toolchain; a requirement this
-code cannot read, or a run that could download one, falls through to the build.
+manifest declares and the version the host has. It holds in both install modes,
+because nothing that could satisfy the floor has the network: the fetch is the only
+step with it, and the fetch does not run `go build`. It is raised only when the
+comparison is exact; a requirement this code cannot read falls through to the build.
 
 A third fact is about install rather than the toolchain, and the TypeScript engine
 reports it under `ecosystem_native_build_needs_network`: the deliverable depends on

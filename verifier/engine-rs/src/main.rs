@@ -650,7 +650,7 @@ fn score(job: &Job) -> Result<Result_, String> {
             &tree,
             "ecosystem_toolchain_too_old",
             &format!(
-                "this tree declares {} as its minimum, and the go toolchain on this host is {}, so it cannot be built here and this run cannot fetch a newer one; it is not scored rather than failed",
+                "this tree declares {} as its minimum, and the go toolchain on this host is {}, so it cannot be built here: no step that could fetch a newer toolchain has the network; it is not scored rather than failed",
                 old.required, old.found
             ),
         ));
@@ -3024,15 +3024,17 @@ fn go_toolchain_root(go: &Path) -> Option<PathBuf> {
 /// is provably below that floor the build cannot succeed here for a reason the tree
 /// did not cause, so it is refused by name instead of reported as a build failure.
 ///
-/// The comparison happens only when both versions are read exactly, and only when
-/// the run cannot fetch a toolchain (no install phase): a directive this code cannot
-/// parse, or a run that could download one, falls through to the build and lets the
-/// build answer. A host that meets the floor is never refused, so a tree that fails
-/// on a satisfied requirement still reads as an ordinary build failure.
-fn go_floor_unmet(go: &std::path::Path, root: &Path, allow_install: bool) -> Option<ToolchainTooOld> {
-    if allow_install {
-        return None;
-    }
+/// This holds in both install modes, and the reason is that nothing which could
+/// satisfy the floor has the network: the fetch is the only step with it, and the
+/// fetch does not run `go build`. A tree whose floor is above the host's go therefore
+/// cannot build on that host in either mode, and the cause is the host's toolchain
+/// rather than the tree.
+///
+/// The comparison happens only when both versions are read exactly: a directive this
+/// code cannot parse falls through to the build and lets the build answer. A host that
+/// meets the floor is never refused, so a tree that fails on a satisfied requirement
+/// still reads as an ordinary build failure.
+fn go_floor_unmet(go: &std::path::Path, root: &Path) -> Option<ToolchainTooOld> {
     let manifest = fs::read_to_string(root.join("go.mod")).ok()?;
     let required = manifest
         .lines()
@@ -3096,7 +3098,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             dependencies_unavailable: None,
         };
     };
-    if let Some(old) = go_floor_unmet(&go, root, allow_install) {
+    if let Some(old) = go_floor_unmet(&go, root) {
         return Plan {
             make_file: None,
             ecosystem: "go",
@@ -4157,6 +4159,16 @@ fn snapshot(root: &Path) -> BTreeMap<String, String> {
     map
 }
 
+/// What a build left behind that a compiler made.
+///
+/// This can never see a go build's output on any go version: `go build ./...` writes
+/// its objects to GOCACHE, which is outside the tree, and for a main package it writes
+/// an extensionless binary this scan does not count. So the go path of the build gate
+/// has always rested entirely on the verifier's own compile proof - the compile
+/// result half of the proven condition - and nothing added here should assume
+/// artefacts are doing work for go. It became visible only when a host's go was older than a tree's floor and
+/// the proof failed: the row then read "exited 0 without producing an artefact", which
+/// named the wrong half of the gate.
 fn new_artefacts(root: &Path, before: &BTreeMap<String, String>) -> Vec<String> {
     let mut found = Vec::new();
     for rel in walk_all(root) {

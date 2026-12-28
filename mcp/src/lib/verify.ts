@@ -943,7 +943,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     metrics.ecosystem_manifest = manifest;
     return refusalResult({
       code: "ecosystem_toolchain_too_old",
-      detail: `this tree declares ${required} as its minimum in ${manifest}, and the go toolchain on this host is ${found}, so it cannot be built here and this run cannot fetch a newer one`,
+      detail: `this tree declares ${required} as its minimum in ${manifest}, and the go toolchain on this host is ${found}, so it cannot be built here: no step that could fetch a newer toolchain has the network`,
       recommendation: "Install a newer go toolchain on the verifier host, or run the verifier with dependency installation enabled so the toolchain can be fetched",
       repoUrl,
       commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
@@ -2519,14 +2519,18 @@ function versionAtLeast(found: string, required: string): boolean {
  * provably below that floor the build cannot succeed here for a reason the tree did
  * not cause, so it is refused by name instead of reported as a build failure.
  *
- * The comparison happens only when both versions are read exactly, and only when the
- * run cannot fetch a toolchain (no install phase): a directive this code cannot
- * parse, or a run that could download one, falls through to the build and lets the
- * build answer. A host that meets the floor is never refused, so a tree that fails
- * on a satisfied requirement still reads as an ordinary build failure.
+ * This holds in both install modes, and the reason is that nothing which could
+ * satisfy the floor has the network: the fetch is the only step with it, and the
+ * fetch does not run `go build`. A tree whose floor is above the host's go therefore
+ * cannot build on that host in either mode, and the cause is the host's toolchain
+ * rather than the tree.
+ *
+ * The comparison happens only when both versions are read exactly: a directive this
+ * code cannot parse falls through to the build and lets the build answer. A host that
+ * meets the floor is never refused, so a tree that fails on a satisfied requirement
+ * still reads as an ordinary build failure.
  */
-function goFloorUnmet(go: string, dir: string, allowInstall: boolean): Plan["toolchainTooOld"] | null {
-  if (allowInstall) return null;
+function goFloorUnmet(go: string, dir: string): Plan["toolchainTooOld"] | null {
   let manifest: string;
   try { manifest = readFileSync(join(dir, "go.mod"), "utf-8"); } catch { return null; }
   const required = manifest.split("\n").map((l) => l.trim()).find((l) => l.startsWith("go "))?.slice(3).trim();
@@ -2678,7 +2682,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // The toolchain is here but the tree's own manifest proves it is not enough, and
     // this run cannot fetch a newer one. Refused by name, with both versions, rather
     // than left to fail as a build the worker caused.
-    const tooOld = goFloorUnmet(go, dir, allowInstall);
+    const tooOld = goFloorUnmet(go, dir);
     if (tooOld) {
       return { ecosystem: "go", family: "go", install: [], build: null, test: null, toolchainTooOld: tooOld };
     }
