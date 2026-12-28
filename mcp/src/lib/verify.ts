@@ -2608,7 +2608,7 @@ function makefileTestRunsABuiltSuite(makefile: string): boolean {
 
 async function detectPlan(dir: string, files: string[], allowInstall: boolean): Promise<Plan> {
   const has = (name: string) => files.includes(name);
-  const go = resolveTool("go");
+  const go = resolveToolFromShell("go") ?? resolveTool("go");
 
   if (has("go.mod")) {
     // No go on this host: refusing here is the difference between "this tree was
@@ -2672,7 +2672,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // resolve it on the host and mount its directory read-only, as for node and go.
     // cargo runs rustc from PATH, so both are the toolchain: with either one
     // absent the crate cannot be checked, whatever the tree contains.
-    const cargoBin = resolveTool("cargo");
+    const cargoBin = resolveToolFromShell("cargo") ?? resolveTool("cargo");
     const rustc = resolveTool("rustc");
     if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo", "Cargo.toml");
     // A crate that names a dependency cannot be built offline with an empty
@@ -3209,6 +3209,31 @@ function whichBinary(name: string): string {
  * The host's own PATH is consulted last, because a toolchain installed somewhere
  * the sandbox PATH does not carry is still a toolchain this host can run.
  */
+/**
+ * The toolchain the environment selected, asked the way the binary asks.
+ *
+ * `whichBinary` walks the sandbox PATH and a fixed list of install locations before
+ * it looks at the host's PATH, and on a runner with both a preinstalled `/usr/bin/go`
+ * and a setup-go tool cache that order picked a different compiler from the one the
+ * binary used - so the two engines compiled the same tree with go 1.26.12 and go
+ * 1.22.12 respectively and then compared the answers. PATH wins because it is what
+ * the environment selected and what a build run from a shell would use; the fixed
+ * list stays as the fallback for a toolchain the sandbox PATH does not carry, which
+ * is why it exists at all.
+ *
+ * The names are literals from this file, never anything a tree supplies.
+ */
+function resolveToolFromShell(name: string): string | null {
+  try {
+    const r = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf-8", timeout: 15000 });
+    const found = String(r.stdout ?? "").trim();
+    if (r.status === 0 && found && existsSync(found)) return found;
+  } catch {
+    /* fall through to the fixed list */
+  }
+  return null;
+}
+
 function resolveTool(name: string): string | null {
   const bin = whichBinary(name);
   if (existsSync(bin)) return bin;
