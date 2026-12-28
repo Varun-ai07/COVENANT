@@ -1691,6 +1691,18 @@ fn score(job: &Job) -> Result<Result_, String> {
             FAIL_BAND_MAX.min(gates.iter().filter(|g| g.passed).map(|g| g.weight as u16).sum()),
         )
     };
+    // The venv this run made is removed when the run ends. It is per-run scratch - a venv
+    // keyed by the tree would be found again by the next run and carry one tree's packages
+    // into another's - and leaving /tmp/covenant-venv-<random> behind fills a host's temp
+    // directory with interpreters nobody will use again.
+    if let Some(serde_json::Value::String(paths)) = metrics.get("python_venv_binds") {
+        for path in paths.split(',') {
+            let path = path.trim();
+            if path.contains("covenant-venv-") {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
     let mut result = finish(job, &tree, &tree_hash, band, score, gates, signals, refusals, notices, metrics);
     result.commands = records;
     Ok(result)
@@ -3017,6 +3029,20 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // the tree was told its build failed. That is the worst direction to be wrong in -
     // a sandbox limitation reported as a property of the deliverable.
     let mut venv_failure: Option<String> = None;
+    // Existence is not usability. A venv whose bin/python is a broken link to an
+    // interpreter this host no longer has passes every file check and then fails every
+    // command the plan runs with it, which reads as the tree's build failing. The venv is
+    // asked to run the two things the plan will ask it to run.
+    if allow_install {
+        if let Err(why) = venv_is_usable(&venv) {
+            if venv.join("bin/python").exists() {
+                venv_failure = Some(format!(
+                    "the python virtualenv at {} exists but does not work on this host ({why}), so nothing could be installed for it here",
+                    venv.display()
+                ));
+            }
+        }
+    }
     if allow_install && !venv.join("bin/python").exists() {
         let made_dir = fs::create_dir_all(&venv).is_ok();
         // A venv command that hangs blocks the binary with no way out; the engine gives
@@ -3060,7 +3086,22 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // whose build and suite fail by name rather than one that quietly runs under a
     // system python the engine would not have used. A fallback here made the binary
     // disagree with the engine on every case where installation was off.
+    let mut prep_failure_without_install: Option<String> = None;
     let (declared, rejected) = python_test_deps(root);
+    // With installation off and no venv, the suite's runner is not on this host and this
+    // run was told not to fetch it. Pointing build and test at a venv that was never made
+    // manufactures a failure: the tree is failed for a choice the verifier made. It is
+    // refused by name instead, which is what the band should say - the suite could not be
+    // given its runner here.
+    // A declaration the verifier refuses to install is a fact about the tree's manifest and
+    // outranks this one: it is reported first, so a tree whose dependency list the verifier
+    // rejects is never described as a runner the run chose not to fetch.
+    if !allow_install && rejected.is_none() && !venv.join("bin/python").exists() && venv_failure.is_none() {
+        prep_failure_without_install = Some(format!(
+            "installation is off for this run and no python environment exists at {}, so the pytest this verifier runs the suite with is not on this host; the suite could not be given its runner here",
+            venv.display()
+        ));
+    }
     let mut deps = vec!["pytest".to_string()];
     for name in declared {
         if !deps.contains(&name) {
@@ -3156,7 +3197,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         // Either the virtualenv or the wheel cache could not be made on this host.
         // Both are the same refusal with a different sentence, so whichever failed first
         // is the one the row names.
-        dependencies_unavailable: venv_failure.or(prep_failure),
+        dependencies_unavailable: venv_failure.or(prep_failure).or(prep_failure_without_install),
     }
 }
 
@@ -6910,6 +6951,30 @@ struct PublicSurface {
 /// The preparation steps run on the host, not in the sandbox, so nothing else bounds them.
 /// A `python3 -m venv` that hangs used to block the verifier indefinitely, which reads to
 /// the caller as a run that never finishes rather than as a host that cannot make a venv.
+/// Whether a venv's interpreter runs and its pip answers, which is what the plan then does
+/// with it. A file check is a checkbox: a venv built from an interpreter this host has since
+/// lost passes `exists()` and fails every command afterwards, and the tree takes the blame.
+fn venv_is_usable(venv: &Path) -> Result<(), String> {
+    let python = venv.join("bin/python");
+    if !python.exists() {
+        return Err(format!("{} does not exist", python.display()));
+    }
+    let mut probe = std::process::Command::new(&python);
+    probe.arg("-c").arg("import sys");
+    if !run_host_with_timeout(&mut probe, std::time::Duration::from_secs(120)) {
+        return Err(format!("{} -c \"import sys\" did not exit 0", python.display()));
+    }
+    let pip = venv.join("bin/pip");
+    if pip.exists() {
+        let mut probe = std::process::Command::new(&pip);
+        probe.arg("--version");
+        if !run_host_with_timeout(&mut probe, std::time::Duration::from_secs(120)) {
+            return Err(format!("{} --version did not exit 0", pip.display()));
+        }
+    }
+    Ok(())
+}
+
 fn run_host_with_timeout(cmd: &mut std::process::Command, limit: std::time::Duration) -> bool {
     let mut child = match cmd
         .stdout(std::process::Stdio::null())

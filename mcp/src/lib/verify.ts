@@ -3025,6 +3025,13 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   // Nothing of the deliverable's is installed: its build backend would run
   // outside the sandbox, so the tree is imported from src/ instead.
   const declared = pythonTestDeps(dir);
+  // With installation off and no venv, the runner the suite needs is not on this host and
+  // this run was told not to fetch it. Pointing build and test at a venv that was never made
+  // manufactures a failure - the tree is failed for a choice the verifier made - so it is
+  // refused by name instead, the same sentence the binary files.
+  if (!allowInstall && !declared.rejected && !venvFailure && !existsSync(join(venv, "bin", "python"))) {
+    venvFailure = `installation is off for this run and no python environment exists at ${venv}, so the pytest this verifier runs the suite with is not on this host; the suite could not be given its runner here`;
+  }
   const deps = ["pytest", ...declared.names];
   // Wheels are fetched where the network is, then installed where it is not: the
   // second step is the one that can run a package's build backend.
