@@ -1037,6 +1037,13 @@ fn score(job: &Job) -> Result<Result_, String> {
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
                 for segment in &segments {
+                    if let Some(why) = &segment.refused {
+                        // Named, not counted, and not silently dropped: the row says which
+                        // workspace it could not follow and the count comes from the rest.
+                        metrics.insert("test_runner_refused".into(), segment.raw.clone().into());
+                        detail.push(format!("`{}` -> {}", segment.raw, why));
+                        continue;
+                    }
                     // A segment that resolved into a workspace runs there: the package's own
                     // script expects its own directory, and a runner pointed at the tree root
                     // would find no suite and count zero, which is the defect this closes.
@@ -3787,6 +3794,10 @@ struct Segment {
     /// workspace package. `None` is the tree itself, which is every segment that did not
     /// name a workspace.
     dir: Option<String>,
+    /// Why this segment is not counted, when the resolution named it instead of dropping it.
+    /// A chain with one unfollowable part still has the parts that can be run, and refusing
+    /// the whole command would report a passing tree as a tree with no suite at all.
+    refused: Option<String>,
 }
 
 fn is_test_file(rel: &str) -> bool {
@@ -3865,7 +3876,7 @@ fn parse_node_test(segment: &str) -> Segment {
         files.push(t.to_string());
         i += 1;
     }
-    Segment { flags, files, raw: segment.to_string(), dir: None }
+    Segment { flags, files, raw: segment.to_string(), dir: None, refused: None }
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {
@@ -4294,8 +4305,20 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
                 }
                 if part.starts_with("npm run ") || part.starts_with("npm test") {
                     // Two hops: a script that names another script is a chain, and the hop
-                    // that would resolve it is the one this refuses.
-                    return None;
+                    // that would resolve it is the one this refuses. The refusal is named on
+                    // the segment rather than ending the whole command: the other workspaces
+                    // in the chain are still suites that can be counted.
+                    out.push(Segment {
+                        flags: Vec::new(),
+                        files: Vec::new(),
+                        raw: part.to_string(),
+                        dir: Some(dir.clone()),
+                        refused: Some(format!(
+                            "the workspace {dir} runs `{part}`, which names another script, and this verifier follows one hop; that suite is named here rather than counted"
+                        )),
+                    });
+                    found = true;
+                    continue;
                 }
                 if !segment_runs_tests(part, &workspace_root) {
                     // A build or a setup step in the chain, not a suite.
@@ -4303,7 +4326,7 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
                 }
                 let parsed = parse_node_test(part);
                 let files = expand_globs(&workspace_root, &parsed.files);
-                out.push(Segment { flags: parsed.flags, files, raw: part.to_string(), dir: Some(dir.clone()) });
+                out.push(Segment { flags: parsed.flags, files, raw: part.to_string(), dir: Some(dir.clone()), refused: None });
                 found = true;
             }
             if !found {
@@ -4313,7 +4336,7 @@ fn plan_tests(script: &str, root: &Path) -> Option<Vec<Segment>> {
         }
         let parsed = parse_node_test(s);
         let files = expand_globs(root, &parsed.files);
-        out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: None });
+        out.push(Segment { flags: parsed.flags, files, raw: s.clone(), dir: None, refused: None });
     }
     Some(out)
 }
