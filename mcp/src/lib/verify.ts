@@ -1331,6 +1331,74 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
         reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
       };
+    } else if (plan.workspaceSuites?.length) {
+      // A workspace chain is one suite per workspace, each with its own runner, so it is
+      // run as such: the reporter that workspace's script calls for, in that workspace's
+      // directory, counts summed. Running the chain as one npm command reads whichever
+      // summary reaches stdout first and credits the tree with that much of its suite.
+      const lines: string[] = [];
+      const refusedSuites: string[] = [];
+      let anyOk = true;
+      for (const suite of plan.workspaceSuites) {
+        const suiteDir = join(dir, suite.dir);
+        if (suite.script.startsWith("refused:")) {
+          const named = suite.script.slice("refused:".length);
+          refusedSuites.push(suite.name);
+          lines.push(`${suite.name}: runs \`${named}\`, which names another script, and this verifier follows one hop; named here rather than counted`);
+          continue;
+        }
+        const suitePlan: Plan = {
+          ...plan,
+          family: nodeFamily(suite.script),
+          test: { cmd: "npm", args: ["test"], cwd: suiteDir },
+          testScript: suite.script,
+        };
+        const kind = reporterFor(suitePlan);
+        if (!kind) {
+          refusedSuites.push(suite.name);
+          lines.push(`${suite.name}: runs \`${suite.script}\`, and the verifier has no reporter it can attach to that runner; named here rather than read as zero`);
+          continue;
+        }
+        const suiteToken = randomBytes(16).toString("hex");
+        const command = await evidenceCommand(suitePlan, kind, suiteToken);
+        const run = await runIsolatedAsync(command.cmd, command.args, {
+          cwd: command.cwd,
+          timeoutMs: TEST_TIMEOUT_MS,
+          ...(command.binds ? { extraBinds: command.binds } : {}),
+          ...(command.roBinds ? { extraRoBinds: command.roBinds } : {}),
+          evidence: true,
+          ...(command.env ? { env: command.env } : {}),
+        });
+        commands.push(commandEvidence("test", command, run));
+        const tally = parseEvidence(run.evidence ?? "", suiteToken);
+        executed += tally.executed;
+        failedTests += tally.failed;
+        if (!run.ok) anyOk = false;
+        const said = !run.ok && (run.stderr.trim() || run.stdout.trim())
+          ? `, said: ${(run.stderr.trim() || run.stdout.trim()).slice(-300).replace(/\n/g, " ")}`
+          : "";
+        lines.push(`${suite.name}: ${suite.script} -> exit ${run.exitCode}, ${tally.executed} executed, ${tally.failed} failed${said}`);
+      }
+      metrics.executed_tests = executed;
+      metrics.failed_tests = failedTests;
+      metrics.execution_evidence = "pipe";
+      metrics.workspace_suites = plan.workspaceSuites.length;
+      if (refusedSuites.length > 0) metrics.workspace_suites_named = refusedSuites.join(", ");
+      const ran = executed > 0;
+      const passed = anyOk && failedTests === 0 && ran;
+      tests = {
+        id: "tests_execute",
+        passed,
+        weight: GATE_WEIGHTS.tests_execute,
+        detail: lines.join("; "),
+        reason: passed
+          ? undefined
+          : !ran
+            ? "no workspace suite executed a single test"
+            : failedTests > 0
+              ? `${failedTests} executed tests failed across the workspace chain`
+              : "a workspace suite did not exit 0",
+      };
     } else if (plan.test) {
       // Execution is proven by a file our own invocation of the runner wrote,
       // outside the tree. stdout is a claim; the reporter file is evidence.
@@ -1926,6 +1994,15 @@ interface Plan {
   testScript?: string;
   /** A test command the plan could not resolve, with the reason it could not. */
   testRefusal?: string;
+  /**
+   * The suites a workspace chain names, resolved into the workspace each one runs in.
+   *
+   * `npm run test --workspace a && npm run test --workspace b` is two suites in two
+   * directories with two runners, and running it as one npm command reads whichever
+   * summary happens to appear on stdout. Each entry is one workspace's own script, and
+   * the run executes them one at a time with the reporter that script calls for.
+   */
+  workspaceSuites?: { name: string; dir: string; script: string }[];
 }
 
 /**
@@ -2619,6 +2696,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
     .sort()
     .slice(0, 200);
 
+  const workspaceSuites = resolveWorkspaceChain(testScript ? (root?.scripts?.test ?? "") : "", dir, files);
   const resolved = resolveOneHop(
     (root?.scripts ?? undefined) as Record<string, string> | undefined,
     root?.scripts?.test
@@ -2627,6 +2705,7 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
     ecosystem: "node",
     family: nodeFamily(resolved.script ?? root?.scripts?.test ?? ""),
     testScript: resolved.script ?? root?.scripts?.test ?? "",
+    ...(workspaceSuites ? { workspaceSuites } : {}),
     ...(resolved.refusal ? { testRefusal: resolved.refusal } : {}),
     install,
     build: buildScript
@@ -2645,6 +2724,46 @@ function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
         : null,
     test: testScript ? { cmd: "npm", args: ["test"], cwd: dir } : null,
   };
+}
+
+/**
+ * A root test script that runs its workspaces one by one, resolved into the suites it
+ * names. `undefined` means the script is not a pure workspace chain and the caller keeps
+ * its single-command behaviour: a mixed script is not half-resolved.
+ */
+function resolveWorkspaceChain(
+  script: string,
+  dir: string,
+  files: string[]
+): { name: string; dir: string; script: string }[] | undefined {
+  const raw = script.trim();
+  if (!raw.includes("--workspace") && !/\s-w\s/.test(raw)) return undefined;
+  const parts = raw.split(/&&|\|\||;/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return undefined;
+  const manifests = files
+    .filter((f) => f.endsWith("package.json") && f.split("/").length <= 3 && !f.startsWith("node_modules/"))
+    .map((f) => ({ rel: f, pkg: readPackageJson(join(dir, f)) }));
+  const out: { name: string; dir: string; script: string }[] = [];
+  for (const part of parts) {
+    const m = part.match(/^npm\s+(?:run\s+)?([A-Za-z0-9:_.-]+)\s+(?:--workspace[=\s]+|-w\s+)(\S+)$/);
+    if (!m) return undefined;
+    const [, scriptName, workspaceName] = m as unknown as [string, string, string];
+    const found = manifests.find((entry) => (entry.pkg as { name?: string } | null)?.name === workspaceName);
+    if (!found) return undefined;
+    const body = found.pkg?.scripts?.[scriptName];
+    if (typeof body !== "string" || body.trim() === "") return undefined;
+    const trimmed = body.trim();
+    // One hop, the same rule as the single-script resolver: a workspace script that
+    // names another script is refused rather than chased, and the refusal is per
+    // workspace so the others in the chain still count.
+    if (/^npm\s+(run\s+)?/.test(trimmed)) {
+      out.push({ name: workspaceName, dir: dirname(found.rel), script: `refused:${trimmed}` });
+      continue;
+    }
+    out.push({ name: workspaceName, dir: dirname(found.rel), script: trimmed });
+  }
+  if (!out.some((suite) => !suite.script.startsWith("refused:"))) return undefined;
+  return out;
 }
 
 /** Which runner the declared test script drives, so its output can be read. */
