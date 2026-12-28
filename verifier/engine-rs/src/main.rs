@@ -1123,12 +1123,28 @@ fn score(job: &Job) -> Result<Result_, String> {
                             if !run.ok {
                                 ok = false;
                             }
+                            // A workspace suite that fails inside the sandbox has to be
+                            // diagnosable from the artifact: the hand run and this run differ
+                            // in the environment, and the only way to see how is the runner's
+                            // own message, carried on the row.
+                            let why = if run.ok {
+                                String::new()
+                            } else {
+                                let said = format!("{}{}", run.stderr.trim(), run.stdout.trim());
+                                let snippet: String = said.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+                                if snippet.is_empty() {
+                                    ", no output".to_string()
+                                } else {
+                                    format!(", said: {}", snippet.replace('\n', " "))
+                                }
+                            };
                             detail.push(format!(
-                                "`{}` -> exit {}, {} executed, {} failed",
+                                "`{}` -> exit {}, {} executed, {} failed{}",
                                 segment.raw,
                                 run.exit.unwrap_or(-1),
                                 ws_executed,
-                                ws_failed
+                                ws_failed,
+                                why
                             ));
                             continue;
                         }
