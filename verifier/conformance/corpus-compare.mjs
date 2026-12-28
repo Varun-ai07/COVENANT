@@ -50,7 +50,10 @@ const OUT = join(WORK, "corpus-compare.jsonl");
  * row from before the C-tree fix and reported DIFF until it was deleted. A stored row
  * from another schema is measured again instead.
  */
-const ROW_SCHEMA = 3;
+// 4: a row now says whether it was compared at all. A row recorded under 3 has no
+// `compared` field and would be reused as compared - which is exactly the go-gin row this
+// change exists to reclassify - so the version moves and every older row is measured again.
+const ROW_SCHEMA = 4;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -232,8 +235,6 @@ for (const id of cases) {
     ? `${blocked.length === 2 ? "both sides" : blocked[0] === engineRow ? "the engine" : "the binary"} could not install on this host (install_namespace_required), so the two sides were not measuring the same thing`
     : null;
   const compared = !notComparedReason;
-  // null rather than false when the row was not compared: a consumer that reads `same` alone
-  // would take false for a divergence, and a row that was never compared is not one.
   // null rather than false when the row was not compared: a consumer that reads `same` alone
   // would take false for a divergence, and a row that was never compared is not one.
   const same = !compared
