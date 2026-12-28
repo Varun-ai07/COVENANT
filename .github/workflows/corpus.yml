@@ -226,6 +226,13 @@ jobs:
               );
               console.log(`not compared: ${notCompared.map((r) => r.case).join(", ")}`);
             }
+            // A comparison that compared nothing is a failure of the instrument, not a green
+            // about the rows that were. This has now happened twice in one day: a change that
+            // made every row incomparable would otherwise have exited 0.
+            if (rows.length && notCompared.length === rows.length) {
+              console.log("::error::nothing was compared: every row was marked incomparable, so the harness compared no rows at all");
+              process.exit(1);
+            }
             const diff = rows.filter((r) => r.same === false && r.compared !== false).map((r) => r.case);
             const unexpected = diff.filter((c) => !known.includes(c));
             const resolved = known.filter((c) => !diff.includes(c));

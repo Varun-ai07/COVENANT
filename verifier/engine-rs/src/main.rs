@@ -1570,7 +1570,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     });
     notices.push(Notice {
         code: "install_namespace_required",
-        detail: "no dependency installation ran, so no install namespace was needed".into(),
+        detail: if install_steps > 0 {
+            // The sentence this used to carry said no installation ran, which is false on
+            // exactly the runs that matter: an install did run, without a namespace, so what
+            // it changed cannot be told apart from what the tree shipped.
+            format!(
+                "{install_steps} install step(s) ran without an install namespace on this host, so the install cannot be separated from what the tree shipped"
+            )
+        } else {
+            "no dependency installation ran, so no install namespace was needed".into()
+        },
     });
 
     // ── signals: only meaningful inside the pass band ────────

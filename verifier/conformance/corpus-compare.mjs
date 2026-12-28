@@ -186,6 +186,11 @@ for (const id of cases) {
       reason: refusalOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
       notices: noticeOf(r.notices),
       noticeCodes: (r.notices ?? []).map((n) => n && n.code).filter(Boolean),
+      // The refusals this side filed, kept apart from the notices: a notice is what the host
+      // could not prove, a refusal is what it could not do. Only the second says the run was
+      // made incomparable, and the binary files it only when an install step ran and the run
+      // had no namespace.
+      refusalCodes: [r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)].filter(Boolean),
       why: firstFailedDetail(r.gates),
     };
   } catch (e) {
@@ -205,6 +210,7 @@ for (const id of cases) {
       reason: refusalOf((got.refusals ?? []).map((x) => x.code)),
       notices: noticeOf(got.notices),
       noticeCodes: (got.notices ?? []).map((n) => n && n.code).filter(Boolean),
+      refusalCodes: (got.refusals ?? []).map((x) => x.code).filter(Boolean),
       why: firstFailedDetail(got.gates),
     };
   } catch (e) {
@@ -216,26 +222,34 @@ for (const id of cases) {
   // about the tree. Such a row is not compared rather than diffed - a KNOWN_DIFF says "these
   // disagree and we accept it", which would be the wrong sentence for a comparison that
   // could not be made.
-  const couldNotInstall = (x) => (x.noticeCodes ?? []).includes("install_namespace_required");
+  // The refusal, not the notice. The binary files the notice on every scored run - it is one
+  // of the two things it cannot prove - so keying on it made every row incomparable and the
+  // comparison empty. The refusal is filed only when an install step ran and the run had no
+  // namespace, which is the host fact: this machine could not unshare.
+  const couldNotInstall = (x) => (x.refusalCodes ?? []).includes("install_namespace_required");
   const blocked = [engineRow, binRow].filter(couldNotInstall);
   const notComparedReason = blocked.length
     ? `${blocked.length === 2 ? "both sides" : blocked[0] === engineRow ? "the engine" : "the binary"} could not install on this host (install_namespace_required), so the two sides were not measuring the same thing`
     : null;
   const compared = !notComparedReason;
-  const same =
-    compared &&
-    !engineRow.error &&
-    !binRow.error &&
-    engineRow.score === binRow.score &&
-    engineRow.band === binRow.band &&
-    JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
-    // A MATCH on a failing build says what agreed: both engines saw a compiler
-    // diagnostic, or both hit a wall. Without this the two read identically.
-    engineRow.diagnostic === binRow.diagnostic &&
-    // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
-    // a build diagnostic and a refusal reason are different questions about the same row,
-    // and either one alone lets a row agree on one and disagree on the other.
-    engineRow.reason === binRow.reason;
+  // null rather than false when the row was not compared: a consumer that reads `same` alone
+  // would take false for a divergence, and a row that was never compared is not one.
+  // null rather than false when the row was not compared: a consumer that reads `same` alone
+  // would take false for a divergence, and a row that was never compared is not one.
+  const same = !compared
+    ? null
+    : !engineRow.error &&
+      !binRow.error &&
+      engineRow.score === binRow.score &&
+      engineRow.band === binRow.band &&
+      JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
+      // A MATCH on a failing build says what agreed: both engines saw a compiler
+      // diagnostic, or both hit a wall. Without this the two read identically.
+      engineRow.diagnostic === binRow.diagnostic &&
+      // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
+      // a build diagnostic and a refusal reason are different questions about the same row,
+      // and either one alone lets a row agree on one and disagree on the other.
+      engineRow.reason === binRow.reason;
   const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
