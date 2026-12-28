@@ -176,12 +176,11 @@ const rustDir = materialise("rust-ledger");
 }
 
 // 1c. The toolchain is present and the tree's own manifest proves it is not enough.
-// `go-floor-above-host` declares a go directive no host has, so on a run that cannot
-// fetch a toolchain the build cannot succeed for a reason the tree did not cause. The
-// engine must refuse by name - 45/inconclusive, `ecosystem_toolchain_too_old`, no
-// gates - and name both versions. The same tree with installation enabled must NOT
-// take that refusal: the run could fetch a newer toolchain, so the build answers, and
-// a refusal there would hide a real build failure behind a host limitation.
+// `go-floor-above-host` declares a go directive no host has, so the build cannot
+// succeed for a reason the tree did not cause. The engine must refuse by name -
+// 45/inconclusive, `ecosystem_toolchain_too_old`, no gates - and name both versions,
+// in both install modes: nothing that could satisfy the floor has the network, since
+// the fetch is the only step with it and the fetch does not run go build.
 const floorDir = join(WORK, "go-floor-above-host");
 {
   mkdirSync(floorDir, { recursive: true });
@@ -219,8 +218,10 @@ const floorDir = join(WORK, "go-floor-above-host");
     );
     check(
       "go-floor-above-host (installed)",
-      "the same tree on a run that could fetch a toolchain takes no toolchain refusal - the build answers, so a real build failure is never hidden behind a host limitation",
-      parsed.installed.refusal !== "ecosystem_toolchain_too_old",
+      "the same tree with installation on takes the same refusal: no step that could satisfy the floor has the network - the fetch is the only one with it and the fetch does not run go build - so the tree cannot build on this host in either mode",
+      parsed.installed.score === 45 &&
+        parsed.installed.band === "inconclusive" &&
+        parsed.installed.refusal === "ecosystem_toolchain_too_old",
       JSON.stringify(parsed.installed)
     );
   }

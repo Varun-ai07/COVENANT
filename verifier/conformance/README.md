@@ -371,11 +371,12 @@ refused rather than run. Cargo's built-in `cargo:` providers are accepted.
 
 A host that has the toolchain but is too old for the tree is refused the same way,
 by name and with both versions: `ecosystem_toolchain_too_old`, 45/inconclusive, no
-gates. The comparison is made only when it is exact and only when the run cannot
-fetch a newer toolchain; a requirement this code cannot read, or a run that could
-download one, falls through to the build and lets the build answer. A host that
-meets the tree's floor is never refused, so a tree that fails on a satisfied
-requirement still reads as an ordinary build failure.
+gates, in both install modes: nothing that could satisfy the floor has the network,
+since the fetch is the only step with it and the fetch does not run `go build`. The
+comparison is made only when it is exact; a requirement this code cannot read falls
+through to the build and lets the build answer. A host that meets the tree's floor is
+never refused, so a tree that fails on a satisfied requirement still reads as an
+ordinary build failure.
 
 The same reasoning covers the other thing this sandbox cannot do: install a
 native module. A dependency with a native binding is fetched by `npm ci` and then
