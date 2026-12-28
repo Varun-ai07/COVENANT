@@ -3169,13 +3169,11 @@ fn command_dirs(step: &Step) -> Vec<PathBuf> {
 
 /// The sandbox's own HOME for one step.
 ///
-/// Overridable so the failure this guards against can be produced on a host where /tmp is
-/// writable: a path that cannot be created is the only way to reach the branch, and a
-/// read-only TMPDIR fails at the evidence directory first.
+/// The path is passed to the step runner as a parameter rather than read from the
+/// environment: a tree must not be able to choose where its sandbox home is, and neither
+/// should the environment a run happens to inherit. The refusal below is reachable in a
+/// test by passing a path no host can create.
 fn sandbox_home() -> std::path::PathBuf {
-    if let Ok(path) = std::env::var("COVENANT_SANDBOX_HOME") {
-        return std::path::PathBuf::from(path);
-    }
     std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()))
 }
 
@@ -3199,14 +3197,17 @@ fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
 }
 
 fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
-    let home = sandbox_home();
-    if let Err(e) = fs::create_dir_all(&home) {
-        return home_failure_run(&home, &e);
+    run_step_in(step, tree, timeout_ms, &sandbox_home())
+}
+
+fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
+    if let Err(e) = fs::create_dir_all(home) {
+        return home_failure_run(home, &e);
     }
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
-    let (mut args, missing_binds) = sandbox_args(tree, &home, step.network, node_dir.as_deref(), &step.binds, &ro);
+    let (mut args, missing_binds) = sandbox_args(tree, home, step.network, node_dir.as_deref(), &step.binds, &ro);
     for (k, v) in &step.env {
         args.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
@@ -8205,6 +8206,21 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The refusal this guards: a host that cannot make the sandbox home must say so, not
+    /// run the step in a namespace with no HOME and let the tree take the blame. Reached
+    /// by passing a path under a regular file, which no host can create.
+    #[test]
+    fn a_sandbox_home_the_host_cannot_make_is_a_refusal_not_a_failed_step() {
+        let tree = std::env::temp_dir().join(format!("covtest-{}", now_secs()));
+        fs::create_dir_all(&tree).expect("a scratch tree");
+        let run = run_step_in(&step("true", vec![]), &tree, 5_000, Path::new("/dev/null/nope"));
+        assert!(!run.ok, "a step that could not run is not ok");
+        let said = run.home_failure.expect("the host's failure is recorded on the run");
+        assert!(said.contains("could not be created on this host"), "{said}");
+        assert!(said.contains("/dev/null/nope"), "the sentence names the path: {said}");
+        let _ = fs::remove_dir_all(&tree);
+    }
     use super::*;
 
     #[test]
