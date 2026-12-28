@@ -1662,6 +1662,11 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     testCases >= EXECUTED_TEST_FLOOR &&
     couplingRatio >= 0.5;
   const substance = testSubstanceOutcome(surfaceUnmeasured || surfaceAbsent, restOk, publicOk || surfaceAbsent);
+  // The refusal belongs to the case where the clause is the only thing between the tree
+  // and a pass, which is the binary's condition. Filing it on every tree with no surface
+  // made eleven corpus rows differ: the binary stays silent when something else already
+  // failed, and the two documents described one state in two shapes.
+  const surfaceAbsentBlocker = substance.evaluated === false && surfaceAbsent;
   gates.push({
     id: "test_substance",
     ...(substance.evaluated === false ? { evaluated: false } : {}),
@@ -1848,10 +1853,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     ...(environmentError ? { inconclusiveReason: environmentError } : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
-    ...(surfaceUnmeasured || surfaceAbsent || ruleRefusals.length > 0
+    ...(surfaceUnmeasured || surfaceAbsentBlocker || ruleRefusals.length > 0
       ? {
           refusals: [
-            ...(surfaceAbsent
+            ...(surfaceAbsentBlocker
               ? [
                   {
                     code: "public_surface_absent",
