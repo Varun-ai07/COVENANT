@@ -972,6 +972,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         // emit throws and the metric reads as a suite that does not pass.
         mutate_pipe = Some((evidence.clone(), token.clone()));
         let (run, events) = run_with_evidence(&step_, &tree, 300_000, &evidence, &token);
+                if let Some(said) = &run.home_failure { environment_error = Some(said.clone()); }
         records.push(record("test", &step_.label(), &run));
         let tally = parse_evidence(&events, &token);
         let judged = judge_declared_evidence(declared_evidence, &tally, &tally.ids, run.ok, &test_listing, &tree);
@@ -1207,6 +1208,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                         mutate_step = Some(step.clone());
                     }
                     let (run, events) = run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
+                if let Some(said) = &run.home_failure { environment_error = Some(said.clone()); }
                     records.push(record("test", &step.label(), &run));
                     let tally = parse_evidence(&events, &token);
                     if tally.cases > 0 || tally.end_seen {
@@ -3165,25 +3167,41 @@ fn command_dirs(step: &Step) -> Vec<PathBuf> {
     out
 }
 
+/// The sandbox's own HOME for one step.
+///
+/// Overridable so the failure this guards against can be produced on a host where /tmp is
+/// writable: a path that cannot be created is the only way to reach the branch, and a
+/// read-only TMPDIR fails at the evidence directory first.
+fn sandbox_home() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("COVENANT_SANDBOX_HOME") {
+        return std::path::PathBuf::from(path);
+    }
+    std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()))
+}
+
+/// A sandbox home this host cannot make is a fact about the host: every step runs in it,
+/// so nothing could be run at all. Swallowing this made the first step fail with whatever
+/// bwrap said, and the tree was told it did not build.
+fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
+    Run {
+        ok: false,
+        exit: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        output_limit: false,
+        namespaced: false,
+        missing_binds: Vec::new(),
+        home_failure: Some(format!(
+            "the sandbox home at {} could not be created on this host ({e}), so nothing could be run in it here",
+            home.display()
+        )),
+    }
+}
+
 fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
-    let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
+    let home = sandbox_home();
     if let Err(e) = fs::create_dir_all(&home) {
-        // A sandbox home this host cannot make is a fact about the host: every step runs
-        // in it, so nothing could be run at all. Swallowing this made the first step fail
-        // with whatever bwrap said, and the tree was told it did not build.
-        return Run {
-            ok: false,
-            exit: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            output_limit: false,
-            namespaced: false,
-            missing_binds: Vec::new(),
-            home_failure: Some(format!(
-                "the sandbox home at {} could not be created on this host ({e}), so nothing could be run in it here",
-                home.display()
-            )),
-        };
+        return home_failure_run(&home, &e);
     }
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
@@ -4489,8 +4507,10 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
 
-    let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
-    let _ = fs::create_dir_all(&home);
+    let home = sandbox_home();
+    if let Err(e) = fs::create_dir_all(&home) {
+        return (home_failure_run(&home, &e), String::new());
+    }
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
