@@ -5759,7 +5759,14 @@ fn package_step(root: &Path, pkg: &str, fallback: &Step) -> (Step, String) {
     if !manifest.contains("\"test\"") {
         return (fallback.clone(), format!("{name}: the declared test command"));
     }
-    let mut step_out = step(&command_path("npm").unwrap_or_else(|| "npm".into()), vec!["test".into()]);
+    // Cloned from the fallback and changed, rather than assembled from the fields we
+    // remember: the hand-built version copied binds and env and silently dropped
+    // ro_binds, which is safe today only because a node plan sets none - the same
+    // "safe by accident" the python compile proof had before it was fixed.
+    let mut step_out = fallback.clone();
+    step_out.cmd = command_path("npm").unwrap_or_else(|| "npm".into());
+    step_out.args = vec!["test".into()];
+    step_out.network = false;
     step_out.binds = vec![root.to_path_buf()];
     let mut path = String::new();
     if let Some(nd) = node_binary_dir() {
@@ -5779,7 +5786,11 @@ fn package_build(root: &Path, pkg: &str, fallback: &Step) -> Option<Step> {
     if !manifest.contains("\"build\"") {
         return None;
     }
-    let mut build = step(&command_path("npm").unwrap_or_else(|| "npm".into()), vec!["run".into(), "build".into()]);
+    // The same clone-and-change as package_step, for the same reason.
+    let mut build = fallback.clone();
+    build.cmd = command_path("npm").unwrap_or_else(|| "npm".into());
+    build.args = vec!["run".into(), "build".into()];
+    build.network = false;
     build.binds = vec![root.to_path_buf()];
     let mut path = String::new();
     if let Some(nd) = node_binary_dir() {
