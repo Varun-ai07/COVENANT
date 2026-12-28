@@ -34,9 +34,15 @@ name: Corpus compare
 # pull_request trigger below is for a label, not for a push - so the queue does not
 # fill with work nobody is waiting on.
 #
+# The label has to exist in the repository, and until 2026-12-28 it did not: the
+# trigger was written for `corpus-compare`, no such label existed, and a label that
+# cannot be applied cannot fire a workflow. So this trigger had never run once. It is
+# the same shape as the missing push trigger above - a rule in a file that nothing
+# enforced - and the remedy is this line: create the label, then apply it to the PR.
+#
 # Not per-PR, and the cost is measured rather than assumed:
-#   - every case listCases() returns (74 today, and the gate below reads that
-#     live count rather than this line), two materialised trees each, both
+#   - every case listCases() returns (the gate below reads that count live from the
+#     case file, not from any number written here, so this comment cannot go stale), two materialised trees each, both
 #     engines, one of them a real sandboxed build-and-test run per tree;
 #   - a 12-case sample of the cheap end came to 53s on the engine side alone,
 #     with four of them at 10-16s (aws-access-key 11.3s, jest-through-pipe

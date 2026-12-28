@@ -133,6 +133,11 @@ const NOT_A_CODE_IDENTIFIERS: &[&str] = &[
     // a dependency, the attribute it reads, and names of things in a tree
     "monorepo",
     "node_modules",
+    // make's own file name, the lowercase one that reads as a code in the resolver's
+    // doc comment. It is a name this crate's source has - it is a literal in
+    // MAKE_FILES - which is what this list is checked against, so it cannot rot into
+    // an exemption for a word nothing names any more.
+    "makefile",
     "serde_json",
     "skip_serializing_if",
 ];

@@ -1250,9 +1250,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // program and runs the program it built, it is refused by name, exactly like an
     // unrecognised test script - the same rule the binary applies, so the two
     // engines judge a Makefile the same way.
-    if (plan.test && plan.ecosystem === "make" && !makefileTestRunsABuiltSuite(readText(join(dir, "Makefile")) ?? "")) {
-      plan.test = null;
-      metrics.test_command_refused = "make test";
+    if (plan.test && plan.ecosystem === "make") {
+      const makeFile = plan.makeFile;
+      if (!makeFile || !makefileTestRunsABuiltSuite(readText(join(dir, makeFile)) ?? "")) {
+        plan.test = null;
+        metrics.test_command_refused = "make test";
+      }
     }
 
     // A tree that brings its own runner declares it at the root, but only when no
@@ -1995,6 +1998,15 @@ type TestFamily = "node-tap" | "vitest" | "jest" | "mocha" | "pytest" | "unittes
 
 interface Plan {
   ecosystem: "node" | "python" | "go" | "rust" | "java" | "make" | "none";
+  /**
+   * The make file this plan was built from, when it is a make plan.
+   *
+   * Carried rather than looked up again: the recipe gate has to read the file make
+   * would build, and a second lookup agrees with the first only by where the code
+   * sits. A tree with more than one make file is judged against the one the plan was
+   * built from, whatever else is beside it.
+   */
+  makeFile?: string;
   /** A dependency spec that is not a bare package name, refused before pip sees it. */
   rejectedSpec?: string;
   /**
@@ -2437,6 +2449,27 @@ function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manife
 }
 
 /**
+ * The names GNU make itself reads, in the order it reads them.
+ *
+ * make looks for `GNUmakefile`, then `makefile`, then `Makefile`, and builds the first
+ * one it finds; the others are not read at all. Looking only for `Makefile` is not a
+ * narrower rule, it is a different one: a tree that names its make file either of the
+ * other two ways gets no plan at all, and silently - nothing is refused, the plan
+ * simply is not detected, and the tree falls through to no ecosystem with no test
+ * command. The order here is make's, so it is not ours to choose, and the three names
+ * are not interchangeable: a tree with more than one is a make tree whose file is the
+ * first of these that exists.
+ */
+const MAKE_FILES = ["GNUmakefile", "makefile", "Makefile"] as const;
+
+function makeFileName(dir: string): string | null {
+  for (const name of MAKE_FILES) {
+    if (existsSync(join(dir, name))) return name;
+  }
+  return null;
+}
+
+/**
  * Whether a Makefile's `test` target builds a program and then runs it.
  *
  * `make test` is a shell script the project writes, and this engine does not take a
@@ -2654,12 +2687,14 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     return await pythonPlan(dir, allowInstall);
   }
 
-  if (has("Makefile")) {
-    const makefile = readText(join(dir, "Makefile")) ?? "";
+  const makeFile = makeFileName(dir);
+  if (makeFile) {
+    const makefile = readText(join(dir, makeFile)) ?? "";
     if (/^test:/m.test(makefile)) {
-      if (!resolveTool("make")) return missingToolchainPlan("make", "make", "Makefile");
+      if (!resolveTool("make")) return missingToolchainPlan("make", "make", makeFile);
       return {
         ecosystem: "make",
+        makeFile,
         family: "node-tap",
         install: [],
         build: /^build:/m.test(makefile) ? { cmd: "make", args: ["build"], cwd: dir } : null,
