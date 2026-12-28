@@ -55,6 +55,32 @@ the independent reviewer, the language reference, and a case written from the ou
 in by someone who did not write the parser. That is why the reviewer is not optional,
 and why "it matches" is never the whole argument.
 
+## What a sandbox must not change
+
+A sandbox that changes a suite's result is not a sandbox. It is a different machine,
+and a verdict from it is a verdict about that machine. This is the most expensive
+class of defect in this tree, because it is invisible in a green and reads as a tree
+defect in a red: the deliverable is told its own tests fail when they pass.
+
+Three instances, all found in two days, all the environment answering instead of the
+code:
+
+- A hoisted runner executed from a cleared environment: `vitest`'s entry point could
+  not find `node`, the process died before it could print anything, and the row read
+  `exit 1, 0 executed`. Silence was the symptom, and an empty exit 1 was read as a
+  failing suite.
+- A workspace whose runner npm hoists into the tree root: the root `node_modules` was
+  outside the bind, so the runner was not there at all. Same empty exit 1.
+- A workspace sandbox rooted at the workspace directory rather than at the tree: a
+  workspace importing a sibling package through its hoisted link failed with `cannot
+  find package`, and a suite reading a fixture at the repository root failed with
+  `ENOENT`. 87 passing tests read as 30 executed with 10 failed.
+
+The rule that follows: the sandbox is the tree the row describes, never a part of it,
+and the environment inside it must be the one the suite expects. When a suite behaves
+differently inside and outside, the row must carry the runner's own message so the
+difference is diagnosable from the artifact rather than from a hand run.
+
 ## Files
 
 | File | What it is |
