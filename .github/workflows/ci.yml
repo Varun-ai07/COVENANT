@@ -395,7 +395,10 @@ jobs:
       - name: Conformance — every guard, every case, the golden, the empty band
         run: node verifier/conformance/run.mjs
       - name: Parity — the binary reproduces the recorded golden
-        run: node verifier/conformance/parity.mjs
+        # --metrics prints each row's own metrics beside its score and band. The venv
+        # measurement lives there - the binds the plan assembled and whether its venv was
+        # on disk - and a fact that is only in the row is not readable from a job log.
+        run: node verifier/conformance/parity.mjs --metrics
       # The hatch group is the one place a declared test command is judged, and its
       # expectations were never run by CI: corpus-compare only compares the two
       # engines, so five cases sat green while failing the behaviour they name. A
