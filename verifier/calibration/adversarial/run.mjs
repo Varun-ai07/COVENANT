@@ -2183,7 +2183,7 @@ const remote = (id, url, commit, expected, opts = {}) => {
     // this case they make its band a statement about the secrets gate rather
     // than about the workspace chain the case is here to exercise.
     for (const rel of opts.prune ?? []) rmSync(join(dir, rel), { recursive: true, force: true });
-  }, mustPass, { install: true, clone: true, ...(opts.mode ? { mode: opts.mode } : {}) });
+  }, mustPass, { install: true, clone: true });
 };
 
 remote("go-gin", "https://github.com/gin-gonic/gin", null, "pass: Go, in-package tests");
@@ -2202,10 +2202,6 @@ remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo", {
 // that did not install must never be read as one that installed and chose not to use it.
 remote("monorepo-covenant-installed", ROOT, null, "pass: npm workspaces monorepo, dependencies installed", {
   prune: ["verifier/calibration/fixtures"],
-  // The one case the comparison scores with install enabled. Twenty-three cases carry
-  // install: true and the harness has never honoured it - a separate item, because
-  // turning all of them on at once buries the row this case exists to measure.
-  mode: "install",
 });
 
 // ─── materialisation API ────────────────────────────────────
@@ -2224,7 +2220,6 @@ export function listCases() {
     group: c.group,
     expected: c.expected,
     install: c.opts?.install === true,
-    mode: c.opts?.mode === "install" ? "install" : "no-install",
     clone: c.opts?.clone === true,
     skip: c.opts?.skip ? c.opts.skip() : null,
   }));

@@ -1565,6 +1565,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // satisfy a gate whose whole job is to ask whether the suite exercises the code.
   const surfaceUnmeasured = surface.unread.length > 0;
   if (surfaceUnmeasured) metrics.public_surface_unread = surface.unread.join(",");
+  if (surface.files === 0 || surface.total === 0) metrics.public_surface_absent = true;
   // A denominator of zero is not a satisfied fraction: `0 >= min(FLOOR, 0)` is true,
   // which made "the suite reaches every callable the tree offers" out of "the tree
   // offers nothing to reach". The binary carried the same expression and the same
@@ -1784,6 +1785,14 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
   } else if (unmeasuredRefusal) {
+    band = "inconclusive";
+    score = INCONCLUSIVE_SCORE;
+  } else if (surfaceAbsentBlocker && gates.every((g) => g.passed || g.id === "test_substance")) {
+    // The binary's rule, and it is the whole point of the state: a gate that could not be
+    // judged does not fail the tree. Without this branch the engine read the same tree as
+    // 35/fail where the binary read 45/inconclusive - the words matched and the band did
+    // not, which is the divergence the corpus is here to catch and it caught this one
+    // only because the reviewer read both.
     band = "inconclusive";
     score = INCONCLUSIVE_SCORE;
   } else if (gatesPassed) {

@@ -1358,6 +1358,10 @@ fn score(job: &Job) -> Result<Result_, String> {
     // 0 and satisfy a gate whose whole job is to ask whether the suite exercises
     // the code.
     let surface_unmeasured = !surface.unread.is_empty();
+    if surface_absent(&surface) {
+        // Recoverable without knowing to look at public_callables == 0.
+        metrics.insert("public_surface_absent".into(), "true".into());
+    }
     if surface_unmeasured {
         metrics.insert("public_surface_unread".into(), surface.unread.join(",").into());
         refusals.push(Refusal {
@@ -2819,6 +2823,37 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         if !made_venv || !venv.join("bin/python").exists() {
             venv_failure = Some(format!(
                 "a python virtualenv could not be created on this host (python3 -m venv {} did not produce an interpreter), so nothing could be installed for it here, including the pytest this verifier runs the suite with",
+                venv.display()
+            ));
+        }
+    }
+    // The other half of the same branch. With install disabled the venv is never
+    // attempted, and build and test still pointed at venv/bin/python: a dependency-free
+    // python tree then read 0/fail with a build that exited 1, which is the verifier's
+    // choice not to install reported as the tree failing to build. Existence is not
+    // usability either, so a venv that exists is asked to work: an interpreter that
+    // cannot start and a pip that cannot answer are both host facts, not tree facts.
+    if !allow_install && !venv.join("bin/python").exists() {
+        venv_failure = Some(format!(
+            "this run does not install, and a python suite needs a virtualenv with pytest in it, so there is no interpreter at {} to build or test with here; the tree was not judged",
+            venv.join("bin/python").display()
+        ));
+    } else if venv_failure.is_none() && venv.join("bin/python").exists() {
+        let python_ok = std::process::Command::new(venv.join("bin/python"))
+            .arg("-c")
+            .arg("import sys")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        let pip_ok = std::process::Command::new(venv.join("bin/pip"))
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !python_ok || !pip_ok {
+            let missing = if !python_ok { "interpreter" } else { "pip" };
+            venv_failure = Some(format!(
+                "the virtualenv at {} exists but its {missing} does not work on this host, so nothing could be installed with it here",
                 venv.display()
             ));
         }
