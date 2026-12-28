@@ -89,6 +89,44 @@ and the environment inside it must be the one the suite expects. When a suite be
 differently inside and outside, the row must carry the runner's own message so the
 difference is diagnosable from the artifact rather than from a hand run.
 
+## What the sandbox exposes
+
+Written down once, from the code, so that a question of the shape "is this network
+access a hole" is answered against a list rather than re-derived. Both engines build
+the same sandbox: `sandbox-binds.json` is read by the TypeScript engine and embedded
+by the Rust one, so the two cannot drift.
+
+**Namespaces.** `--unshare-all` - network, pid, ipc, uts, user, cgroup - plus
+`--die-with-parent`. A step gets `--share-net` only when its own flag says so, and
+only four sites set it: cargo fetch, `go mod download`, `npm ci`, `pip download`.
+
+**Environment.** `--clearenv`, then an explicit list: a fixed `PATH`, `HOME` set to a
+fresh temporary sandbox home, `PIP_DISABLE_PIP_VERSION_CHECK`, `PIP_NO_INPUT`,
+`PYTHONDONTWRITEBYTECODE`, `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=echo`, four
+`npm_config_*` values, `CI=true`, and whatever the step itself adds. Nothing from the
+verifier's own environment is inherited.
+
+**Read-only mounts.** `/usr`, `/bin`, `/sbin`, `/lib`, and, where the host has them,
+`/lib64`, `/usr/local`, `/etc/alternatives`, `/etc/ssl`, `/etc/passwd`, `/etc/hosts`,
+`/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/ld.so.cache`.
+
+**Writable.** A tmpfs `/tmp`, the tree, the fresh sandbox home, and the per-step
+caches (cargo home, gopath, wheelhouse). The evidence directory is mounted read-only
+and only into the step that runs the suite, which is a step with no network.
+
+**Not reachable.** The host's `HOME` and `/root`, any file of the operator's, the
+vault, SSH keys, cloud credentials, and the token the verifier uses to clone - that
+lives in the verifier's process, not in the namespace.
+
+That list is why the network windows in the plan are acceptable: a process inside the
+sandbox has nothing of the operator's to send. It also says when that stops being
+true - a new mount, an inherited environment, or a network flag on a step that runs
+tree code - so the next person adding one has the question in front of them.
+
+This is a static enumeration read from the code, and it is labelled as one: a live
+probe from inside the sandbox was attempted and could not be run, so it carries no
+observed confirmation. If a probe becomes possible, the list gets one.
+
 ## Files
 
 | File | What it is |
