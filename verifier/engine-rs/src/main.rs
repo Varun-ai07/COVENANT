@@ -1492,9 +1492,13 @@ fn score(job: &Job) -> Result<Result_, String> {
             m.too_slow.is_none() && m.attempted > 0 && m.killed >= MUTATION_REQUIRED.min(m.attempted)
         }
     };
+    let mutation_cut_short = mutation.as_ref().and_then(|m| m.cut_short.clone());
     let mutation_detail = mutation_detail(&mutation, exercised_callables, tree_callables);
     gates.push(Gate {
-        evaluated: true,
+        // A probe the host cut short decided nothing about substance, so the gate is not
+        // evaluated rather than failed: the band already reads the host condition, and a
+        // failed gate beside it would list a term that nothing measured.
+        evaluated: mutation_cut_short.is_none(),
         id: "code_substance",
         // Substance is the logic inside functions and methods, and for a small
         // tree it is the logic the suite proves: a line count measured size,
@@ -1593,7 +1597,9 @@ fn score(job: &Job) -> Result<Result_, String> {
             " (the install was truncated at `{label}`, so dependencies it would have installed were not present when this ran)"
         );
         for gate in gates.iter_mut() {
-            if gate.id == "build" || gate.id == "tests_execute" {
+            // Only on a gate that failed: a build that succeeded after a truncated install
+            // did not earn a doubt it cannot answer.
+            if (gate.id == "build" || gate.id == "tests_execute") && !gate.passed {
                 gate.detail.push_str(&note);
             }
         }
@@ -3075,6 +3081,10 @@ struct Run {
     /// in it. Carried to the row as an environment error rather than as a step that
     /// failed, which is what a missing HOME used to look like.
     home_failure: Option<String>,
+    /// The code the refusal takes when this run is scored. A home the host could not make and
+    /// an evidence pipe it could not open are different host conditions, and a consumer
+    /// routing on codes should see them as different.
+    host_code: Option<&'static str>,
 }
 
 /// Everything the deliverable's code touches runs in a namespace: an empty
@@ -3286,6 +3296,7 @@ fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
             "the sandbox home at {} could not be created on this host ({e}), so nothing could be run in it here",
             home.display()
         )),
+        host_code: Some("sandbox_home_unavailable"),
     }
 }
 
@@ -3294,21 +3305,55 @@ fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
 /// failed tests gate at another and a syntax error at a third, which is three verdicts
 /// about a tree that never ran.
 fn note_home_failure(run: &Run, environment_error: &mut Option<String>, refusals: &mut Vec<Refusal>) {
-    note_host_failure(run.home_failure.as_ref(), environment_error, refusals);
+    note_host_failure_with(run.home_failure.as_ref(), run.host_code, environment_error, refusals);
 }
 
 /// The same, for a host failure that came back as a sentence rather than as a Run.
 fn note_host_failure(said: Option<&String>, environment_error: &mut Option<String>, refusals: &mut Vec<Refusal>) {
+    note_host_failure_with(said, None, environment_error, refusals);
+}
+
+/// The same, when the run knows which host condition it hit.
+fn note_host_failure_with(
+    said: Option<&String>,
+    host_code: Option<&'static str>,
+    environment_error: &mut Option<String>,
+    refusals: &mut Vec<Refusal>,
+) {
     let Some(said) = said else { return };
     if environment_error.is_none() {
         *environment_error = Some(said.clone());
         refusals.push(Refusal {
-            code: "sandbox_home_unavailable",
+            code: host_code.unwrap_or("sandbox_home_unavailable"),
             detail: said.clone(),
             path: None,
             line: None,
         });
     }
+}
+
+/// A run bwrap refused rather than a suite that failed. An exit status separates a process
+/// that never spawned from one that exited; it does not separate a suite that ran from a
+/// sandbox that aborted before the command started. Two facts in the Run do: a mount it could
+/// not make leaves the missing-mount list non-empty, and bwrap writes its own abort to stderr.
+fn sandbox_refused_the_run(run: &Run) -> Option<String> {
+    if let Some(said) = &run.home_failure {
+        return Some(said.clone());
+    }
+    if !run.missing_binds.is_empty() {
+        return Some(format!(
+            "a directory this run must mount is missing on this host ({}), so the command could not start",
+            run.missing_binds.join(", ")
+        ));
+    }
+    let stderr = run.stderr.trim_start();
+    if stderr.starts_with("bwrap:") {
+        let first = stderr.lines().next().unwrap_or("").trim().to_string();
+        return Some(format!(
+            "the sandbox refused to start this run on this host ({first}), so the command did not run"
+        ));
+    }
+    None
 }
 
 fn probe_temp_root() -> Result<(), String> {
@@ -3439,6 +3484,7 @@ fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
         namespaced: true,
         missing_binds,
         home_failure: None,
+        host_code: None,
     }
 }
 
@@ -4670,7 +4716,15 @@ fn run_with_evidence(
     };
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return (run_step_in(step, tree, timeout_ms, &home), String::new());
+        // No pipe means no evidence, and a suite run without evidence is not a measurement:
+        // the old fallback ran the command a second time with no reporter, which recorded
+        // nothing and executed the deliverable's tests twice.
+        let mut run = home_failure_run(&home, &std::io::Error::last_os_error());
+        run.home_failure = Some(
+            "the evidence pipe could not be opened on this host, so the suite could not be run with the evidence this verifier counts".to_string(),
+        );
+        run.host_code = Some("evidence_pipe_unavailable");
+        return (run, String::new());
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
     let node_dir = node_binary_dir();
@@ -4697,12 +4751,17 @@ fn run_with_evidence(
     let esink = fs::File::create(&errlog).map(std::process::Stdio::from).ok();
     let sink = match fs::File::create(&log) {
         Ok(f) => std::process::Stdio::from(f),
-        Err(_) => {
+        Err(e) => {
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
             }
-            return (run_step(step, tree, timeout_ms), String::new());
+            let mut run = home_failure_run(&home, &e);
+            run.home_failure = Some(format!(
+                "the sandbox at {} could not be given its log files on this host ({e}), so nothing could be run in it here",
+                home.display()
+            ));
+            return (run, String::new());
         }
     };
 
@@ -4723,12 +4782,17 @@ fn run_with_evidence(
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
             }
-            return (run_step(step, tree, timeout_ms), String::new());
+            let mut run = home_failure_run(&home, &e);
+            run.home_failure = Some(format!(
+                "the sandbox at {} could not be started on this host ({e}), so nothing could be run in it here",
+                home.display()
+            ));
+            return (run, String::new());
         }
     };
     // The child holds the write end now; the parent must close its copy or the
@@ -4802,6 +4866,7 @@ fn run_with_evidence(
             namespaced: true,
             missing_binds,
             home_failure: None,
+            host_code: None,
         },
         events,
     )
@@ -5517,20 +5582,20 @@ fn mutation_evidence(
                 // arms keep the exit code as their criterion.
                 None => {
                     let run = run_step(&group.step, &cwd, mutant_timeout.min(remaining));
-                    // A run the host could not prepare exits with no status at all: reading
-                    // `!run.ok` alone counted it as a mutant caught, which handed the tree
-                    // credit for a failure it could arrange itself by filling the temp
-                    // filesystem. No exit means nothing ran, so nothing was caught.
-                    let caught = !run.ok && run.exit.is_some();
+                    // A run the host could not prepare is not a mutant caught: no exit at
+                    // all, a mount that could not be made, or bwrap's own abort on stderr all
+                    // mean the command did not start, and reading `!run.ok` alone handed the
+                    // tree credit for a failure it could arrange itself.
+                    let caught = !run.ok && run.exit.is_some() && sandbox_refused_the_run(&run).is_none();
                     (run, false, caught)
                 }
             };
             let _ = fs::write(&path, &original);
-            if let Some(said) = &run.home_failure {
+            if let Some(said) = sandbox_refused_the_run(&run) {
                 // The row says the probe was cut short rather than that the tree survived
                 // every mutant, and the plan hears the same sentence as every other site.
                 if evidence.cut_short.is_none() {
-                    evidence.cut_short = Some(said.clone());
+                    evidence.cut_short = Some(said);
                 }
             }
             evidence.attempted += 1;
@@ -8386,6 +8451,36 @@ mod tests {
     /// The refusal this guards: a host that cannot make the sandbox home must say so, not
     /// run the step in a namespace with no HOME and let the tree take the blame. Reached
     /// by passing a path under a regular file, which no host can create.
+    /// The classifier the mutation probe uses: a sandbox that aborted is not a suite that
+    /// ran, and a suite that failed is not a sandbox that aborted. Constructed Runs, because
+    /// the three shapes are what the probe branches on.
+    #[test]
+    fn a_sandbox_refusal_is_told_apart_from_a_suite_that_failed() {
+        let exited = |stderr: &str, missing: Vec<String>| Run {
+            ok: false,
+            exit: Some(1),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            output_limit: false,
+            namespaced: true,
+            missing_binds: missing,
+            home_failure: None,
+            host_code: None,
+        };
+        assert!(
+            sandbox_refused_the_run(&exited("bwrap: Can't find source path /tmp/covenant-venv-x", Vec::new())).is_some(),
+            "bwrap's own abort means the command did not run"
+        );
+        assert!(
+            sandbox_refused_the_run(&exited("", vec!["/opt/toolchain".into()])).is_some(),
+            "a mount the host does not have means the command did not run"
+        );
+        assert!(
+            sandbox_refused_the_run(&exited("AssertionError: expected 2", Vec::new())).is_none(),
+            "a suite that failed is a suite that ran"
+        );
+    }
+
     /// One prepared home for both runners, as a value rather than a side effect: the check
     /// that was two copies is this one function, and a home the host can make is not a
     /// refusal.
