@@ -157,7 +157,7 @@ What a deliverable's ecosystem gets, as it stands:
 | --- | --- |
 | node (`package.json`) | scores. Installs with `npm ci`/`npm install` (lifecycle scripts off, network on) then `npm rebuild --offline`, runs the project's build, and runs the suite through the verifier's own reporter. |
 | python (`pyproject.toml`, `setup.py`, `*.py`) | scores. Per-run virtualenv, `pip download` into a wheelhouse, `pip install --no-index`, `compileall`, then pytest through the verifier's bootstrap. |
-| make (`Makefile` with `test:`) | scores. `make test`, plus `make build` when the Makefile declares it. |
+| make (`GNUmakefile`, `makefile` or `Makefile` with `test:`) | scores. `make test`, plus `make build` when the make file declares it. The three names are make's own order: the first one present is the tree's make file, and the others are not read. |
 | go (`go.mod`) | scores. `go build ./...` with the toolchain mounted and a verifier-owned module cache, then `go test ./... -json -count=1`, parsed per test. With no go toolchain on the host it refuses: `ecosystem_toolchain_missing`, 45/inconclusive, naming go. |
 | rust (`Cargo.toml`) | refused, same code, naming cargo. |
 | java (`pom.xml`, `build.gradle`, `build.gradle.kts`) | refused, same code, naming maven or gradle. |

@@ -1250,7 +1250,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // program and runs the program it built, it is refused by name, exactly like an
     // unrecognised test script - the same rule the binary applies, so the two
     // engines judge a Makefile the same way.
-    if (plan.test && plan.ecosystem === "make" && !makefileTestRunsABuiltSuite(readText(join(dir, "Makefile")) ?? "")) {
+    if (plan.test && plan.ecosystem === "make" && !makefileTestRunsABuiltSuite(readMakeFile(dir))) {
       plan.test = null;
       metrics.test_command_refused = "make test";
     }
@@ -2437,6 +2437,33 @@ function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manife
 }
 
 /**
+ * The names GNU make itself reads, in the order it reads them.
+ *
+ * make looks for `GNUmakefile`, then `makefile`, then `Makefile`, and builds the first
+ * one it finds; the others are not read at all. Looking only for `Makefile` is not a
+ * narrower rule, it is a different one: a tree that names its make file either of the
+ * other two ways gets no plan at all, and silently - nothing is refused, the plan
+ * simply is not detected, and the tree falls through to no ecosystem with no test
+ * command. The order here is make's, so it is not ours to choose, and the three names
+ * are not interchangeable: a tree with more than one is a make tree whose file is the
+ * first of these that exists.
+ */
+const MAKE_FILES = ["GNUmakefile", "makefile", "Makefile"] as const;
+
+function makeFileName(dir: string): string | null {
+  for (const name of MAKE_FILES) {
+    if (existsSync(join(dir, name))) return name;
+  }
+  return null;
+}
+
+/** The text of this tree's make file, whichever of make's names it uses. */
+function readMakeFile(dir: string): string {
+  const name = makeFileName(dir);
+  return name ? (readText(join(dir, name)) ?? "") : "";
+}
+
+/**
  * Whether a Makefile's `test` target builds a program and then runs it.
  *
  * `make test` is a shell script the project writes, and this engine does not take a
@@ -2646,10 +2673,11 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     return await pythonPlan(dir, allowInstall);
   }
 
-  if (has("Makefile")) {
-    const makefile = readText(join(dir, "Makefile")) ?? "";
+  const makeFile = makeFileName(dir);
+  if (makeFile) {
+    const makefile = readText(join(dir, makeFile)) ?? "";
     if (/^test:/m.test(makefile)) {
-      if (!resolveTool("make")) return missingToolchainPlan("make", "make", "Makefile");
+      if (!resolveTool("make")) return missingToolchainPlan("make", "make", makeFile);
       return {
         ecosystem: "make",
         family: "node-tap",

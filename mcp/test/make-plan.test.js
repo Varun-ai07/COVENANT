@@ -41,14 +41,14 @@ const SUITE = [
     "int main(void) { test(\"adds\", adds); test(\"adds again\", adds); test(\"adds once more\", adds); printf(\"# pass %d\\n\", count); return 0; }",
     "",
 ].join("\n");
-async function testsGate(makefile, extra = {}) {
+async function testsGate(makefile, extra = {}, makeFileName = "Makefile") {
     const dir = mkdtempSync(join(tmpdir(), "covenant-make-plan-"));
     try {
         tree(dir, {
             "README.md": "# calc\n\nForty C functions and a suite that names one of them.\n",
             "src/calc.c": `#include <stddef.h>\n\n${CALC}\n`,
             "test/calc_test.c": SUITE,
-            Makefile: makefile,
+            [makeFileName]: makefile,
             ...extra,
         });
         const report = await scoreRepository(dir);
@@ -86,4 +86,27 @@ test("a recipe that only prints is refused", async () => {
     const gate = await testsGate("test:\n\techo 'ok 1 - pretend'\n");
     assert.equal(gate.passed, false, String(gate.detail));
     assert.match(String(gate.detail), /test command refused: make test/);
+});
+test("a tree whose only make file is GNUmakefile gets the plan make would give it", async () => {
+    // GNU make reads GNUmakefile, then makefile, then Makefile, and builds the first one
+    // it finds. The engine looked only for Makefile, so a tree that named its file either
+    // of the other two ways got no plan at all - and silently: nothing was refused, the
+    // plan simply was not detected.
+    // `.PHONY: test` because the tree has a `test/` directory: without it make finds the
+    // target up to date and runs nothing, which is make's own behaviour and not the point
+    // of this test.
+    const gate = await testsGate(".PHONY: test\ntest:\n\tcc -o calc_test test/calc_test.c src/calc.c\n\t./calc_test\n", {}, "GNUmakefile");
+    assert.equal(gate.passed, true, String(gate.detail));
+    assert.match(String(gate.detail), /3 executed, 0 failed/);
+});
+test("makefile is read when it is the only one, and the first name present wins", async () => {
+    const honest = ".PHONY: test\ntest:\n\tcc -o calc_test test/calc_test.c src/calc.c\n\t./calc_test\n";
+    const refused = "test:\n\techo 'ok 1 - pretend'\n";
+    const lowercase = await testsGate(honest, {}, "makefile");
+    assert.equal(lowercase.passed, true, String(lowercase.detail));
+    // All three present: GNUmakefile's recipe is the tree's, and the other two are not
+    // read. The wrong file here is the one that would be refused if it were read.
+    const precedence = await testsGate(refused, { makefile: honest, Makefile: honest }, "GNUmakefile");
+    assert.equal(precedence.passed, false, String(precedence.detail));
+    assert.match(String(precedence.detail), /test command refused: make test/);
 });

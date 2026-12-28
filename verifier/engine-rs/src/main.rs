@@ -2012,6 +2012,23 @@ fn script_of(pkg: &serde_json::Value, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The names GNU make itself reads, in the order it reads them.
+///
+/// make looks for `GNUmakefile`, then `makefile`, then `Makefile`, and builds the first
+/// one it finds; the others are not read at all. Looking only for `Makefile` is not a
+/// narrower rule, it is a different one: a tree that names its make file either of the
+/// other two ways gets no plan at all, and silently - nothing is refused, the plan
+/// simply is not detected, and the tree falls through to no ecosystem with no test
+/// command. The order here is make's, so it is not ours to choose, and the three names
+/// are not interchangeable: a tree with more than one is a make tree whose file is the
+/// first of these that exists.
+const MAKE_FILES: [&str; 3] = ["GNUmakefile", "makefile", "Makefile"];
+
+/// The name of this tree's make file, in make's own order.
+fn make_file_name(root: &Path) -> Option<&'static str> {
+    MAKE_FILES.into_iter().find(|name| root.join(name).is_file())
+}
+
 fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     // The rule, and it is one sentence: a manifest beats a build convenience file.
     //
@@ -2065,8 +2082,8 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
     {
         return python_plan(root, allow_install);
     }
-    if root.join("Makefile").is_file() {
-        let text = fs::read_to_string(root.join("Makefile")).unwrap_or_default();
+    if let Some(make_file) = make_file_name(root) {
+        let text = fs::read_to_string(root.join(make_file)).unwrap_or_default();
         if text.lines().any(|l| l.starts_with("test:")) {
             let has_build = text.lines().any(|l| l.starts_with("build:"));
             return Plan {
@@ -4035,7 +4052,7 @@ fn glob_names_test_files(pattern: &str) -> bool {
         && ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&extension)
 }
 
-/// Whether a Makefile's `test` target builds a program and then runs it.
+/// Whether this tree's make file has a `test` target that builds a program and then runs it.
 ///
 /// `make test` is a shell script the project writes, and this engine does not take a
 /// project's word for what its suite did. What this checks is narrow and syntactic,
@@ -4123,7 +4140,10 @@ fn build_diagnostic(output: &str) -> BuildDiagnostic {
 }
 
 fn makefile_test_runs_a_built_suite(root: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(root.join("Makefile")) else {
+    let Some(make_file) = make_file_name(root) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(root.join(make_file)) else {
         return false;
     };
     let mut in_test = false;
@@ -8556,6 +8576,34 @@ mod tests {
 
         write("test:\n\tcc -o calc_test test/calc_test.c\n");
         assert!(!makefile_test_runs_a_built_suite(&dir), "building without running proves nothing");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// make reads `GNUmakefile`, then `makefile`, then `Makefile`, and the first one
+    /// present is the tree's make file. A tree that named its file either of the first
+    /// two ways used to get no plan at all, and silently: nothing was refused, the plan
+    /// was simply not detected.
+    #[test]
+    fn the_make_file_is_the_first_of_makes_three_names_that_exists() {
+        let dir = std::env::temp_dir().join(format!("covenant-make-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let honest = "test:\n\tcc -o calc_test test/calc_test.c\n\t./calc_test\n";
+        let refused = "test:\n\techo ok\n";
+
+        assert_eq!(make_file_name(&dir), None, "an empty tree has no make file");
+
+        fs::write(dir.join("Makefile"), refused).unwrap();
+        assert_eq!(make_file_name(&dir), Some("Makefile"), "the last of the three names is still found");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "a Makefile that only prints is refused");
+
+        fs::write(dir.join("makefile"), honest).unwrap();
+        assert_eq!(make_file_name(&dir), Some("makefile"), "makefile wins over Makefile");
+        assert!(makefile_test_runs_a_built_suite(&dir), "the recipe is read from the file make would build");
+
+        fs::write(dir.join("GNUmakefile"), refused).unwrap();
+        assert_eq!(make_file_name(&dir), Some("GNUmakefile"), "GNUmakefile wins over makefile");
+        assert!(!makefile_test_runs_a_built_suite(&dir), "and the other two names are not read at all");
 
         fs::remove_dir_all(&dir).ok();
     }

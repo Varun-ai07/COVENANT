@@ -2204,6 +2204,137 @@ remote("monorepo-covenant-installed", ROOT, null, "pass: npm workspaces monorepo
   prune: ["verifier/calibration/fixtures"],
 });
 
+// ─── make's own file names ──────────────────────────────────
+//
+// GNU make reads `GNUmakefile`, then `makefile`, then `Makefile`, and builds the first
+// one it finds; the other two are not read at all. Both engines looked only for a file
+// named exactly `Makefile`, so a tree that named its make file either other way got no
+// plan at all - and silently, because nothing was refused: the plan was simply not
+// detected, and the tree fell through to no ecosystem with no test command. That is the
+// silent non-detection this matrix exists to close, and these cases are the ones only a
+// widened engine can score.
+//
+// The tree is the honest C make tree `c-public-surface-unread` scores, with the make
+// file named what each case is about, so the only variable is the name. The expectation
+// is the detection itself: a make plan, and the three tests the recipe builds and runs.
+// The band stays where a C tree lands (the public-surface measure cannot read C), and
+// that is not what these cases are holding.
+
+/** The honest C make tree, with its make file named what the case asks for. */
+function cMakeTree(makeFileName) {
+  const functions = [];
+  for (let i = 0; i < 40; i += 1) functions.push(`int f${i}(int x) { return x + ${i}; }`);
+  return {
+    "README.md": "# calc\n\nForty C functions and a suite that names two of them.\n",
+    "src/calc.c": `#include <stddef.h>\n\n${functions.join("\n")}\n`,
+    [makeFileName]: [
+      "build:",
+      "\tcc -c -o calc.o src/calc.c",
+      "",
+      "test: build",
+      "\tcc -o calc_test test/calc_test.c calc.o",
+      "\t./calc_test",
+      "",
+    ].join("\n"),
+    "test/calc_test.c": [
+      "#include <assert.h>",
+      "#include <stdio.h>",
+      "",
+      "extern int f1(int x);",
+      "extern int f2(int x);",
+      "",
+      "static void adds(void) {",
+      "  assert(f1(1) == 2);",
+      "  assert(f1(2) == 3);",
+      "  assert(f1(-1) == 0);",
+      "  assert(f2(1) == 3);",
+      "}",
+      "",
+      "static void subtracts(void) {",
+      "  assert(f1(0) == 1);",
+      "  assert(f2(0) == 2);",
+      "  assert(f1(10) == 11);",
+      "  assert(f2(10) == 12);",
+      "}",
+      "",
+      "static void scales(void) {",
+      "  assert(f1(100) == 101);",
+      "  assert(f2(100) == 102);",
+      "  assert(f1(7) == 8);",
+      "  assert(f2(7) == 9);",
+      "}",
+      "",
+      "static int count = 0;",
+      "",
+      "static void test(const char *name, void (*fn)(void)) {",
+      "  count += 1;",
+      "  fn();",
+      '  printf("ok %d - %s\\n", count, name);',
+      "}",
+      "",
+      "int main(void) {",
+      '  test("adds", adds);',
+      '  test("subtracts", subtracts);',
+      '  test("scales", scales);',
+      '  printf("# pass %d\\n", count);',
+      '  printf("# fail 0\\n");',
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"),
+  };
+}
+
+/** A make plan from the named file, and the three tests its recipe builds and runs. */
+const makePlanFrom = (name) => (result) => {
+  const ecosystem = result?.metrics?.ecosystem;
+  if (ecosystem !== "make") {
+    return { ok: false, note: `no make plan from ${name}: ecosystem=${ecosystem ?? "unrecorded"}, ${summarise(result)}` };
+  }
+  const executed = result.metrics?.executed_tests ?? 0;
+  if (executed < 3) {
+    return { ok: false, note: `the plan from ${name} ran ${executed} executed tests, expected the recipe's three` };
+  }
+  return { ok: true, note: `make plan from ${name}, ${executed} executed tests, ${summarise(result)}` };
+};
+
+add(
+  "lanes",
+  "gnumakefile-only",
+  "a make plan from GNUmakefile, and the suite its recipe builds runs",
+  (dir) => {
+    tree(dir, cMakeTree("GNUmakefile"));
+  },
+  makePlanFrom("GNUmakefile")
+);
+
+add(
+  "lanes",
+  "makefile-lowercase-only",
+  "a make plan from makefile, and the suite its recipe builds runs",
+  (dir) => {
+    tree(dir, cMakeTree("makefile"));
+  },
+  makePlanFrom("makefile")
+);
+
+add(
+  "lanes",
+  "gnumakefile-precedence",
+  "with all three names present, GNUmakefile is the tree's make file and the other two are not read",
+  (dir) => {
+    // The honest recipe is in GNUmakefile, the file make reads first. Both files make
+    // would ignore hold a recipe that only prints, which the recipe gate refuses: an
+    // engine that read either of them instead would report no executed test.
+    tree(dir, cMakeTree("GNUmakefile"));
+    tree(dir, {
+      makefile: "test:\n\techo 'ok 1 - pretend'\n",
+      Makefile: "test:\n\techo 'ok 1 - pretend'\n",
+    });
+  },
+  makePlanFrom("GNUmakefile")
+);
+
 // ─── materialisation API ────────────────────────────────────
 //
 // A case is a function that builds a tree. The runner below uses this same
