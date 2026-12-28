@@ -2608,7 +2608,7 @@ function makefileTestRunsABuiltSuite(makefile: string): boolean {
 
 async function detectPlan(dir: string, files: string[], allowInstall: boolean): Promise<Plan> {
   const has = (name: string) => files.includes(name);
-  const go = resolveToolFromShell("go") ?? resolveTool("go");
+  const go = resolveToolFromKnownSet("go");
 
   if (has("go.mod")) {
     // No go on this host: refusing here is the difference between "this tree was
@@ -2672,7 +2672,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // resolve it on the host and mount its directory read-only, as for node and go.
     // cargo runs rustc from PATH, so both are the toolchain: with either one
     // absent the crate cannot be checked, whatever the tree contains.
-    const cargoBin = resolveToolFromShell("cargo") ?? resolveTool("cargo");
+    const cargoBin = resolveToolFromKnownSet("cargo");
     const rustc = resolveTool("rustc");
     if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo", "Cargo.toml");
     // A crate that names a dependency cannot be built offline with an empty
@@ -3210,26 +3210,42 @@ function whichBinary(name: string): string {
  * the sandbox PATH does not carry is still a toolchain this host can run.
  */
 /**
- * The toolchain the environment selected, asked the way the binary asks.
+ * The known locations a toolchain may live in, in the order they are tried.
  *
- * `whichBinary` walks the sandbox PATH and a fixed list of install locations before
- * it looks at the host's PATH, and on a runner with both a preinstalled `/usr/bin/go`
- * and a setup-go tool cache that order picked a different compiler from the one the
- * binary used - so the two engines compiled the same tree with go 1.26.12 and go
- * 1.22.12 respectively and then compared the answers. PATH wins because it is what
- * the environment selected and what a build run from a shell would use; the fixed
- * list stays as the fallback for a toolchain the sandbox PATH does not carry, which
- * is why it exists at all.
+ * The verifier resolves its toolchain deterministically from this set and never from
+ * PATH. A verifier that takes its compiler from the environment gives a different
+ * verdict for the same tree on different machines, which is the opposite of what a
+ * verdict is for: on one runner this corpus job had go 1.22.12 on PATH and the Rust
+ * job had go 1.21.13, same commit, same cases, and the numbers moved with the job.
  *
- * The names are literals from this file, never anything a tree supplies.
+ * The list is the sandbox's own PATH first, because that is the set of directories a
+ * step inside the sandbox can see, then the install locations a toolchain is put in
+ * when it is not in a system directory. Both engines walk this one list in this one
+ * order, so a row cannot be comparing two different compilers.
  */
-function resolveToolFromShell(name: string): string | null {
-  try {
-    const r = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf-8", timeout: 15000 });
-    const found = String(r.stdout ?? "").trim();
-    if (r.status === 0 && found && existsSync(found)) return found;
-  } catch {
-    /* fall through to the fixed list */
+function knownToolDirs(): string[] {
+  const home = process.env.HOME ?? "/root";
+  return [
+    ...SANDBOX_PATH.split(":"),
+    "/usr/local/go/bin",
+    "/usr/lib/go/bin",
+    join(home, "go/bin"),
+    join(home, ".cargo/bin"),
+    join(home, ".local/bin"),
+    "/usr/local/bin",
+    "/usr/local/cargo/bin",
+  ];
+}
+
+/** The toolchain from the known set, or null when this host has none there. */
+function resolveToolFromKnownSet(name: string): string | null {
+  for (const dir of knownToolDirs()) {
+    const candidate = join(dir, name);
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      /* keep looking */
+    }
   }
   return null;
 }

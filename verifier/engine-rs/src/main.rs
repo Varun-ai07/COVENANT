@@ -2692,18 +2692,10 @@ fn python_test_deps(root: &Path) -> (Vec<String>, Option<String>) {
 /// reports a project that does not build.
 fn cargo_toolchain() -> Option<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    // Ask the shell first, exactly as the go resolver does: a bare "cargo" that
-    // runs is a name, not a path, and a name has no parent directory to bind. The
-    // two CI layouts are the fallback.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(out) = std::process::Command::new("sh").arg("-c").arg("command -v cargo").output() {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !path.is_empty() {
-            candidates.push(PathBuf::from(path));
-        }
-    }
-    candidates.push(PathBuf::from(format!("{home}/.cargo/bin/cargo")));
-    candidates.push(PathBuf::from("/usr/local/cargo/bin/cargo"));
+    // The same known set the go resolver walks, for the same reason: a toolchain
+    // taken from PATH makes the verdict depend on where it ran. `~/.cargo/bin` is
+    // where a rustup install lives and is in that list; the two CI layouts are too.
+    let candidates: Vec<PathBuf> = known_tool_dirs().into_iter().map(|d| d.join("cargo")).collect();
     for candidate in candidates {
         if let Ok(out) = std::process::Command::new(&candidate).arg("--version").output() {
             if out.status.success() {
@@ -2893,13 +2885,38 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
     }
 }
 
+/// The known locations a toolchain may live in, in the order they are tried.
+///
+/// The verifier resolves its toolchain from this set and never from PATH. A verifier
+/// that takes its compiler from the environment gives a different verdict for the
+/// same tree on different machines: on one runner this corpus job had go 1.22.12 on
+/// PATH and the Rust job had go 1.21.13, same commit, same cases, and the numbers
+/// moved with the job. The TypeScript engine walks this same list in this same
+/// order, so a row cannot be comparing two different compilers.
+fn known_tool_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    dirs.push(PathBuf::from("/usr/local/go/bin"));
+    dirs.push(PathBuf::from("/usr/lib/go/bin"));
+    dirs.push(PathBuf::from(format!("{home}/go/bin")));
+    dirs.push(PathBuf::from(format!("{home}/.cargo/bin")));
+    dirs.push(PathBuf::from(format!("{home}/.local/bin")));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/local/cargo/bin"));
+    dirs
+}
+
 fn go_toolchain() -> Option<PathBuf> {
-    let out = std::process::Command::new("sh").arg("-c").arg("command -v go").output().ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        return None;
+    for dir in known_tool_dirs() {
+        let candidate = dir.join("go");
+        if candidate.exists() {
+            return fs::canonicalize(&candidate).ok();
+        }
     }
-    fs::canonicalize(&path).ok()
+    None
 }
 
 /// The go installation a resolved binary belongs to, when it is not already
