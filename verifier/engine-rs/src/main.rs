@@ -626,6 +626,20 @@ fn score(job: &Job) -> Result<Result_, String> {
             ),
         ));
     }
+    if let Some(old) = &plan.toolchain_too_old {
+        // The toolchain is here and the tree's own manifest says it is not enough,
+        // and this run cannot fetch a newer one. Naming both versions is the whole
+        // point: a reader has to be able to check the comparison rather than trust it.
+        return Ok(inconclusive(
+            job,
+            &tree,
+            "ecosystem_toolchain_too_old",
+            &format!(
+                "this tree declares {} as its minimum, and the go toolchain on this host is {}, so it cannot be built here and this run cannot fetch a newer one; it is not scored rather than failed",
+                old.required, old.found
+            ),
+        ));
+    }
     if let Some(reason) = &plan.dependencies_unavailable {
         // The plan is real and the toolchain is here; what is missing is the
         // network this run does not have. A build that could not be attempted is
@@ -661,6 +675,30 @@ fn score(job: &Job) -> Result<Result_, String> {
         let mut host_metrics: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         host_metrics.insert("environment_error".into(), said.clone().into());
         return Ok(inconclusive_with_metrics(job, &tree, "sandbox_home_unavailable", &said, host_metrics));
+    }
+
+    // The venv item's first commit is the measurement, not the fix: what the python plan
+    // computed, whether it is on disk at the moment the bind list is assembled, and the bind
+    // list itself. The defect this exists to explain is a bind that names a path the sandbox
+    // cannot find, and that is not diagnosable from the row without these three facts.
+    {
+        let mut binds: Vec<String> = Vec::new();
+        for step in plan.install.iter().chain(plan.build.iter()).chain(plan.test.iter()) {
+            for b in step.binds.iter().chain(step.ro_binds.iter()) {
+                let text = b.to_string_lossy().to_string();
+                if !binds.contains(&text) {
+                    binds.push(text);
+                }
+            }
+        }
+        let venv: Vec<String> = binds.iter().filter(|b| b.contains("covenant-venv-")).cloned().collect();
+        if !binds.is_empty() {
+            metrics.insert("python_binds".into(), binds.join(",").into());
+        }
+        metrics.insert("python_venv_binds".into(), venv.join(",").into());
+        let exists = venv.iter().any(|b| Path::new(b).exists());
+        metrics.insert("python_venv_exists_at_plan".into(), exists.into());
+        metrics.insert("python_install_steps".into(), plan.install.len().into());
     }
 
     let mut environment_error: Option<String> = None;
@@ -1667,6 +1705,18 @@ fn score(job: &Job) -> Result<Result_, String> {
             FAIL_BAND_MAX.min(gates.iter().filter(|g| g.passed).map(|g| g.weight as u16).sum()),
         )
     };
+    // The venv this run made is removed when the run ends. It is per-run scratch - a venv
+    // keyed by the tree would be found again by the next run and carry one tree's packages
+    // into another's - and leaving /tmp/covenant-venv-<random> behind fills a host's temp
+    // directory with interpreters nobody will use again.
+    if let Some(serde_json::Value::String(paths)) = metrics.get("python_venv_binds") {
+        for path in paths.split(',') {
+            let path = path.trim();
+            if path.contains("covenant-venv-") {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
     let mut result = finish(job, &tree, &tree_hash, band, score, gates, signals, refusals, notices, metrics);
     result.commands = records;
     Ok(result)
@@ -2112,10 +2162,23 @@ struct Plan {
     unsupported: Option<String>,
     /// An ecosystem it can build, but the toolchain is not on this host.
     missing_toolchain: Option<String>,
+    /// The host has this ecosystem's toolchain, but the tree's own manifest
+    /// proves it needs a newer one and this run cannot fetch it.
+    toolchain_too_old: Option<ToolchainTooOld>,
     /// A plan that exists but cannot be attempted in this run: a crate that
     /// declares dependencies, in a run that does not install them. The tree is
     /// not at fault and neither is the toolchain, so it is not a failure.
     dependencies_unavailable: Option<String>,
+}
+
+/// A toolchain the host has but which is provably older than the floor the tree
+/// declares. Both versions are recorded, because the refusal is only honest if a
+/// reader can see the comparison it rests on.
+#[derive(Clone, Debug)]
+struct ToolchainTooOld {
+    manifest: String,
+    required: String,
+    found: String,
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -2190,6 +2253,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 unsupported: Some(name.to_string()),
                 test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
             };
         }
@@ -2219,6 +2283,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 unsupported: None,
                 test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
             };
         }
@@ -2236,6 +2301,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
     }
 }
@@ -2346,6 +2412,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                     unsupported: None,
                     test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
                 };
             }
@@ -2505,6 +2572,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal,
         missing_toolchain: None,
+        toolchain_too_old: None,
         dependencies_unavailable,
     }
 }
@@ -2624,18 +2692,10 @@ fn python_test_deps(root: &Path) -> (Vec<String>, Option<String>) {
 /// reports a project that does not build.
 fn cargo_toolchain() -> Option<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    // Ask the shell first, exactly as the go resolver does: a bare "cargo" that
-    // runs is a name, not a path, and a name has no parent directory to bind. The
-    // two CI layouts are the fallback.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(out) = std::process::Command::new("sh").arg("-c").arg("command -v cargo").output() {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !path.is_empty() {
-            candidates.push(PathBuf::from(path));
-        }
-    }
-    candidates.push(PathBuf::from(format!("{home}/.cargo/bin/cargo")));
-    candidates.push(PathBuf::from("/usr/local/cargo/bin/cargo"));
+    // The same known set the go resolver walks, for the same reason: a toolchain
+    // taken from PATH makes the verdict depend on where it ran. `~/.cargo/bin` is
+    // where a rustup install lives and is in that list; the two CI layouts are too.
+    let candidates: Vec<PathBuf> = known_tool_dirs().into_iter().map(|d| d.join("cargo")).collect();
     for candidate in candidates {
         if let Ok(out) = std::process::Command::new(&candidate).arg("--version").output() {
             if out.status.success() {
@@ -2708,6 +2768,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
         dependencies_unavailable: Some(reason),
     };
     let Some(cargo) = cargo_toolchain() else {
@@ -2724,6 +2785,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: Some("cargo".into()),
+            toolchain_too_old: None,
             dependencies_unavailable: None,
         };
     };
@@ -2818,17 +2880,43 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
         dependencies_unavailable: None,
     }
 }
 
+/// The known locations a toolchain may live in, in the order they are tried.
+///
+/// The verifier resolves its toolchain from this set and never from PATH. A verifier
+/// that takes its compiler from the environment gives a different verdict for the
+/// same tree on different machines: on one runner this corpus job had go 1.22.12 on
+/// PATH and the Rust job had go 1.21.13, same commit, same cases, and the numbers
+/// moved with the job. The TypeScript engine walks this same list in this same
+/// order, so a row cannot be comparing two different compilers.
+fn known_tool_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    dirs.push(PathBuf::from("/usr/local/go/bin"));
+    dirs.push(PathBuf::from("/usr/lib/go/bin"));
+    dirs.push(PathBuf::from(format!("{home}/go/bin")));
+    dirs.push(PathBuf::from(format!("{home}/.cargo/bin")));
+    dirs.push(PathBuf::from(format!("{home}/.local/bin")));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/local/cargo/bin"));
+    dirs
+}
+
 fn go_toolchain() -> Option<PathBuf> {
-    let out = std::process::Command::new("sh").arg("-c").arg("command -v go").output().ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        return None;
+    for dir in known_tool_dirs() {
+        let candidate = dir.join("go");
+        if candidate.exists() {
+            return fs::canonicalize(&candidate).ok();
+        }
     }
-    fs::canonicalize(&path).ok()
+    None
 }
 
 /// The go installation a resolved binary belongs to, when it is not already
@@ -2843,6 +2931,64 @@ fn go_toolchain_root(go: &Path) -> Option<PathBuf> {
         }
     }
     Some(root)
+}
+
+/// The `go` directive in go.mod is a floor, not a preference: the module will not
+/// build with an older toolchain than the one it names, and go's own remedy is to
+/// download a newer one, which a run without network cannot do. When the host's go
+/// is provably below that floor the build cannot succeed here for a reason the tree
+/// did not cause, so it is refused by name instead of reported as a build failure.
+///
+/// The comparison happens only when both versions are read exactly, and only when
+/// the run cannot fetch a toolchain (no install phase): a directive this code cannot
+/// parse, or a run that could download one, falls through to the build and lets the
+/// build answer. A host that meets the floor is never refused, so a tree that fails
+/// on a satisfied requirement still reads as an ordinary build failure.
+fn go_floor_unmet(go: &std::path::Path, root: &Path, allow_install: bool) -> Option<ToolchainTooOld> {
+    if allow_install {
+        return None;
+    }
+    let manifest = fs::read_to_string(root.join("go.mod")).ok()?;
+    let required = manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("go ").map(|v| v.trim().to_string()))
+        .filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))?;
+    let out = std::process::Command::new(go).arg("version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).to_string();
+    let found = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("go").filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).map(|v| v.to_string()))?;
+    if version_at_least(&found, &required) {
+        return None;
+    }
+    Some(ToolchainTooOld { manifest: "go.mod".into(), required, found })
+}
+
+/// Numeric component comparison, padded to three parts. An unreadable version on
+/// either side answers "at least", because the only safe direction for a refusal is
+/// to not make one.
+fn version_at_least(found: &str, required: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.split(|c: char| c == '.' || c == '-' || c == '+')
+            .map_while(|p| p.parse::<u64>().ok())
+            .collect()
+    }
+    let f = parts(found);
+    let r = parts(required);
+    if f.is_empty() || r.is_empty() {
+        return true;
+    }
+    for i in 0..3 {
+        let a = *f.get(i).unwrap_or(&0);
+        let b = *r.get(i).unwrap_or(&0);
+        if a != b {
+            return a > b;
+        }
+    }
+    true
 }
 
 fn go_plan(root: &Path, allow_install: bool) -> Plan {
@@ -2860,9 +3006,28 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: Some("go".into()),
+            toolchain_too_old: None,
             dependencies_unavailable: None,
         };
     };
+    if let Some(old) = go_floor_unmet(&go, root, allow_install) {
+        return Plan {
+            make_file: None,
+            ecosystem: "go",
+            test_refusal: None,
+            family: Family::Other,
+            install: Vec::new(),
+            build: None,
+            test: None,
+            build_script: None,
+            test_script: None,
+            rejected_spec: None,
+            unsupported: None,
+            missing_toolchain: None,
+            toolchain_too_old: Some(old),
+            dependencies_unavailable: None,
+        };
+    }
     // GOPATH and the module cache are verifier-owned and read-only while the
     // build runs; the build cache is not, because go must write it, so it stays
     // in the sandbox's own ephemeral HOME. The directory has to exist on the
@@ -2890,6 +3055,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: None,
+            toolchain_too_old: None,
             dependencies_unavailable: Some(format!(
                 "the go cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
                 gopath.display()
@@ -2910,6 +3076,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             rejected_spec: None,
             unsupported: None,
             missing_toolchain: None,
+            toolchain_too_old: None,
             dependencies_unavailable: Some(format!(
                 "the go module cache at {} could not be created on this host ({e}), so a module could not be fetched for it here",
                 gomodcache.display()
@@ -2972,6 +3139,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
                 dependencies_unavailable: None,
     }
 }
@@ -2993,6 +3161,20 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // the tree was told its build failed. That is the worst direction to be wrong in -
     // a sandbox limitation reported as a property of the deliverable.
     let mut venv_failure: Option<String> = None;
+    // Existence is not usability. A venv whose bin/python is a broken link to an
+    // interpreter this host no longer has passes every file check and then fails every
+    // command the plan runs with it, which reads as the tree's build failing. The venv is
+    // asked to run the two things the plan will ask it to run.
+    if allow_install {
+        if let Err(why) = venv_is_usable(&venv) {
+            if venv.join("bin/python").exists() {
+                venv_failure = Some(format!(
+                    "the python virtualenv at {} exists but does not work on this host ({why}), so nothing could be installed for it here",
+                    venv.display()
+                ));
+            }
+        }
+    }
     if allow_install && !venv.join("bin/python").exists() {
         let made_dir = fs::create_dir_all(&venv).is_ok();
         // A venv command that hangs blocks the binary with no way out; the engine gives
@@ -3036,7 +3218,22 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // whose build and suite fail by name rather than one that quietly runs under a
     // system python the engine would not have used. A fallback here made the binary
     // disagree with the engine on every case where installation was off.
+    let mut prep_failure_without_install: Option<String> = None;
     let (declared, rejected) = python_test_deps(root);
+    // With installation off and no venv, the suite's runner is not on this host and this
+    // run was told not to fetch it. Pointing build and test at a venv that was never made
+    // manufactures a failure: the tree is failed for a choice the verifier made. It is
+    // refused by name instead, which is what the band should say - the suite could not be
+    // given its runner here.
+    // A declaration the verifier refuses to install is a fact about the tree's manifest and
+    // outranks this one: it is reported first, so a tree whose dependency list the verifier
+    // rejects is never described as a runner the run chose not to fetch.
+    if !allow_install && rejected.is_none() && !venv.join("bin/python").exists() && venv_failure.is_none() {
+        prep_failure_without_install = Some(format!(
+            "installation is off for this run and no python environment exists at {}, so the pytest this verifier runs the suite with is not on this host; the suite could not be given its runner here",
+            venv.display()
+        ));
+    }
     let mut deps = vec!["pytest".to_string()];
     for name in declared {
         if !deps.contains(&name) {
@@ -3129,10 +3326,11 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         unsupported: None,
         test_refusal: None,
         missing_toolchain: None,
+        toolchain_too_old: None,
         // Either the virtualenv or the wheel cache could not be made on this host.
         // Both are the same refusal with a different sentence, so whichever failed first
         // is the one the row names.
-        dependencies_unavailable: venv_failure.or(prep_failure),
+        dependencies_unavailable: venv_failure.or(prep_failure).or(prep_failure_without_install),
     }
 }
 
@@ -6886,6 +7084,30 @@ struct PublicSurface {
 /// The preparation steps run on the host, not in the sandbox, so nothing else bounds them.
 /// A `python3 -m venv` that hangs used to block the verifier indefinitely, which reads to
 /// the caller as a run that never finishes rather than as a host that cannot make a venv.
+/// Whether a venv's interpreter runs and its pip answers, which is what the plan then does
+/// with it. A file check is a checkbox: a venv built from an interpreter this host has since
+/// lost passes `exists()` and fails every command afterwards, and the tree takes the blame.
+fn venv_is_usable(venv: &Path) -> Result<(), String> {
+    let python = venv.join("bin/python");
+    if !python.exists() {
+        return Err(format!("{} does not exist", python.display()));
+    }
+    let mut probe = std::process::Command::new(&python);
+    probe.arg("-c").arg("import sys");
+    if !run_host_with_timeout(&mut probe, std::time::Duration::from_secs(120)) {
+        return Err(format!("{} -c \"import sys\" did not exit 0", python.display()));
+    }
+    let pip = venv.join("bin/pip");
+    if pip.exists() {
+        let mut probe = std::process::Command::new(&pip);
+        probe.arg("--version");
+        if !run_host_with_timeout(&mut probe, std::time::Duration::from_secs(120)) {
+            return Err(format!("{} --version did not exit 0", pip.display()));
+        }
+    }
+    Ok(())
+}
+
 fn run_host_with_timeout(cmd: &mut std::process::Command, limit: std::time::Duration) -> bool {
     let mut child = match cmd
         .stdout(std::process::Stdio::null())

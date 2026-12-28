@@ -924,6 +924,21 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // command comes back ENOENT, and the build and test gates score an honest tree
   // into the fail band for the machine it was scored on. The Rust binary refuses
   // the same way: 45, inconclusive, gates empty, the toolchain named.
+  if (plan.toolchainTooOld) {
+    const { manifest, required, found } = plan.toolchainTooOld;
+    metrics.ecosystem_manifest = manifest;
+    return refusalResult({
+      code: "ecosystem_toolchain_too_old",
+      detail: `this tree declares ${required} as its minimum in ${manifest}, and the go toolchain on this host is ${found}, so it cannot be built here and this run cannot fetch a newer one`,
+      recommendation: "Install a newer go toolchain on the verifier host, or run the verifier with dependency installation enabled so the toolchain can be fetched",
+      repoUrl,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+      deliverableHash,
+      metrics,
+      commands: [],
+      secretFindings,
+    });
+  }
   if (plan.dependenciesUnavailable) {
     const { ecosystem, reason } = plan.dependenciesUnavailable;
     if (ecosystem === "rust") metrics.ecosystem_manifest = "Cargo.toml";
@@ -2036,6 +2051,12 @@ interface Plan {
    */
   missingToolchain?: { ecosystem: string; tool: string; manifest: string };
   /**
+   * The host has this ecosystem's toolchain, but the tree's own manifest proves it
+   * needs a newer one and this run cannot fetch it. Both versions are carried,
+   * because the refusal is only honest if a reader can check the comparison.
+   */
+  toolchainTooOld?: { manifest: string; required: string; found: string };
+  /**
    * A plan that exists but cannot be attempted in this run: a crate that declares
    * dependencies, in a run that does not fetch them.
    *
@@ -2454,6 +2475,51 @@ function crateDeclaresDependencies(dir: string): boolean {
   return false;
 }
 
+/**
+ * Numeric component comparison, padded to three parts. An unreadable version on
+ * either side answers "at least", because the only safe direction for a refusal is
+ * to not make one.
+ */
+function versionAtLeast(found: string, required: string): boolean {
+  const parts = (v: string) => v.split(/[.\-+]/).map((p) => /^\d+$/.test(p) ? Number(p) : NaN).filter((n) => !Number.isNaN(n));
+  const f = parts(found);
+  const r = parts(required);
+  if (!f.length || !r.length) return true;
+  for (let i = 0; i < 3; i++) {
+    const a = f[i] ?? 0;
+    const b = r[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
+
+/**
+ * The `go` directive in go.mod is a floor, not a preference: the module will not
+ * build with an older toolchain than the one it names, and go's own remedy is to
+ * download a newer one, which a run without network cannot do. When the host's go is
+ * provably below that floor the build cannot succeed here for a reason the tree did
+ * not cause, so it is refused by name instead of reported as a build failure.
+ *
+ * The comparison happens only when both versions are read exactly, and only when the
+ * run cannot fetch a toolchain (no install phase): a directive this code cannot
+ * parse, or a run that could download one, falls through to the build and lets the
+ * build answer. A host that meets the floor is never refused, so a tree that fails
+ * on a satisfied requirement still reads as an ordinary build failure.
+ */
+function goFloorUnmet(go: string, dir: string, allowInstall: boolean): Plan["toolchainTooOld"] | null {
+  if (allowInstall) return null;
+  let manifest: string;
+  try { manifest = readFileSync(join(dir, "go.mod"), "utf-8"); } catch { return null; }
+  const required = manifest.split("\n").map((l) => l.trim()).find((l) => l.startsWith("go "))?.slice(3).trim();
+  if (!required || !/^\d/.test(required)) return null;
+  const r = spawnSync(go, ["version"], { encoding: "utf-8", timeout: 15000 });
+  if (r.status !== 0 || !r.stdout) return null;
+  const found = String(r.stdout).split(/\s+/).map((w) => w.startsWith("go") ? w.slice(2) : "").find((v) => /^\d/.test(v));
+  if (!found) return null;
+  if (versionAtLeast(found, required)) return null;
+  return { manifest: "go.mod", required, found };
+}
+
 function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manifest: string): Plan {
   return {
     ecosystem,
@@ -2542,12 +2608,19 @@ function makefileTestRunsABuiltSuite(makefile: string): boolean {
 
 async function detectPlan(dir: string, files: string[], allowInstall: boolean): Promise<Plan> {
   const has = (name: string) => files.includes(name);
-  const go = resolveTool("go");
+  const go = resolveToolFromKnownSet("go");
 
   if (has("go.mod")) {
     // No go on this host: refusing here is the difference between "this tree was
     // not scored" and "this tree failed", and the difference is the worker's pay.
     if (!go) return missingToolchainPlan("go", "go", "go.mod");
+    // The toolchain is here but the tree's own manifest proves it is not enough, and
+    // this run cannot fetch a newer one. Refused by name, with both versions, rather
+    // than left to fail as a build the worker caused.
+    const tooOld = goFloorUnmet(go, dir, allowInstall);
+    if (tooOld) {
+      return { ecosystem: "go", family: "go", install: [], build: null, test: null, toolchainTooOld: tooOld };
+    }
     // The module cache is verifier-owned and filled before the build. Without
     // the fetch step the build ran `-mod=mod` with no network and no cache, so a
     // module with any dependency failed for a reason the worker did not cause.
@@ -2599,7 +2672,7 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // resolve it on the host and mount its directory read-only, as for node and go.
     // cargo runs rustc from PATH, so both are the toolchain: with either one
     // absent the crate cannot be checked, whatever the tree contains.
-    const cargoBin = resolveTool("cargo");
+    const cargoBin = resolveToolFromKnownSet("cargo");
     const rustc = resolveTool("rustc");
     if (!cargoBin || !rustc) return missingToolchainPlan("rust", cargoBin ? "rustc" : "cargo", "Cargo.toml");
     // A crate that names a dependency cannot be built offline with an empty
@@ -3025,6 +3098,13 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   // Nothing of the deliverable's is installed: its build backend would run
   // outside the sandbox, so the tree is imported from src/ instead.
   const declared = pythonTestDeps(dir);
+  // With installation off and no venv, the runner the suite needs is not on this host and
+  // this run was told not to fetch it. Pointing build and test at a venv that was never made
+  // manufactures a failure - the tree is failed for a choice the verifier made - so it is
+  // refused by name instead, the same sentence the binary files.
+  if (!allowInstall && !declared.rejected && !venvFailure && !existsSync(join(venv, "bin", "python"))) {
+    venvFailure = `installation is off for this run and no python environment exists at ${venv}, so the pytest this verifier runs the suite with is not on this host; the suite could not be given its runner here`;
+  }
   const deps = ["pytest", ...declared.names];
   // Wheels are fetched where the network is, then installed where it is not: the
   // second step is the one that can run a package's build backend.
@@ -3129,6 +3209,47 @@ function whichBinary(name: string): string {
  * The host's own PATH is consulted last, because a toolchain installed somewhere
  * the sandbox PATH does not carry is still a toolchain this host can run.
  */
+/**
+ * The known locations a toolchain may live in, in the order they are tried.
+ *
+ * The verifier resolves its toolchain deterministically from this set and never from
+ * PATH. A verifier that takes its compiler from the environment gives a different
+ * verdict for the same tree on different machines, which is the opposite of what a
+ * verdict is for: on one runner this corpus job had go 1.22.12 on PATH and the Rust
+ * job had go 1.21.13, same commit, same cases, and the numbers moved with the job.
+ *
+ * The list is the sandbox's own PATH first, because that is the set of directories a
+ * step inside the sandbox can see, then the install locations a toolchain is put in
+ * when it is not in a system directory. Both engines walk this one list in this one
+ * order, so a row cannot be comparing two different compilers.
+ */
+function knownToolDirs(): string[] {
+  const home = process.env.HOME ?? "/root";
+  return [
+    ...SANDBOX_PATH.split(":"),
+    "/usr/local/go/bin",
+    "/usr/lib/go/bin",
+    join(home, "go/bin"),
+    join(home, ".cargo/bin"),
+    join(home, ".local/bin"),
+    "/usr/local/bin",
+    "/usr/local/cargo/bin",
+  ];
+}
+
+/** The toolchain from the known set, or null when this host has none there. */
+function resolveToolFromKnownSet(name: string): string | null {
+  for (const dir of knownToolDirs()) {
+    const candidate = join(dir, name);
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      /* keep looking */
+    }
+  }
+  return null;
+}
+
 function resolveTool(name: string): string | null {
   const bin = whichBinary(name);
   if (existsSync(bin)) return bin;

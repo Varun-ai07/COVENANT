@@ -363,6 +363,14 @@ and leaving `gates` empty. The tree that proved it: a go module scored with the
 toolchain hidden scored 9/fail before and 45/inconclusive after, with
 `refusalCode: "ecosystem_toolchain_missing"`.
 
+A host that has the toolchain but is too old for the tree is refused the same way,
+by name and with both versions: `ecosystem_toolchain_too_old`, 45/inconclusive, no
+gates. The comparison is made only when it is exact and only when the run cannot
+fetch a newer toolchain; a requirement this code cannot read, or a run that could
+download one, falls through to the build and lets the build answer. A host that
+meets the tree's floor is never refused, so a tree that fails on a satisfied
+requirement still reads as an ordinary build failure.
+
 The same reasoning covers the other thing this sandbox cannot do: install a
 native module. A dependency with a native binding is fetched by `npm ci` and then
 compiled by the step that runs without a network, where `prebuild-install` cannot

@@ -175,6 +175,57 @@ const rustDir = materialise("rust-ledger");
   }
 }
 
+// 1c. The toolchain is present and the tree's own manifest proves it is not enough.
+// `go-floor-above-host` declares a go directive no host has, so on a run that cannot
+// fetch a toolchain the build cannot succeed for a reason the tree did not cause. The
+// engine must refuse by name - 45/inconclusive, `ecosystem_toolchain_too_old`, no
+// gates - and name both versions. The same tree with installation enabled must NOT
+// take that refusal: the run could fetch a newer toolchain, so the build answers, and
+// a refusal there would hide a real build failure behind a host limitation.
+const floorDir = join(WORK, "go-floor-above-host");
+{
+  mkdirSync(floorDir, { recursive: true });
+  writeFileSync(join(floorDir, "go.mod"), "module example.com/floor\n\ngo 99.0.0\n");
+  writeFileSync(join(floorDir, "main.go"), "package main\n\nfunc main() {}\n");
+  const script = `
+    const { scoreRepository } = await import(${JSON.stringify(pathToFileURL(enginePath).href)});
+    const out = {};
+    for (const install of [false, true]) {
+      const r = await scoreRepository(${JSON.stringify(floorDir)}, { repoUrl: "fixture:go-floor-above-host", install });
+      out[install ? "installed" : "noinstall"] = { score: r.score, band: r.band, refusal: r.refusalCode ?? "", gates: (r.gates ?? []).map((g) => g.id), reason: r.inconclusiveReason ?? "" };
+    }
+    console.log(JSON.stringify(out));
+  `;
+  let out;
+  let ran = true;
+  try {
+    out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf-8", timeout: 180_000 });
+  } catch (error) {
+    ran = false;
+    check("go-floor-above-host", "the engine refuses a go tree whose floor the host cannot meet", false, `the run did not finish: ${error.message}`);
+  }
+  if (ran) {
+    const parsed = JSON.parse(out.trim().split("\n").pop());
+    check(
+      "go-floor-above-host (no install)",
+      "a tree whose go.mod floor is above the host's go is refused by name on a run that cannot fetch one: 45/inconclusive, ecosystem_toolchain_too_old, no gates, both versions named",
+      parsed.noinstall.score === 45 &&
+        parsed.noinstall.band === "inconclusive" &&
+        parsed.noinstall.refusal === "ecosystem_toolchain_too_old" &&
+        parsed.noinstall.gates.length === 0 &&
+        /99\.0\.0/.test(parsed.noinstall.reason) &&
+        /the go toolchain on this host is \d+\.\d+/.test(parsed.noinstall.reason),
+      JSON.stringify(parsed.noinstall)
+    );
+    check(
+      "go-floor-above-host (installed)",
+      "the same tree on a run that could fetch a toolchain takes no toolchain refusal - the build answers, so a real build failure is never hidden behind a host limitation",
+      parsed.installed.refusal !== "ecosystem_toolchain_too_old",
+      JSON.stringify(parsed.installed)
+    );
+  }
+}
+
 // 2. A suite that ran seven tests and failed one. Both counts are the run's, not
 // the passes': six passing tests and one failing one is seven executed.
 {

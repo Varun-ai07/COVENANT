@@ -178,6 +178,12 @@ two different facts: `ecosystem_not_supported` means this verifier has no plan
 for the ecosystem at all, `ecosystem_toolchain_missing` means it has one and this
 host cannot run it.
 
+A host that has the toolchain and is too old for the tree is a third fact:
+`ecosystem_toolchain_too_old`, 45/inconclusive, naming the version the tree's
+manifest declares and the version the host has. It is only raised when the
+comparison is exact and the run cannot fetch a newer toolchain; a requirement this
+code cannot read, or a run that could download one, falls through to the build.
+
 A third fact is about install rather than the toolchain, and the TypeScript engine
 reports it under `ecosystem_native_build_needs_network`: the deliverable depends on
 a native module, and the step that compiles one runs without a network, so
