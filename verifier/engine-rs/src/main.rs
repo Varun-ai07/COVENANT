@@ -2897,7 +2897,11 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             let dir = PathBuf::from(home).join(".rustup");
             dir.is_dir().then_some(dir)
         });
-    let cargo_home = std::env::temp_dir().join("covenant-cargo");
+    // The engine's own scheme: one cache root shared with the TypeScript engine, so a
+    // warm fetch by either side is found by the other. That sharing is what makes the
+    // ordering question visible (a row must not depend on which side ran first), and the
+    // commit after this one makes both sides start from the same state.
+    let cargo_home = std::env::temp_dir().join("covenant-verify-cache").join("cargo");
     // A cache this run cannot make is a fact about the host, not about the tree. Without
     // it cargo has nowhere to fetch a crate into, and the build that follows fails with
     // a message about the crate - which is the misattribution this names instead.
@@ -3122,8 +3126,8 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // in the sandbox's own ephemeral HOME. The directory has to exist on the
     // host before it can be bound: a read-only bind of a path that is not there
     // fails the whole sandbox, which reads as a project that did not build.
-    let gopath = std::env::temp_dir().join("covenant-go");
-    let gomodcache = gopath.join("mod");
+    let gopath = std::env::temp_dir().join("covenant-verify-cache").join("go");
+    let gomodcache = gopath.join("pkg").join("mod");
     // The module cache has to exist on the host before it can be bound read-only, and a
     // run that cannot make it has no place to put a module: the build would fail as a
     // build. Named here, on the install gate, as the environment it is.
