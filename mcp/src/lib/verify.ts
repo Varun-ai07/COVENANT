@@ -3180,6 +3180,12 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   const wheelhouse = wheelCache.dir;
   const install: Command[] = allowInstall
     ? [
+        // Two steps, and the split is the point: the download has the network, and the
+        // install does not. The install is the step that runs a package's PEP 517 build
+        // backend - the tree's own Python, from pyproject.toml or setup.py - so the
+        // backend runs with the network namespace unshared. The one caveat, recorded
+        // rather than implied: `pip download` prepares metadata for an sdist, which can
+        // execute the backend's metadata hook while the network is up.
         {
           cmd: join(venv, "bin", "pip"),
           args: ["download", "-q", "-d", wheelhouse, ...new Set(deps)],

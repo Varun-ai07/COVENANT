@@ -3358,6 +3358,12 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     let mut install = Vec::new();
     if allow_install {
         let pip = venv.join("bin/pip").to_string_lossy().to_string();
+        // Two steps, and the split is the point: the download has the network, and the
+        // install does not. The install is the step that runs a package's PEP 517 build
+        // backend - the tree's own Python, from pyproject.toml or setup.py - so the
+        // backend runs with the network namespace unshared. The one caveat, recorded
+        // rather than implied: `pip download` prepares metadata for an sdist, which can
+        // execute the backend's metadata hook while the network is up.
         let mut download = vec!["download".to_string(), "-q".into(), "-d".into(), wheelhouse.to_string_lossy().to_string()];
         download.extend(deps.clone());
         let mut dl = step(&pip, download);
