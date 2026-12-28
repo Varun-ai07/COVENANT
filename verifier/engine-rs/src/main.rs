@@ -667,6 +667,10 @@ fn score(job: &Job) -> Result<Result_, String> {
     for install in &plan.install {
         let run = run_step(install, &tree, 240_000);
         missing_mounts.extend(run.missing_binds.iter().cloned());
+        if let Some(said) = &run.home_failure {
+            environment_error = Some(said.clone());
+            break;
+        }
         records.push(record("install", &install.label(), &run));
         if !run.namespaced {
             environment_error = Some(
@@ -712,6 +716,9 @@ fn score(job: &Job) -> Result<Result_, String> {
         let before = snapshot(&tree);
         let run = run_step(build, &tree, 180_000);
         missing_mounts.extend(run.missing_binds.iter().cloned());
+        if let Some(said) = &run.home_failure {
+            environment_error = Some(said.clone());
+        }
         records.push(record("build", &build.label(), &run));
         // What a failed build's output is evidence of. A crate that does not compile
         // and a build that died on a read-only CARGO_HOME produce the same gates, so
@@ -2969,6 +2976,10 @@ struct Run {
     /// sandbox condition that reads as a project that does not build. It is a stated
     /// refusal instead.
     missing_binds: Vec<String>,
+    /// The sandbox's own home could not be created on this host, so nothing could be run
+    /// in it. Carried to the row as an environment error rather than as a step that
+    /// failed, which is what a missing HOME used to look like.
+    home_failure: Option<String>,
 }
 
 /// Everything the deliverable's code touches runs in a namespace: an empty
@@ -3156,7 +3167,24 @@ fn command_dirs(step: &Step) -> Vec<PathBuf> {
 
 fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
     let home = std::env::temp_dir().join(format!("covenant-rs-{}-{}", std::process::id(), now_secs()));
-    let _ = fs::create_dir_all(&home);
+    if let Err(e) = fs::create_dir_all(&home) {
+        // A sandbox home this host cannot make is a fact about the host: every step runs
+        // in it, so nothing could be run at all. Swallowing this made the first step fail
+        // with whatever bwrap said, and the tree was told it did not build.
+        return Run {
+            ok: false,
+            exit: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            output_limit: false,
+            namespaced: false,
+            missing_binds: Vec::new(),
+            home_failure: Some(format!(
+                "the sandbox home at {} could not be created on this host ({e}), so nothing could be run in it here",
+                home.display()
+            )),
+        };
+    }
     let node_dir = node_binary_dir();
     let mut ro = step.ro_binds.clone();
     ro.extend(command_dirs(step));
@@ -3175,7 +3203,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
         Ok(f) => f,
         Err(_) => {
             let _ = fs::remove_dir_all(&home);
-            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new() };
+            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new(), home_failure: None };
         }
     };
     let mut child = match std::process::Command::new("bwrap")
@@ -3188,7 +3216,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
         Ok(c) => c,
         Err(_) => {
             let _ = fs::remove_dir_all(&home);
-            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new() };
+            return Run { ok: false, exit: None, stdout: String::new(), stderr: String::new(), output_limit: false, namespaced: false, missing_binds: Vec::new(), home_failure: None };
         }
     };
 
@@ -3241,6 +3269,7 @@ fn run_step(step: &Step, tree: &Path, timeout_ms: u64) -> Run {
         output_limit: limit_hit,
         namespaced: true,
         missing_binds,
+        home_failure: None,
     }
 }
 
@@ -4590,6 +4619,7 @@ fn run_with_evidence(step: &Step, tree: &Path, timeout_ms: u64, evidence: &Path,
             output_limit: limit_hit,
             namespaced: true,
             missing_binds,
+            home_failure: None,
         },
         events,
     )
