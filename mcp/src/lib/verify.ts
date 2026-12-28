@@ -2501,7 +2501,9 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // The module cache is verifier-owned and filled before the build. Without
     // the fetch step the build ran `-mod=mod` with no network and no cache, so a
     // module with any dependency failed for a reason the worker did not cause.
-    const gopath = ensureCacheDir("go");
+    const goCache = ensureCacheDir("go");
+    if (goCache.failure) return cacheUnavailablePlan("go", goCache.failure);
+    const gopath = goCache.dir;
     // GOPATH and the module cache are verifier-owned and read-only during the
     // build. The build cache is not: go must write it, and a read-only GOCACHE
     // fails the build before it compiles anything, so it stays in the sandbox's
@@ -2570,7 +2572,9 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     // Same shape: fetch into a verifier-owned CARGO_HOME while the network is
     // reachable, then build offline against it. `cargo build --offline` with an
     // empty home cannot resolve a single crate.
-    const cargoHome = ensureCacheDir("cargo");
+    const cargoCache = ensureCacheDir("cargo");
+    if (cargoCache.failure) return cacheUnavailablePlan("rust", cargoCache.failure);
+    const cargoHome = cargoCache.dir;
     const env = { CARGO_HOME: cargoHome };
     // On a rustup install the `cargo` on PATH is a proxy that needs RUSTUP_HOME to
     // pick a toolchain; inside the sandbox HOME is empty, so it fails with "could
@@ -2603,7 +2607,9 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
 
   if (has("pom.xml")) {
     if (!resolveTool("mvn")) return missingToolchainPlan("java", "mvn", "pom.xml");
-    const m2 = ensureCacheDir("m2");
+    const m2Cache = ensureCacheDir("m2");
+    if (m2Cache.failure) return cacheUnavailablePlan("java", m2Cache.failure);
+    const m2 = m2Cache.dir;
     return {
       ecosystem: "java",
       family: "maven",
@@ -2617,7 +2623,9 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
 
   if (has("build.gradle") || has("build.gradle.kts")) {
     if (!resolveTool("gradle")) return missingToolchainPlan("java", "gradle", has("build.gradle") ? "build.gradle" : "build.gradle.kts");
-    const gradleHome = ensureCacheDir("gradle");
+    const gradleCache = ensureCacheDir("gradle");
+    if (gradleCache.failure) return cacheUnavailablePlan("java", gradleCache.failure);
+    const gradleHome = gradleCache.dir;
     const env = { GRADLE_USER_HOME: gradleHome };
     return {
       ecosystem: "java",
@@ -2968,7 +2976,9 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   const deps = ["pytest", ...declared.names];
   // Wheels are fetched where the network is, then installed where it is not: the
   // second step is the one that can run a package's build backend.
-  const wheelhouse = ensureCacheDir("wheels");
+  const wheelCache = ensureCacheDir("wheels");
+  if (wheelCache.failure) return cacheUnavailablePlan("python", wheelCache.failure);
+  const wheelhouse = wheelCache.dir;
   const install: Command[] = allowInstall
     ? [
         {
@@ -3221,12 +3231,34 @@ function detectAttemptedEgress(output: string): Array<{ host: string; evidence: 
  * A verifier-owned cache directory for an ecosystem's dependency fetch. Created
  * before it is bound: bwrap refuses to mount a path that does not exist.
  */
-function ensureCacheDir(name: string): string {
+function ensureCacheDir(name: string): { dir: string; failure: string | null } {
   const dir = join(CACHE_ROOT, name);
   try {
     mkdirSync(dir, { recursive: true });
-  } catch {}
-  return dir;
+    return { dir, failure: null };
+  } catch (e) {
+    // A cache this host cannot make is a fact about the host, not about the tree:
+    // without it the install has nowhere to fetch into and the build that follows fails
+    // with a message about the crate, the module or the dependency. The binary names
+    // this refusal at 4534284 and the engine swallowed it here.
+    const said = String((e as Error)?.message ?? e).split("\n")[0].slice(0, 120);
+    return {
+      dir,
+      failure: `the ${name} cache at ${dir} could not be created on this host (${said}), so a dependency could not be fetched for it here`,
+    };
+  }
+}
+
+/** A plan that cannot be attempted because this host could not prepare its cache. */
+function cacheUnavailablePlan(ecosystem: Plan["ecosystem"], reason: string): Plan {
+  return {
+    ecosystem,
+    family: "node-tap",
+    install: [],
+    build: null,
+    test: null,
+    dependenciesUnavailable: { ecosystem, reason },
+  };
 }
 
 /**
