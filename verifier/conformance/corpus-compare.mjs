@@ -50,7 +50,10 @@ const OUT = join(WORK, "corpus-compare.jsonl");
  * row from before the C-tree fix and reported DIFF until it was deleted. A stored row
  * from another schema is measured again instead.
  */
-const ROW_SCHEMA = 3;
+// 4: a row now says whether it was compared at all. A row recorded under 3 has no
+// `compared` field and would be reused as compared - which is exactly the go-gin row this
+// change exists to reclassify - so the version moves and every older row is measured again.
+const ROW_SCHEMA = 4;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -185,6 +188,12 @@ for (const id of cases) {
       diagnostic: String(r.metrics?.build_diagnostic ?? "unrecorded"),
       reason: refusalOf([r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)]),
       notices: noticeOf(r.notices),
+      noticeCodes: (r.notices ?? []).map((n) => n && n.code).filter(Boolean),
+      // The refusals this side filed, kept apart from the notices: a notice is what the host
+      // could not prove, a refusal is what it could not do. Only the second says the run was
+      // made incomparable, and the binary files it only when an install step ran and the run
+      // had no namespace.
+      refusalCodes: [r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)].filter(Boolean),
       why: firstFailedDetail(r.gates),
     };
   } catch (e) {
@@ -203,25 +212,46 @@ for (const id of cases) {
       diagnostic: String(got.metrics?.build_diagnostic ?? "unrecorded"),
       reason: refusalOf((got.refusals ?? []).map((x) => x.code)),
       notices: noticeOf(got.notices),
+      noticeCodes: (got.notices ?? []).map((n) => n && n.code).filter(Boolean),
+      refusalCodes: (got.refusals ?? []).map((x) => x.code).filter(Boolean),
       why: firstFailedDetail(got.gates),
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
   }
-  const same =
-    !engineRow.error &&
-    !binRow.error &&
-    engineRow.score === binRow.score &&
-    engineRow.band === binRow.band &&
-    JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
-    // A MATCH on a failing build says what agreed: both engines saw a compiler
-    // diagnostic, or both hit a wall. Without this the two read identically.
-    engineRow.diagnostic === binRow.diagnostic &&
-    // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
-    // a build diagnostic and a refusal reason are different questions about the same row,
-    // and either one alone lets a row agree on one and disagree on the other.
-    engineRow.reason === binRow.reason;
-  const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", same, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  // A host that cannot sandbox cannot install, and the binary needs a namespace to try:
+  // on such a host the two sides are not measuring the same thing on any install-dependent
+  // row, and comparing their scores would be a verdict about the host reported as a verdict
+  // about the tree. Such a row is not compared rather than diffed - a KNOWN_DIFF says "these
+  // disagree and we accept it", which would be the wrong sentence for a comparison that
+  // could not be made.
+  // The refusal, not the notice. The binary files the notice on every scored run - it is one
+  // of the two things it cannot prove - so keying on it made every row incomparable and the
+  // comparison empty. The refusal is filed only when an install step ran and the run had no
+  // namespace, which is the host fact: this machine could not unshare.
+  const couldNotInstall = (x) => (x.refusalCodes ?? []).includes("install_namespace_required");
+  const blocked = [engineRow, binRow].filter(couldNotInstall);
+  const notComparedReason = blocked.length
+    ? `${blocked.length === 2 ? "both sides" : blocked[0] === engineRow ? "the engine" : "the binary"} could not install on this host (install_namespace_required), so the two sides were not measuring the same thing`
+    : null;
+  const compared = !notComparedReason;
+  // null rather than false when the row was not compared: a consumer that reads `same` alone
+  // would take false for a divergence, and a row that was never compared is not one.
+  const same = !compared
+    ? null
+    : !engineRow.error &&
+      !binRow.error &&
+      engineRow.score === binRow.score &&
+      engineRow.band === binRow.band &&
+      JSON.stringify(engineRow.failed) === JSON.stringify(binRow.failed) &&
+      // A MATCH on a failing build says what agreed: both engines saw a compiler
+      // diagnostic, or both hit a wall. Without this the two read identically.
+      engineRow.diagnostic === binRow.diagnostic &&
+      // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
+      // a build diagnostic and a refusal reason are different questions about the same row,
+      // and either one alone lets a row agree on one and disagree on the other.
+      engineRow.reason === binRow.reason;
+  const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -240,16 +270,19 @@ for (const r of rows) {
     x.error
       ? `ERR ${x.error.slice(0, 40)}`
       : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}${x.notices ? ` +${x.notices}` : ""}`;
-  console.log(`${pad(r.case, 32)} ${pad(r.same ? "MATCH" : "DIFF", 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  const status = r.compared === false ? "NOT CMP" : r.same ? "MATCH" : "DIFF";
+  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
   // A DIFF, or a row where either side refused, prints why in each side's own words.
   // A row that only says "build failed" cannot be diagnosed from the table.
   const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");
+  if (r.compared === false) console.log(`${" ".repeat(34)}not compared: ${r.notComparedReason}`);
   if (!r.same || r.engine.reason || r.binary.reason) {
     if (why(r.engine)) console.log(`${" ".repeat(34)}engine: ${why(r.engine).slice(0, 220)}`);
     if (why(r.binary)) console.log(`${" ".repeat(34)}binary: ${why(r.binary).slice(0, 220)}`);
   }
 }
-const counts = rows.reduce((m, r) => ({ ...m, [r.same ? "MATCH" : "DIFF"]: (m[r.same ? "MATCH" : "DIFF"] ?? 0) + 1 }), {});
+const statusOf = (r) => (r.compared === false ? "NOT COMPARED" : r.same ? "MATCH" : "DIFF");
+const counts = rows.reduce((m, r) => ({ ...m, [statusOf(r)]: (m[statusOf(r)] ?? 0) + 1 }), {});
 const replayed = rows.filter((r) => r.fromCheckpoint);
 // A row with no recorded commit is not "recorded at a different commit": the truth is
 // that its commit is unknown, and the row's own column already says `@?`. Counting the
@@ -259,6 +292,15 @@ const replayedUnknown = replayed.filter((r) => !r.head);
 const replayedOther = replayed.filter((r) => r.head && r.head !== head);
 console.log("");
 console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${rows.length} cases)`);
+// Said once, where a reader of the summary sees it: this runner cannot sandbox, so every
+// install-dependent row here is a comparison that could not be made. The count is the number
+// of rows that statement is about.
+const notCompared = rows.filter((r) => r.compared === false).length;
+if (notCompared) {
+  console.log(
+    `this runner cannot sandbox: ${notCompared} of ${rows.length} rows carried install_namespace_required on at least one side and were not compared - a green here is a green about the rows that were`,
+  );
+}
 if (replayed.length === 0) {
   console.log(`every row was measured in this run, at ${head}`);
 } else {

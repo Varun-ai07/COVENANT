@@ -214,11 +214,32 @@ jobs:
               process.exit(1);
             }
 
-            const diff = rows.filter((r) => !r.same).map((r) => r.case);
+            // A row the host made incomparable is not a divergence: the binary needs a
+            // namespace to install and this runner cannot unshare, so on any
+            // install-dependent row the two sides were not measuring the same thing. The
+            // harness marks those `compared: false` with its reason, and they are counted
+            // and printed rather than passed silently.
+            const notCompared = rows.filter((r) => r.compared === false);
+            if (notCompared.length) {
+              console.log(
+                `this runner cannot sandbox: ${notCompared.length} of ${rows.length} rows were not compared (install_namespace_required on at least one side)`,
+              );
+              console.log(`not compared: ${notCompared.map((r) => r.case).join(", ")}`);
+            }
+            // A comparison that compared nothing is a failure of the instrument, not a green
+            // about the rows that were. This has now happened twice in one day: a change that
+            // made every row incomparable would otherwise have exited 0.
+            if (rows.length && notCompared.length === rows.length) {
+              console.log("::error::nothing was compared: every row was marked incomparable, so the harness compared no rows at all");
+              process.exit(1);
+            }
+            const diff = rows.filter((r) => r.same === false && r.compared !== false).map((r) => r.case);
             const unexpected = diff.filter((c) => !known.includes(c));
             const resolved = known.filter((c) => !diff.includes(c));
 
-            console.log(`cases ${rows.length}, match ${rows.length - diff.length}, diff ${diff.length}`);
+            console.log(
+              `cases ${rows.length}, match ${rows.length - diff.length - notCompared.length}, diff ${diff.length}, not compared ${notCompared.length}`,
+            );
             if (diff.length) console.log(`diff: ${diff.join(", ")}`);
             // A list that outlives its reason excuses the next regression of the
             // same case, so a tracked divergence that is no longer there fails the
