@@ -55,6 +55,14 @@ the independent reviewer, the language reference, and a case written from the ou
 in by someone who did not write the parser. That is why the reviewer is not optional,
 and why "it matches" is never the whole argument.
 
+A shared refusal code is not evidence of a shared rule. On 28 December both engines
+filed `public_surface_absent` and meant different conditions by it: the binary files it
+only when the absent surface is the only thing between the tree and a pass, and the
+engine filed it on every tree with no surface. Eleven rows differed, and every one of
+them was the same code meaning two things. The corpus compares rows, so it caught the
+disagreement - but the agreement on the code string is what would have hidden it. The
+row set proves the rule; the code string only names it.
+
 ## What a sandbox must not change
 
 A sandbox that changes a suite's result is not a sandbox. It is a different machine,
