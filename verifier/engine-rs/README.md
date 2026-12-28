@@ -178,6 +178,12 @@ two different facts: `ecosystem_not_supported` means this verifier has no plan
 for the ecosystem at all, `ecosystem_toolchain_missing` means it has one and this
 host cannot run it.
 
+A tree that names a program cargo would run during the fetch is refused by name,
+`tree_command_during_fetch`, 45/inconclusive. The fetch is the only step with the
+network, and cargo reads `.cargo/config.toml` from the tree, so a
+`credential-provider` there runs a command of the tree's choosing before anything
+is built. Cargo's own `cargo:`-prefixed providers are accepted unchanged.
+
 A host that has the toolchain and is too old for the tree is a third fact:
 `ecosystem_toolchain_too_old`, 45/inconclusive, naming the version the tree's
 manifest declares and the version the host has. It is only raised when the

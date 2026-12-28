@@ -363,6 +363,12 @@ and leaving `gates` empty. The tree that proved it: a go module scored with the
 toolchain hidden scored 9/fail before and 45/inconclusive after, with
 `refusalCode: "ecosystem_toolchain_missing"`.
 
+A tree whose cargo config names a program cargo runs during the fetch is refused
+by name, `tree_command_during_fetch`, 45/inconclusive, naming the file and the
+provider. The fetch is the one step with the network; a `credential-provider` in
+`.cargo/config.toml` is a command of the tree's choosing running there, so it is
+refused rather than run. Cargo's built-in `cargo:` providers are accepted.
+
 A host that has the toolchain but is too old for the tree is refused the same way,
 by name and with both versions: `ecosystem_toolchain_too_old`, 45/inconclusive, no
 gates. The comparison is made only when it is exact and only when the run cannot

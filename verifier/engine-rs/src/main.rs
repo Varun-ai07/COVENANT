@@ -626,6 +626,21 @@ fn score(job: &Job) -> Result<Result_, String> {
             ),
         ));
     }
+    if plan.fetch_command.is_some() {
+        // The tree's cargo config names a program cargo would run during the fetch,
+        // which is the only step with the network. Refused by name, before anything
+        // runs: the tree does not get to execute code of its own choosing with the
+        // network up just by being scored.
+        return Ok(inconclusive(
+            job,
+            &tree,
+            "tree_command_during_fetch",
+            &plan
+                .dependencies_unavailable
+                .clone()
+                .unwrap_or_else(|| "the tree's cargo config names a program cargo would run during the fetch".into()),
+        ));
+    }
     if let Some(old) = &plan.toolchain_too_old {
         // The toolchain is here and the tree's own manifest says it is not enough,
         // and this run cannot fetch a newer one. Naming both versions is the whole
@@ -2165,6 +2180,9 @@ struct Plan {
     /// The host has this ecosystem's toolchain, but the tree's own manifest
     /// proves it needs a newer one and this run cannot fetch it.
     toolchain_too_old: Option<ToolchainTooOld>,
+    /// The tree's own cargo config names a program cargo would run during the
+    /// fetch - the one step with the network - so it is refused rather than run.
+    fetch_command: Option<String>,
     /// A plan that exists but cannot be attempted in this run: a crate that
     /// declares dependencies, in a run that does not install them. The tree is
     /// not at fault and neither is the toolchain, so it is not a failure.
@@ -2254,6 +2272,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
                 dependencies_unavailable: None,
             };
         }
@@ -2284,6 +2303,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                 test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
                 dependencies_unavailable: None,
             };
         }
@@ -2302,6 +2322,7 @@ fn detect_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
                 dependencies_unavailable: None,
     }
 }
@@ -2413,6 +2434,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
                     test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
                 dependencies_unavailable: None,
                 };
             }
@@ -2573,6 +2595,7 @@ fn node_plan(root: &Path, files: &[String], allow_install: bool) -> Plan {
         test_refusal,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
         dependencies_unavailable,
     }
 }
@@ -2754,6 +2777,45 @@ fn crate_declares_dependencies(root: &Path) -> bool {
 /// CARGO_HOME cannot resolve a single crate, and recording that as a build failure
 /// is a verdict neither engine earned - so a crate that declares dependencies in a
 /// run that does not install them is refused by name instead.
+/// A cargo config in the tree can name a program cargo runs during the fetch.
+///
+/// The fetch is the only step with the network, and cargo reads `.cargo/config.toml`
+/// (or `.cargo/config`) from the tree, so a `credential-provider` there runs a command
+/// of the tree's choosing while the network is up - before anything is built, and
+/// without the tree having to pass a single test. Cargo's own providers are
+/// `cargo:`-prefixed, which means cargo's code rather than the tree's, so those are
+/// accepted unchanged; anything else is a program the tree names.
+///
+/// Only the tree's own root config is read: cargo also reads config from the working
+/// directory and its ancestors, and the fetch runs with the tree as its working
+/// directory, so the root files are the ones that would take effect here.
+fn cargo_config_command(root: &Path) -> Option<(String, String)> {
+    for name in [".cargo/config.toml", ".cargo/config"] {
+        let path = root.join(name);
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if key.trim() != "credential-provider" {
+                continue;
+            }
+            let value = value.trim();
+            // An array is a program and its arguments, so by definition not a built-in.
+            if value.starts_with('[') {
+                return Some((name.to_string(), value.to_string()));
+            }
+            let inner = value.trim_matches('"').trim_matches('\'');
+            if !inner.starts_with("cargo:") {
+                return Some((name.to_string(), inner.to_string()));
+            }
+        }
+    }
+    None
+}
+
 fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
     let refusal = |reason: String| Plan {
         make_file: None,
@@ -2769,8 +2831,20 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
         dependencies_unavailable: Some(reason),
     };
+    if let Some((file, provider)) = cargo_config_command(root) {
+        // A tree that names a program cargo runs during the fetch is refused by name:
+        // the fetch is the one step with the network, so this is a tree running code of
+        // its own choosing before anything was built, and it is not scored rather than
+        // run.
+        let mut plan = refusal(format!(
+            "the tree's {file} sets `credential-provider = {provider}`, which is a program cargo runs during the fetch - the one step that has the network - so this tree would run code of its own choosing before anything was built"
+        ));
+        plan.fetch_command = Some(provider);
+        return plan;
+    }
     let Some(cargo) = cargo_toolchain() else {
         return Plan {
             make_file: None,
@@ -2786,6 +2860,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
             unsupported: None,
             missing_toolchain: Some("cargo".into()),
             toolchain_too_old: None,
+            fetch_command: None,
             dependencies_unavailable: None,
         };
     };
@@ -2881,6 +2956,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
         test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
         dependencies_unavailable: None,
     }
 }
@@ -3007,6 +3083,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             unsupported: None,
             missing_toolchain: Some("go".into()),
             toolchain_too_old: None,
+            fetch_command: None,
             dependencies_unavailable: None,
         };
     };
@@ -3025,6 +3102,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             unsupported: None,
             missing_toolchain: None,
             toolchain_too_old: Some(old),
+            fetch_command: None,
             dependencies_unavailable: None,
         };
     }
@@ -3056,6 +3134,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             unsupported: None,
             missing_toolchain: None,
             toolchain_too_old: None,
+            fetch_command: None,
             dependencies_unavailable: Some(format!(
                 "the go cache at {} could not be created on this host ({e}), so a dependency could not be fetched for it here",
                 gopath.display()
@@ -3077,6 +3156,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
             unsupported: None,
             missing_toolchain: None,
             toolchain_too_old: None,
+            fetch_command: None,
             dependencies_unavailable: Some(format!(
                 "the go module cache at {} could not be created on this host ({e}), so a module could not be fetched for it here",
                 gomodcache.display()
@@ -3140,6 +3220,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
         test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
                 dependencies_unavailable: None,
     }
 }
@@ -3327,6 +3408,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         test_refusal: None,
         missing_toolchain: None,
         toolchain_too_old: None,
+        fetch_command: None,
         // Either the virtualenv or the wheel cache could not be made on this host.
         // Both are the same refusal with a different sentence, so whichever failed first
         // is the one the row names.
