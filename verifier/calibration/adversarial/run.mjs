@@ -2330,7 +2330,11 @@ for (const c of selected) {
     if (!c.opts?.clone) materialiseCase(c.id, dir);
     const result = c.opts?.skipScore
       ? null
-      : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: installModeCases().has(c.id) && c.opts?.install === true });
+      // The expectation run measures each case as it declares itself, which is how every
+      // golden in the tree was recorded. The comparison measures the narrower list until
+      // the twenty-two deferred cases are switched on together - the two are not the same
+      // instrument, and this comment is the record of that until they are.
+      : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
     // A check that asserts evidence rather than a number still ran a scoring
