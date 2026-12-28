@@ -2842,17 +2842,19 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
             venv.join("bin/python").display()
         ));
     } else if venv_failure.is_none() && venv.join("bin/python").exists() {
-        let python_ok = std::process::Command::new(venv.join("bin/python"))
-            .arg("-c")
-            .arg("import sys")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false);
-        let pip_ok = std::process::Command::new(venv.join("bin/pip"))
-            .arg("--version")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false);
+        // Same deadline as the venv command itself: these run on the host too, and an
+        // interpreter or a pip that hangs would block the run exactly as `python3 -m venv`
+        // did. A helper that covers one of three call sites is worse than none, because the
+        // sentence around it then claims the other two.
+        let deadline = std::time::Duration::from_secs(120);
+        let python_ok = run_host_with_timeout(
+            std::process::Command::new(venv.join("bin/python")).arg("-c").arg("import sys"),
+            deadline,
+        );
+        let pip_ok = run_host_with_timeout(
+            std::process::Command::new(venv.join("bin/pip")).arg("--version"),
+            deadline,
+        );
         if !python_ok || !pip_ok {
             let missing = if !python_ok { "interpreter" } else { "pip" };
             venv_failure = Some(format!(
@@ -6511,11 +6513,6 @@ struct PublicSurface {
     unread: Vec<String>,
 }
 
-/// Only the files the suite imports by resolved path are measured when the tree
-/// has an import graph: a demo no test touches is not what the suite is about, and
-/// counting it would let a tree dilute its own surface. A tree with no relative
-/// imports (Go, Python, Rust) keeps the whole tree, which is how those
-/// ecosystems' own test commands work.
 /// Run a host command with a deadline, returning whether it exited 0.
 ///
 /// The preparation steps run on the host, not in the sandbox, so nothing else bounds them.
@@ -6547,6 +6544,11 @@ fn run_host_with_timeout(cmd: &mut std::process::Command, limit: std::time::Dura
     }
 }
 
+/// Only the files the suite imports by resolved path are measured when the tree
+/// has an import graph: a demo no test touches is not what the suite is about, and
+/// counting it would let a tree dilute its own surface. A tree with no relative
+/// imports (Go, Python, Rust) keeps the whole tree, which is how those
+/// ecosystems' own test commands work.
 fn public_surface(root: &Path, files: &[String], test_files: &[String]) -> PublicSurface {
     let imported = imported_source_files(root, files, test_files);
     let considered: Vec<&String> = if imported.is_empty() {
