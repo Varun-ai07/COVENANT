@@ -3346,20 +3346,19 @@ fn sandbox_refused_the_run(run: &Run) -> Option<String> {
             run.missing_binds.join(", ")
         ));
     }
-    // Not stderr: bwrap's abort and the command's own output are the same stream, both
-    // inherited by the child, so a tree can print whatever it likes there. Treating a
-    // "bwrap:" prefix as a refusal let a hollow tree turn every mutant run into a host
-    // condition and leave with 45 for the price of one string. A marker the sandbox itself
-    // creates before it execs the command would be unforgeable; that is a payload change to
-    // every sandboxed run, not a line here.
+    // Nothing from stderr, in any shape. bwrap's abort and the command's own output are the
+    // same stream, both inherited by the child, so every line there is written by whoever
+    // wrote the tree: a "bwrap:" prefix bought 45 for one string, and so did a
+    // "command not found" line once that replaced it. Only the two facts above are set by the
+    // verifier itself.
     //
-    // What is left is the shape the build gate already detects: a command that is not in the
-    // namespace exits as "not found", and a mutant run that never started is not a kill.
-    if let Some(cmd) = missing_command_in(&run.stderr) {
-        return Some(format!(
-            "the command `{cmd}` was not found inside the sandbox on this host, so nothing ran"
-        ));
-    }
+    // The trade, chosen deliberately: a genuine bwrap abort during the probe now reads as a
+    // mutant caught, which is the over-credit direction. It needs a host that degrades
+    // mid-probe - rare, and not something a tree can arrange by printing text - whereas a
+    // stderr arm let any tree buy 45 for one line. A rare leak nobody can steer beats a
+    // trivial one anybody can. The unforgeable fix is a marker the sandbox creates before it
+    // execs the command, which is a payload change to every sandboxed run and belongs in its
+    // own change rather than here.
     None
 }
 
@@ -8509,8 +8508,8 @@ mod tests {
             "stderr is the tree's stream too, so a bwrap-shaped line there proves nothing"
         );
         assert!(
-            sandbox_refused_the_run(&exited("sh: 1: vitest: not found", Vec::new())).is_some(),
-            "a command that is not in the namespace did not run"
+            sandbox_refused_the_run(&exited("sh: 1: vitest: not found", Vec::new())).is_none(),
+            "a not-found line is stderr too, so it proves nothing either"
         );
         assert!(
             sandbox_refused_the_run(&exited("", vec!["/opt/toolchain".into()])).is_some(),
@@ -8520,6 +8519,26 @@ mod tests {
             sandbox_refused_the_run(&exited("AssertionError: expected 2", Vec::new())).is_none(),
             "a suite that failed is a suite that ran"
         );
+    }
+
+    /// A probe the host cut short emits no measurement: the detail must not read "0/0 mutants
+    /// killed" on a gate that is unevaluated, and this is the assertion that catches the arm
+    /// being moved back below the slow-suite branch.
+    #[test]
+    fn a_cut_short_probe_says_so_rather_than_reporting_zero_of_zero() {
+        let evidence = MutationEvidence {
+            attempted: 0,
+            killed: 0,
+            survivors: Vec::new(),
+            groups: Vec::new(),
+            baseline_ms: 0,
+            too_slow: None,
+            exhausted: false,
+            cut_short: Some("the sandbox home at /dev/null/nope could not be created on this host".into()),
+        };
+        let line = mutation_detail(&Some(evidence), 0, 0);
+        assert!(line.contains("cut short"), "{line}");
+        assert!(!line.contains("0/0"), "an unevaluated gate must not report a measurement: {line}");
     }
 
     /// One prepared home for both runners, as a value rather than a side effect: the check
