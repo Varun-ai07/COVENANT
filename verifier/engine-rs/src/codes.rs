@@ -224,6 +224,10 @@ const NOT_A_CODE_PROSE: &[&str] = &[
     // "A `make test` target is accepted only when its recipe builds a program and
     // then runs it" - `test` here is a Makefile target, not a code.
     "test",
+    // "make looks for `GNUmakefile`, then `makefile`, then `Makefile`" - make's own
+    // file names, named in the resolver's doc comment. A file name is not a refusal
+    // code, and the lowercase spelling is the only one that reads like one.
+    "makefile",
     // "`loop`, `when`, `until` and `foreach` are reserved in some languages read
     // here": `loop` is Rust's, and a Rust `loop` takes no head, so no table lists it.
     "loop",
