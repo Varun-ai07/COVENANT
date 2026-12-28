@@ -1098,18 +1098,21 @@ fn score(job: &Job) -> Result<Result_, String> {
                             // handed to node explicitly.
                             let entry = fs::canonicalize(&runner).unwrap_or_else(|_| std::path::PathBuf::from(&runner));
                             let mut node_args = vec![entry.to_string_lossy().to_string()];
-                            node_args.extend(args);
-                            let mut step = step("node", node_args);
-                            // npm hoists the runner into the tree's root node_modules, which is
-                            // outside the workspace the sandbox binds: without it the process
-                            // dies before it can print anything, and an empty exit 1 reads as a
-                            // failing suite rather than as a runner that never started.
-                            let hoisted = tree.join("node_modules");
-                            if hoisted.is_dir() && !step.ro_binds.contains(&hoisted) {
-                                step.ro_binds.push(hoisted);
+                            node_args.extend(args.iter().cloned());
+                            // The sandbox is rooted at the whole tree and the workspace is
+                            // entered from inside it. Rooting it at the workspace cut the rest
+                            // of the repository away: a workspace that imports a sibling package
+                            // through its hoisted link, or reads a fixture at the repository
+                            // root, failed with "cannot find package" and ENOENT - a suite
+                            // reported as failing because the sandbox was smaller than the tree.
+                            let mut cmdline = format!("cd '{}' && exec '{}'", segment_tree.display(), entry.display());
+                            for a in &args {
+                                cmdline.push(' ');
+                                cmdline.push_str(a);
                             }
+                            let step = step("sh", vec!["-c".into(), cmdline]);
                             let (run, _events) =
-                                run_with_evidence(&step, &segment_tree, 300_000, &evidence, &token);
+                                run_with_evidence(&step, &tree, 300_000, &evidence, &token);
                             records.push(record("test", &step.label(), &run));
                             let (ws_executed, ws_failed) = tally_vitest_json(&run.stdout);
                             executed += ws_executed;
