@@ -3185,7 +3185,11 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   const install: Command[] = allowInstall
     ? [
         // Two steps, and the split is the point: the download has the network, and the
-        // install does not. The install is the step that runs a package's PEP 517 build
+        // install does not. (See "What the sandbox exposes" in conformance/README.md for
+        // what a process with that network can actually reach, and why the one window
+        // that runs a dependency's metadata hook is acceptable: nothing of the
+        // operator's is inside the namespace, so the only content it could send is the
+        // tree's own.) The install is the step that runs a package's PEP 517 build
         // backend - the tree's own Python, from pyproject.toml or setup.py - so the
         // backend runs with the network namespace unshared. The one caveat, recorded
         // rather than implied: `pip download` prepares metadata for an sdist, which can
