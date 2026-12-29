@@ -19,6 +19,11 @@ build/
 artifacts/
 cache/
 typechain-types/
+# The mcp checks are written in mcp/test-src/ and compiled into mcp/test/ by the build.
+# The output is not tracked: a committed copy of a generated file drifts from its source,
+# and a tracked file the build rewrites makes every checkout dirty and every diff a
+# question about which files were the change. mcp/test/ is the build's to create.
+mcp/test/
 
 # Hardhat
 deployments/
