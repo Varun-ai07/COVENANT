@@ -113,11 +113,23 @@ await runSection("4. CLI against the live node", async () => {
 
   // A date, not a timestamp: the CLI accepts either. It has to be a future date,
   // and a hardcoded one goes stale the day it arrives.
-  const tomorrow = new Date((Number((await p.getBlock("latest")).timestamp) + 86400) * 1000)
+  //
+  // Two days out, not one, and the arithmetic is why. The escrow's floor is
+  // MIN_DEADLINE = 1 hours (contracts/contracts/v5/core/CovenantEscrow.sol:126),
+  // enforced at :309 as `deadline < block.timestamp + MIN_DEADLINE`. A date
+  // resolves to midnight UTC, so slicing the date part N days out gives a
+  // deadline between N-1 and N days ahead depending on the hour the suite runs.
+  // One day therefore gives between zero and twenty-four hours, which is under
+  // the one-hour floor for any run between 23:00 and 00:00 UTC - that is the red
+  // this check produced on 29 Dec, at 23:01 UTC, with "tomorrow" 59 minutes
+  // away. Two days gives between twenty-four and forty-eight, which clears the
+  // floor at every hour. The margin is above the worst case, not above the case
+  // that happened to be run.
+  const dateDeadline = new Date((Number((await p.getBlock("latest")).timestamp) + 2 * 86400) * 1000)
     .toISOString()
     .slice(0, 10);
   const dateCreate = await runCli(
-    ["task", "create", "--worker", worker.address, "--amount", "0.1", "--deadline", tomorrow, "--meta", META],
+    ["task", "create", "--worker", worker.address, "--amount", "0.1", "--deadline", dateDeadline, "--meta", META],
     env
   );
   check(
