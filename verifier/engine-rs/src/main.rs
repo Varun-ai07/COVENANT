@@ -723,7 +723,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     let mut missing_mounts: Vec<String> = Vec::new();
     if let Some(spec) = &plan.rejected_spec {
         environment_error = Some(format!(
-            "dependency spec `{spec}` is not a bare package name, so it was not installed; the run cannot prove the suite"
+            "dependency spec `{spec}` is not a bare package name - it is a path, a VCS URL or a direct archive reference, any of which would run the tree's own code on the way to building it - so it was not installed; the run cannot prove the suite"
         ));
     }
     let mut records: Vec<CommandRecord> = Vec::new();
@@ -2703,6 +2703,92 @@ fn python_test_deps(root: &Path) -> (Vec<String>, Option<String>) {
     (found, rejected)
 }
 
+/// The build requirements a tree declares for itself: `[build-system] requires`.
+///
+/// The tree is installed into its own environment before its suite runs, because a
+/// suite that reads its own package metadata - `importlib.metadata.version`, a
+/// `__version__` from the distribution - fails collection when the distribution was
+/// never installed, and a collection error reads as a tree with no tests. Installing
+/// it with `--no-build-isolation` keeps the build backend off the network, and that
+/// only works if the backend the tree names is already in its environment: so the
+/// names it declares are fetched into the wheelhouse and installed before the tree is.
+///
+/// The same bare-name guard as the test dependencies applies, for the same reason: a
+/// path, a wheel, a VCS URL or a direct reference in this list would run the tree's
+/// own code on the way to building it.
+fn python_build_requires(root: &Path) -> (Vec<String>, Option<String>) {
+    let toml = fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    let mut rejected: Option<String> = None;
+    let mut in_section = false;
+    let mut collecting = false;
+
+    let mut take = |line: &str, found: &mut Vec<String>, rejected: &mut Option<String>| {
+        let mut rest = line;
+        while let Some(start) = rest.find(['"', '\'']) {
+            let quote = rest.as_bytes()[start] as char;
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else { break };
+            let raw = after[..end].trim().to_string();
+            rest = &after[end + 1..];
+            if raw.is_empty() {
+                continue;
+            }
+            let name: String = raw
+                .split(|c: char| c.is_whitespace() || "<>=!;[],".contains(c))
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let bare = name.len() <= 81
+                && name.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
+            if !bare {
+                if rejected.is_none() {
+                    *rejected = Some(raw);
+                }
+                continue;
+            }
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+    };
+
+    for raw in toml.lines() {
+        let line = raw.trim();
+        if collecting {
+            take(line, &mut found, &mut rejected);
+            if line.contains(']') {
+                collecting = false;
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line.trim_matches(['[', ']']) == "build-system";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue };
+        if line[..eq].trim() != "requires" {
+            continue;
+        }
+        let value = line[eq + 1..].trim();
+        if !value.starts_with('[') {
+            continue;
+        }
+        take(value, &mut found, &mut rejected);
+        if !value.contains(']') {
+            collecting = true;
+        }
+    }
+    (found, rejected)
+}
+
 /// The go toolchain on the host, resolved and mounted the way node's directory
 /// is: a toolchain under /usr/local is not on the sandbox PATH, and a build step
 /// that cannot find its compiler is not the worker's fault.
@@ -3315,7 +3401,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // system python the engine would not have used. A fallback here made the binary
     // disagree with the engine on every case where installation was off.
     let mut prep_failure_without_install: Option<String> = None;
-    let (declared, rejected) = python_test_deps(root);
+    let (declared, mut rejected) = python_test_deps(root);
     // With installation off and no venv, the suite's runner is not on this host and this
     // run was told not to fetch it. Pointing build and test at a venv that was never made
     // manufactures a failure: the tree is failed for a choice the verifier made. It is
@@ -3334,6 +3420,22 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     for name in declared {
         if !deps.contains(&name) {
             deps.push(name);
+        }
+    }
+    // What the tree needs to be built at all. setuptools and wheel are the floor: a
+    // project with a setup.py, or a pyproject that omits [build-system], has no other
+    // way to be built. Whatever the tree declares is added to that, and all of it is
+    // fetched into the wheelhouse so the tree's own install can run with the network
+    // closed. A declaration the verifier will not install outranks the test-dependency
+    // one only when that one is absent, so the refusal names whichever came first.
+    let (build_declared, build_rejected) = python_build_requires(root);
+    if rejected.is_none() {
+        rejected = build_rejected.map(|spec| format!("[build-system] requires \"{spec}\""));
+    }
+    let mut build_deps = vec!["setuptools".to_string(), "wheel".to_string()];
+    for name in build_declared {
+        if !build_deps.contains(&name) {
+            build_deps.push(name);
         }
     }
     // The same cache root the engine uses: wheels fetched by one engine are found
@@ -3376,6 +3478,11 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         // execute the backend's metadata hook while the network is up.
         let mut download = vec!["download".to_string(), "-q".into(), "-d".into(), wheelhouse.to_string_lossy().to_string()];
         download.extend(deps.clone());
+        for name in &build_deps {
+            if !download.contains(name) {
+                download.push(name.clone());
+            }
+        }
         let mut dl = step(&pip, download);
         dl.network = true;
         // The virtualenv is the interpreter this step runs, so it has to be in the
@@ -3394,10 +3501,50 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
             wheelhouse.to_string_lossy().to_string(),
         ];
         local.extend(deps.clone());
+        for name in &build_deps {
+            if !local.contains(name) {
+                local.push(name.clone());
+            }
+        }
         let mut local_step = step(&pip, local);
         local_step.binds = venv_bind.clone();
         local_step.ro_binds = vec![wheelhouse.clone()];
         install.push(local_step);
+        // The tree itself, into the environment its suite runs in. Until this step
+        // existed, only the dependency set was installed and the tree never was: a
+        // suite that asks the distribution for its own version then fails collection,
+        // and a collection error was counted as a suite that executed nothing - so a
+        // real project with a real suite read as a tree with no tests. Measured on
+        // pallets/click at its pinned commit: collection died on
+        // `importlib.metadata.PackageNotFoundError: No package metadata was found for
+        // click` before this step, and the same bootstrap ran 2434 tests after it.
+        //
+        // The flags each do one job. --no-index --find-links keeps the network closed
+        // exactly as the dependency step does, so this adds no new network posture.
+        // --no-build-isolation means the backend comes from the environment built
+        // above rather than from the index, which is what makes a closed network
+        // workable and stops a tree pulling anything during its own build.
+        // --no-deps because the dependencies are already installed and re-resolving
+        // would let pip move them under the run. Non-editable because editable is a
+        // developer convenience that depends on the backend supporting it, and the
+        // verifier is not a developer: it wants the metadata, produced the standard
+        // way.
+        let mut tree_install = step(
+            &pip,
+            vec![
+                "install".into(),
+                "-q".into(),
+                "--no-index".into(),
+                "--find-links".into(),
+                wheelhouse.to_string_lossy().to_string(),
+                "--no-build-isolation".into(),
+                "--no-deps".into(),
+                ".".into(),
+            ],
+        );
+        tree_install.binds = venv_bind.clone();
+        tree_install.ro_binds = vec![wheelhouse.clone()];
+        install.push(tree_install);
     }
     let mut build = step(&python, vec!["-m".into(), "compileall".into(), "-q".into(), ".".into()]);
     build.binds = venv_bind.clone();

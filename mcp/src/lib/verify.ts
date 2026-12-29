@@ -992,7 +992,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // A dependency the project declares cannot be installed safely. The suite
     // may still run without it, but the run cannot claim to have reproduced the
     // project's environment, so it is inconclusive rather than a pass.
-    environmentError = `dependency spec \`${plan.rejectedSpec}\` is not a bare package name, so it was not installed; the run cannot prove the suite`;
+    // The reason names what the guard actually refuses rather than only that it
+    // refused: a path, a VCS URL or a direct archive reference in either list would
+    // run the tree's own code on the way to building it, and a build that silently
+    // drops one of the tree's own requirements is a mechanism that declined to act
+    // and left no trace.
+    environmentError = `dependency spec \`${plan.rejectedSpec}\` is not a bare package name - it is a path, a VCS URL or a direct archive reference, any of which would run the tree's own code on the way to building it - so it was not installed; the run cannot prove the suite`;
   }
   let build: GateReport;
   let tests: GateReport;
@@ -3069,6 +3074,62 @@ function pythonTestDeps(dir: string): { names: string[]; rejected: string | null
 }
 
 /**
+ * The build requirements a tree declares for itself: `[build-system] requires`.
+ *
+ * The tree is installed into its own environment before its suite runs, because a
+ * suite that reads its own package metadata - `importlib.metadata.version`, a
+ * `__version__` from the distribution - fails collection when the distribution was
+ * never installed, and a collection error reads as a tree with no tests. Installing
+ * it with `--no-build-isolation` keeps the build backend off the network, and that
+ * only works if the backend the tree names is already in its environment: so the
+ * names it declares are fetched into the wheelhouse and installed before the tree is.
+ *
+ * The same guard as the test dependencies applies, for the same reason: a path, a
+ * wheel, a VCS URL or a direct reference in this list would run the tree's own code
+ * on the way to building it, which is the escape the bare-name rule exists to stop.
+ */
+function pythonBuildRequires(dir: string): { names: string[]; rejected: string | null } {
+  const toml = readText(join(dir, "pyproject.toml")) ?? "";
+  const found = new Set<string>();
+  let rejected: string | null = null;
+  let inSection = false;
+  let collecting = false;
+
+  const take = (line: string) => {
+    for (const match of line.matchAll(/["']([^"']+)["']/g)) {
+      const raw = match[1].trim();
+      const name = raw.split(/[\s<>=!;[\]]/)[0];
+      if (!name) continue;
+      if (!BARE_PACKAGE.test(name)) {
+        rejected = rejected ?? raw;
+        continue;
+      }
+      found.add(name);
+    }
+  };
+
+  for (const raw of toml.split("\n")) {
+    const line = raw.trim();
+    if (collecting) {
+      take(line);
+      if (line.includes("]")) collecting = false;
+      continue;
+    }
+    const sec = line.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      inSection = sec[1] === "build-system";
+      continue;
+    }
+    if (!inSection) continue;
+    const kv = line.match(/^requires\s*=\s*\[(.*)$/);
+    if (!kv) continue;
+    take(kv[1]);
+    if (!kv[1].includes("]")) collecting = true;
+  }
+  return { names: [...found], rejected };
+}
+
+/**
  * The prefix of the interpreter a virtualenv was built from, or null.
  *
  * Read from the venv itself, never guessed from PATH: pyvenv.cfg records the
@@ -3177,6 +3238,13 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
     venvFailure = `installation is off for this run and no python environment exists at ${venv}, so the pytest this verifier runs the suite with is not on this host; the suite could not be given its runner here`;
   }
   const deps = ["pytest", ...declared.names];
+  // What the tree needs to be built at all. setuptools and wheel are the floor: a
+  // project with a setup.py, or a pyproject that omits [build-system], has no other
+  // way to be built. Whatever the tree declares is added to that, and all of it is
+  // fetched into the wheelhouse so the tree's own install can run with the network
+  // closed.
+  const buildDeclared = pythonBuildRequires(dir);
+  const buildDeps = ["setuptools", "wheel", ...buildDeclared.names];
   // Wheels are fetched where the network is, then installed where it is not: the
   // second step is the one that can run a package's build backend.
   const wheelCache = ensureCacheDir("wheels");
@@ -3196,7 +3264,7 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
         // execute the backend's metadata hook while the network is up.
         {
           cmd: join(venv, "bin", "pip"),
-          args: ["download", "-q", "-d", wheelhouse, ...new Set(deps)],
+          args: ["download", "-q", "-d", wheelhouse, ...new Set([...deps, ...buildDeps])],
           cwd: dir,
           binds: [wheelhouse],
           roBinds: [venv, ...pythonPrefixBinds],
@@ -3204,7 +3272,42 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
         },
         {
           cmd: join(venv, "bin", "pip"),
-          args: ["install", "-q", "--no-index", "--find-links", wheelhouse, ...new Set(deps)],
+          args: ["install", "-q", "--no-index", "--find-links", wheelhouse, ...new Set([...deps, ...buildDeps])],
+          cwd: dir,
+          binds: [venv],
+          roBinds: [wheelhouse, ...pythonPrefixBinds],
+        },
+        // The tree itself, into the environment its suite runs in. Until this step
+        // existed, only the dependency set was installed and the tree never was: a
+        // suite that asks the distribution for its own version then fails collection,
+        // and a collection error was counted as a suite that executed nothing - so a
+        // real project with a real suite read as a tree with no tests. Measured on
+        // pallets/click at its pinned commit: collection died on
+        // `importlib.metadata.PackageNotFoundError: No package metadata was found for
+        // click` before this step, and the same bootstrap ran 2434 tests after it.
+        //
+        // The flags each do one job. --no-index --find-links keeps the network closed
+        // exactly as the dependency step does, so this adds no new network posture.
+        // --no-build-isolation means the backend comes from the environment built
+        // above rather than from the index, which is what makes a closed network
+        // workable and stops a tree pulling anything during its own build.
+        // --no-deps because the dependencies are already installed and re-resolving
+        // would let pip move them under the run. Non-editable because editable is a
+        // developer convenience that depends on the backend supporting it, and the
+        // verifier is not a developer: it wants the metadata, produced the standard
+        // way.
+        {
+          cmd: join(venv, "bin", "pip"),
+          args: [
+            "install",
+            "-q",
+            "--no-index",
+            "--find-links",
+            wheelhouse,
+            "--no-build-isolation",
+            "--no-deps",
+            ".",
+          ],
           cwd: dir,
           binds: [venv],
           roBinds: [wheelhouse, ...pythonPrefixBinds],
@@ -3216,6 +3319,9 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
     ecosystem: "python",
     family: "pytest",
     ...(declared.rejected ? { rejectedSpec: declared.rejected } : {}),
+    ...(buildDeclared.rejected && !declared.rejected
+      ? { rejectedSpec: `[build-system] requires "${buildDeclared.rejected}"` }
+      : {}),
     // A virtualenv this host could not make is a fact about the run, not about the
     // tree: the plan installs pytest into it for every python tree, so nothing can be
     // installed here at all. Named as a refusal rather than left for the install step
