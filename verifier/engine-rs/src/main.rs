@@ -1412,6 +1412,19 @@ fn score(job: &Job) -> Result<Result_, String> {
                     executed = ex;
                     failed_tests = fa;
                     let passed = run.ok && fa == 0 && ex > 0;
+                    // A zero from a suite that could not collect is not a suite that ran
+                    // nothing: `test_collection_failed` names it, with the error line,
+                    // rather than leaving a zero that reads as a measurement.
+                    if ex == 0 {
+                        if let Some(err) = collection_failure(run.exit, &format!("{}\n{}", run.stdout, run.stderr), plan.family) {
+                            refusals.push(Refusal {
+                                code: "test_collection_failed",
+                                detail: err,
+                                path: None,
+                                line: None,
+                            });
+                        }
+                    }
                     // When nothing ran, the exit code alone says nothing: an
                     // interpreter that could not import the runner and a suite that
                     // collected nothing look identical. Quote the last lines the
@@ -2716,6 +2729,69 @@ fn python_test_deps(root: &Path) -> (Vec<String>, Option<String>) {
 /// The same bare-name guard as the test dependencies applies, for the same reason: a
 /// path, a wheel, a VCS URL or a direct reference in this list would run the tree's
 /// own code on the way to building it.
+/// The error that stopped a suite from collecting, or null.
+///
+/// A collection error and a suite that ran and executed nothing both arrive as zero
+/// executed tests, and they mean opposite things: one is the tree's test files being
+/// unable to import, the other is a suite that genuinely has nothing to run. Counting
+/// the first as the second is how pallets/click read as a tree with no tests while its
+/// real problem was that its own package metadata was not installed.
+///
+/// **The predicate is the runner's own exit status, not its prose.** A tree can print
+/// "error during collection" - that is text, and text is something the tree controls,
+/// which is the same escape as a classifier keyed on a `bwrap:` prefix or a not-found
+/// line. pytest publishes the taxonomy this needs:
+///
+///   exit 0  the suite ran and passed (an all-skipped suite is this: 0 executed, exit 0)
+///   exit 1  the suite ran and something failed
+///   exit 2  the run was interrupted before it could collect - a collection error
+///   exit 5  no tests were collected at all
+///
+/// so for python the exit status alone separates the three causes. jest, vitest and
+/// cargo have no equivalent taxonomy - cargo returns 101 for a failing suite and for a
+/// test binary that would not compile - so for those the exit status is a required
+/// co-condition (non-zero) and the text match is the fallback, named as such here so a
+/// reader knows which runners it applies to and why. The matched line is used for the
+/// detail either way: it is evidence in the row, not the decision. The engine keeps the
+/// same rule; a divergence here would be a divergence in what the two say about one tree.
+fn collection_failure(exit_code: Option<i32>, output: &str, family: Family) -> Option<String> {
+    let quote = |patterns: &[&str]| -> Option<String> {
+        for line in output.lines() {
+            let lower = line.to_lowercase();
+            for pattern in patterns {
+                if lower.contains(&pattern.to_lowercase()) {
+                    let trimmed = line.trim();
+                    return Some(trimmed.chars().take(300).collect());
+                }
+            }
+        }
+        None
+    };
+    match family {
+        Family::Pytest => {
+            if exit_code != Some(2) {
+                return None;
+            }
+            quote(&["error during collection", "ERROR collecting ", "Interrupted: "]).or_else(|| {
+                Some("pytest exited 2, which is an interrupted run: it did not collect the suite".into())
+            })
+        }
+        Family::NodeTap | Family::JestJson | Family::MochaJson | Family::VitestJson => {
+            if exit_code.unwrap_or(0) == 0 {
+                return None;
+            }
+            quote(&["Test suite failed to run", "Cannot find module", "failed to collect"])
+        }
+        Family::Cargo => {
+            if exit_code.unwrap_or(0) == 0 {
+                return None;
+            }
+            quote(&["could not compile"])
+        }
+        Family::GoJson | Family::Other => None,
+    }
+}
+
 fn python_build_requires(root: &Path) -> (Vec<String>, Option<String>) {
     let toml = fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
     let mut found: Vec<String> = Vec::new();

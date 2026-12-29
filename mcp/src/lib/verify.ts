@@ -289,6 +289,56 @@ export interface SignalReport {
   detail: string;
 }
 
+/**
+ * The error that stopped a suite from collecting, or null.
+ *
+ * A collection error and a suite that ran and executed nothing both arrive as zero
+ * executed tests, and they mean opposite things: one is the tree's test files being
+ * unable to import, the other is a suite that genuinely has nothing to run. Counting
+ * the first as the second is how pallets/click read as a tree with no tests while its
+ * real problem was that its own package metadata was not installed.
+ *
+ * **The predicate is the runner's own exit status, not its prose.** A tree can print
+ * "error during collection" - that is text, and text is something the tree controls,
+ * which is the same escape as a classifier keyed on a `bwrap:` prefix or a not-found
+ * line. pytest publishes the taxonomy this needs:
+ *
+ *   exit 0  the suite ran and passed (an all-skipped suite is this: 0 executed, exit 0)
+ *   exit 1  the suite ran and something failed
+ *   exit 2  the run was interrupted before it could collect - a collection error
+ *   exit 5  no tests were collected at all
+ *
+ * so for python the exit status alone separates the three causes. jest, vitest and
+ * cargo have no equivalent taxonomy - cargo returns 101 for a failing suite and for a
+ * test binary that would not compile - so for those the exit status is a required
+ * co-condition (non-zero) and the text match is the fallback, named as such here so a
+ * reader knows which runners it applies to and why. The matched line is used for the
+ * detail either way: it is evidence in the row, not the decision.
+ */
+function collectionFailure(exitCode: number | null, output: string, family: string): string | null {
+  const quote = (patterns: RegExp[]): string | null => {
+    for (const line of output.split("\n")) {
+      for (const pattern of patterns) {
+        if (pattern.test(line)) return line.trim().slice(0, 300);
+      }
+    }
+    return null;
+  };
+  if (family === "pytest" || family === "python") {
+    if (exitCode !== 2) return null;
+    return quote([/error during collection/i, /ERROR collecting /i, /Interrupted: \d+ error/i]) ??
+      "pytest exited 2, which is an interrupted run: it did not collect the suite";
+  }
+  if (exitCode === 0 || exitCode === null) return null;
+  if (family === "vitest-json" || family === "jest-json" || family === "mocha-json" || family === "npm") {
+    return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
+  }
+  if (family === "cargo") {
+    return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
+  }
+  return null;
+}
+
 /** One command the run actually executed, with what it printed. */
 export interface CommandEvidence {
   step: "install" | "build" | "test";
@@ -1508,6 +1558,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           metrics.failed_tests = failedTests;
           const ran = executed > 0;
           const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
+          // A zero from a suite that could not collect is not a suite that ran nothing.
+          const collectErr = ran ? null : collectionFailure(run.exitCode, `${run.stdout}\n${run.stderr}`, plan.family);
+          if (collectErr) ruleRefusals.push({ code: "test_collection_failed", detail: collectErr });
           tests = {
             id: "tests_execute",
             passed,
@@ -1515,11 +1568,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             detail: `${command.cmd} ${command.args.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${failedTests} failed (evidence: ${tally.cases.length} events)`,
             reason: passed
               ? undefined
-              : !ran
-                ? "the runner reported zero executed tests"
-                : failedTests > 0
-                  ? `${failedTests} executed tests failed`
-                  : firstFailure(testOutput) || "the test command did not exit 0",
+              : collectErr
+                ? `test_collection_failed: ${collectErr}`
+                : !ran
+                  ? "the runner reported zero executed tests"
+                  : failedTests > 0
+                    ? `${failedTests} executed tests failed`
+                    : firstFailure(testOutput) || "the test command did not exit 0",
           };
         }
       } else {
@@ -1544,6 +1599,10 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         if (plan.family === "go") metrics.go_test_events = executed;
         const ran = executed > 0;
         const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
+        // Same distinction on the summary path: a script that delegates still has to
+        // say why it executed nothing.
+        const collectErr = ran ? null : collectionFailure(run.exitCode, testOutput, plan.family);
+        if (collectErr) ruleRefusals.push({ code: "test_collection_failed", detail: collectErr });
         tests = {
           id: "tests_execute",
           passed,
@@ -1551,11 +1610,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           detail: `${plan.test.cmd} ${plan.test.args.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${failedTests} failed${run.timedOut ? ", timed out" : ""}${run.outputLimit ? ", output limit exceeded" : ""}`,
           reason: passed
             ? undefined
-            : !ran
-              ? "the test command exited without running a single test"
-              : failedTests > 0
-                ? `${failedTests} executed tests failed`
-                : firstFailure(testOutput) || "the test command did not exit 0",
+            : collectErr
+              ? `test_collection_failed: ${collectErr}`
+              : !ran
+                ? "the test command exited without running a single test"
+                : failedTests > 0
+                  ? `${failedTests} executed tests failed`
+                  : firstFailure(testOutput) || "the test command did not exit 0",
         };
       }
     } else {
