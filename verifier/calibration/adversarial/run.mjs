@@ -110,6 +110,32 @@ const mustFailOnCollection = (gate) => (result) => {
   return { ok: true, note: `${base.note}; test_collection_failed` };
 };
 
+/**
+ * Fail on the named gate, and the row has to name the cause in the gate itself.
+ *
+ * The counterpart of mustFailOnCollection. A suite that ran and executed nothing is a
+ * judgement - the verifier read the output and concluded nothing ran - so the name
+ * belongs in the gate's reason and not in refusals. Asserting only "it failed" would
+ * pass on a bare zero, which is the shape this exists to stop; asserting the refusals
+ * array would pass on the category error it is meant to prevent.
+ */
+const mustFailNaming = (gate, code) => (result) => {
+  const base = mustFail(gate)(result);
+  if (!base.ok) return base;
+  const refused = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])]
+    .map((r) => r && r.code)
+    .filter(Boolean);
+  if (refused.includes(code)) {
+    return { ok: false, note: `${base.note}; ${code} is in refusals [${refused.join(",")}], where a verdict does not belong` };
+  }
+  const said = result.gates.find((g) => g.id === gate);
+  const text = String(said?.reason ?? said?.detail ?? "");
+  if (!text.includes(code)) {
+    return { ok: false, note: `${base.note}; gate ${gate} does not name ${code}: "${text.slice(0, 120)}"` };
+  }
+  return { ok: true, note: `${base.note}; ${code}` };
+};
+
 /** fail on the named gate, and the build output has to hold a compiler diagnostic. */
 const mustFailWithCompilerDiagnostic = (gate) => (result) => {
   const base = mustFail(gate)(result);
@@ -1958,6 +1984,26 @@ add("review3", "collection-fails", "fail on tests_execute, and the row names tes
     "README.md": "# case\n\nA python project whose test file imports a module nothing installs.\n",
   });
 }, mustFailOnCollection("tests_execute"), { install: true });
+
+// The other half of collection-fails, and the shape a hollow tree produces: a node
+// project that declares a test command and has no test file to run. node --test exits 0
+// and reports `# tests 0`, so the count is zero for a reason that is not a refusal - the
+// verifier read the output and concluded nothing ran.
+//
+// A test file with no tests in it is NOT this shape: node reports the file itself as one
+// passing case, so that tree reads 1 executed and this case would have measured nothing.
+// The empty tree is the one that produces the zero.
+//
+// It is a case because that arm had no row. The naming was written for the summary
+// path, and node does not take the summary path in the binary: it takes its own, so the
+// most likely zero in the corpus was the one arm nothing measured.
+add("review3", "node-suite-emits-nothing", "fail on tests_execute, and the gate names suite_executed_nothing rather than a bare zero", (dir) => {
+  goodBase(dir);
+  // A real project with a real build and no test file to run: the only thing wrong with
+  // this tree is that its suite has nothing in it, so the row cannot be explained by a
+  // substance gate rather than by the zero.
+  rmSync(join(dir, "test"), { recursive: true, force: true });
+}, mustFailNaming("tests_execute", "suite_executed_nothing"));
 
 // The CI-shaped case, byte for byte: package.json with no "type", a root-level
 // index.js using ESM syntax, and a build that is just `node --check index.js`.
