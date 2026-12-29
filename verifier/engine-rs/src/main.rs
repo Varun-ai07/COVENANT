@@ -1142,12 +1142,18 @@ fn score(job: &Job) -> Result<Result_, String> {
                 let mut ok = true;
                 let mut detail: Vec<String> = Vec::new();
                 let mut any_events = false;
+                // The exit of the last segment that ran, for the zero-executed name below:
+                // a suite that ran and executed nothing is only readable if the row says
+                // how the run ended, and this arm has one exit per segment.
+                let mut last_exit: Option<i32> = None;
+                let mut segment_refused = false;
                 for segment in &segments {
                     if let Some(why) = &segment.refused {
                         // Named, not counted, and not silently dropped: the row says which
                         // workspace it could not follow and the count comes from the rest.
                         metrics.insert("test_runner_refused".into(), segment.raw.clone().into());
                         detail.push(format!("`{}` -> {}", segment.raw, why));
+                        segment_refused = true;
                         continue;
                     }
                     // A segment that resolved into a workspace runs there: the package's own
@@ -1222,6 +1228,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                             note_home_failure(&run, &mut environment_error, &mut refusals);
                             records.push(record("test", &step.label(), &run));
                             let (ws_executed, ws_failed) = tally_vitest_json(&run.stdout);
+                            last_exit = run.exit;
                             executed += ws_executed;
                             failed_tests += ws_failed;
                             // A vitest JSON report is the count itself, so a segment that
@@ -1313,6 +1320,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                     if tally.cases > 0 || tally.end_seen {
                         any_events = true;
                     }
+                    last_exit = run.exit;
                     executed += tally.executed;
                     failed_tests += tally.failed;
                     if !run.ok {
@@ -1327,6 +1335,22 @@ fn score(job: &Job) -> Result<Result_, String> {
                 metrics.insert("execution_evidence".into(), "pipe".into());
                 metrics.insert("evidence_events".into(), executed.into());
                 let passed = ok && failed_tests == 0 && executed > 0 && any_events;
+                // The zero this arm can produce, named where this arm's count is made.
+                //
+                // The reporter was attached, the runner exited, and no test event arrived:
+                // a tree with no tests in it. That is the shape a hollow tree produces, and
+                // it is a different arm from the summary path below - node runs through this
+                // one - so naming it only on the summary path left the most likely zero
+                // unnamed. It is a judgement, not a refusal: the verifier read the output
+                // and concluded the suite executed nothing, so the name goes in the gate's
+                // detail and never in refusals.
+                if executed == 0 && failed_tests == 0 && !segment_refused && environment_error.is_none() {
+                    detail.push(format!(
+                        "suite_executed_nothing: {} exited {} and executed 0 tests",
+                        plan.family.name(),
+                        last_exit.unwrap_or(-1)
+                    ));
+                }
                 tests_gate = Some(Gate {
         evaluated: true,
                     id: "tests_execute",
@@ -1386,7 +1410,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                     if !t.build_failed.is_empty() {
                         metrics.insert("go_packages_not_built".into(), t.build_failed.join(", ").into());
                     }
-                    let detail = if !t.build_failed.is_empty() {
+                    let mut detail = if !t.build_failed.is_empty() {
                         format!(
                             "{} did not build: {}",
                             t.build_failed.join(", "),
@@ -1406,6 +1430,18 @@ fn score(job: &Job) -> Result<Result_, String> {
                         )
                     };
                     let passed = run.ok && t.failed == 0 && t.build_failed.is_empty() && executed > 0;
+                    // go has its own arm rather than the summary path, so the zero has to be
+                    // named here too: the engine gets it for free because go goes through its
+                    // summary, and the binary cannot, because go's count is made in this block.
+                    // Named, and not measured - no case in the corpus produces a go tree that
+                    // executes nothing without also failing to build, so this arm carries the
+                    // judgement without a row that proves it fired.
+                    if executed == 0 && t.build_failed.is_empty() {
+                        detail.push_str(&format!(
+                            " [suite_executed_nothing: go exited {} and executed 0 tests]",
+                            run.exit.unwrap_or(-1)
+                        ));
+                    }
                     Gate { evaluated: true, id: "tests_execute", passed, weight: weight("tests_execute"), detail }
                 } else {
                     let (ex, fa) = tally(&run.stdout, plan.family);
@@ -1415,16 +1451,33 @@ fn score(job: &Job) -> Result<Result_, String> {
                     // A zero from a suite that could not collect is not a suite that ran
                     // nothing: `test_collection_failed` names it, with the error line,
                     // rather than leaving a zero that reads as a measurement.
-                    if ex == 0 {
-                        if let Some(err) = collection_failure(run.exit, &format!("{}\n{}", run.stdout, run.stderr), plan.family) {
-                            refusals.push(Refusal {
-                                code: "test_collection_failed",
-                                detail: err,
-                                path: None,
-                                line: None,
-                            });
+                    //
+                    // The third cause - a suite that ran and executed nothing - is named in
+                    // the gate's detail below, not in refusals. A refusal is what the
+                    // verifier could not do; this is what it concluded. Putting a verdict in
+                    // the refusals array is a category error and it made the same row differ
+                    // between the two engines, because a verdict is filed where the judgement
+                    // happens and a refusal where the verifier gave up.
+                    let zero_named: Option<String> = if ex == 0 {
+                        match collection_failure(run.exit, &format!("{}\n{}", run.stdout, run.stderr), plan.family) {
+                            Some(err) => {
+                                refusals.push(Refusal {
+                                    code: "test_collection_failed",
+                                    detail: err.clone(),
+                                    path: None,
+                                    line: None,
+                                });
+                                Some(format!("test_collection_failed: {err}"))
+                            }
+                            None => Some(format!(
+                                "suite_executed_nothing: {} exited {} and executed 0 tests",
+                                test.family.name(),
+                                run.exit.unwrap_or(-1)
+                            )),
                         }
-                    }
+                    } else {
+                        None
+                    };
                     // When nothing ran, the exit code alone says nothing: an
                     // interpreter that could not import the runner and a suite that
                     // collected nothing look identical. Quote the last lines the
@@ -1444,7 +1497,15 @@ fn score(job: &Job) -> Result<Result_, String> {
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
-                        detail: format!("{} -> exit {}, {} executed, {} failed{}", test.step.label(), run.exit.unwrap_or(-1), ex, fa, tail),
+                        detail: format!(
+                            "{} -> exit {}, {} executed, {} failed{}{}",
+                            test.step.label(),
+                            run.exit.unwrap_or(-1),
+                            ex,
+                            fa,
+                            zero_named.as_ref().map(|z| format!(" [{z}]")).unwrap_or_default(),
+                            tail
+                        ),
                     }
                 }
             }
@@ -2164,6 +2225,26 @@ enum Family {
     /// `vitest run --reporter=json`, the same rule again.
     VitestJson,
     Other,
+}
+
+impl Family {
+    /// The family's name, spelled the way the engine's plan spells it.
+    ///
+    /// The zero-executed name carries this so a row read from either side says the same
+    /// thing about the same tree; a name that only one engine can produce is a row
+    /// difference waiting to be explained as a disagreement.
+    fn name(self) -> &'static str {
+        match self {
+            Family::NodeTap => "node-tap",
+            Family::Pytest => "pytest",
+            Family::GoJson => "go",
+            Family::Cargo => "cargo",
+            Family::JestJson => "jest",
+            Family::MochaJson => "mocha",
+            Family::VitestJson => "vitest",
+            Family::Other => "other",
+        }
+    }
 }
 
 struct Plan {

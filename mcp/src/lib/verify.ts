@@ -1561,6 +1561,15 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           // A zero from a suite that could not collect is not a suite that ran nothing.
           const collectErr = ran ? null : collectionFailure(run.exitCode, `${run.stdout}\n${run.stderr}`, plan.family);
           if (collectErr) ruleRefusals.push({ code: "test_collection_failed", detail: collectErr });
+          // The third cause, named rather than left as the fallback - and named in the
+          // gate's reason, not in refusals. A refusal is what the verifier could not do;
+          // this is what it concluded. Putting a verdict in the refusals array is a
+          // category error, and it made the row differ between the engines four ways,
+          // because a verdict is filed where the judgement happens and a refusal where the
+          // verifier gave up, and those are different places by design.
+          const zeroReason = !collectErr && !ran
+            ? `suite_executed_nothing: ${plan.family} exited ${run.exitCode} and executed 0 tests${failedTests > 0 ? `, ${failedTests} failed` : ""}`
+            : null;
           tests = {
             id: "tests_execute",
             passed,
@@ -1570,8 +1579,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
               ? undefined
               : collectErr
                 ? `test_collection_failed: ${collectErr}`
-                : !ran
-                  ? "the runner reported zero executed tests"
+                : zeroReason
+                  ? zeroReason
                   : failedTests > 0
                     ? `${failedTests} executed tests failed`
                     : firstFailure(testOutput) || "the test command did not exit 0",
@@ -1599,10 +1608,16 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         if (plan.family === "go") metrics.go_test_events = executed;
         const ran = executed > 0;
         const passed = run.ok && !run.timedOut && failedTests === 0 && ran;
-        // Same distinction on the summary path: a script that delegates still has to
-        // say why it executed nothing.
+        // Same distinction on the summary path: a script that delegates still has to say
+        // why it executed nothing. The naming goes in the gate's reason and nowhere else -
+        // a verdict is not a refusal. Every family here has a tally, so an unreadable
+        // reporter does not reach this branch; a tree with no recognised runner is refused
+        // earlier, at the plan stage, as test_command_refused.
         const collectErr = ran ? null : collectionFailure(run.exitCode, testOutput, plan.family);
         if (collectErr) ruleRefusals.push({ code: "test_collection_failed", detail: collectErr });
+        const zeroReasonSummary = !collectErr && !ran
+          ? `suite_executed_nothing: ${plan.family} exited ${run.exitCode} and executed 0 tests${failedTests > 0 ? `, ${failedTests} failed` : ""}`
+          : null;
         tests = {
           id: "tests_execute",
           passed,
@@ -1612,8 +1627,8 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             ? undefined
             : collectErr
               ? `test_collection_failed: ${collectErr}`
-              : !ran
-                ? "the test command exited without running a single test"
+              : zeroReasonSummary
+                ? zeroReasonSummary
                 : failedTests > 0
                   ? `${failedTests} executed tests failed`
                   : firstFailure(testOutput) || "the test command did not exit 0",
@@ -4322,18 +4337,41 @@ function readEvidenceDeclaration(dir: string): EvidenceDeclaration | null {
   return parsed.ok ? parsed.declaration : null;
 }
 
+/**
+ * The reporters this engine can read, as a table rather than as a comment beside an
+ * if-chain.
+ *
+ * These were implicit in the branches of reporterFor, which made a new runner a guess
+ * rather than a visible addition, and made a difference between this engine and the
+ * binary read as a row disagreement rather than as one of them not knowing a runner.
+ * The table is what reporterFor reads now: a family that is not on it gets no reporter,
+ * and its output would land as zero executed, which is a measurement-shaped absence.
+ *
+ * `shape` is the test the project's own script has to pass before its output can be
+ * read as this reporter's: a script that wraps the runner in something else keeps the
+ * stdout path. pytest has none - the family is the runner - which is why its entry has
+ * no shape and every pytest tree is read from junit xml.
+ *
+ * When a runner is added here it is added in the binary too, in the same commit.
+ */
+const RECOGNISED_REPORTERS: { family: string; reporter: string; kind: ReporterKind; shape?: RegExp }[] = [
+  { family: "pytest", reporter: "junit xml", kind: "pytest-junit" },
+  { family: "node-tap", reporter: "tap", kind: "node-tap", shape: /^--test\b/ },
+  { family: "vitest", reporter: "vitest-json", kind: "vitest-json", shape: /^(?:npx\s+(?:--no-install\s+)?)?vitest\b/ },
+  { family: "jest", reporter: "jest-json", kind: "jest-json", shape: /^(?:npx\s+(?:--no-install\s+)?)?jest\b/ },
+  { family: "mocha", reporter: "mocha-json", kind: "mocha-json", shape: /^(?:npx\s+(?:--no-install\s+)?)?mocha\b/ },
+];
+
 function reporterFor(plan: Plan): ReporterKind | null {
+  const entry = RECOGNISED_REPORTERS.find((r) => r.family === plan.family);
+  if (!entry) return null;
+  if (!entry.shape) return entry.kind;
   const script = plan.testScript?.trim() ?? "";
   const first = script.split(/&&|;|\|\|/)[0].trim();
-  if (plan.family === "pytest") return "pytest-junit";
   // The runner may sit behind a runtime and its loader flags: `node --import tsx
   // --test` is Node's test runner with a TypeScript loader, and its output is TAP.
   const rest = runnerTokens(first).join(" ");
-  if (plan.family === "node-tap" && /^--test\b/.test(rest)) return "node-tap";
-  if (plan.family === "vitest" && /^(?:npx\s+(?:--no-install\s+)?)?vitest\b/.test(rest)) return "vitest-json";
-  if (plan.family === "jest" && /^(?:npx\s+(?:--no-install\s+)?)?jest\b/.test(rest)) return "jest-json";
-  if (plan.family === "mocha" && /^(?:npx\s+(?:--no-install\s+)?)?mocha\b/.test(rest)) return "mocha-json";
-  return null;
+  return entry.shape.test(rest) ? entry.kind : null;
 }
 
 /**
