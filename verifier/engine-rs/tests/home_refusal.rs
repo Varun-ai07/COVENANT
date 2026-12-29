@@ -49,11 +49,12 @@ fn a_host_that_cannot_make_a_temp_path_refuses_the_run_and_not_the_tree() {
     // Which code depends on how far the run gets: a cargo tree's cache check is part of
     // the plan and refuses first, so the code here is the cache's. What matters for this
     // test is that the row is a refusal with a code at all, not an uncoded inconclusive.
-    // The path, not only the band: the sentence names the binary's own cache directory, so a
-    // refusal that named some other path - or no path - would not pass. The temp root here is
-    // /dev/null/nope, so the scheme is what is asserted, not /tmp.
+    // The path, not only the band: the sentence names the cache directory this binary uses,
+    // which is the root shared with the TypeScript engine, so a refusal that named some other
+    // path - or no path - would not pass. The temp root here is /dev/null/nope, so the scheme
+    // is what is asserted, not /tmp.
     assert!(
-        text.contains("/covenant-cargo"),
+        text.contains("/covenant-verify-cache/cargo"),
         "the sentence names the cache this binary uses: {text}"
     );
     assert!(
