@@ -26,13 +26,24 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const SCRIPT = join(ROOT, "verifier", "conformance", "corpus-compare.mjs");
 /**
- * The row schema the script writes today. A fixture that claims a row from an older
- * schema is not replayed, which is the point of versioning it - a row recorded before a
- * compared field existed is not evidence about the comparison that has it. So this
- * fixture tracks the current version, and bumping the schema means changing this line,
- * deliberately, rather than leaving a test that replays rows the gate would re-measure.
+ * The row schema the script writes, read from the script.
+ *
+ * Not a number copied here. The script replays a row only when `row.schema === ROW_SCHEMA`,
+ * so the value a fixture has to seed is the script's, and a copy of it goes stale on every
+ * bump - and the red that follows is about the fixture rather than about the replay rule
+ * the fixture exists to check. The script is the only place the number lives.
  */
-const CURRENT_SCHEMA = 4;
+const ROW_SCHEMA = Number(/^const ROW_SCHEMA = (\d+);$/m.exec(readFileSync(SCRIPT, "utf-8"))?.[1]);
+assert.ok(Number.isInteger(ROW_SCHEMA), "the row schema is read from corpus-compare.mjs");
+/**
+ * One below it, for the fixture that has to be measured again.
+ *
+ * A row from an older schema is not replayed - that is what versioning it is for - so the
+ * older row is expressed as a relationship rather than by leaving the field off. A fixture
+ * that omits `schema` relies on absence, and nothing in it says which value it is supposed
+ * to be missing: it would go on passing if the reason for the absence changed.
+ */
+const OLDER_SCHEMA = ROW_SCHEMA - 1;
 
 function run(home: string, args: string[]): string {
   return execFileSync("node", [SCRIPT, ...args], {
@@ -51,7 +62,7 @@ test("a replayed row says when it was recorded and at which commit", () => {
     writeFileSync(
       join(work, "corpus-compare.jsonl"),
       JSON.stringify({
-        schema: CURRENT_SCHEMA,
+        schema: ROW_SCHEMA,
         case: "c-public-surface-unread",
         same: false,
         engine: { score: 30, band: "fail", failed: ["code_substance", "test_substance"] },
@@ -77,7 +88,7 @@ test("--fresh measures the case again and says every row is from this run", () =
     writeFileSync(
       join(work, "corpus-compare.jsonl"),
       JSON.stringify({
-        schema: CURRENT_SCHEMA,
+        schema: ROW_SCHEMA,
         case: "c-public-surface-unread",
         same: false,
         engine: { score: 30, band: "fail", failed: ["code_substance"] },
@@ -119,7 +130,7 @@ test("a replayed row with no recorded commit says so, not \"a different commit\"
     writeFileSync(
       join(work, "corpus-compare.jsonl"),
       JSON.stringify({
-        schema: CURRENT_SCHEMA,
+        schema: ROW_SCHEMA,
         case: "c-public-surface-unread",
         same: false,
         engine: { score: 30, band: "fail", failed: [] },
@@ -147,6 +158,7 @@ test("a row recorded before the row schema carried a reason is measured again", 
     writeFileSync(
       join(work, "corpus-compare.jsonl"),
       JSON.stringify({
+        schema: OLDER_SCHEMA,
         case: "c-public-surface-unread",
         same: true,
         engine: { score: 45, band: "inconclusive", failed: [] },
