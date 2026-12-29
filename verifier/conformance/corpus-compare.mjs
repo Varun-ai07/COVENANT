@@ -22,7 +22,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -42,6 +42,23 @@ mkdirSync(WORK, { recursive: true });
 const OUT = join(WORK, "corpus-compare.jsonl");
 
 /**
+ * The cache root both engines share, and the clearing.
+ *
+ * npm, pip, go, cargo and the wheelhouse all write under one directory in the host's temp
+ * dir, and both engines point at it. Score one side and then the other and the second side
+ * inherits the first's warm caches: an install that fails cold can pass warm, and a row
+ * measured that way says nothing about the tree, because the tree did not fetch anything
+ * the second time. That is an ordering dependence in the harness, not a property of either
+ * engine, and it is invisible in a row: both sides read the same tree and neither says what
+ * state the cache was in.
+ *
+ * So each side starts cold. The cost is real - an install case fetches twice instead of
+ * once - and the row carries it in seconds rather than leaving it to be guessed at.
+ */
+const CACHE_ROOT = join(tmpdir(), "covenant-verify-cache");
+const coldStart = () => rmSync(CACHE_ROOT, { recursive: true, force: true });
+
+/**
  * What a row is allowed to claim, versioned.
  *
  * `same` compares what this number says it compares. A row recorded under an older
@@ -53,7 +70,12 @@ const OUT = join(WORK, "corpus-compare.jsonl");
 // 4: a row now says whether it was compared at all. A row recorded under 3 has no
 // `compared` field and would be reused as compared - which is exactly the go-gin row this
 // change exists to reclassify - so the version moves and every older row is measured again.
-const ROW_SCHEMA = 4;
+//
+// 5: each side now starts from a cold cache root, and the row carries what that cost. A
+// row recorded under 4 was measured with the shared cache root in whatever state the other
+// side left it, so replaying it would report agreement measured under conditions this run
+// no longer uses - the same trap as the schema-3 row that replayed as compared.
+const ROW_SCHEMA = 5;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -172,6 +194,9 @@ for (const id of cases) {
   try {
     CORPUS.materialiseCase(id, tree);
     CORPUS.materialiseCase(id, binTree);
+    // Cold before the first side, so neither side can be reading the other's warm cache.
+    coldStart();
+    const engineStart = Date.now();
     // The case says which mode it is scored in, and the row carries it: a tree measured
     // without installing is a different question from one measured with its dependencies,
     // and reading the first as the second is how a workspace chain went unmeasured for a
@@ -195,6 +220,7 @@ for (const id of cases) {
       // had no namespace.
       refusalCodes: [r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)].filter(Boolean),
       why: firstFailedDetail(r.gates),
+      seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
@@ -203,6 +229,8 @@ for (const id of cases) {
   const out = join(WORK, `${id}.json`);
   rmSync(out, { force: true });
   try {
+    coldStart();
+    const binStart = Date.now();
     execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe" });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
@@ -215,6 +243,7 @@ for (const id of cases) {
       noticeCodes: (got.notices ?? []).map((n) => n && n.code).filter(Boolean),
       refusalCodes: (got.refusals ?? []).map((x) => x.code).filter(Boolean),
       why: firstFailedDetail(got.gates),
+      seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
@@ -251,7 +280,7 @@ for (const id of cases) {
       // a build diagnostic and a refusal reason are different questions about the same row,
       // and either one alone lets a row agree on one and disagree on the other.
       engineRow.reason === binRow.reason;
-  const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -271,7 +300,13 @@ for (const r of rows) {
       ? `ERR ${x.error.slice(0, 40)}`
       : `${x.score}/${x.band} [${x.failed.join(",")}]${x.reason ? ` ${x.reason}` : " -"}${x.notices ? ` +${x.notices}` : ""}`;
   const status = r.compared === false ? "NOT CMP" : r.same ? "MATCH" : "DIFF";
-  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}`);
+  // The wall clock is the price of the cold cache, printed beside the row it was paid on.
+  // An install case fetches twice now, and a reader who cannot see that cost will read it
+  // as a regression the first time the job gets slower.
+  const clock = r.engine?.seconds != null || r.binary?.seconds != null
+    ? ` (engine ${r.engine?.seconds ?? "?"}s / binary ${r.binary?.seconds ?? "?"}s)`
+    : "";
+  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${clock}`);
   // A DIFF, or a row where either side refused, prints why in each side's own words.
   // A row that only says "build failed" cannot be diagnosed from the table.
   const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");
