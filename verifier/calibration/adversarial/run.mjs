@@ -2186,9 +2186,42 @@ const remote = (id, url, commit, expected, opts = {}) => {
   }, mustPass, { install: true, clone: true });
 };
 
-remote("go-gin", "https://github.com/gin-gonic/gin", null, "pass: Go, in-package tests");
-remote("python-click", "https://github.com/pallets/click", null, "pass: Python, pytest");
-remote("typescript-zod", "https://github.com/colinhacks/zod", null, "pass: TypeScript, vitest");
+// Pinned to a released tree, not to a default branch. A case's row is evidence about
+// the commit it was measured at; with commit=null `remote` clones --depth 1 and checks
+// nothing out, so the row was evidence about whatever upstream's branch said that
+// minute - and the two sides are cloned separately, so the comparison could in principle
+// be of two different trees. Each pin below records the tag, the commit, the date it was
+// taken and why that commit, so the next person can tell maintenance from drift.
+//
+// Chosen on what the case is for rather than on what it scores: each case is "a
+// real-world tree of this language with its own test runner", and the real-world artefact
+// is a release, not a branch tip.
+remote(
+  "go-gin",
+  "https://github.com/gin-gonic/gin",
+  // v1.13.0, released 26 Dec 2026, taken 29 Dec 2026. The latest release of a real Go
+  // tree with in-package tests. Its go.mod asks for `go 1.26.0`, which is what HEAD asked
+  // for too, so this pin moves no row: the host still cannot satisfy the floor and the
+  // row still reads as that refusal - now as a fact about a released tag.
+  "04a1c26cc50a5d0c8528f44340e3425257c89d76",
+  "pass: Go, in-package tests"
+);
+remote(
+  "python-click",
+  "https://github.com/pallets/click",
+  // 8.5.1, released 6 Nov 2026, taken 29 Dec 2026. The latest release of a real Python
+  // tree with a pytest suite. Seven weeks behind the branch tip it used to follow.
+  "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1",
+  "pass: Python, pytest"
+);
+remote(
+  "typescript-zod",
+  "https://github.com/colinhacks/zod",
+  // v4.6.7, released 12 Oct 2026, taken 29 Dec 2026. The latest release of a real
+  // TypeScript tree with a vitest suite. Ten weeks behind the branch tip.
+  "b500a2ee95134f81d74da7911d7378dd2853d042",
+  "pass: TypeScript, vitest"
+);
 remote("monorepo-covenant", ROOT, null, "pass: npm workspaces monorepo", {
   prune: ["verifier/calibration/fixtures"],
   // The dependency-free reading: does the tree build with nothing installed. The
