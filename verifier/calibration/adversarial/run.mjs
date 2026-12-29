@@ -2444,7 +2444,35 @@ add(
  * comparison imports it from here rather than keeping its own copy.
  */
 export function installModeCases() {
-  return new Set(["monorepo-covenant-installed"]);
+  return new Set([
+    "monorepo-covenant-installed",
+    // First batch of the cases that declare install: true and have never been given
+    // their dependencies. Six, chosen so every row that moves can be attributed to a
+    // case rather than to the batch:
+    //
+    //   python-click, python-src-layout, skipped-tests-pytest   pip
+    //   typescript-zod, postinstall-runs-on-install             npm
+    //   rust-with-dependency                                    cargo
+    //
+    // All three halves of the shared cache root are exercised, because the ordering
+    // dependence the clearing removes can differ per half and a cargo-only defect would
+    // otherwise sit unmeasured until a later batch against a different main.
+    //
+    // What each row is expected to do is written here so the reading is checked against
+    // it rather than explained by it: the four that read 45/inconclusive with
+    // dependencies_unavailable should leave that band for a real score on both sides;
+    // postinstall-runs-on-install reads 88/pass today, so it either holds - and then the
+    // case does not need its dependencies and its declaration is wrong - or it drops, and
+    // the 88 was a green about a tree that never installed. The invariant that must not
+    // move is `same`: if one side installs and the other does not, both sides are no
+    // longer measuring the same tree and the row is a harness finding, not a case result.
+    "python-click",
+    "python-src-layout",
+    "skipped-tests-pytest",
+    "typescript-zod",
+    "postinstall-runs-on-install",
+    "rust-with-dependency",
+  ]);
 }
 
 /** Every case, in the order the matrix runs them. */
