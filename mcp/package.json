@@ -18,7 +18,7 @@
     "dev:http": "tsx src/index.ts --http",
     "postinstall": "node dist/postinstall.js || echo 'COVENANT MCP Server installed. Run: npx covenant add'",
     "test": "node --test --test-force-exit",
-    "pretest": "npm run build",
+    "pretest": "npm run build && node scripts/assert-tests-built.mjs",
     "verify:self-verdict": "tsx ../verifier/live/self-verdict-refusal.ts"
   },
   "dependencies": {
