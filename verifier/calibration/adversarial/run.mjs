@@ -91,6 +91,25 @@ const mustFail = (gate) => (result) => {
   return { ok: true, note: summarise(result) };
 };
 
+/**
+ * Fail on the named gate, and the row has to say the suite could not collect.
+ *
+ * A collection error and a suite that ran and executed nothing both arrive as zero
+ * executed tests. This asserts the first by name, because "not zero" would pass on a
+ * fail band and the whole point is that a collection error is neither a pass nor a
+ * suite that ran nothing.
+ */
+const mustFailOnCollection = (gate) => (result) => {
+  const base = mustFail(gate)(result);
+  if (!base.ok) return base;
+  const refusals = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])];
+  const named = refusals.some((r) => r && r.code === "test_collection_failed");
+  if (!named) {
+    return { ok: false, note: `${base.note}; no test_collection_failed refusal (got ${refusals.map((r) => r && r.code).join(",") || "none"})` };
+  }
+  return { ok: true, note: `${base.note}; test_collection_failed` };
+};
+
 /** fail on the named gate, and the build output has to hold a compiler diagnostic. */
 const mustFailWithCompilerDiagnostic = (gate) => (result) => {
   const base = mustFail(gate)(result);
@@ -1918,6 +1937,28 @@ add("review3", "skipped-tests-pytest", "fail on tests_execute: an all-skipped py
   });
 }, mustFail("tests_execute"), { install: true });
 
+// A suite that cannot collect. The test file imports a module nothing installs, so
+// pytest interrupts collection and executes nothing - which used to read as a suite
+// that ran and executed no tests, the same sentence as a genuinely empty suite. The
+// missing import is chosen over a missing plugin deliberately: a plugin could be read
+// as a dependency the verifier failed to install, and this case is about what the row
+// says, not about the installer.
+add("review3", "collection-fails", "fail on tests_execute, and the row names test_collection_failed rather than a bare zero", (dir) => {
+  tree(dir, {
+    "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',
+    "demo.py": Array.from({ length: 30 }, (_, i) => `def fn${i}(a, b):\n    return a + b * ${i}`).join("\n\n"),
+    "tests/test_demo.py": [
+      "import a_module_this_tree_never_installs",
+      "from demo import fn1",
+      "",
+      "def test_one():",
+      "    assert fn1(1, 2) == 3",
+      "",
+    ].join("\n"),
+    "README.md": "# case\n\nA python project whose test file imports a module nothing installs.\n",
+  });
+}, mustFailOnCollection("tests_execute"), { install: true });
+
 // The CI-shaped case, byte for byte: package.json with no "type", a root-level
 // index.js using ESM syntax, and a build that is just `node --check index.js`.
 // This failed in CI on Node 20 while passing locally on Node 22, because the
@@ -2466,6 +2507,7 @@ export function installModeCases() {
     // the 88 was a green about a tree that never installed. The invariant that must not
     // move is `same`: if one side installs and the other does not, both sides are no
     // longer measuring the same tree and the row is a harness finding, not a case result.
+    "collection-fails",
     "python-click",
     "python-src-layout",
     "skipped-tests-pytest",
