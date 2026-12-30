@@ -490,6 +490,58 @@
         "find": "  if (tally.cases.length === 0) {",
         "replace": "  if (tally.cases.length === 0 && false) {"
       }
+    },
+    {
+      "id": "G35",
+      "code": "recognised_test_runner",
+      "name": "A declared test command must be a runner the verifier can read, and its tests must run through the pipe",
+      "stops": "a tree that names a runner and never runs one, or a command the verifier cannot prove",
+      "observable": true,
+      "cases": [
+        "adv:runner/runner-node-import-tsx",
+        "adv:runner/runner-tsx-test",
+        "adv:runner/runner-chained-test-files",
+        "adv:runner/runner-chained-summary-still-refused"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function startsWithRunner(script: string): boolean {",
+        "replace": "function startsWithRunner(script: string): boolean {\n  return false;"
+      }
+    },
+    {
+      "id": "G36",
+      "code": "install_script_outcome",
+      "name": "A lifecycle script that tries the network is recorded as attempted egress, and a non-network failure is not",
+      "stops": "an install script reaching for the network being called a plain failure, or a plain failure being called egress",
+      "observable": true,
+      "cases": [
+        "adv:network/install-script-no-network",
+        "adv:network/install-script-egress",
+        "adv:network/install-script-fails-other"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "          if (egress.length === 0) return;",
+        "replace": "          if (true) return;"
+      }
+    },
+    {
+      "id": "G37",
+      "code": "reporter_through_pipe",
+      "name": "A runner the verifier points at its own reporter still proves its tests on the pipe",
+      "stops": "a suite read from a report file instead of from events the tree cannot rewrite",
+      "observable": true,
+      "cases": [
+        "adv:frontA/jest-through-pipe",
+        "adv:frontA/mocha-through-pipe",
+        "adv:frontA/conftest-rewrites-report"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "  { family: \"jest\", reporter: \"jest-json\", kind: \"jest-json\", shape: /^(?:npx\\s+(?:--no-install\\s+)?)?jest\\b/ },",
+        "replace": "  { family: \"jest\", reporter: \"mocha-json\", kind: \"mocha-json\", shape: /^(?:npx\\s+(?:--no-install\\s+)?)?jest\\b/ },"
+      }
     }
   ]
 }

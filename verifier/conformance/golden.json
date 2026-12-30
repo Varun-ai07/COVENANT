@@ -374,6 +374,75 @@
         "tests_execute",
         "assertions"
       ]
+    },
+    "adv:runner/runner-node-import-tsx": {
+      "score": 89,
+      "band": "pass",
+      "failedGates": []
+    },
+    "adv:runner/runner-tsx-test": {
+      "score": 89,
+      "band": "pass",
+      "failedGates": []
+    },
+    "adv:runner/runner-chained-test-files": {
+      "score": 89,
+      "band": "pass",
+      "failedGates": []
+    },
+    "adv:runner/runner-chained-summary-still-refused": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:network/install-script-no-network": {
+      "score": 24,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:network/install-script-egress": {
+      "score": 24,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:network/install-script-fails-other": {
+      "score": 24,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:frontA/jest-through-pipe": {
+      "score": 28,
+      "band": "fail",
+      "failedGates": []
+    },
+    "adv:frontA/mocha-through-pipe": {
+      "score": 28,
+      "band": "fail",
+      "failedGates": []
+    },
+    "adv:frontA/conftest-rewrites-report": {
+      "score": 16,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions",
+        "code_substance"
+      ]
     }
   }
 }
