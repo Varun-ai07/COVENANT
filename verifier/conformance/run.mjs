@@ -26,7 +26,7 @@
  * The engine is read from mcp/dist unless --engine-dir points somewhere else.
  * Nothing here writes to the engine, the corpus or the fixtures.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -136,26 +136,55 @@ function parseActual(actual) {
 
 // ─── the adversarial matrix ─────────────────────────────────
 
-function runAdversarial() {
+/**
+ * Run independent cases with a bounded pool.
+ *
+ * Every case builds its own tree, scores it and throws it away, so no case needs another to
+ * finish first. The step spent 4.3 seconds per case in setup running them one at a time; the
+ * pool is what turns that into a quarter of a minute instead of four. The pool is bounded
+ * because each case can install and compile, and the host has a fixed number of cores.
+ *
+ * Results come back in input order, so the report reads the same as it always did and a
+ * golden comparison cannot be reordered by scheduling.
+ */
+async function pooled(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+/** How many cases run at once. Overridable so a smaller host can ask for less. */
+const JOBS = Math.max(1, Number(process.env.COVENANT_CONFORMANCE_JOBS ?? 8));
+
+async function runAdversarial() {
   if (!advGroups.length) return [];
   const slow = guards.some((g) => g.slow && g.cases.some((c) => c.startsWith("adv:")));
-  const rows = [];
-  for (const group of advGroups) {
+  // One process per group, and the groups are independent of each other for the same
+  // reason the cases are.
+  const perGroup = await pooled(advGroups, JOBS, (group) => new Promise((resolve, reject) => {
     const args = ["--import", join(HERE, "redirect.mjs"), ADVERSARIAL, "--group", group, "--json"];
     if (slow) args.push("--slow");
-    // The corpus exits 1 when a case misbehaves, which is a result, not a crash.
-    let out;
-    try {
-      out = execFileSync(process.execPath, args, {
-        encoding: "utf-8",
-        maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, COVENANT_ENGINE_DIR: engineDir, PRIVATE_KEY: canary, API_KEY: canary },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (e) {
-      if (typeof e.stdout === "string" && e.stdout.trim().startsWith("{")) out = e.stdout;
-      else throw e;
-    }
+    execFile(process.execPath, args, {
+      encoding: "utf-8",
+      maxBuffer: 64 * 1024 * 1024,
+      env: { ...process.env, COVENANT_ENGINE_DIR: engineDir, PRIVATE_KEY: canary, API_KEY: canary },
+    }, (err, stdout) => {
+      // The corpus exits 1 when a case misbehaves, which is a result, not a crash.
+      if (!err) return resolve(stdout);
+      if (typeof stdout === "string" && stdout.trim().startsWith("{")) return resolve(stdout);
+      reject(err);
+    });
+  }));
+  const rows = [];
+  for (const out of perGroup) {
     const parsed = JSON.parse(out);
     for (const c of parsed.cases) {
       if (!advCases.includes(`${c.group}/${c.id}`)) continue;
@@ -579,19 +608,16 @@ async function runLocal() {
   if (!localCases.length) return [];
   const verifyPath = pathToFileURL(join(engineDir, "lib", "verify.js")).href + `?run=${Date.now()}`;
   const engine = await import(verifyPath);
-  const rows = [];
-  for (const id of localCases) {
-    const fn = LOCAL[id];
-    if (!fn) throw new Error(`no local case named ${id}`);
+  for (const id of localCases) if (!LOCAL[id]) throw new Error(`no local case named ${id}`);
+  return pooled(localCases, JOBS, async (id) => {
     const started = Date.now();
     try {
-      const r = await fn(engine);
-      rows.push({ case: `local:${id}`, ...r, ms: Date.now() - started });
+      const r = await LOCAL[id](engine);
+      return { case: `local:${id}`, ...r, ms: Date.now() - started };
     } catch (e) {
-      rows.push({ case: `local:${id}`, ok: false, band: null, score: null, failedGates: [], note: `threw: ${e.message}`, ms: Date.now() - started });
+      return { case: `local:${id}`, ok: false, band: null, score: null, failedGates: [], note: `threw: ${e.message}`, ms: Date.now() - started };
     }
-  }
-  return rows;
+  });
 }
 
 // ─── run ────────────────────────────────────────────────────
@@ -602,8 +628,7 @@ if (!existsSync(join(engineDir, "lib", "verify.js"))) {
 }
 mkdirSync(WORK, { recursive: true });
 
-const advRows = runAdversarial();
-const localRows = await runLocal();
+const [advRows, localRows] = await Promise.all([runAdversarial(), runLocal()]);
 const rows = [...advRows, ...localRows];
 const byCase = new Map(rows.map((r) => [r.case, r]));
 

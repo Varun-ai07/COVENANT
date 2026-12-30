@@ -3378,7 +3378,14 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   const buildDeps = ["setuptools", "wheel", ...buildDeclared.names];
   // Wheels are fetched where the network is, then installed where it is not: the
   // second step is the one that can run a package's build backend.
-  const wheelCache = ensureCacheDir("wheels");
+  // One wheelhouse per tree, not one per host.
+  //
+  // The download writes wheels straight into this directory and the install step then
+  // installs from it with the network closed, so two trees scoring at the same time in one
+  // wheelhouse is a race we never had to survive: a half-written .whl would fail the second
+  // tree's install and be attributed to that tree. The cache that is worth sharing is pip's
+  // own (PIP_CACHE_DIR), which stays shared; the download destination is not.
+  const wheelCache = ensureCacheDir(join("wheels", createHash("sha1").update(dir).digest("hex").slice(0, 12)));
   if (wheelCache.failure) return cacheUnavailablePlan("python", wheelCache.failure);
   const wheelhouse = wheelCache.dir;
   const install: Command[] = allowInstall
