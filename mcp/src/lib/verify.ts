@@ -3378,7 +3378,14 @@ async function pythonPlan(dir: string, allowInstall: boolean): Promise<Plan> {
   const buildDeps = ["setuptools", "wheel", ...buildDeclared.names];
   // Wheels are fetched where the network is, then installed where it is not: the
   // second step is the one that can run a package's build backend.
-  const wheelCache = ensureCacheDir("wheels");
+  // One wheelhouse per tree, not one per host.
+  //
+  // The download writes wheels straight into this directory and the install step then
+  // installs from it with the network closed, so two trees scoring at the same time in one
+  // wheelhouse is a race we never had to survive: a half-written .whl would fail the second
+  // tree's install and be attributed to that tree. The cache that is worth sharing is pip's
+  // own (PIP_CACHE_DIR), which stays shared; the download destination is not.
+  const wheelCache = ensureCacheDir(join("wheels", createHash("sha1").update(dir).digest("hex").slice(0, 12)));
   if (wheelCache.failure) return cacheUnavailablePlan("python", wheelCache.failure);
   const wheelhouse = wheelCache.dir;
   const install: Command[] = allowInstall
@@ -4438,6 +4445,18 @@ function reporterFor(plan: Plan): ReporterKind | null {
  */
 const TOOLCHAIN_DIR = join(tmpdir(), "covenant-verifier-toolchain");
 let toolchainReady: string | null | undefined;
+/**
+ * The install itself, memoised as a promise rather than as a result.
+ *
+ * Cases now run several at a time, so two of them can reach the toolchain before either has
+ * finished installing it. Memoising the result let both of them see "not installed yet" and
+ * run npm install into the same directory at once - the same shape as the corpus work
+ * directory, one layer in. Memoising the promise makes the second caller wait for the first.
+ *
+ * This is within a process. Two processes on one host still race on the directory, which is
+ * the cross-process half and belongs with the cache-root item rather than here.
+ */
+let toolchainInstall: Promise<string | null> | null = null;
 let toolchainBaseline: string | null = null;
 
 /**
@@ -4469,6 +4488,13 @@ function toolchainIntact(): boolean {
 }
 
 async function ensureToolchain(): Promise<string | null> {
+  if (toolchainReady !== undefined) return toolchainReady;
+  if (toolchainInstall) return toolchainInstall;
+  toolchainInstall = installToolchain();
+  return toolchainInstall;
+}
+
+async function installToolchain(): Promise<string | null> {
   if (toolchainReady !== undefined) return toolchainReady;
   const bin = (name: string) => join(TOOLCHAIN_DIR, "node_modules", ".bin", name);
   if (existsSync(bin("vitest")) && existsSync(bin("jest")) && existsSync(bin("mocha"))) {

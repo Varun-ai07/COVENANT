@@ -22,7 +22,15 @@ import { tmpdir } from "node:os";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..", "..");
 const FIXTURES = resolve(ROOT, "verifier", "calibration", "fixtures");
-const WORK = join(process.env.TMPDIR || "/tmp", "covenant-adversarial");
+// One work directory per process, not one per host.
+//
+// The harness used to own a fixed path and clear it on the way in, which was fine while
+// every group ran one at a time. The conformance harness now spawns groups concurrently,
+// and two processes clearing one directory collide: the first run under the pool died with
+// `ENOTEMPTY: directory not empty, rmdir '/tmp/covenant-adversarial'` as one group deleted
+// the tree another was scoring. The path is per process now, so two groups cannot see each
+// other's trees at all - and a stale directory from a killed run cannot poison the next.
+const WORK = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "covenant-adversarial-"));
 const MARKERS = join(WORK, "markers");
 
 const args = process.argv.slice(2);
