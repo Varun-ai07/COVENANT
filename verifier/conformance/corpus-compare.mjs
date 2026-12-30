@@ -75,7 +75,13 @@ const coldStart = () => rmSync(CACHE_ROOT, { recursive: true, force: true });
 // row recorded under 4 was measured with the shared cache root in whatever state the other
 // side left it, so replaying it would report agreement measured under conditions this run
 // no longer uses - the same trap as the schema-3 row that replayed as compared.
-const ROW_SCHEMA = 5;
+//
+// 6: the row records the family each side's plan chose. It is not part of `same`, because
+// the plans disagree on 36 of 97 trees and a gate that is red on purpose for a third of the
+// corpus is a gate people learn to ignore. The divergence is stated in the summary on every
+// run instead, green or red, so a MATCH cannot be read as "the plans agree". A row recorded
+// under 5 carries no family at all and would under-count that summary, so the version moves.
+const ROW_SCHEMA = 6;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -220,6 +226,9 @@ for (const id of cases) {
       // had no namespace.
       refusalCodes: [r.refusalCode, ...(r.refusals ?? []).map((x) => x.code)].filter(Boolean),
       why: firstFailedDetail(r.gates),
+      // What this side's plan decided the tree is. Not defaulted to a family: a run that
+      // never planned a test command has no family, and "unrecorded" is the honest value.
+      family: String(r.metrics?.plan_family ?? "unrecorded"),
       seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
@@ -243,6 +252,7 @@ for (const id of cases) {
       noticeCodes: (got.notices ?? []).map((n) => n && n.code).filter(Boolean),
       refusalCodes: (got.refusals ?? []).map((x) => x.code).filter(Boolean),
       why: firstFailedDetail(got.gates),
+      family: String(got.metrics?.plan_family ?? "unrecorded"),
       seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
@@ -306,7 +316,12 @@ for (const r of rows) {
   const clock = r.engine?.seconds != null || r.binary?.seconds != null
     ? ` (engine ${r.engine?.seconds ?? "?"}s / binary ${r.binary?.seconds ?? "?"}s)`
     : "";
-  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${clock}`);
+  // Only when the plans disagree: printing the family on every row would bury the rows where
+  // it is the reason the row is not a MATCH.
+  const family = r.engine?.family && r.binary?.family && r.engine.family !== r.binary.family
+    ? ` family ${r.engine.family}/${r.binary.family}`
+    : "";
+  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${family}${clock}`);
   // A DIFF, or a row where either side refused, prints why in each side's own words.
   // A row that only says "build failed" cannot be diagnosed from the table.
   const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");
@@ -327,6 +342,34 @@ const replayedUnknown = replayed.filter((r) => !r.head);
 const replayedOther = replayed.filter((r) => r.head && r.head !== head);
 console.log("");
 console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${rows.length} cases)`);
+// What the two plans decided, stated on every run and never folded into the match count.
+//
+// A green here means the scores agree. It has never meant the two engines read the tree the
+// same way, and until this line existed nothing said so: the plans classify 36 of 97 trees
+// differently, and a reader of "97 MATCH" would reasonably have concluded otherwise. The
+// line is printed whether the gate passes or fails, because the number it reports is not a
+// verdict about the change - it is a standing fact about the two engines.
+{
+  const pairs = new Map();
+  for (const r of rows) {
+    if (r.compared === false) continue;
+    // A row where either side errored has no plan to compare, and counting it as agreement
+    // is the vacuous pass this line exists to prevent.
+    if (r.engine?.error || r.binary?.error) continue;
+    const e = r.engine?.family ?? "unrecorded";
+    const b = r.binary?.family ?? "unrecorded";
+    if (e === b) continue;
+    pairs.set(`${e}/${b}`, (pairs.get(`${e}/${b}`) ?? 0) + 1);
+  }
+  const divergent = [...pairs.values()].reduce((a, b) => a + b, 0);
+  const said = [...pairs.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([k, v]) => `${k} ${v}`).join(", ");
+  console.log(
+    divergent === 0
+      ? "plans: every row's two plans chose the same family"
+      : `plans classified ${divergent} of ${rows.length} trees differently: ${said} - the scores above agree; the plans do not`,
+  );
+}
 // Said once, where a reader of the summary sees it: this runner cannot sandbox, so every
 // install-dependent row here is a comparison that could not be made. The count is the number
 // of rows that statement is about.

@@ -615,6 +615,10 @@ fn score(job: &Job) -> Result<Result_, String> {
 
     // ── execution: install, build, test ───────────────────────
     let plan = detect_plan(&tree, &files, job.install);
+    // The family this plan chose, on the row. The engine records the same key, so a row read
+    // from either side says what that side's plan thought the tree was; a disagreement between
+    // the two plans is then visible in the row rather than inferred from a gate's wording.
+    metrics.insert("plan_family".into(), plan.family.name().into());
     metrics.insert("ecosystem".into(), plan.ecosystem.into());
     if let Some(ecosystem) = &plan.missing_toolchain {
         return Ok(inconclusive(

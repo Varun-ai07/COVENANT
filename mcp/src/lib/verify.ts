@@ -967,6 +967,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
 
   // ── execution: install, build, test ───────────────────────
   const plan = await detectPlan(dir, files, options.install !== false);
+  // What the plan decided the tree is, on the row rather than only in the code that read it.
+  //
+  // The family is the plan's judgement about which runner this tree has, and the two engines
+  // make it independently. Recording it is what lets a reader see a disagreement instead of
+  // inferring one from a gate's prose: a row that says `vitest` on one side and `other` on the
+  // other names which plan is wrong, where a row that only disagrees on a verdict does not.
+  metrics.plan_family = plan.family;
   metrics.ecosystem = plan.ecosystem;
 
   // A toolchain this host does not have is the verifier's condition, not the
