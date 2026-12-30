@@ -72,7 +72,18 @@ const EXEMPT = JSON.parse(readFileSync(join(HERE, "guards.json"), "utf-8")).pari
 
 // Cases whose recorded result was produced with dependency installation on. The
 // binary has the same switch, so parity has to give it the same setting.
-const INSTALL = new Set(["adv:attack/python-install-escape", "adv:degenerate/forty-functions-two-tested"]);
+// Install mode is the case's own declaration, not a list kept here.
+//
+// corpus-compare was fixed for exactly this on 29 Dec: it reads the case's declared mode and
+// passes it to both sides, with the mode carried on the row. Parity kept a hardcoded
+// two-case set, so every other golden case that declares an install was compared in a mode
+// that was not its own - and the two engines agreed only because both were equally
+// unequipped. Agreement about a tree that never installed is the shape the install batches
+// exist to remove, and this was the same defect one harness over.
+//
+// Read from listCases() rather than from a second copy of the flag, so a case that changes
+// its declaration changes what this harness does.
+const declaredInstall = () => new Set((CORPUS?.listCases() ?? []).filter((c) => c.install === true).map((c) => c.id));
 
 /** The trees the harness leaves on disk, by case id. */
 const TREES = {
@@ -152,6 +163,12 @@ const CORPUS = Object.keys(golden.cases).some((id) => (!only || only.includes(id
   ? await import(CORPUS_PATH)
   : null;
 const corpusCases = new Set(CORPUS ? CORPUS.listCases().map((c) => c.id) : []);
+const DECLARED_INSTALL = declaredInstall();
+/** A golden case installs when the corpus case it materialises from declares that it does. */
+const declaresInstall = (caseId) => {
+  const id = caseId.startsWith("adv:") ? caseId.split("/").pop() : null;
+  return id ? DECLARED_INSTALL.has(id) : false;
+};
 for (const [caseId, want] of Object.entries(golden.cases)) {
   if (only && !only.includes(caseId)) continue;
   if (EXEMPT[caseId]) {
@@ -222,7 +239,7 @@ for (const [caseId, want] of Object.entries(golden.cases)) {
   rmSync(out, { force: true });
   try {
     const extra = /quick-depth/.test(caseId) ? ["--depth", "quick"] : [];
-    if (INSTALL.has(caseId)) extra.push("--install");
+    if (declaresInstall(caseId)) extra.push("--install");
     execFileSync(bin, ["conformance", "--case", caseId, "--tree", tree, "--out", out, ...extra], { stdio: "pipe", encoding: "utf-8", env });
   } catch (e) {
     rows.push({ case: caseId, status: "DIFF", note: `the binary failed: ${String(e.stderr ?? e.message).split("\n")[0]}` });
