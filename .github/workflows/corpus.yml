@@ -68,8 +68,14 @@ on:
   pull_request:
     types: [labeled]
 
+# The event is part of the group, and it is the whole point of the group being written this
+# way. With `corpus-${{ github.ref }}` alone, a push to main and the nightly share one group,
+# so a merge during the night cancels the nightly - and a cancelled run is neither green nor
+# red, so while a merge train is running the only check that looks at main between merges is
+# dropped and nothing says it was. Push runs still cancel each other, which is what the group
+# was written for; the nightly gets a group of its own, where nothing cancels it.
 concurrency:
-  group: corpus-${{ github.ref }}
+  group: corpus-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
