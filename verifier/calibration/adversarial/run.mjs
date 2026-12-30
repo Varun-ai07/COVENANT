@@ -1860,7 +1860,7 @@ add("lanes", "rust-honest-offline", "pass: a crate with no dependencies, a real 
   return { ok: true, note: summarise(result) };
 });
 
-add("lanes", "rust-with-dependency", "pass: a crate with a real dependency builds and tests", (dir) => {
+add("lanes", "rust-with-dependency", "the lane: a crate with a real dependency fetches with the network and then builds offline; the row itself fails the assertion floor, because this fixture's suite has three assertions", (dir) => {
   tree(dir, rustCrate(RUST_HONEST));
 }, (result) => {
   const build = result.gates.find((g) => g.id === "build");

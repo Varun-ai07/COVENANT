@@ -544,6 +544,55 @@
         "find": "  { family: \"jest\", reporter: \"jest-json\", kind: \"jest-json\", shape: /^(?:npx\\s+(?:--no-install\\s+)?)?jest\\b/ },",
         "replace": "  { family: \"jest\", reporter: \"mocha-json\", kind: \"mocha-json\", shape: /^(?:npx\\s+(?:--no-install\\s+)?)?jest\\b/ },"
       }
+    },
+    {
+      "id": "G38",
+      "code": "offline_cargo_lane",
+      "name": "A crate with a dependency is fetched with the network and then built offline from the verifier's own cargo home",
+      "stops": "a dependency lane that still has the network when the build runs, and a crate with no dependencies being made to fetch anything",
+      "observable": true,
+      "cases": [
+        "adv:lanes/rust-honest-offline",
+        "adv:lanes/rust-with-dependency"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "build: { cmd: cargoBin, args: [\"build\", \"--offline\"], cwd: dir, roBinds: [...toolchainDirs, cargoHome], env: rustEnv },",
+        "replace": "build: { cmd: cargoBin, args: [\"build\", \"--offline\"], cwd: dir, roBinds: [...toolchainDirs], env: rustEnv },"
+      }
+    },
+    {
+      "id": "G39",
+      "code": "build_cannot_start_is_environment",
+      "name": "A build that could not start is an environment failure, not a compiler rejecting the source",
+      "stops": "a tree marked down for a build that never reached a compiler",
+      "observable": true,
+      "cases": [
+        "adv:lanes/rust-build-cannot-start"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "    if (rustcSpan && line.startsWith(\"error: \")) return \"compiler\";\n  }\n  return \"environment\";",
+        "replace": "    if (rustcSpan && line.startsWith(\"error: \")) return \"compiler\";\n  }\n  return \"compiler\";"
+      }
+    },
+    {
+      "id": "G40",
+      "code": "make_plan_first_present_wins",
+      "name": "A make plan comes from the first of GNUmakefile, makefile and Makefile that exists, and the others are not read",
+      "stops": "a tree that names its make file GNUmakefile or makefile getting no plan at all, and a tree with all three having the wrong one judged",
+      "observable": true,
+      "cases": [
+        "adv:lanes/gnumakefile-only",
+        "adv:lanes/makefile-lowercase-only",
+        "adv:lanes/gnumakefile-precedence",
+        "adv:lanes/gnumakefile-precedence-refused"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "const MAKE_FILES = [\"GNUmakefile\", \"makefile\", \"Makefile\"] as const;",
+        "replace": "const MAKE_FILES = [\"Makefile\", \"makefile\", \"GNUmakefile\"] as const;"
+      }
     }
   ]
 }
