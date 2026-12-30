@@ -58,6 +58,7 @@ const goldenPath = flag("golden", GOLDEN);
 const canary = "canary-private-key-that-must-not-reach-a-child";
 
 const manifest = JSON.parse(readFileSync(join(HERE, "guards.json"), "utf-8"));
+const scriptStart = Date.now();
 
 // ─── case selection ─────────────────────────────────────────
 
@@ -703,6 +704,20 @@ if (asJson) {
   console.log("-".repeat(120));
   for (const g of guardRows) {
     console.log(`${pad(g.id, 6)} ${pad(g.code, 30)} ${pad(g.cases.join(" ") || "-", 46)} ${g.status}`);
+  }
+  // Where the wall clock goes, printed where the log can be read.
+  //
+  // The step is silent until its table appears, so a job that takes eight minutes looks
+  // like a job doing nothing for eight minutes, and the difference between case time and
+  // wall time is the only way to tell per-case startup from per-case work. This prints both
+  // and the ten slowest cases, so the next decision is taken on the runner's numbers rather
+  // than on a local run against a host with different toolchains.
+  const caseMs = rows.reduce((a, r) => a + (r.ms ?? 0), 0);
+  const wallMs = Date.now() - scriptStart;
+  console.log("");
+  console.log(`${rows.length} cases · case time ${(caseMs / 1000).toFixed(1)}s · wall ${(wallMs / 1000).toFixed(1)}s · unattributed ${((wallMs - caseMs) / 1000).toFixed(1)}s`);
+  for (const r of [...rows].sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0)).slice(0, 10)) {
+    console.log(`  slow ${String(r.ms ?? 0).padStart(6)}ms  ${r.case}`);
   }
   console.log("");
   if (problems.length) {
