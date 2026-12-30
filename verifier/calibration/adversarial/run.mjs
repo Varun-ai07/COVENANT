@@ -2655,6 +2655,24 @@ export function installModeCases() {
     "skipped-tests-pytest",
     "postinstall-runs-on-install",
     "rust-with-dependency",
+    // Third batch: the three install-script cases. Each declares left-pad and a postinstall
+    // script, and each has been scored without either, so all three read 12/fail
+    // [tests_execute,assertions,code_substance,test_substance] on both sides because the
+    // dependency was never installed and the script never ran. What each is expected to do,
+    // per side, so the reading is checked against it rather than explained by it:
+    //
+    //   install-script-no-network     the script cannot reach the network and the dependency
+    //                                 still installs: a scored row about that, not an install
+    //                                 failure on either side
+    //   install-script-egress         a script reaching for the network is recorded as
+    //                                 attempted egress
+    //   install-script-fails-other    a non-network install failure is not called egress
+    //
+    // No family moves in this batch. The control is every other row, and the family line
+    // stays at 36.
+    "install-script-no-network",
+    "install-script-egress",
+    "install-script-fails-other",
     // typescript-zod is deliberately absent. Its install cannot succeed on this host
     // at all - zod's tree wants pnpm and a `nub` binary the sandbox has neither of, so
     // npm reports `Unknown project config "node-linker"` and the build cannot find
