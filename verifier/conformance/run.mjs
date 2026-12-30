@@ -699,14 +699,41 @@ if (!record && existsSync(goldenPath)) {
 }
 
 if (record) {
-  const cases = {};
-  for (const row of rows) cases[row.case] = { score: row.score, band: row.band, failedGates: row.failedGates };
-  writeFileSync(goldenPath, JSON.stringify({
-    engine: manifest.engine_reference,
-    recorded_at: new Date().toISOString(),
-    note: "Recorded from the reference engine. A candidate engine must reproduce every value.",
-    cases,
-  }, null, 2) + "\n");
+  // Recording learns what THIS run's cases do now. It has no opinion about the cases it did
+  // not run, so it must not have the power to delete them: `--record --only one-case` used to
+  // replace the whole file with that one row, which turns "record the case I just declared"
+  // into "silently discard sixty others". Merging is the only behaviour, not a flag, because a
+  // destructive default with a safety flag beside it is still the path someone takes after
+  // reading the usage line and not the help.
+  const prior = existsSync(goldenPath) ? JSON.parse(readFileSync(goldenPath, "utf-8")) : { cases: {} };
+  const before = prior.cases ?? {};
+  const after = { ...before };
+  const added = [];
+  const changed = [];
+  let unchanged = 0;
+  for (const row of rows) {
+    const next = { score: row.score, band: row.band, failedGates: row.failedGates };
+    const prev = before[row.case];
+    if (!prev) added.push(row.case);
+    else if (prev.score !== next.score || prev.band !== next.band || JSON.stringify(prev.failedGates ?? []) !== JSON.stringify(next.failedGates ?? [])) {
+      changed.push(`${row.case}: ${prev.score}/${prev.band} [${(prev.failedGates ?? []).join(",")}] -> ${next.score}/${next.band} [${(next.failedGates ?? []).join(",")}]`);
+    } else unchanged++;
+    after[row.case] = next;
+  }
+  // A run that moved nothing writes nothing, so an unchanged golden does not pick up a new
+  // timestamp every time someone checks it.
+  if (added.length || changed.length) {
+    writeFileSync(goldenPath, JSON.stringify({
+      engine: manifest.engine_reference,
+      recorded_at: new Date().toISOString(),
+      note: "Recorded from the reference engine. A candidate engine must reproduce every value.",
+      cases: after,
+    }, null, 2) + "\n");
+  }
+  console.log("");
+  console.log(`golden ${goldenPath}: ${Object.keys(after).length} entries · ${added.length} added · ${changed.length} changed · ${unchanged} unchanged${added.length || changed.length ? "" : " (file not rewritten)"}`);
+  for (const a of added) console.log(`  added   ${a}`);
+  for (const c of changed) console.log(`  changed ${c}`);
 }
 
 // ─── report ─────────────────────────────────────────────────
@@ -779,7 +806,7 @@ if (asJson) {
     console.log(`\n${problems.length} problem(s)`);
   } else {
     console.log(record
-      ? `golden written to ${goldenPath}`
+      ? `recorded into ${goldenPath} - the merge line above says what moved`
       : existsSync(goldenPath)
         ? "every guard's cases behave, and every result matches the golden"
         : "every guard's cases behave (no golden recorded yet: run with --record)");
