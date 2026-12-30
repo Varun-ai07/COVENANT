@@ -314,6 +314,42 @@ export interface SignalReport {
  * co-condition (non-zero) and the text match is the fallback, named as such here so a
  * reader knows which runners it applies to and why. The matched line is used for the
  * detail either way: it is evidence in the row, not the decision.
+ *
+ * Keyed on the plan's family, and total over them. The previous version was keyed partly
+ * on reporter kinds - `vitest-json`, `jest-json`, `mocha-json`, `npm` - which are not plan
+ * families at all, so those arms could never fire. Every family the plan can return now has
+ * an arm saying what a collection failure looks like in it, or that there is no such thing
+ * in that family.
+ *
+ * Which arms can actually fire was measured, family by family, on a tree that fails to load
+ * and on a tree with no test file at all (the cases are in
+ * verifier/calibration/adversarial/run.mjs):
+ *
+ *   pytest  fires: exit 2 plus the collection banner, and the banner reaches stdout.
+ *   cargo   fires: the compile error reaches stdout.
+ *   vitest  cannot fire, and there is nothing to build on: the two trees are identical in
+ *           every observable the verifier reads - exit 1, both streams empty, zero case
+ *           events, and a run-end event reporting zeros. The row keeps reading
+ *           suite_executed_nothing.
+ *   jest    cannot fire, but a named signal exists to start from: the empty tree prints
+ *           "No tests found, exiting with code 1" and the load failure prints nothing. So
+ *           the only discriminator today is the absence of a message, which is the shape
+ *           this file has spent the week removing. Its row keeps reading
+ *           suite_executed_nothing too, and for a different reason than vitest's: there is
+ *           something to build on here, and what is missing is a positive signal.
+ *   mocha   cannot fire either, and not for want of text: mocha prints the load error on
+ *           stderr, but it emits no events on the pipe at all for either tree - not one case
+ *           event, not a run-end event - so the zero-evidence guard answers first and the
+ *           row reads "the runner emitted no test events on the verifier's pipe". Adding
+ *           `ERR_MODULE_NOT_FOUND` and `Cannot find package` to this arm was tried and
+ *           changed nothing, which is how that was found.
+ *   node    is not a collection failure at all: node reports a file that cannot load as one
+ *           failing test (`# tests 1`, `# fail 1`) and prints no module text, so the row
+ *           reads "1 executed tests failed". Terse, and not wrong.
+ *
+ * The run-end event cannot separate a failed collection from an empty suite either: vitest
+ * and jest both emit it with zeros on a load failure. That is why vitest and jest stay on
+ * the zero naming rather than on a guess.
  */
 function collectionFailure(exitCode: number | null, output: string, family: string): string | null {
   const quote = (patterns: RegExp[]): string | null => {
@@ -324,19 +360,31 @@ function collectionFailure(exitCode: number | null, output: string, family: stri
     }
     return null;
   };
-  if (family === "pytest" || family === "python") {
-    if (exitCode !== 2) return null;
-    return quote([/error during collection/i, /ERROR collecting /i, /Interrupted: \d+ error/i]) ??
-      "pytest exited 2, which is an interrupted run: it did not collect the suite";
+  switch (family) {
+    case "pytest":
+      if (exitCode !== 2) return null;
+      return quote([/error during collection/i, /ERROR collecting /i, /Interrupted: \d+ error/i]) ??
+        "pytest exited 2, which is an interrupted run: it did not collect the suite";
+    case "node-tap":
+    case "vitest":
+    case "jest":
+    case "mocha":
+      if (exitCode === 0 || exitCode === null) return null;
+      return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
+    case "cargo":
+      if (exitCode === 0 || exitCode === null) return null;
+      return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
+    case "go":
+      // A go test binary that does not build is the build gate's finding, not a collection
+      // failure: `go test` reports the package that did not compile, and the build gate
+      // already names it. Naming it twice would give one defect two names on one row.
+      return null;
+    default:
+      // maven, gradle, unittest, and anything added later. Stated rather than omitted: this
+      // map is meant to be total over the families the plan can return, and a family that
+      // falls here is a gap a reader can see instead of an arm that silently never fires.
+      return null;
   }
-  if (exitCode === 0 || exitCode === null) return null;
-  if (family === "vitest-json" || family === "jest-json" || family === "mocha-json" || family === "npm") {
-    return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
-  }
-  if (family === "cargo") {
-    return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
-  }
-  return null;
 }
 
 /** One command the run actually executed, with what it printed. */

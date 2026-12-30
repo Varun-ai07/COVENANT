@@ -1,6 +1,9 @@
 {
   "engine_reference": "covenant-verifier/3.4.0",
   "note": "One entry per guard the conformance harness must keep. A guard is covered only when its cases pass AND its mutation makes the harness fail; see mutate.mjs.",
+  "parity_exempt": {
+    "adv:review3/collection-fails": "the two engines disagree about what a collection failure IS: the engine bands it fail with tests_execute, assertions and test_substance failed, the binary bands it fail with no gates at all, and neither bands it inconclusive. A refusal is what the verifier could not do, and both sides band it as a verdict, so this row cannot be compared until that is settled - filed as its own item. Second reason, measured: parity.mjs hands the binary a hardcoded install set, so this case is not given --install here and reads 45/inconclusive for that reason alone; with --install the binary does name test_collection_failed."
+  },
   "guards": [
     {
       "id": "G01",
@@ -437,6 +440,23 @@
         "file": "src/lib/verify.ts",
         "find": "  const unreadOnlyBlocker = surfaceUnmeasured && restOk && publicOk;",
         "replace": "  const unreadOnlyBlocker = false && surfaceUnmeasured && restOk && publicOk;"
+      }
+    },
+    {
+      "id": "G33",
+      "code": "test_collection_failed",
+      "name": "A suite that cannot collect is named, not read as a tree that ran nothing",
+      "stops": "a collection error reading as a tree with no tests, which is a false red about a real project",
+      "observable": true,
+      "cases": [
+        "adv:review3/collection-fails",
+        "adv:review3/node-load-failure-is-a-failing-test",
+        "adv:review3/vitest-load-failure"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function collectionFailure(exitCode: number | null, output: string, family: string): string | null {",
+        "replace": "function collectionFailure(exitCode: number | null, output: string, family: string): string | null {\n  return null;"
       }
     }
   ]

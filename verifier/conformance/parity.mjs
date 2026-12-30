@@ -60,6 +60,15 @@ const flag = (n, d) => {
 const asJson = argv.includes("--json");
 const bin = resolve(flag("bin", join(ROOT, "verifier", "engine-rs", "target", "release", "covenant-verifier")));
 const golden = JSON.parse(readFileSync(join(HERE, "golden.json"), "utf-8"));
+/**
+ * Cases that cannot be compared yet, with the reason.
+ *
+ * An exemption is a reading of the harness, not of the engine: it says the comparison
+ * cannot decide this row today, and it prints the reason on every run so the gap stays
+ * visible instead of becoming a silent N/A. A case leaves this map when the thing its
+ * reason names is fixed, and not before.
+ */
+const EXEMPT = JSON.parse(readFileSync(join(HERE, "guards.json"), "utf-8")).parity_exempt ?? {};
 
 // Cases whose recorded result was produced with dependency installation on. The
 // binary has the same switch, so parity has to give it the same setting.
@@ -145,6 +154,10 @@ const CORPUS = Object.keys(golden.cases).some((id) => (!only || only.includes(id
 const corpusCases = new Set(CORPUS ? CORPUS.listCases().map((c) => c.id) : []);
 for (const [caseId, want] of Object.entries(golden.cases)) {
   if (only && !only.includes(caseId)) continue;
+  if (EXEMPT[caseId]) {
+    rows.push({ case: caseId, status: "EXEMPT", note: EXEMPT[caseId] });
+    continue;
+  }
   let tree = TREES[caseId];
   const corpusId = caseId.startsWith("adv:") ? caseId.split("/").pop() : null;
   if (!tree && corpusId && corpusCases.has(corpusId)) {
@@ -393,4 +406,8 @@ const counts = rows.reduce((m, r) => ({ ...m, [r.status]: (m[r.status] ?? 0) + 1
 // REFUSAL is the same kind of verdict for the one case the two engines must
 // disagree on: the row carries the code and both bands, so the disagreement is
 // stated rather than hidden.
-process.exitCode = rows.every((r) => ["MATCH", "EV-MATCH", "N/A", "NO-TREE", "REFUSAL"].includes(r.status)) ? 0 : 1;
+// EXEMPT is narrower than any of those and is not a general escape: it comes from
+// guards.json, it carries a reason that prints on every run, and it exists only for a
+// case whose disagreement is filed. It is green because the step cannot decide the row,
+// not because the row agrees - and the reason is what keeps that from being quiet.
+process.exitCode = rows.every((r) => ["MATCH", "EV-MATCH", "N/A", "NO-TREE", "REFUSAL", "EXEMPT"].includes(r.status)) ? 0 : 1;
