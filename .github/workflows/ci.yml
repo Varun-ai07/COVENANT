@@ -5,6 +5,11 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      record_golden:
+        description: "Record the conformance golden from this run and upload it. Never commits: the artifact comes back and a person commits it."
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -392,8 +397,22 @@ jobs:
       # the tree it has, and that an attestation naming another task is refused.
       - name: Binding — six refusals a caller routes on
         run: node verifier/conformance/binding-verify.mjs
+      # A record dispatch replaces the verifying run rather than following it: the cases it is
+      # asked to record are, by definition, not in the golden yet, so a verify pass first would
+      # fail on "not in the golden (new case; record it)" and stop the job before the record ran.
       - name: Conformance — every guard, every case, the golden, the empty band
+        if: ${{ !inputs.record_golden }}
         run: node verifier/conformance/run.mjs
+      - name: Record the golden — merges into the existing file and reports what moved
+        if: ${{ inputs.record_golden }}
+        run: node verifier/conformance/run.mjs --record
+      - name: Upload the recorded golden
+        if: ${{ inputs.record_golden }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden
+          path: verifier/conformance/golden.json
+          if-no-files-found: error
       - name: Parity — the binary reproduces the recorded golden
         # --metrics prints each row's own metrics beside its score and band. The venv
         # measurement lives there - the binds the plan assembled and whether its venv was
