@@ -2553,6 +2553,26 @@ export function installModeCases() {
     // the 88 was a green about a tree that never installed. The invariant that must not
     // move is `same`: if one side installs and the other does not, both sides are no
     // longer measuring the same tree and the row is a harness finding, not a case result.
+    // Second batch: the four runner-tsx cases. Each declares tsx as a dependency and each
+    // has been scored without it, so all four read 21/fail [tests_execute,assertions] on
+    // both sides because the runner they name was never installed. What each is expected to
+    // do, per side, so the reading is checked against it rather than explained by it:
+    //
+    //   runner-node-import-tsx            pass on both sides
+    //   runner-tsx-test                   pass on both sides
+    //   runner-chained-test-files         pass on the engine, and the binary is expected to
+    //                                     stay 21/fail: its plan calls this tree `other`, so
+    //                                     tsx being present cannot help it follow the chain.
+    //                                     That row going DIFF is the prediction, and it is
+    //                                     the first honest reading of that tree.
+    //   runner-chained-summary-still-refused  still fail on tests_execute, and for the reason
+    //                                     the case declares rather than for a missing tsx
+    //
+    // The control is every other row: none of them may move.
+    "runner-node-import-tsx",
+    "runner-tsx-test",
+    "runner-chained-test-files",
+    "runner-chained-summary-still-refused",
     "collection-fails",
     "python-click",
     "python-src-layout",
