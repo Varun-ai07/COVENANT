@@ -30,7 +30,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { homedir } from "node:os";
+import { availableParallelism, homedir } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -161,8 +161,22 @@ async function pooled(items, limit, fn) {
   return out;
 }
 
-/** How many cases run at once. Overridable so a smaller host can ask for less. */
-const JOBS = Math.max(1, Number(process.env.COVENANT_CONFORMANCE_JOBS ?? 8));
+/**
+ * How many cases run at once.
+ *
+ * The machine's own parallelism, not a constant. Every case is a tree with a build inside
+ * it and most builds are themselves multi-core, so a pool wider than the CPU count does not
+ * buy throughput - it buys contention. Eight lanes on a four-vCPU runner made every go case
+ * four to seven times its serial time (go-pass 50.6s to 172.4s), and put the largest case
+ * within 7.6 seconds of the engine's 180-second build timeout; the pooled run before that
+ * put it 22 seconds over. A build that trips that ceiling is reported as a build failure
+ * attributed to the tree, so the cost of over-subscribing is a false red, not a slow step.
+ * The step's job is to measure trees, not to finish quickly.
+ *
+ * COVENANT_CONFORMANCE_JOBS still overrides, for a host whose CPU count is a lie or for a
+ * run that deliberately wants one lane.
+ */
+const JOBS = Math.max(1, Number(process.env.COVENANT_CONFORMANCE_JOBS ?? availableParallelism()));
 
 async function runAdversarial() {
   if (!advGroups.length) return [];
