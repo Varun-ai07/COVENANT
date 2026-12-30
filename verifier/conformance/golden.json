@@ -211,6 +211,33 @@
       "failedGates": [
         "test_substance"
       ]
+    },
+    "adv:review3/collection-fails": {
+      "score": 17,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions",
+        "test_substance"
+      ]
+    },
+    "adv:review3/node-load-failure-is-a-failing-test": {
+      "score": 12,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions",
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:review3/vitest-load-failure": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
     }
   }
 }

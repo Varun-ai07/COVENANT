@@ -438,6 +438,23 @@
         "find": "  const unreadOnlyBlocker = surfaceUnmeasured && restOk && publicOk;",
         "replace": "  const unreadOnlyBlocker = false && surfaceUnmeasured && restOk && publicOk;"
       }
+    },
+    {
+      "id": "G33",
+      "code": "test_collection_failed",
+      "name": "A suite that cannot collect is named, not read as a tree that ran nothing",
+      "stops": "a collection error reading as a tree with no tests, which is a false red about a real project",
+      "observable": true,
+      "cases": [
+        "adv:review3/collection-fails",
+        "adv:review3/node-load-failure-is-a-failing-test",
+        "adv:review3/vitest-load-failure"
+      ],
+      "mutation": {
+        "file": "src/lib/verify.ts",
+        "find": "function collectionFailure(exitCode: number | null, output: string, family: string): string | null {",
+        "replace": "function collectionFailure(exitCode: number | null, output: string, family: string): string | null {\n  return null;"
+      }
     }
   ]
 }
