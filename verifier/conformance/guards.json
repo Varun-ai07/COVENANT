@@ -458,6 +458,38 @@
         "find": "function collectionFailure(exitCode: number | null, output: string, family: string): string | null {",
         "replace": "function collectionFailure(exitCode: number | null, output: string, family: string): string | null {\n  return null;"
       }
+    },
+    {
+      "id": "G34",
+      "code": "evidence_declaration",
+      "name": "A tree that declares its own evidence is judged on what the declaration actually produced",
+      "stops": "a declaration that names files the tree does not have, a command that emits nothing, or a claim that contradicts the suite - each refused by name rather than counted",
+      "observable": true,
+      "cases": [
+        "adv:hatch/hatch-honest",
+        "adv:hatch/hatch-silent",
+        "adv:hatch/hatch-foreign-ids",
+        "adv:hatch/hatch-missing-file",
+        "adv:hatch/hatch-old-path",
+        "adv:hatch/hatch-runner-wins",
+        "adv:hatch/hatch-symlink",
+        "adv:hatch/hatch-directory",
+        "adv:hatch/hatch-uppercase",
+        "adv:hatch/hatch-declares-pass",
+        "adv:hatch/hatch-id-package-json",
+        "adv:hatch/hatch-id-absolute",
+        "adv:hatch/hatch-id-dotdot",
+        "adv:hatch/hatch-id-symlink",
+        "adv:hatch/hatch-ava-declared",
+        "adv:hatch/hatch-decl-differs",
+        "adv:hatch/hatch-no-test-script",
+        "adv:hatch/hatch-end-inflated"
+      ],
+      "mutation": {
+        "file": "src/lib/evidence-hatch.ts",
+        "find": "  if (tally.cases.length === 0) {",
+        "replace": "  if (tally.cases.length === 0 && false) {"
+      }
     }
   ]
 }

@@ -238,6 +238,142 @@
         "tests_execute",
         "assertions"
       ]
+    },
+    "adv:hatch/hatch-honest": {
+      "score": 34,
+      "band": "fail",
+      "failedGates": [
+        "code_substance"
+      ]
+    },
+    "adv:hatch/hatch-silent": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-foreign-ids": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-missing-file": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-old-path": {
+      "score": 45,
+      "band": "inconclusive",
+      "failedGates": [
+        "tree"
+      ]
+    },
+    "adv:hatch/hatch-runner-wins": {
+      "score": 87,
+      "band": "pass",
+      "failedGates": []
+    },
+    "adv:hatch/hatch-symlink": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-directory": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-uppercase": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-declares-pass": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-id-package-json": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-id-absolute": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-id-dotdot": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-id-symlink": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:hatch/hatch-ava-declared": {
+      "score": 34,
+      "band": "fail",
+      "failedGates": [
+        "code_substance"
+      ]
+    },
+    "adv:hatch/hatch-decl-differs": {
+      "score": 34,
+      "band": "fail",
+      "failedGates": [
+        "code_substance"
+      ]
+    },
+    "adv:hatch/hatch-no-test-script": {
+      "score": 34,
+      "band": "fail",
+      "failedGates": [
+        "code_substance"
+      ]
+    },
+    "adv:hatch/hatch-end-inflated": {
+      "score": 21,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions"
+      ]
     }
   }
 }
