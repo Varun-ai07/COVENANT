@@ -2005,6 +2005,82 @@ add("review3", "node-suite-emits-nothing", "fail on tests_execute, and the gate 
   rmSync(join(dir, "test"), { recursive: true, force: true });
 }, mustFailNaming("tests_execute", "suite_executed_nothing"));
 
+// ─── what the JS families can and cannot say about a suite that cannot load ───
+//
+// These two cases were written to be the non-pytest half of the collection map, and they
+// are measurements instead. Both trees are the same defect - a test file importing a module
+// nothing installs - and neither family can name it as a collection failure, for a
+// different reason in each:
+//
+//   node    the tap summary reports the file as ONE failing test (`# tests 1`, `# fail 1`)
+//           and prints no module text at all: `error: 'test failed'` is the whole message.
+//           The runner reached the file, so this is a failing test, and the engine's
+//           `ran` check never asks collectionFailure about it.
+//   vitest  the verifier points vitest at its own reporter, which replaces the default one.
+//           The load error vitest would have printed (`Cannot find package ...`) is on the
+//           default reporter's stream, so the pipe path captures an empty output and the
+//           engine has no line to quote.
+//
+// A case asserting `test_collection_failed` for either shape would be asserting something
+// the runners do not do. These assert what the rows say instead, so that a change to the
+// naming has to move them on purpose.
+add("review3", "node-load-failure-is-a-failing-test", "fail on tests_execute as one failing test: node reports a suite that cannot load as a test, not as a collection failure", (dir) => {
+  tree(dir, {
+    "package.json": pkg({ test: "node --test" }),
+    "src/math.js": "export const add = (a, b) => a + b;\n",
+    "test/collect.test.cjs": [
+      'const missing = require("a-module-nothing-installs");',
+      'const { test } = require("node:test");',
+      'test("loads", () => { missing(); });',
+      "",
+    ].join("\n"),
+    "README.md": "# case\n\nA node project whose test file requires a module nothing installs.\n",
+  });
+}, (result) => {
+  const tests = result.gates.find((g) => g.id === "tests_execute");
+  if (tests?.passed) return { ok: false, note: `expected tests_execute to fail, got ${summarise(result)}` };
+  const refused = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])]
+    .map((r) => r && r.code)
+    .filter(Boolean);
+  if (refused.includes("test_collection_failed")) {
+    return { ok: false, note: `named test_collection_failed for a shape node reports as a failing test: ${tests?.reason?.slice(0, 100)}` };
+  }
+  const said = tests?.reason ?? "";
+  return /executed tests failed/.test(said)
+    ? { ok: true, note: `failing test, no collection refusal: ${said.slice(0, 80)}` }
+    : { ok: false, note: `unexpected reason: ${said.slice(0, 120)}` };
+});
+
+add("review3", "vitest-load-failure", "fail on tests_execute: the verifier's reporter leaves vitest no load error to quote, so the row says the suite executed nothing", (dir) => {
+  vitestCase(dir, {
+    dep: { vitest: "^3.0.0" },
+    body: [
+      'import { expect, it } from "vitest";',
+      'import { add } from "../src/math.js";',
+      'import missing from "a-module-nothing-installs";',
+      'it("adds", () => { expect(add(2, 2)).toBe(4); });',
+      'it("more", () => { expect(add(3, 4)).toBe(7); });',
+      'it("again", () => { expect(add(1, 1)).toBe(2); });',
+    ].join("\n"),
+  });
+}, (result) => {
+  const tests = result.gates.find((g) => g.id === "tests_execute");
+  if (tests?.passed) return { ok: false, note: `expected tests_execute to fail, got ${summarise(result)}` };
+  const refused = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])]
+    .map((r) => r && r.code)
+    .filter(Boolean);
+  if (refused.includes("test_collection_failed")) {
+    return { ok: false, note: `named test_collection_failed from output the verifier's own reporter suppressed: ${tests?.reason?.slice(0, 100)}` };
+  }
+  const said = tests?.reason ?? "";
+  // Measured on the pipe path: the load error is on the default reporter's stream, so the
+  // engine captures an empty output, has no line to quote, and falls through to the zero
+  // naming. If the engine ever learns to name this, this case moves with it - deliberately.
+  return /^suite_executed_nothing: vitest exited 1 and executed 0 tests$/.test(said)
+    ? { ok: true, note: `zero named, no collection refusal: ${said.slice(0, 80)}` }
+    : { ok: false, note: `unexpected reason: ${said.slice(0, 140)}` };
+});
+
 // The CI-shaped case, byte for byte: package.json with no "type", a root-level
 // index.js using ESM syntax, and a build that is just `node --check index.js`.
 // This failed in CI on Node 20 while passing locally on Node 22, because the

@@ -1501,15 +1501,29 @@ fn score(job: &Job) -> Result<Result_, String> {
                         id: "tests_execute",
                         passed,
                         weight: weight("tests_execute"),
-                        detail: format!(
-                            "{} -> exit {}, {} executed, {} failed{}{}",
-                            test.step.label(),
-                            run.exit.unwrap_or(-1),
-                            ex,
-                            fa,
-                            zero_named.as_ref().map(|z| format!(" [{z}]")).unwrap_or_default(),
-                            tail
-                        ),
+                        // A collection failure leads the detail rather than trailing it: the
+                        // corpus row records the first 200 characters of this string, and a
+                        // reader who gets one should learn why collection failed, not read
+                        // the command line and stop. Everything else keeps the old order.
+                        detail: match zero_named.as_deref() {
+                            Some(z) if z.starts_with("test_collection_failed") => format!(
+                                "{z} ({} -> exit {}, {} executed, {} failed){}",
+                                test.step.label(),
+                                run.exit.unwrap_or(-1),
+                                ex,
+                                fa,
+                                tail
+                            ),
+                            other => format!(
+                                "{} -> exit {}, {} executed, {} failed{}{}",
+                                test.step.label(),
+                                run.exit.unwrap_or(-1),
+                                ex,
+                                fa,
+                                other.map(|z| format!(" [{z}]")).unwrap_or_default(),
+                                tail
+                            ),
+                        },
                     }
                 }
             }
@@ -4377,13 +4391,23 @@ fn tally_cargo(out: &str) -> (usize, usize) {
 }
 
 fn tally(out: &str, family: Family) -> (usize, usize) {
+    // Enumerated rather than wildcarded. Every variant says which reader it uses, so a family
+    // added later is a compile error here instead of silently falling into the TAP reader -
+    // which is how go's events would be counted if the one caller ever stopped branching on
+    // GoJson first.
     match family {
         Family::Pytest => tally_pytest(out),
         Family::Cargo => tally_cargo(out),
         Family::JestJson => tally_jest_json(out),
         Family::MochaJson => tally_mocha_json(out),
         Family::VitestJson => tally_vitest_json(out),
-        _ => tally_tap(out),
+        // go's events are counted by tally_go_json on the path that branches on the family
+        // before reaching this; TAP is the reader for a caller that does not.
+        Family::GoJson => tally_tap(out),
+        Family::NodeTap => tally_tap(out),
+        // A tree with no recognised runner is refused at the plan stage. If one ever reaches
+        // here, TAP is the closest reader and the row already says `other`.
+        Family::Other => tally_tap(out),
     }
 }
 

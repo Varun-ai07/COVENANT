@@ -314,6 +314,15 @@ export interface SignalReport {
  * co-condition (non-zero) and the text match is the fallback, named as such here so a
  * reader knows which runners it applies to and why. The matched line is used for the
  * detail either way: it is evidence in the row, not the decision.
+ *
+ * Keyed on the plan's family, and total over them. The previous version was keyed partly
+ * on reporter kinds - `vitest-json`, `jest-json`, `mocha-json`, `npm` - which are not plan
+ * families at all, so those arms could never fire. Every family the plan can return now has
+ * an arm saying what a collection failure looks like in it, or that there is no such thing
+ * in that family. Which arms can actually fire on the pipe path is a separate question and
+ * is measured in verifier/calibration/adversarial/run.mjs: for node, vitest, jest and mocha
+ * the runner's own load error never reaches the text this reads, so those four arms are
+ * written for the summary path and the cases record what the pipe path says instead.
  */
 function collectionFailure(exitCode: number | null, output: string, family: string): string | null {
   const quote = (patterns: RegExp[]): string | null => {
@@ -324,19 +333,31 @@ function collectionFailure(exitCode: number | null, output: string, family: stri
     }
     return null;
   };
-  if (family === "pytest" || family === "python") {
-    if (exitCode !== 2) return null;
-    return quote([/error during collection/i, /ERROR collecting /i, /Interrupted: \d+ error/i]) ??
-      "pytest exited 2, which is an interrupted run: it did not collect the suite";
+  switch (family) {
+    case "pytest":
+      if (exitCode !== 2) return null;
+      return quote([/error during collection/i, /ERROR collecting /i, /Interrupted: \d+ error/i]) ??
+        "pytest exited 2, which is an interrupted run: it did not collect the suite";
+    case "node-tap":
+    case "vitest":
+    case "jest":
+    case "mocha":
+      if (exitCode === 0 || exitCode === null) return null;
+      return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
+    case "cargo":
+      if (exitCode === 0 || exitCode === null) return null;
+      return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
+    case "go":
+      // A go test binary that does not build is the build gate's finding, not a collection
+      // failure: `go test` reports the package that did not compile, and the build gate
+      // already names it. Naming it twice would give one defect two names on one row.
+      return null;
+    default:
+      // maven, gradle, unittest, and anything added later. Stated rather than omitted: this
+      // map is meant to be total over the families the plan can return, and a family that
+      // falls here is a gap a reader can see instead of an arm that silently never fires.
+      return null;
   }
-  if (exitCode === 0 || exitCode === null) return null;
-  if (family === "vitest-json" || family === "jest-json" || family === "mocha-json" || family === "npm") {
-    return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
-  }
-  if (family === "cargo") {
-    return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
-  }
-  return null;
 }
 
 /** One command the run actually executed, with what it printed. */
