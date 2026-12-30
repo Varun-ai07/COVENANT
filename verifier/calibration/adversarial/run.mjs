@@ -2804,13 +2804,16 @@ for (const c of selected) {
       : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
-    // A check that asserts evidence rather than a number still ran a scoring
-    // pass. Carry the score it saw, so the row says what the engine did and not
-    // only what the check looked at: without it a case that scored 88/pass reads
-    // as "null/null" and disagrees with its own golden.
+    // The reading and the case's own words are separate fields, and they are separate
+    // because they were once the same one. This row used to carry the engine's failed-gate
+    // list only when the case's note did not already look like a score, so a check that
+    // returned `${score}/${band}` - or a sentence with the score in brackets - silently
+    // dropped the gates and recorded an empty list as if the engine had named none. A
+    // string test on a case's prose must not be able to suppress a reading: the fields
+    // below are always present when the engine scored, and `actual` is only ever the note.
+    const scoredGates = result ? (result.gates ?? []).filter((g) => !g.passed).map((g) => g.id) : null;
     if (result && typeof result.score === "number" && !/\d+\/(?:fail|pass|inconclusive)/.test(String(actual))) {
-      const failedGates = (result.gates ?? []).filter((g) => !g.passed).map((g) => g.id);
-      actual = `${result.score}/${result.band}${failedGates.length ? ` [${failedGates.join(",")}]` : ""} | ${actual}`;
+      actual = `${result.score}/${result.band}${scoredGates.length ? ` [${scoredGates.join(",")}]` : ""} | ${actual}`;
     }
     if (!check.ok) bugs++;
     const gateDetail = failedGateDetail(result);
@@ -2819,6 +2822,10 @@ for (const c of selected) {
       id: c.id,
       expected: c.expected,
       actual,
+      // Always the engine's own reading, whatever the note says.
+      score: result && typeof result.score === "number" ? result.score : null,
+      band: result ? result.band ?? null : null,
+      failedGates: scoredGates,
       result: check.ok ? "OK" : "BUG",
       // Samples run one at a time here, so a difference between runs is not
       // contention; the count is recorded rather than assumed.

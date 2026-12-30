@@ -212,7 +212,11 @@ async function runAdversarial() {
         // Not part of the golden: it says why a gate failed, and a golden that
         // pinned the wording would pin every sentence the engine says.
         ...(c.failedGateDetail ? { gateDetail: c.failedGateDetail } : {}),
-        ...norm,
+        // The runner sends the engine's reading as its own fields; the note is prose.
+        // parseActual stays as the fallback for a row that predates them.
+        ...(typeof c.score === "number" || c.failedGates
+          ? { score: typeof c.score === "number" ? c.score : norm.score, band: c.band ?? norm.band, failedGates: Array.isArray(c.failedGates) ? c.failedGates : norm.failedGates }
+          : norm),
         ms: c.ms,
       });
     }
