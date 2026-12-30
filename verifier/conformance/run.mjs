@@ -737,10 +737,25 @@ if (asJson) {
   // wall time is the only way to tell per-case startup from per-case work. This prints both
   // and the ten slowest cases, so the next decision is taken on the runner's numbers rather
   // than on a local run against a host with different toolchains.
+  //
+  // Two forms, because one subtraction cannot answer both questions. Serially, wall minus
+  // case time is the per-case startup and teardown no case's own clock covers, and it is
+  // what says whether the cost is setup or work. Under a pool the same subtraction is
+  // meaningless: every lane counts its own seconds, so the sum exceeds the wall clock and
+  // the difference comes out negative (-1217.8s on the first pooled run). A line that is
+  // only true serially must not print as though it were true always, and the serial form
+  // stays exactly as it was, because it is the form a year's worth of readings will be
+  // compared against.
   const caseMs = rows.reduce((a, r) => a + (r.ms ?? 0), 0);
   const wallMs = Date.now() - scriptStart;
+  const busy = (caseMs / 1000).toFixed(1);
+  const wall = (wallMs / 1000).toFixed(1);
   console.log("");
-  console.log(`${rows.length} cases · case time ${(caseMs / 1000).toFixed(1)}s · wall ${(wallMs / 1000).toFixed(1)}s · unattributed ${((wallMs - caseMs) / 1000).toFixed(1)}s`);
+  if (JOBS === 1) {
+    console.log(`${rows.length} cases · case time ${busy}s · wall ${wall}s · unattributed ${((wallMs - caseMs) / 1000).toFixed(1)}s`);
+  } else {
+    console.log(`${rows.length} cases · busy ${busy}s · wall ${wall}s · pool ${JOBS} per half, both halves at once · queue not measurable with a pool`);
+  }
   for (const r of [...rows].sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0)).slice(0, 10)) {
     console.log(`  slow ${String(r.ms ?? 0).padStart(6)}ms  ${r.case}`);
   }
