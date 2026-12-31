@@ -95,6 +95,7 @@ pub const CODES: &[Code] = &[
     Code { code: "install_namespace_required", raised: Raised::Here("main.rs"), documented_in: &["conformance/README.md"] },
     Code { code: "sandbox_home_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "dependency_install_failed", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "protocol_not_supported", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "test_collection_failed", raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "evidence_pipe_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "toolchain_integrity", raised: Raised::Here("main.rs"), documented_in: &[] },
