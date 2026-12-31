@@ -960,7 +960,7 @@ fn score(job: &Job) -> Result<Result_, String> {
     // checked before the tree's own excuses so it cannot be reached by them.
     if !build_passed && build_exit == Some(127) {
         if let Some(command) = missing_command_in(&build_output_seen) {
-            if plan_supplied_command(&plan, &command) {
+            if plan_supplied_command(plan.build.as_ref().map(|b| b.cmd.as_str()), &command) {
                 metrics.insert("build_missing_command".into(), command.clone().into());
                 metrics.insert("build_diagnostic".into(), "environment".into());
                 return Ok(inconclusive(
@@ -2059,12 +2059,10 @@ fn tree_declares_dependencies(tree: &Path) -> Option<String> {
 /// The verifier owns the commands it plans and the toolchains it supplies; a 127 on one
 /// of those is this host's condition and never a verdict about the tree. Everything else
 /// a build cannot find was named by the tree's own script, which is the tree's failure.
-fn plan_supplied_command(plan: &Plan, command: &str) -> bool {
+fn plan_supplied_command(plan_build_cmd: Option<&str>, command: &str) -> bool {
     let name = command.rsplit('/').next().unwrap_or(command).trim();
-    if let Some(build) = &plan.build {
-        if build.cmd == name {
-            return true;
-        }
+    if plan_build_cmd.map(|cmd| cmd == name).unwrap_or(false) {
+        return true;
     }
     matches!(
         name,
@@ -5039,6 +5037,59 @@ fn js_toolchain() -> Result<std::path::PathBuf, String> {
     let _ = fs::write(&marker, format!("{hash}\n"));
     let _ = CACHE.set(dir.clone());
     Ok(dir)
+}
+
+#[cfg(test)]
+mod build_attribution_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("covenant-attribution-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp tree");
+        for (rel, body) in files {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("temp tree dir");
+            }
+            fs::write(path, body).expect("temp tree file");
+        }
+        dir
+    }
+
+    /// The arm that must never become a verdict about the tree: a 127 on a command the
+    /// plan itself supplies is this host's condition. Both directions, because a test that
+    /// only proves the positive would pass on a function that always returns true.
+    #[test]
+    fn a_plan_supplied_command_is_the_verifiers_condition_and_a_tree_supplied_one_is_not() {
+        assert!(super::plan_supplied_command(Some("npm"), "npm"));
+        assert!(super::plan_supplied_command(Some("npm run build"), "make"));
+        assert!(super::plan_supplied_command(None, "/usr/bin/node"));
+        assert!(!super::plan_supplied_command(Some("npm"), "missing-binary-xyz"));
+        assert!(!super::plan_supplied_command(None, "left-pad-build"));
+    }
+
+    /// A tree that declares nothing has no install that could have provided anything, so
+    /// its missing command is its own failure - the escape this predicate closes.
+    #[test]
+    fn a_tree_that_declares_nothing_is_not_a_tree_that_was_not_installed() {
+        let bare = temp_tree("bare", &[("package.json", r#"{"name":"bare","scripts":{"build":"missing-binary-xyz"}}"#)]);
+        assert_eq!(super::tree_declares_dependencies(&bare), None, "a manifest with no dependencies declares none");
+
+        let declared = temp_tree(
+            "declared",
+            &[("package.json", r#"{"name":"d","dependencies":{"left-pad":"^1.3.0"}}"#)],
+        );
+        assert_eq!(
+            super::tree_declares_dependencies(&declared),
+            Some("package.json".to_string()),
+            "a declared dependency is what makes a missing module the run's limitation"
+        );
+
+        let empty_map = temp_tree("emptymap", &[("package.json", r#"{"name":"e","dependencies":{}}"#)]);
+        assert_eq!(super::tree_declares_dependencies(&empty_map), None, "an empty map declares nothing");
+    }
 }
 
 #[cfg(test)]

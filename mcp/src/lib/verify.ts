@@ -1369,7 +1369,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // image is the worst direction this verifier can fail in.
     if (!build.passed && buildExitCode === 127) {
       const command = missingCommandIn(buildOutput);
-      if (command !== null && planSuppliedCommand(plan, command)) {
+      if (command !== null && planSuppliedCommand(plan.build?.cmd ?? null, command)) {
         metrics.build_missing_command = command;
         metrics.build_diagnostic = "environment";
         return refusalResult({
@@ -2424,7 +2424,7 @@ function failingFileIn(output: string): string | null {
  * without permission to install carries no install steps whatever the tree declares -
  * which is exactly the pair that was being confused.
  */
-function declaresDependencies(dir: string, files: string[]): string | null {
+export function declaresDependencies(dir: string, files: string[]): string | null {
   for (const rel of files) {
     if (rel.split("/").some((part) => part === "node_modules" || part === ".git")) continue;
     const name = rel.split("/").pop() ?? rel;
@@ -2522,9 +2522,9 @@ const PLAN_SUPPLIED_TOOLS = new Set([
  * those is this host's condition and never a verdict about the tree. Everything else a
  * build cannot find was named by the tree's own script, which is the tree's failure.
  */
-function planSuppliedCommand(plan: Plan, command: string): boolean {
+export function planSuppliedCommand(planBuildCmd: string | null, command: string): boolean {
   const name = (command.split("/").pop() ?? command).trim();
-  if (plan.build && plan.build.cmd === name) return true;
+  if (planBuildCmd !== null && planBuildCmd === name) return true;
   return PLAN_SUPPLIED_TOOLS.has(name);
 }
 

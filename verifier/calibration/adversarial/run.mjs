@@ -2223,6 +2223,11 @@ const resolutionFailureAfterInstallTree = (dir) => {
   });
 };
 
+// This row fails code_substance as well as build, on both sides, because a build that
+// never resolved its module stops the mutation probe proving anything. That is the row
+// being right rather than the case being wrong: the arm it holds is witnessed by the
+// build gate failing and by the absence of any refusal, and the double failure is what
+// both engines agree on. Read it as a MATCH about the attribution, not as a clean score.
 add(
   "review3",
   "build-resolution-failure-after-install",
