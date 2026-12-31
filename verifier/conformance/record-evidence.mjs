@@ -6,11 +6,12 @@
  *
  *   node verifier/conformance/record-evidence.mjs [--write]
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { EXTRACTORS, compareEvidence } from "./evidence-expectations.mjs";
+import { writeFileAtomic } from "./atomic.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -71,7 +72,7 @@ for (const [caseId, spec] of Object.entries(CASES)) {
 }
 
 if (write) {
-  writeFileSync(goldenPath, JSON.stringify(golden, null, 2) + "\n");
+  writeFileAtomic(goldenPath, JSON.stringify(golden, null, 2) + "\n");
   console.log(`\ngolden written to ${goldenPath}`);
 } else {
   console.log("\n(dry run: pass --write to record)");

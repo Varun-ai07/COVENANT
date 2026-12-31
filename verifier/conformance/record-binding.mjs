@@ -7,10 +7,11 @@
  *   node verifier/conformance/record-binding.mjs --write   # record
  *   node verifier/conformance/record-binding.mjs --check    # compare the binary
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JUNK, VECTORS, answerFor, binaryCall, compareAnswer } from "./binding-vectors.mjs";
+import { writeFileAtomic } from "./atomic.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -37,7 +38,7 @@ const junkAnswer = {
 
 if (process.argv.includes("--write")) {
   golden.binding = { vectors: recorded, junk: junkAnswer };
-  writeFileSync(goldenPath, JSON.stringify(golden, null, 2) + "\n");
+  writeFileAtomic(goldenPath, JSON.stringify(golden, null, 2) + "\n");
   console.log(`recorded ${recorded.length} vectors into ${goldenPath}`);
 }
 
