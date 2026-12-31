@@ -2524,7 +2524,12 @@ const PLAN_SUPPLIED_TOOLS = new Set([
  */
 export function planSuppliedCommand(planBuildCmd: string | null, command: string): boolean {
   const name = (command.split("/").pop() ?? command).trim();
-  if (planBuildCmd !== null && planBuildCmd === name) return true;
+  // The first word of the plan's own command, not the whole string: a plan whose build is
+  // `npm run build` supplies `npm`, and comparing the whole string could never fire for it.
+  // Even so, this equality is a fast path and PLAN_SUPPLIED_TOOLS below is the rule that
+  // actually decides - a reader should not take the plan command as load-bearing.
+  const first = planBuildCmd === null ? null : (planBuildCmd.split(/\s+/)[0] ?? null);
+  if (first !== null && first === name) return true;
   return PLAN_SUPPLIED_TOOLS.has(name);
 }
 

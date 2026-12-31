@@ -2061,7 +2061,15 @@ fn tree_declares_dependencies(tree: &Path) -> Option<String> {
 /// a build cannot find was named by the tree's own script, which is the tree's failure.
 fn plan_supplied_command(plan_build_cmd: Option<&str>, command: &str) -> bool {
     let name = command.rsplit('/').next().unwrap_or(command).trim();
-    if plan_build_cmd.map(|cmd| cmd == name).unwrap_or(false) {
+    // The first word of the plan's own command, not the whole string: a plan whose build
+    // is `npm run build` supplies `npm`, and comparing the whole string could never fire
+    // for it. Even so, this equality is a fast path and the vocabulary below is the rule
+    // that actually decides - a reader should not take the plan command as load-bearing.
+    if plan_build_cmd
+        .and_then(|cmd| cmd.split_whitespace().next())
+        .map(|first| first == name)
+        .unwrap_or(false)
+    {
         return true;
     }
     matches!(
@@ -5064,6 +5072,10 @@ mod build_attribution_tests {
     #[test]
     fn a_plan_supplied_command_is_the_verifiers_condition_and_a_tree_supplied_one_is_not() {
         assert!(super::plan_supplied_command(Some("npm"), "npm"));
+        // Provenance firing on its own: the plan's command carries arguments, so the whole
+        // string could never equal the tool name and only the first word can.
+        assert!(super::plan_supplied_command(Some("npm run build"), "npm"));
+        assert!(super::plan_supplied_command(Some("cargo test --offline"), "cargo"));
         assert!(super::plan_supplied_command(Some("npm run build"), "make"));
         assert!(super::plan_supplied_command(None, "/usr/bin/node"));
         assert!(!super::plan_supplied_command(Some("npm"), "missing-binary-xyz"));
