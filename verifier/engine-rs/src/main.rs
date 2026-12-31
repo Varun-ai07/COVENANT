@@ -2992,22 +2992,28 @@ fn collection_failure(exit_code: Option<i32>, output: &str, family: Family) -> O
             if exit_code.unwrap_or(0) == 0 {
                 return None;
             }
-            // The same two patterns the engine carries. Cargo prints
-            // `error[E...] ... --> tests/...` and then `error: could not compile ... (test
-            // "...")`, so the first matches today and the second is the shape an output
-            // without that summary looks like. One pattern here and two there meant a tree
-            // whose output lost the summary would be named by one engine and not the other,
-            // and a row that disagrees on reason looks like one of them is wrong about the
-            // tree.
-            quote(&["could not compile"]).or_else(|| {
-                output
-                    .lines()
-                    .find(|line| {
-                        let lower = line.to_lowercase();
-                        lower.contains("error[e") && lower.contains("tests/")
-                    })
-                    .map(|line| line.trim().chars().take(300).collect())
-            })
+            // One pattern, and the test target is part of it: `could not compile ... (test
+            // "...")` is cargo's summary for a test binary that did not build. Without
+            // `(test` the arm also matched `could not compile \`x\` (lib)`, so a library that
+            // did not compile was named as a collection failure on top of the build gate -
+            // one defect with two names, which is what the go arm's comment says must not
+            // happen. The engine has always required the test target; this is the binary
+            // catching up to it rather than a new rule.
+            //
+            // The engine carried a second pattern for `error[E...]` on a line naming
+            // `tests/`, and it is gone from both engines because it cannot fire: cargo's
+            // human output puts the error on one line and the `--> tests/...` span on the
+            // next, so no single line holds both unless the run asks for
+            // `--message-format=short`, which the verifier does not. A pattern that cannot
+            // fire claims a capability nobody has seen work, and this tree has spent the day
+            // removing them.
+            output
+                .lines()
+                .find(|line| {
+                    let lower = line.to_lowercase();
+                    lower.contains("could not compile") && lower.contains("(test")
+                })
+                .map(|line| line.trim().chars().take(300).collect())
         }
         Family::GoJson | Family::Other => None,
     }
@@ -10663,6 +10669,21 @@ mod tests {
         }
         let parsed: Job = serde_json::from_value(job).expect("job parses");
         assert_eq!(parsed.protocol, 1);
+    }
+
+    /// A library that does not compile is the build gate's finding, not a collection
+    /// failure: cargo prints `could not compile \`x\` (lib)` for it and
+    /// `could not compile \`x\` (test "...")` for a test binary, and only the second is a
+    /// suite that could not be collected. Before this, the arm matched both and the same
+    /// defect was named twice on one row.
+    #[test]
+    fn a_library_that_does_not_compile_is_not_a_collection_failure() {
+        let lib = "error[E0308]: mismatched types\n --> src/lib.rs:9:5\nerror: could not compile `demo` (lib) due to 1 previous error\n";
+        assert_eq!(collection_failure(Some(101), lib, Family::Cargo), None, "a library build failure is not a collection failure");
+
+        let test_target = "error[E0425]: cannot find type `MissingType` in this scope\n --> tests/collects.rs:5:18\nerror: could not compile `demo` (test \"collects\") due to 1 previous error\n";
+        let named = collection_failure(Some(101), test_target, Family::Cargo).expect("a test binary that did not build is named");
+        assert!(named.contains("(test"), "the quoted line is cargo's own summary: {named}");
     }
 
     /// A document that parses and declares another protocol is refused by name, with

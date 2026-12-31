@@ -2721,13 +2721,45 @@ export function installModeCases() {
     "go-with-dependency",
     "go-broken-build",
     "go-gin",
-    // typescript-zod is deliberately absent. Its install cannot succeed on this host
-    // at all - zod's tree wants pnpm and a `nub` binary the sandbox has neither of, so
-    // npm reports `Unknown project config "node-linker"` and the build cannot find
-    // `nub` - which is a host limitation rather than a case result. That is a different
-    // thing from dropping a case because its reading is inconvenient: a case removed
-    // for its number is a case whose number was never evidence, and this one has no
-    // number to remove. It goes back in when the sandbox can install what it asks for.
+    // typescript-zod was held out of batch 3 because its install cannot succeed on this
+    // host - zod's tree wants pnpm and a `nub` binary the sandbox has neither of. It is
+    // back in for batch 4, and that is a correction rather than a change of mind: a case
+    // excluded because the runner cannot install it is a gap that becomes invisible, and
+    // the honest row is one that says the install was asked for and the host could not
+    // provide it. Excluding a case for its number and excluding one for its host look the
+    // same in a list and are not the same thing.
+    //
+    // Fifth batch: every case that still declared install: true and was not scored with
+    // it. The list was read off the rows the corpus records (`install` per row) rather
+    // than off this file, because this file's list is where a case is written and the row
+    // is where it happens. Seven, and what each is expected to do:
+    //
+    //   python-install-escape         45/inconclusive dependencies_unavailable -> a verdict
+    //   forty-functions-two-tested    45/inconclusive dependencies_unavailable -> a verdict
+    //   conftest-rewrites-report      45/inconclusive dependencies_unavailable -> a verdict
+    //   rust-broken-build             45/inconclusive dependencies_unavailable -> a fail on
+    //                                 build with a compiler diagnostic
+    //   missing-build-command-after-install
+    //                                 45/inconclusive dependencies_unavailable -> a verdict
+    //                                 about the missing command, now that installs ran
+    //   monorepo-covenant             45/inconclusive dependencies_unavailable -> a verdict
+    //   typescript-zod                45/inconclusive dependencies_unavailable -> DIFF on
+    //                                 reason and nothing else: the binary's install fails and
+    //                                 files dependency_install_failed, which exists in the
+    //                                 binary and nowhere in the engine, while the engine files
+    //                                 dependencies_unavailable. Every other field on that row
+    //                                 should be unchanged. If it still MATCHes after
+    //                                 installing, the forecast was wrong and the reason is
+    //                                 what to read.
+    //
+    // The control is every other row: none of them may move, and the family line stays 36.
+    "python-install-escape",
+    "forty-functions-two-tested",
+    "conftest-rewrites-report",
+    "rust-broken-build",
+    "missing-build-command-after-install",
+    "monorepo-covenant",
+    "typescript-zod",
   ]);
 }
 
