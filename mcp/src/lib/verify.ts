@@ -1279,6 +1279,18 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         }
         egressRecord("attempted_egress");
         environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
+        // Named, not absorbed. The binary has filed this code since the install loop
+        // existed and the engine only set environmentError, so a tree whose install step
+        // exited non-zero read inconclusive-45 with no reason on this side and
+        // dependency_install_failed on the other. It stayed invisible for as long as such
+        // a tree was never installed; typescript-zod was the first one scored with its
+        // install on (batch 4) and the row went DIFF on the reason and nothing else.
+        //
+        // The condition is the binary's own, and it is narrow on purpose: the install
+        // step itself exited non-zero. Nothing downstream of a successful install may
+        // carry this code - a build that exits 127 for a tool the tree never had is a
+        // build failure, and the build gate says so.
+        ruleRefusals.push({ code: "dependency_install_failed", detail: environmentError });
         break;
       }
     }
