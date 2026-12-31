@@ -2,9 +2,7 @@
   "engine_reference": "covenant-verifier/3.4.0",
   "note": "One entry per guard the conformance harness must keep. A guard is covered only when its cases pass AND its mutation makes the harness fail; see mutate.mjs.",
   "parity_exempt": {
-    "adv:review3/collection-fails": "the two engines disagree about what a collection failure IS: the engine bands it fail with tests_execute, assertions and test_substance failed, the binary bands it fail with no gates at all, and neither bands it inconclusive. A refusal is what the verifier could not do, and both sides band it as a verdict, so this row cannot be compared until that is settled - filed as its own item.",
-    "adv:frontA/jest-through-pipe": "the two engines agree on the score and the band - 28/fail on both sides - and disagree about which gates failed: the golden files none, the binary files assertions and code_substance. The cases declare no install, so the install mode cannot be the cause, and it is not the collection map either. Filed as its own diagnosis; the question it has to answer is which side is telling the truth about that tree. This row is not comparable until it is settled.",
-    "adv:frontA/mocha-through-pipe": "the two engines agree on the score and the band - 28/fail on both sides - and disagree about which gates failed: the golden files none, the binary files assertions and code_substance. The cases declare no install, so the install mode cannot be the cause, and it is not the collection map either. Filed as its own diagnosis; the question it has to answer is which side is telling the truth about that tree. This row is not comparable until it is settled."
+    "adv:review3/collection-fails": "the two engines disagree about what a collection failure IS: the engine bands it fail with tests_execute, assertions and test_substance failed, the binary bands it fail with no gates at all, and neither bands it inconclusive. A refusal is what the verifier could not do, and both sides band it as a verdict, so this row cannot be compared until that is settled - filed as its own item."
   },
   "guards": [
     {
