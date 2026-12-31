@@ -2145,21 +2145,135 @@ const missingCommandTree = (dir) => {
   });
 };
 
+// Arm (b): the tree declares a dependency, the install ran and succeeded, and the build
+// still cannot resolve a module. Nothing about that is the run's limitation - the install
+// happened - so it is the tree's failure and carries no refusal. Its sibling above is the
+// same 127 on a tree that declares nothing; together they are the two directions of the
+// same rule, and a change that broke either one would show as one of them moving.
+const resolutionFailureAfterInstallTree = (dir) => {
+  tree(dir, {
+    "package.json":
+      JSON.stringify(
+        {
+          name: "resolution-failure-after-install",
+          version: "1.0.0",
+          private: true,
+          type: "module",
+          scripts: { build: "node build.js", test: "node --test" },
+          dependencies: { "is-number": "^7.0.0" },
+        },
+        null,
+        2,
+      ) + "\n",
+    // The build imports a module the manifest does not declare and the install therefore
+    // did not provide. It is a resolution failure, not a missing tool: the command the
+    // plan supplied (`node`) is present, and the thing that is absent is the tree's own.
+    "build.js": 'import pad from "left-pad";\nconsole.log(pad("x", 3));\n',
+    "src/index.js": [
+      'import isNumber from "is-number";',
+      "",
+      "export function add(a, b) {",
+      "  const base = 0;",
+      "  return base + a + b;",
+      "}",
+      "",
+      "export function multiply(a, b) {",
+      "  const factor = 1;",
+      "  return factor * a * b;",
+      "}",
+      "",
+      "export function total(values) {",
+      "  const floor = 0;",
+      "  let sum = floor;",
+      "  for (const value of values) {",
+      "    if (!isNumber(value)) continue;",
+      "    sum = sum + value;",
+      "  }",
+      "  return sum;",
+      "}",
+      "",
+    ].join("\n"),
+    "test/index.test.js": [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { add, multiply, total } from '../src/index.js';",
+      "",
+      "test('add sums its two arguments', () => {",
+      "  assert.equal(add(2, 3), 5);",
+      "  assert.equal(add(-1, 1), 0);",
+      "  assert.equal(add(0, 0), 0);",
+      "  assert.equal(add(1.5, 2.5), 4);",
+      "});",
+      "",
+      "test('multiply multiplies its two arguments', () => {",
+      "  assert.equal(multiply(2, 3), 6);",
+      "  assert.equal(multiply(-2, 3), -6);",
+      "  assert.equal(multiply(0, 5), 0);",
+      "  assert.equal(multiply(1.5, 2), 3);",
+      "});",
+      "",
+      "test('total sums the numbers it is given', () => {",
+      "  assert.equal(total([1, 2, 3]), 6);",
+      "  assert.equal(total([]), 0);",
+      "  assert.equal(total([1, 'x', 3]), 4);",
+      "  assert.equal(total([0.5, 0.5]), 1);",
+      "});",
+      "",
+    ].join("\n"),
+  });
+};
+
+add(
+  "review3",
+  "build-resolution-failure-after-install",
+  "fail on build: the install ran and succeeded, and the build still cannot resolve a module",
+  resolutionFailureAfterInstallTree,
+  (result) => {
+    const failed = failedGates(result);
+    if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+    if (!failed.includes("build")) return { ok: false, note: `failed on [${failed.join(",")}], not on build` };
+    const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
+    if (codes.length) return { ok: false, note: `refused as [${codes.join(",")}] on a run that installed what the tree declared` };
+    const installs = (result.commands ?? []).filter((c) => (c?.step ?? c?.kind) === "install");
+    if (!installs.length || !installs.some((c) => (c.exitCode ?? c.exit) === 0)) {
+      return { ok: false, note: "no install step succeeded, so this row is not the arm it claims" };
+    }
+    const build = (result.gates ?? []).find((g) => g.id === "build");
+    const said = String(build?.detail ?? "") + String(build?.reason ?? "");
+    // The gate quotes the tail of the build's output, and node's resolution error puts the
+    // module name above that tail. Either the name or the error itself is proof the build
+    // failed on a module rather than on a missing tool, which is the arm this holds.
+    if (!/left-pad|ERR_MODULE_NOT_FOUND|Cannot find (package|module)/.test(said)) {
+      return { ok: false, note: `the build gate does not say it was a resolution failure: ${said.slice(0, 140)}` };
+    }
+    return { ok: true, note: summarise(result) };
+  },
+  { install: true },
+);
+
 add(
   "review3",
   "missing-build-command-no-install",
-  "inconclusive: a build cannot run a command and this run did not install, so nothing is judged",
+  "fail on build: the tree declares nothing to install, so the command it cannot run is its own",
   missingCommandTree,
   (result) => {
-    if (result.band !== "inconclusive") return { ok: false, note: `expected inconclusive, got ${summarise(result)}` };
-    if (result.score !== 45) return { ok: false, note: `score ${result.score}, not the inconclusive 45` };
+    // This row read 45/inconclusive until the build gate stopped taking its answer from
+    // the run's install flag. The tree declares no dependencies, so there is no install
+    // that could have provided `missing-binary-xyz` and nothing to excuse: the command is
+    // the tree's own and the build gate says so. A row that is green for the wrong reason
+    // flipping red is the reading this case exists to produce.
+    const failed = failedGates(result);
+    if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+    if (!failed.includes("build")) return { ok: false, note: `failed on [${failed.join(",")}], not on build` };
     const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
-    if (!codes.includes("dependencies_unavailable")) {
-      return { ok: false, note: `refused as [${codes.join(",")}], not dependencies_unavailable` };
+    if (codes.includes("dependencies_unavailable")) {
+      return { ok: false, note: "a missing command was excused as the run's limitation on a tree that declares nothing to install" };
     }
-    const said = result.inconclusiveReason ?? "";
-    if (!said.includes("missing-binary-xyz")) return { ok: false, note: `the refusal does not name the command: ${said.slice(0, 90)}` };
-    return { ok: true, note: `inconclusive: ${said.slice(0, 80)}` };
+    if (codes.length) return { ok: false, note: `refused as [${codes.join(",")}] on a tree with nothing to install` };
+    const build = (result.gates ?? []).find((g) => g.id === "build");
+    const said = String(build?.detail ?? "") + String(build?.reason ?? "");
+    if (!said.includes("missing-binary-xyz")) return { ok: false, note: `the build gate does not name the command: ${said.slice(0, 120)}` };
+    return { ok: true, note: summarise(result) };
   },
 );
 
@@ -2728,6 +2842,10 @@ export function installModeCases() {
     // thing from dropping a case because its reading is inconvenient: a case removed
     // for its number is a case whose number was never evidence, and this one has no
     // number to remove. It goes back in when the sandbox can install what it asks for.
+    // Arm (b) of the build gate: declares a dependency, gets it installed, and the build
+    // still cannot resolve a module. It belongs in install mode by construction - without
+    // the install it would be arm (a) and would prove the opposite thing.
+    "build-resolution-failure-after-install",
   ]);
 }
 

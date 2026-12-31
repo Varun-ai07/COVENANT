@@ -1176,6 +1176,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       reason: "quick depth does not run the deliverable's tests",
     };
   } else {
+    let installSteps = 0;
     for (const step of plan.install) {
       // Dependency resolution needs the network, so it cannot use the fully
       // unshared namespace — but it does not need the host either. A package's
@@ -1192,6 +1193,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         ? await runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
         : await runIsolatedAsync(step.cmd, step.args, sandboxOptions);
       commands.push(commandEvidence("install", step, run));
+      // Counted before the outcome is read: this is "an install step ran", not "an
+      // install step succeeded". A failed install is arm (c) and is refused by the
+      // install-failure predicate; what the build gate needs to know is only whether
+      // anything was attempted, so a tree that never got an install at all cannot be
+      // read as one that installed and still failed.
+      installSteps += 1;
       if (!run.namespaced) {
         environmentError = `dependency install cannot run without the install namespace (${run.stderr || "bubblewrap is unavailable"})`;
         break;
@@ -1346,8 +1353,39 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // The flag decides, not the number of install steps that ran: a tree with nothing to
     // install plans no step, and reading that as "this run did not install" would refuse a
     // tree that was allowed to install everything it declared.
-    const installWasAllowed = options.install !== false;
-    if (!build.passed && !installWasAllowed) {
+    // What this run knows about the tree's dependencies, decided here rather than read
+    // off the run's flag. `options.install` says what the RUN was allowed to do; whether
+    // the tree declares dependencies is a fact about the TREE, and the two were being
+    // read as one. A tree that declares nothing, scored on a run that was not allowed to
+    // install, printed "not found", exited 127 and was excused as a limitation of the
+    // run: a verdict about the tree escaping through a fact about the invocation.
+    const declares = declaresDependencies(dir, files);
+    const declaredButNotInstalled = declares !== null && installSteps === 0;
+
+    // A command the PLAN supplied that is not on this host is a toolchain condition: the
+    // verifier chose to run it, so the verifier owns whether it exists. This arm is
+    // checked before the tree's excuses so nothing downstream can reach it, and it must
+    // never become a verdict about the tree - blaming a real project for a gap in our own
+    // image is the worst direction this verifier can fail in.
+    if (!build.passed && buildExitCode === 127) {
+      const command = missingCommandIn(buildOutput);
+      if (command !== null && planSuppliedCommand(plan, command)) {
+        metrics.build_missing_command = command;
+        metrics.build_diagnostic = "environment";
+        return refusalResult({
+          code: "ecosystem_toolchain_missing",
+          detail: `the build step the verifier planned could not run \`${command}\`, which this run supplies rather than the tree's own script naming it, so it is the host's condition and not the tree's`,
+          recommendation: `Install \`${command}\` on the verifier host, or run the verifier where it exists`,
+          repoUrl,
+          commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+          deliverableHash,
+          metrics,
+          commands,
+          secretFindings,
+        });
+      }
+    }
+    if (!build.passed && declaredButNotInstalled) {
       const missing = missingModuleIn(buildOutput);
       const manifest = missing === null ? null : declaredDependency(dir, missing, failingFileIn(buildOutput));
       if (missing !== null && manifest !== null) {
@@ -1373,7 +1411,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // would have provided it, so it declines to judge. On a run that did install the same
     // exit 127 stays a build failure, because install happened and the command is still
     // absent - that tree is broken.
-    if (!build.passed && !installWasAllowed && buildExitCode === 127) {
+    if (!build.passed && declaredButNotInstalled && buildExitCode === 127) {
       const command = missingCommandIn(buildOutput);
       if (command !== null) {
         metrics.build_missing_command = command;
@@ -2374,6 +2412,120 @@ function failingFileIn(output: string): string | null {
     if (match) return match[1];
   }
   return null;
+}
+
+/**
+ * Whether this tree declares any dependency at all, and the manifest that says so.
+ *
+ * The build gate needs a fact about the TREE, not about the run. A tree that declares
+ * dependencies and did not get them installed is the run's limitation; a tree that
+ * declares none has no such limitation to blame, and its missing module or command is its
+ * own failure. Read from the manifests rather than from the plan, because a plan built
+ * without permission to install carries no install steps whatever the tree declares -
+ * which is exactly the pair that was being confused.
+ */
+function declaresDependencies(dir: string, files: string[]): string | null {
+  for (const rel of files) {
+    if (rel.split("/").some((part) => part === "node_modules" || part === ".git")) continue;
+    const name = rel.split("/").pop() ?? rel;
+    const text = readText(join(dir, rel));
+    if (text === null) continue;
+    let declares = false;
+    if (name === "package.json") {
+      try {
+        const json = JSON.parse(text) as Record<string, unknown>;
+        declares = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].some((field) => {
+          const map = json[field];
+          return !!map && typeof map === "object" && Object.keys(map as object).length > 0;
+        });
+      } catch {
+        declares = false;
+      }
+    } else if (name === "pyproject.toml") {
+      let section = "";
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("[")) {
+          section = trimmed.replace(/^\[|\]$/g, "");
+          continue;
+        }
+        if (trimmed === "" || trimmed.startsWith("#")) continue;
+        if (section === "project" && trimmed.startsWith("dependencies") && trimmed.includes("=")) {
+          declares = !trimmed.endsWith("[]");
+        }
+        if (section === "tool.poetry.dependencies" && trimmed.includes("=") && !trimmed.startsWith("python")) {
+          declares = true;
+        }
+      }
+    } else if (name === "requirements.txt") {
+      declares = text
+        .split("\n")
+        .some((line) => line.trim() !== "" && !line.trim().startsWith("#") && !line.trim().startsWith("-"));
+    } else if (name === "Cargo.toml") {
+      let section = "";
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("[")) {
+          section = trimmed.replace(/^\[|\]$/g, "");
+          continue;
+        }
+        if (
+          trimmed.includes("=") &&
+          !trimmed.startsWith("#") &&
+          ["dependencies", "dev-dependencies", "build-dependencies"].includes(section)
+        ) {
+          declares = true;
+        }
+      }
+    } else if (name === "go.mod") {
+      declares = text.split("\n").some((line) => line.trim().startsWith("require ") || line.trim() === "require (");
+    }
+    if (declares) return rel;
+  }
+  return null;
+}
+
+/**
+ * The tools this verifier supplies, as opposed to the ones a tree's own script names.
+ *
+ * Known limit, written down rather than left as an oversight: this is a vocabulary, so it
+ * is a proxy for provenance. A plan whose build command names a tool outside this list
+ * would be classified as tree-supplied and would land as a build failure about the tree.
+ * Every plan this engine builds uses one of these, so the proxy holds for the plans that
+ * exist; it is not a proof for the plans that might.
+ */
+const PLAN_SUPPLIED_TOOLS = new Set([
+  "npm",
+  "npx",
+  "node",
+  "make",
+  "cargo",
+  "rustc",
+  "go",
+  "mvn",
+  "gradle",
+  "pip",
+  "pip3",
+  "python",
+  "python3",
+  "cc",
+  "gcc",
+  "clang",
+  "c++",
+  "g++",
+]);
+
+/**
+ * Whether the command a shell could not find is one the PLAN chose to run.
+ *
+ * The verifier owns the commands it plans and the toolchains it supplies; a 127 on one of
+ * those is this host's condition and never a verdict about the tree. Everything else a
+ * build cannot find was named by the tree's own script, which is the tree's failure.
+ */
+function planSuppliedCommand(plan: Plan, command: string): boolean {
+  const name = (command.split("/").pop() ?? command).trim();
+  if (plan.build && plan.build.cmd === name) return true;
+  return PLAN_SUPPLIED_TOOLS.has(name);
 }
 
 /**
