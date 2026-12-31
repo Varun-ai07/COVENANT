@@ -178,6 +178,16 @@ two different facts: `ecosystem_not_supported` means this verifier has no plan
 for the ecosystem at all, `ecosystem_toolchain_missing` means it has one and this
 host cannot run it.
 
+A job document that parses and declares a protocol other than 1 is refused by name,
+`protocol_not_supported`, 45/inconclusive with no gates, and the sentence names both the
+version received and the version this binary implements - a caller that reads only
+"unsupported" cannot tell whether it is ahead of this binary or behind it, and those need
+opposite answers. This is a refusal rather than an error on purpose: an error says the
+document is wrong, and a document written for another protocol is not wrong, it is one this
+binary cannot read. The refusal is only promised for a document that parsed under this
+version's schema: a document whose fields changed fails the parse first and keeps the error,
+because it cannot be read far enough to name a protocol at all.
+
 A suite that fails on an edit which changes no token is refused too,
 `control_mutant_killed`, 45/inconclusive with no gates. Before a sample is scored, one
 blank line is inserted between two adjacent top-level statements in a source file,

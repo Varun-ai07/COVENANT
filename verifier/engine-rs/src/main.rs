@@ -43,6 +43,18 @@ use std::process::ExitCode;
 
 // ─── the wire types ─────────────────────────────────────────
 
+/// The protocol this binary reads, and the only one it reads.
+///
+/// A job document carries the protocol it was written for. A document that parses and
+/// declares another one is refused by name rather than returned as an error, because
+/// the two answers are different: an error says the document is wrong, and a refusal
+/// says this binary cannot judge it and a caller should route to one that can. The
+/// refusal is only promised for a document that parsed under this version's schema -
+/// if a later protocol changes a field, the parse fails first and the caller gets the
+/// error, which is the honest answer because the fields cannot be read to name a
+/// protocol at all.
+const PROTOCOL: u32 = 1;
+
 /// What the caller asks for. There is deliberately no field here that can set,
 /// weight or exclude a finding, and none that carries a secret.
 #[derive(Debug, Deserialize)]
@@ -337,6 +349,17 @@ fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("score") => match read_job() {
+            // A parsed document that declares another protocol is a refusal, not an
+            // error: this binary cannot judge it, and the caller's answer is to route
+            // to one that can rather than to fix a document that is not wrong. The
+            // protocol is read before anything else in the document is trusted.
+            Ok(job) if job.protocol != PROTOCOL => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&protocol_refusal(&job)).unwrap_or_default()
+                );
+                ExitCode::SUCCESS
+            }
             Ok(job) => match score(&job) {
                 Ok(result) => {
                     println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
@@ -387,9 +410,6 @@ fn read_job() -> Result<Job, String> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf).map_err(|e| e.to_string())?;
     let job: Job = serde_json::from_str(&buf).map_err(|e| format!("invalid job document: {e}"))?;
-    if job.protocol != 1 {
-        return Err(format!("unsupported protocol {}", job.protocol));
-    }
     // A job that cannot be scored honestly is refused before anything runs.
     if job.tree.is_none() && (job.submission.repo_url.is_empty() || job.submission.commit.is_empty()) {
         return Err("a job needs a repo_url and a pinned commit, or a tree for conformance".into());
@@ -1993,6 +2013,26 @@ fn finish(
 /// caller that reads one cannot tell "this engine does not judge that" from "the
 /// verifier broke", and retries or gives up where it should route to an engine
 /// that can judge it.
+/// The refusal a job that parsed and declared another protocol gets.
+///
+/// It names both versions, because a caller that reads only "unsupported" cannot tell
+/// whether it is ahead of this binary or behind it, and those need opposite answers:
+/// ahead means upgrade the verifier, behind means upgrade the caller.
+fn protocol_refusal(job: &Job) -> serde_json::Value {
+    refusal_document(
+        &job.job_id,
+        &job.policy,
+        &job.task.id,
+        &job.task.worker,
+        &job.task.deliverable_hash,
+        "protocol_not_supported",
+        &format!(
+            "the job declares protocol {}, and this binary implements protocol {}: a document is read under the schema of the protocol it declares, so this one was not scored",
+            job.protocol, PROTOCOL
+        ),
+    )
+}
+
 pub(crate) fn refusal_document(
     job_id: &str,
     policy: &str,
@@ -10623,6 +10663,50 @@ mod tests {
         }
         let parsed: Job = serde_json::from_value(job).expect("job parses");
         assert_eq!(parsed.protocol, 1);
+    }
+
+    /// A document that parses and declares another protocol is refused by name, with
+    /// both versions in the sentence, and it is a result document rather than an error.
+    ///
+    /// The distinction is the item: an error says the document is wrong, and a caller
+    /// that reads one cannot tell "you are ahead of me" from "you are behind me". A
+    /// refusal says this binary cannot judge it and names what it would need.
+    #[test]
+    fn a_job_that_declares_another_protocol_is_refused_by_name() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "job_id": "t", "protocol": 2,
+            "task": { "id": "1", "chain_id": 1, "escrow": "0x0", "client": "0x0", "worker": "w",
+                      "meta_hash": "", "deliverable_hash": "0xabc" },
+            "submission": { "repo_url": "x", "commit": "y" },
+            "policy": "p"
+        }))
+        .expect("a job that declares another protocol still parses under this schema");
+
+        let doc = protocol_refusal(&job);
+        let text = doc.to_string();
+        assert_eq!(doc["band"], serde_json::json!("inconclusive"));
+        assert_eq!(doc["verdict"]["score"], serde_json::json!(45));
+        let refusals = doc["refusals"].as_array().expect("a refusal list");
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0]["code"], serde_json::json!("protocol_not_supported"));
+        let detail = refusals[0]["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("protocol 2"), "the sentence names the version received: {detail}");
+        assert!(detail.contains("protocol 1"), "the sentence names the version implemented: {detail}");
+        assert!(doc["gates"].as_array().map(|g| g.is_empty()).unwrap_or(false), "a refusal reports no gates: {text}");
+    }
+
+    /// And a document whose fields do not parse under this schema is still an error:
+    /// the refusal above is only promised for a document that parsed, because a
+    /// document that does not parse cannot be read far enough to name a protocol.
+    #[test]
+    fn a_job_whose_fields_do_not_parse_is_an_error_not_a_refusal() {
+        let missing_policy = serde_json::from_value::<Job>(serde_json::json!({
+            "job_id": "t", "protocol": 2,
+            "task": { "id": "1", "chain_id": 1, "escrow": "0x0", "client": "0x0", "worker": "w",
+                      "meta_hash": "", "deliverable_hash": "0xabc" },
+            "submission": { "repo_url": "x", "commit": "y" }
+        }));
+        assert!(missing_policy.is_err(), "a document without the fields this schema needs does not parse");
     }
 
     /// A job that carries a brief is refused by name, not scored with the brief
