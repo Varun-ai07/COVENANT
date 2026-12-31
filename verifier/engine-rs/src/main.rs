@@ -311,6 +311,18 @@ fn reap_orphans() {
     }
 }
 
+/// Where the shared dependency caches live.
+///
+/// Overridable so a harness can give each run, and each side of a run, its own root: cold is
+/// then a property of the root having just been created rather than of a delete having
+/// worked. Read at call time, not cached, because the harness sets it per side.
+fn cache_root() -> std::path::PathBuf {
+    match std::env::var_os("COVENANT_CACHE_ROOT") {
+        Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => std::env::temp_dir().join("covenant-verify-cache"),
+    }
+}
+
 fn main() -> ExitCode {
     become_subreaper();
     let code = run();
@@ -3162,7 +3174,7 @@ fn cargo_plan(root: &Path, allow_install: bool) -> Plan {
     // warm fetch by either side is found by the other. That sharing is what makes the
     // ordering question visible (a row must not depend on which side ran first), and the
     // commit after this one makes both sides start from the same state.
-    let cargo_home = std::env::temp_dir().join("covenant-verify-cache").join("cargo");
+    let cargo_home = cache_root().join("cargo");
     // A cache this run cannot make is a fact about the host, not about the tree. Without
     // it cargo has nowhere to fetch a crate into, and the build that follows fails with
     // a message about the crate - which is the misattribution this names instead.
@@ -3387,7 +3399,7 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     // in the sandbox's own ephemeral HOME. The directory has to exist on the
     // host before it can be bound: a read-only bind of a path that is not there
     // fails the whole sandbox, which reads as a project that did not build.
-    let gopath = std::env::temp_dir().join("covenant-verify-cache").join("go");
+    let gopath = cache_root().join("go");
     let gomodcache = gopath.join("pkg").join("mod");
     // The module cache has to exist on the host before it can be bound read-only, and a
     // run that cannot make it has no place to put a module: the build would fail as a
@@ -3617,7 +3629,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
     // by the other, and a warm cache means a run that needs no network behaves the
     // same in both. A private wheelhouse made this binary install pytest from the
     // network every time, and where that fails the venv has no pytest at all.
-    let wheelhouse = std::env::temp_dir().join("covenant-verify-cache").join("wheels");
+    let wheelhouse = cache_root().join("wheels");
     // A wheelhouse this run cannot make is a host limitation with the same shape as the
     // venv above: pip would have nowhere to download into, and the install would fail as
     // the tree's fault. A bind of a directory that does not exist fails the whole run,
@@ -3665,7 +3677,7 @@ fn python_plan(root: &Path, allow_install: bool) -> Plan {
         dl.binds = vec![wheelhouse.clone()];
         // The engine keeps pip's cache under the same root; without it every run
         // re-downloads and a run that cannot reach the index has no wheels.
-        dl.env.push(("PIP_CACHE_DIR".into(), std::env::temp_dir().join("covenant-verify-cache").join("pip").to_string_lossy().to_string()));
+        dl.env.push(("PIP_CACHE_DIR".into(), cache_root().join("pip").to_string_lossy().to_string()));
         dl.ro_binds = venv_bind.clone();
         install.push(dl);
         let mut local = vec![

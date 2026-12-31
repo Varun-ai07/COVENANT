@@ -644,7 +644,17 @@ const TEST_TIMEOUT_MS = 300_000;
  * Wiping them per run would make every verification a full download, and how slow
  * the verifier is for every user is a decision, not a bug fix. Named here so the
  * risk is written down where the code that has it lives. */
-const CACHE_ROOT = join(tmpdir(), "covenant-verify-cache");
+/**
+ * Where the shared dependency caches live.
+ *
+ * Overridable so a harness can give each run, and each side of a run, its own root: cold is
+ * then a property of the root having just been created rather than of a delete having worked.
+ * Read at call time, not at import time, because the harness sets it per side.
+ */
+function cacheRoot(): string {
+  const override = process.env.COVENANT_CACHE_ROOT;
+  return override && override.trim() ? override : join(tmpdir(), "covenant-verify-cache");
+}
 
 // ─── Clone ───────────────────────────────────────────────────
 
@@ -3686,17 +3696,17 @@ function networkEnv(home: string): NodeJS.ProcessEnv {
     GIT_TERMINAL_PROMPT: "0",
     GIT_ASKPASS: "echo",
     GIT_CONFIG_NOSYSTEM: "1",
-    npm_config_cache: join(CACHE_ROOT, "npm"),
+    npm_config_cache: join(cacheRoot(), "npm"),
     npm_config_update_notifier: "false",
     npm_config_fund: "false",
     npm_config_audit: "false",
     npm_config_yes: "true",
-    PIP_CACHE_DIR: join(CACHE_ROOT, "pip"),
+    PIP_CACHE_DIR: join(cacheRoot(), "pip"),
     PIP_DISABLE_PIP_VERSION_CHECK: "1",
     PYTHONDONTWRITEBYTECODE: "1",
     GOFLAGS: "-mod=mod",
-    GOPATH: join(CACHE_ROOT, "go"),
-    GOCACHE: join(CACHE_ROOT, "go-build"),
+    GOPATH: join(cacheRoot(), "go"),
+    GOCACHE: join(cacheRoot(), "go-build"),
   };
 }
 
@@ -3730,7 +3740,7 @@ function detectAttemptedEgress(output: string): Array<{ host: string; evidence: 
  * before it is bound: bwrap refuses to mount a path that does not exist.
  */
 function ensureCacheDir(name: string): { dir: string; failure: string | null } {
-  const dir = join(CACHE_ROOT, name);
+  const dir = join(cacheRoot(), name);
   try {
     mkdirSync(dir, { recursive: true });
     return { dir, failure: null };
