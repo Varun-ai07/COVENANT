@@ -1724,7 +1724,7 @@ const GO_HONEST = [
   "",
 ].join("\n");
 
-add("lanes", "go-with-dependency", "pass: a Go module with a real dependency builds and tests", (dir) => {
+add("lanes", "go-with-dependency", "the lane: a Go module with a real dependency fetches with the network and then builds offline; the row itself fails the assertion floor, because this fixture's suite has three assertions", (dir) => {
   tree(dir, goModule(GO_HONEST));
 }, (result) => {
   const build = result.gates.find((g) => g.id === "build");
@@ -2681,6 +2681,27 @@ export function installModeCases() {
     "install-script-no-network",
     "install-script-egress",
     "install-script-fails-other",
+    // Fourth batch: the three go cases. Each declares install: true and each has been scored
+    // without its module, so `go mod download` never ran and the build failed for want of a
+    // module rather than for anything about the tree. What each is expected to do, per side,
+    // so the reading is checked against it rather than explained by it:
+    //
+    //   go-with-dependency  4/fail -> a fail on assertions, NOT a pass. Its fixture's suite
+    //                       has three assertions against ASSERTION_FLOOR = 12, so the module
+    //                       arriving cannot make it pass and a pass here would mean a floor
+    //                       was lowered. Same shape as rust-with-dependency, whose prose was
+    //                       corrected to say it demonstrates the lane rather than the band.
+    //   go-broken-build     4/fail -> 9/fail on build, for the compile error, with a compiler
+    //                       diagnostic rather than a missing module.
+    //   go-gin              9/fail today, and the secrets gate is part of that. If the gate is
+    //                       about the tree it still fails once the module lands, and that is
+    //                       the answer rather than a miss - the install is not an explanation
+    //                       for a secrets finding.
+    //
+    // The control is every other row: none of them may move, and the family line stays 36.
+    "go-with-dependency",
+    "go-broken-build",
+    "go-gin",
     // typescript-zod is deliberately absent. Its install cannot succeed on this host
     // at all - zod's tree wants pnpm and a `nub` binary the sandbox has neither of, so
     // npm reports `Unknown project config "node-linker"` and the build cannot find
