@@ -2229,7 +2229,26 @@ interface Command {
   network?: boolean;
 }
 
-type TestFamily = "node-tap" | "vitest" | "jest" | "mocha" | "pytest" | "unittest" | "go" | "cargo" | "maven" | "gradle";
+/**
+ * What a plan runs its suite with.
+ *
+ * `other` is a member rather than an absence because the binary models it that way
+ * (Family::Other) and a plan with no runner has to say something: the corpus compares
+ * this field between the engines, and leaving it out meant every runnerless plan claimed
+ * a family it did not have. It is the value the four no-runner plan constructors use.
+ */
+type TestFamily =
+  | "node-tap"
+  | "vitest"
+  | "jest"
+  | "mocha"
+  | "pytest"
+  | "unittest"
+  | "go"
+  | "cargo"
+  | "maven"
+  | "gradle"
+  | "other";
 
 interface Plan {
   ecosystem: "node" | "python" | "go" | "rust" | "java" | "make" | "none";
@@ -2777,7 +2796,11 @@ function cargoConfigCommand(dir: string): Plan["fetchCommand"] | null {
 function missingToolchainPlan(ecosystem: Plan["ecosystem"], tool: string, manifest: string): Plan {
   return {
     ecosystem,
-    family: "node-tap",
+    // No runner was found, so there is no family to claim. "node-tap" here was the
+    // binary's word for a tree it could not classify either, and it made every such row
+    // read node-tap on this side against other on the other - a disagreement about a
+    // fact neither engine had. `other` is the honest value and the one the binary emits.
+    family: "other",
     install: [],
     build: null,
     test: null,
@@ -3053,7 +3076,8 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
       return {
         ecosystem: "make",
         makeFile,
-        family: "node-tap",
+        // A make plan runs the project's own recipe: it has no runner family of its own.
+        family: "other",
         install: [],
         build: /^build:/m.test(makefile) ? { cmd: "make", args: ["build"], cwd: dir } : null,
         test: { cmd: "make", args: ["test"], cwd: dir },
@@ -3061,7 +3085,9 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     }
   }
 
-  return { ecosystem: "none", family: "node-tap", install: [], build: null, test: null };
+  // No plan at all: no ecosystem, no runner, and therefore no family. The fallback used
+  // to say node-tap, which is a claim about a runner this tree does not have.
+  return { ecosystem: "none", family: "other", install: [], build: null, test: null };
 }
 
 function nodePlan(dir: string, files: string[], allowInstall: boolean): Plan {
@@ -3812,7 +3838,8 @@ function ensureCacheDir(name: string): { dir: string; failure: string | null } {
 function cacheUnavailablePlan(ecosystem: Plan["ecosystem"], reason: string): Plan {
   return {
     ecosystem,
-    family: "node-tap",
+    // Same rule: this plan runs no runner, so it claims no family.
+    family: "other",
     install: [],
     build: null,
     test: null,
