@@ -384,13 +384,16 @@ function collectionFailure(exitCode: number | null, output: string, family: stri
       if (exitCode === 0 || exitCode === null) return null;
       return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
     case "cargo":
-      // Two patterns, and the binary carries the same two: cargo prints
-      // `error[E...] ... --> tests/...` and then `error: could not compile ... (test "...")`,
-      // so the first matches today and the second is the shape an output without that
-      // summary looks like. Both engines must name the same line for the same tree, or the
-      // row reads DIFF on reason and looks like one engine is wrong about the tree.
+      // One pattern, and the test target is part of it: `could not compile ... (test "...")`
+      // is cargo's summary for a test binary that did not build. The second pattern this
+      // arm used to carry - `error[E...]` on a line naming `tests/` - could not fire, because
+      // cargo's human output puts the error on one line and the `--> tests/...` span on the
+      // next, and the verifier does not ask for `--message-format=short`. A pattern that
+      // cannot fire claims a capability nobody has seen work, so it is gone from both
+      // engines, and both now require the test target for the same reason: a library that
+      // does not compile is the build gate's finding, not a suite that could not be collected.
       if (exitCode === 0 || exitCode === null) return null;
-      return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
+      return quote([/could not compile .*\(test/i]);
     case "go":
       // A go test binary that does not build is the build gate's finding, not a collection
       // failure: `go test` reports the package that did not compile, and the build gate
