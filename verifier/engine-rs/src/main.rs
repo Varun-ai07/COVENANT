@@ -1630,13 +1630,68 @@ fn score(job: &Job) -> Result<Result_, String> {
                 too_slow: Some("the test command was refused, so there is no suite to mutate with".into()),
                 exhausted: false,
                 cut_short: None,
+                control: None,
             },
         }
         };
         metrics.insert("mutation_attempted".into(), evidence.attempted.into());
         metrics.insert("mutation_killed".into(), evidence.killed.into());
+        // The control edit is a number, not a footnote: a kill here is the one fact that
+        // says the kills above cannot be told apart from a byte comparison, and a
+        // verifier that refused without counting it would be reporting a zero.
+        if let Some(control) = evidence.control.as_ref() {
+            let label = match control {
+                ControlEvidence::NoInsertionPoint(_) => "no_insertion_point",
+                ControlEvidence::Survived { .. } => "survived",
+                ControlEvidence::Killed { .. } => "killed",
+            };
+            metrics.insert("mutation_control".into(), label.into());
+            match control {
+                ControlEvidence::NoInsertionPoint(reason) => {
+                    metrics.insert("mutation_control_detail".into(), reason.clone().into());
+                }
+                ControlEvidence::Survived { file, line } => {
+                    metrics.insert("mutation_control_edit".into(), format!("{file}:{}", line + 1).into());
+                }
+                ControlEvidence::Killed { file, line, .. } => {
+                    metrics.insert("mutation_control_edit".into(), format!("{file}:{}", line + 1).into());
+                }
+            }
+        }
         note_host_failure(evidence.cut_short.as_ref(), &mut environment_error, &mut refusals);
         mutation = Some(evidence);
+    }
+    // A suite that fails on an edit which changes no token is watching bytes, not
+    // behaviour: `prettier --check`, ESLint, `black --check`, `gofmt -l`, a hash of the
+    // source. Its mutation kills are then a byte comparison, and the verifier cannot tell
+    // that apart from a suite that asserts nothing - so it refuses by name and bands
+    // inconclusive instead of scoring either way. The gates are not reported with it,
+    // because a refusal says the run declined to judge rather than that it judged and
+    // found something, and the engine's refusal carries no gates either.
+    if let Some(ControlEvidence::Killed { file, line, detail }) =
+        mutation.as_ref().and_then(|m| m.control.as_ref())
+    {
+        let refusals = vec![Refusal {
+            code: "control_mutant_killed",
+            detail: format!(
+                "the suite failed on an edit that adds one blank line between two top-level statements in {file}:{}, twice ({detail}), so a mutation kill in this tree cannot be told apart from a comparison of its source bytes",
+                line + 1
+            ),
+            path: Some(file.clone()),
+            line: Some(*line as u64 + 1),
+        }];
+        return Ok(finish(
+            job,
+            &tree,
+            &tree_hash,
+            Band::Inconclusive,
+            INCONCLUSIVE_SCORE,
+            Vec::new(),
+            Vec::new(),
+            refusals,
+            Vec::new(),
+            metrics,
+        ));
     }
     // No mutation at all means the suite did not pass, and tests_execute already
     // carries that: one fact, one failed gate. A sample that ran and came back weak
@@ -5962,6 +6017,632 @@ struct MutationEvidence {
     /// Set when a probe could not run because the host could not prepare it. A mutant
     /// nobody ran is not a mutant caught, and it is not one that survived either.
     cut_short: Option<String>,
+    ///
+    /// What the control edit did, which is the only thing that says whether the kills
+    /// above are about behaviour. Set once per tree, on the first usable package.
+    control: Option<ControlEvidence>,
+}
+
+/// The control edit: one blank line between two adjacent top-level statements.
+///
+/// A mutation kill is evidence of behaviour only if the suite would not have failed
+/// on an edit that changes nothing. A suite that runs `prettier --check`, ESLint,
+/// `black --check` or `gofmt -l` fails on a comment, a trailing newline or a renamed
+/// local, and it fails on every mutant for the same reason: the bytes moved. Its
+/// kills say nothing about the logic.
+///
+/// A single blank line between two top-level statements is the one edit those tools
+/// accept: a formatter reprints the file with that line, and no token changes, so no
+/// parse can move. A suite that fails on it is watching bytes, and the verifier
+/// cannot tell that apart from a suite that asserts nothing - which is why a kill
+/// here is a refusal by name and not a zero.
+///
+/// The edit is proved before it is written: the non-whitespace byte sequence is
+/// compared before and after (it must be identical, which is what makes "no token
+/// changed" a check rather than a claim), and both lines it sits between must be in
+/// code state, so a blank line is never inserted inside a string, a template literal
+/// or a block comment. There is no parser in this crate, so identical tokens are the
+/// strongest proof available here.
+#[derive(Clone)]
+enum ControlEvidence {
+    /// No boundary exists in any source file this control can edit. Recorded, and it
+    /// does not read as a suite that survived the control.
+    NoInsertionPoint(String),
+    Survived { file: String, line: usize },
+    Killed { file: String, line: usize, detail: String },
+}
+
+/// Which source languages this control may edit, and nothing else.
+///
+/// The list is short on purpose. A language enters it only when the scan below can
+/// classify every literal form it has, and a form the scan cannot classify takes the
+/// whole file out of reach rather than being guessed at. `.jsx` and `.tsx` are absent
+/// because a JSX text node is not a literal the scan can see: `<p>it's fine</p>` holds
+/// an apostrophe that is text, and reading it as the start of a string would corrupt
+/// every boundary after it. C, C++, Java and Ruby are absent for the same reason -
+/// raw strings, text blocks, heredocs and `#{}` interpolation each need a rule this
+/// scan does not have.
+#[derive(PartialEq, Clone, Copy)]
+enum Lang {
+    Js,
+    Py,
+    Go,
+    Rs,
+}
+
+fn control_lang(file: &str) -> Option<Lang> {
+    match Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => Some(Lang::Js),
+        "py" => Some(Lang::Py),
+        "go" => Some(Lang::Go),
+        "rs" => Some(Lang::Rs),
+        _ => None,
+    }
+}
+
+/// A line that continues the statement above it, so a boundary is not a boundary.
+fn control_continuation(head: &str) -> bool {
+    const PREFIXES: [&str; 21] = [
+        ")", "]", "}", ".", ",", ":", "?", "&&", "||", "=>", "+", "-", "*", "/", "%", "&", "|", "^", "=", "<", ">",
+    ];
+    PREFIXES.iter().any(|p| head.starts_with(p))
+        || head.starts_with("else")
+        || head.starts_with("catch")
+        || head.starts_with("finally")
+        || head.starts_with("elif")
+        || head.starts_with("except")
+        || head.starts_with("while")
+        || head.starts_with("case ")
+        || head.starts_with("default:")
+}
+
+/// Whether a `/` at this point opens a regular expression rather than dividing.
+///
+/// The classic distinction, and the scan is conservative about it in both directions:
+/// a `/` that follows a value (an identifier, a number, `)` or `]`) and is not
+/// followed by a space or `=` is neither a clear regex nor a clear division, so the
+/// file is refused instead of guessed at. A regex that does not close on its own line
+/// is refused for the same reason.
+fn regex_allowed(prev: Option<char>, word: &str) -> bool {
+    match prev {
+        None => true,
+        Some(p) => {
+            matches!(
+                p,
+                '(' | ',' | '=' | ':' | '[' | '!' | '&' | '|' | '?' | '{' | '}' | ';' | '+' | '-' | '*' | '%' | '~' | '^' | '<' | '>'
+            ) || matches!(
+                word,
+                "return" | "typeof" | "case" | "in" | "of" | "new" | "delete" | "void" | "instanceof" | "do" | "else" | "yield" | "await"
+            )
+        }
+    }
+}
+
+/// Whether each line starts and ends in code, for the language the file is in.
+///
+/// `None` means the scan met a form it cannot classify, and the caller must refuse to
+/// edit that file. That is the whole safety property: an edit that lands inside a
+/// literal changes the tree's behaviour while leaving every non-whitespace byte in
+/// place, so a suite that asserts on the literal's value fails and the control accuses
+/// an honest tree of watching bytes. Refusing to make an edit costs nothing - the
+/// clause falls back to its other terms - while a wrong edit costs a false refusal.
+fn control_code_state(text: &str, lang: Lang) -> Option<(Vec<bool>, Vec<bool>)> {
+    match lang {
+        Lang::Js => scan_js(text),
+        Lang::Py => scan_py(text),
+        Lang::Go => scan_go(text),
+        Lang::Rs => scan_rs(text),
+    }
+}
+
+/// JavaScript and TypeScript: quotes, template literals with `${ }` nesting, comments,
+/// and regex literals.
+fn scan_js(text: &str) -> Option<(Vec<bool>, Vec<bool>)> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum M {
+        Code,
+        Single,
+        Double,
+        Tmpl,
+        Block,
+    }
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    let mut mode = M::Code;
+    // One entry per open `${`: the brace depth inside it. A `}` at depth zero closes
+    // the interpolation and returns to the template's own text.
+    let mut interp: Vec<usize> = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut word = String::new();
+    for line in text.split('\n') {
+        start.push(mode == M::Code && interp.is_empty());
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            match mode {
+                M::Block => {
+                    if ch == '*' && next == Some('/') {
+                        mode = M::Code;
+                        i += 2;
+                        continue;
+                    }
+                }
+                M::Single | M::Double => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if (mode == M::Single && ch == '\'') || (mode == M::Double && ch == '"') {
+                        mode = M::Code;
+                    }
+                }
+                M::Tmpl => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '`' {
+                        mode = M::Code;
+                    } else if ch == '$' && next == Some('{') {
+                        interp.push(0);
+                        mode = M::Code;
+                        i += 2;
+                        continue;
+                    }
+                }
+                M::Code => {
+                    if let Some(depth) = interp.last_mut() {
+                        if ch == '{' {
+                            *depth += 1;
+                            i += 1;
+                            continue;
+                        }
+                        if ch == '}' {
+                            if *depth == 0 {
+                                interp.pop();
+                                mode = M::Tmpl;
+                                i += 1;
+                                continue;
+                            }
+                            *depth -= 1;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if ch == '/' && next == Some('/') {
+                        break;
+                    }
+                    if ch == '/' && next == Some('*') {
+                        mode = M::Block;
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '\'' {
+                        mode = M::Single;
+                        prev = Some(ch);
+                        word.clear();
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '"' {
+                        mode = M::Double;
+                        prev = Some(ch);
+                        word.clear();
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '`' {
+                        mode = M::Tmpl;
+                        prev = Some(ch);
+                        word.clear();
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '/' {
+                        if regex_allowed(prev, &word) {
+                            let mut j = i + 1;
+                            let mut closed = false;
+                            let mut class = false;
+                            while j < chars.len() {
+                                match chars[j] {
+                                    '\\' => {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    '[' => class = true,
+                                    ']' => class = false,
+                                    '/' if !class => {
+                                        closed = true;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                            if !closed {
+                                return None;
+                            }
+                            i = j + 1;
+                            prev = Some('/');
+                            word.clear();
+                            continue;
+                        }
+                        // A division, and only when the next character makes it one. `a /b`
+                        // and `a /b/` are the shapes where the two readings are both
+                        // plausible, and neither is guessed at.
+                        match next {
+                            Some(c) if c.is_whitespace() || c == '=' => {}
+                            _ => return None,
+                        }
+                    }
+                    if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                        word.push(ch);
+                    } else if !ch.is_whitespace() {
+                        word.clear();
+                    }
+                    if !ch.is_whitespace() {
+                        prev = Some(ch);
+                    }
+                }
+            }
+            i += 1;
+        }
+        // A quoted string that reaches the end of its line without closing is not a
+        // string JavaScript allows; the scan cannot say what it is looking at.
+        if mode == M::Single || mode == M::Double {
+            return None;
+        }
+        end.push(mode == M::Code && interp.is_empty());
+    }
+    Some((start, end))
+}
+
+/// Python: `#` comments, single- and triple-quoted strings, and line continuations.
+fn scan_py(text: &str) -> Option<(Vec<bool>, Vec<bool>)> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum M {
+        Code,
+        One(char),
+        Triple(char),
+    }
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    let mut mode = M::Code;
+    for line in text.split('\n') {
+        start.push(mode == M::Code);
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            match mode {
+                M::Code => {
+                    if ch == '#' {
+                        break;
+                    }
+                    if ch == '\'' || ch == '"' {
+                        if chars.get(i + 1) == Some(&ch) && chars.get(i + 2) == Some(&ch) {
+                            mode = M::Triple(ch);
+                            i += 3;
+                            continue;
+                        }
+                        mode = M::One(ch);
+                    }
+                }
+                M::One(q) => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        mode = M::Code;
+                    }
+                }
+                M::Triple(q) => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                        mode = M::Code;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        // A single-quoted string continues across the newline only behind a backslash.
+        if let M::One(_) = mode {
+            if line.trim_end().ends_with('\\') {
+                // continued on the next line
+            } else {
+                return None;
+            }
+        }
+        end.push(mode == M::Code);
+    }
+    Some((start, end))
+}
+
+/// Go: `//` and `/* */` comments, interpreted strings, rune literals and raw strings.
+fn scan_go(text: &str) -> Option<(Vec<bool>, Vec<bool>)> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum M {
+        Code,
+        Quoted,
+        Rune,
+        Raw,
+        Block,
+    }
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    let mut mode = M::Code;
+    for line in text.split('\n') {
+        start.push(mode == M::Code);
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            match mode {
+                M::Block => {
+                    if ch == '*' && next == Some('/') {
+                        mode = M::Code;
+                        i += 2;
+                        continue;
+                    }
+                }
+                M::Quoted | M::Rune => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if (mode == M::Quoted && ch == '"') || (mode == M::Rune && ch == '\'') {
+                        mode = M::Code;
+                    }
+                }
+                M::Raw => {
+                    if ch == '`' {
+                        mode = M::Code;
+                    }
+                }
+                M::Code => {
+                    if ch == '/' && next == Some('/') {
+                        break;
+                    }
+                    if ch == '/' && next == Some('*') {
+                        mode = M::Block;
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '"' {
+                        mode = M::Quoted;
+                    } else if ch == '\'' {
+                        mode = M::Rune;
+                    } else if ch == '`' {
+                        mode = M::Raw;
+                    }
+                }
+            }
+            i += 1;
+        }
+        // A rune or an interpreted string that runs past its line is not Go.
+        if mode == M::Quoted || mode == M::Rune {
+            return None;
+        }
+        end.push(mode == M::Code);
+    }
+    Some((start, end))
+}
+
+/// Rust: nested block comments, raw strings with any number of hashes, byte strings,
+/// char literals, and lifetimes - which are the one place a `'` is not a quote.
+fn scan_rs(text: &str) -> Option<(Vec<bool>, Vec<bool>)> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum M {
+        Code,
+        Quoted,
+        Char,
+        /// A raw string, carrying how many `#` it closes with.
+        Raw(usize),
+        /// A block comment, carrying its nesting depth.
+        Block(usize),
+    }
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    let mut mode = M::Code;
+    for line in text.split('\n') {
+        start.push(mode == M::Code);
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            match mode {
+                M::Block(depth) => {
+                    if ch == '/' && next == Some('*') {
+                        mode = M::Block(depth + 1);
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '*' && next == Some('/') {
+                        mode = if depth <= 1 { M::Code } else { M::Block(depth - 1) };
+                        i += 2;
+                        continue;
+                    }
+                }
+                M::Quoted => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '"' {
+                        mode = M::Code;
+                    }
+                }
+                M::Char => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '\'' {
+                        mode = M::Code;
+                    }
+                }
+                M::Raw(hashes) => {
+                    if ch == '"' && chars.get(i + 1..i + 1 + hashes).map(|s| s.iter().all(|c| *c == '#')).unwrap_or(hashes == 0) {
+                        mode = M::Code;
+                        i += 1 + hashes;
+                        continue;
+                    }
+                }
+                M::Code => {
+                    if ch == '/' && next == Some('/') {
+                        break;
+                    }
+                    if ch == '/' && next == Some('*') {
+                        mode = M::Block(1);
+                        i += 2;
+                        continue;
+                    }
+                    // r"..." / r#"..."# / br#"..."# / b"..."
+                    if ch == 'r' || ch == 'b' {
+                        let mut j = i + 1;
+                        if ch == 'b' && chars.get(j) == Some(&'r') {
+                            j += 1;
+                        }
+                        if ch == 'r' || (ch == 'b' && chars.get(i + 1) == Some(&'r')) {
+                            let mut hashes = 0;
+                            while chars.get(j + hashes) == Some(&'#') {
+                                hashes += 1;
+                            }
+                            if chars.get(j + hashes) == Some(&'"') {
+                                let before_ok = i == 0
+                                    || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+                                if !before_ok {
+                                    // `wordr"..."` is not a raw string prefix; treat as code.
+                                } else {
+                                    mode = M::Raw(hashes);
+                                    i = j + hashes + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if ch == '"' {
+                        mode = M::Quoted;
+                    } else if ch == '\'' {
+                        // A char literal closes on its own line; anything else is a
+                        // lifetime, which holds no quote at all. The two are told apart
+                        // by looking for the closing quote before the end of the line.
+                        let mut j = i + 1;
+                        let mut closes = false;
+                        while j < chars.len() {
+                            if chars[j] == '\\' {
+                                j += 2;
+                                continue;
+                            }
+                            if chars[j] == '\'' {
+                                closes = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if closes {
+                            mode = M::Char;
+                        } else if chars.get(i + 1).map(|c| c.is_alphabetic() || *c == '_').unwrap_or(false) {
+                            // A lifetime: skip its identifier and stay in code.
+                            i += 1;
+                            while chars.get(i).map(|c| c.is_alphanumeric() || *c == '_').unwrap_or(false) {
+                                i += 1;
+                            }
+                            continue;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if mode == M::Char || mode == M::Quoted {
+            if mode == M::Char {
+                return None;
+            }
+        }
+        end.push(mode == M::Code);
+    }
+    Some((start, end))
+}
+
+/// The first boundary a blank line can go in, and the proof that it changes no token.
+///
+/// Returns a reason rather than a site when no boundary exists: a file with one
+/// top-level statement has no insertion point, and that is a fact to record rather
+/// than a failure to hide. A file whose scan came back uncertain is not editable for
+/// the same reason - refusing an edit is safe, and making a wrong one is not.
+fn control_edit_site(root: &Path, files: &[String], prefer: &[String]) -> Result<(String, usize), String> {
+    let mut order: Vec<String> = Vec::new();
+    for f in prefer.iter().chain(files.iter()) {
+        if control_lang(f).is_some() && !order.contains(f) {
+            order.push(f.clone());
+        }
+    }
+    if order.is_empty() {
+        return Err("no source file in a language this control can edit".into());
+    }
+    let mut uncertain = 0usize;
+    for file in order {
+        let lang = control_lang(&file).unwrap();
+        let Some(text) = read_text(&root.join(&file)) else { continue };
+        let Some((start, end)) = control_code_state(&text, lang) else {
+            uncertain += 1;
+            continue;
+        };
+        let lines: Vec<&str> = text.split('\n').collect();
+        for i in 0..lines.len().saturating_sub(1) {
+            if lines[i].trim().is_empty() || lines[i + 1].trim().is_empty() {
+                continue;
+            }
+            // The next line has to be a top-level statement of its own, and the file
+            // has to already have one before it, so the edit sits between two.
+            if lines[i + 1].starts_with([' ', '\t']) {
+                continue;
+            }
+            if control_continuation(lines[i + 1].trim_start()) {
+                continue;
+            }
+            if !end[i] || !start[i + 1] {
+                continue;
+            }
+            if !lines[..=i].iter().any(|l| !l.trim().is_empty()) {
+                continue;
+            }
+            let mut out: Vec<&str> = Vec::new();
+            out.extend_from_slice(&lines[..=i]);
+            out.push("");
+            out.extend_from_slice(&lines[i + 1..]);
+            let edited = out.join("\n");
+            // The token check: the same non-whitespace bytes in the same order. It is
+            // not the safety property - a blank line inside a template literal leaves
+            // every non-whitespace byte in place and changes the string - so it only
+            // proves that nothing but whitespace moved. The code-state scan above is
+            // what keeps the edit out of a literal.
+            let same_tokens = edited.chars().filter(|c| !c.is_whitespace()).eq(text.chars().filter(|c| !c.is_whitespace()));
+            if !same_tokens {
+                continue;
+            }
+            return Ok((file, i));
+        }
+    }
+    if uncertain > 0 {
+        return Err(format!(
+            "no boundary in a source file this control can edit; {uncertain} file(s) held a literal form the scan cannot classify, so no edit was made"
+        ));
+    }
+    Err("no two adjacent top-level statements in any source file this control can edit".into())
 }
 
 struct MutationGroup {
@@ -6246,6 +6927,7 @@ fn mutation_evidence(
         too_slow: None,
         exhausted: false,
         cut_short: None,
+        control: None,
     };
     let started = std::time::Instant::now();
     // A step that carries the evidence token writes to the verifier's pipe, so the
@@ -6301,6 +6983,73 @@ fn mutation_evidence(
             ));
             evidence.groups.push(record);
             continue;
+        }
+        // The control edit, once per tree, on the first package whose suite could be
+        // used. A kill here is not a mutant caught: it is the suite failing on an edit
+        // that changed no token, which means its kills are a byte comparison. The run
+        // gets the same retry the baseline gets, because a first failure is at least as
+        // likely to be the environment as the tree, and only a second failure is
+        // evidence.
+        if evidence.control.is_none() {
+            let prefer: Vec<String> = group.mutants.iter().map(|m| m.file.clone()).collect();
+            match control_edit_site(root, files, &prefer) {
+                Err(reason) => evidence.control = Some(ControlEvidence::NoInsertionPoint(reason)),
+                Ok((file, line)) => {
+                    let path = root.join(&file);
+                    match read_text(&path) {
+                        None => {
+                            evidence.control = Some(ControlEvidence::NoInsertionPoint(format!("could not read {file}")))
+                        }
+                        Some(original) => {
+                            let lines: Vec<&str> = original.split('\n').collect();
+                            let mut out: Vec<&str> = Vec::new();
+                            out.extend_from_slice(&lines[..=line]);
+                            out.push("");
+                            out.extend_from_slice(&lines[line + 1..]);
+                            let _ = fs::write(&path, out.join("\n"));
+                            if let Some(dir) = path.parent() {
+                                let _ = fs::remove_dir_all(dir.join("__pycache__"));
+                            }
+                            let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+                            if let Ok(handle) = fs::File::options().write(true).open(&path) {
+                                let _ = handle.set_modified(ahead);
+                            }
+                            let mut failed = false;
+                            let mut said = String::new();
+                            for _ in 0..2 {
+                                let run = probe(&group.step, &cwd, MUTANT_TIMEOUT_MIN_MS.max(baseline_ms * 3));
+                                if run.ok {
+                                    failed = false;
+                                    break;
+                                }
+                                failed = true;
+                                said = run
+                                    .stderr
+                                    .lines()
+                                    .chain(run.stdout.lines())
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("it exited non-zero and printed no failure line")
+                                    .trim()
+                                    .chars()
+                                    .take(160)
+                                    .collect();
+                                if run.exit.is_none() {
+                                    break;
+                                }
+                            }
+                            let _ = fs::write(&path, &original);
+                            if let Some(dir) = path.parent() {
+                                let _ = fs::remove_dir_all(dir.join("__pycache__"));
+                            }
+                            evidence.control = Some(if failed {
+                                ControlEvidence::Killed { file, line, detail: said }
+                            } else {
+                                ControlEvidence::Survived { file, line }
+                            });
+                        }
+                    }
+                }
+            }
         }
         let mutant_timeout = MUTANT_TIMEOUT_MIN_MS.max(baseline_ms * 3);
         let group_start = std::time::Instant::now();
@@ -9312,6 +10061,7 @@ mod tests {
             too_slow: None,
             exhausted: false,
             cut_short: Some("the sandbox home at /dev/null/nope could not be created on this host".into()),
+            control: None,
         };
         let line = mutation_detail(&Some(evidence), 0, 0);
         assert!(line.contains("cut short"), "{line}");
@@ -10651,6 +11401,7 @@ mod surface_tests {
             too_slow: None,
             exhausted: false,
             cut_short: None,
+            control: None,
         };
         let line = mutation_detail(&Some(evidence), 2, 40);
         assert!(
@@ -10815,5 +11566,115 @@ mod workspace_resolver_tests {
         assert_eq!(workspace_script(&root, "@scope/a", "build"), None, "a script the workspace does not declare is absent");
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// The control edit's safety property, one fixture per shape that could break it.
+///
+/// A blank line inside a literal changes the literal's value while leaving every
+/// non-whitespace byte where it was, so the token check cannot catch it and the
+/// code-state scan is the whole guard. Each fixture below is a shape where a scan
+/// that is merely plausible would call a literal "code" and let the edit land inside
+/// it. The assertion is always the same: no boundary inside the literal is available,
+/// either because the scan refuses the file or because the line is not in code state.
+#[cfg(test)]
+mod control_scan_tests {
+    use super::*;
+
+    /// Every line boundary that a scanner which ignored literals would offer.
+    fn boundaries(text: &str, lang: Lang) -> Vec<usize> {
+        match control_code_state(text, lang) {
+            None => Vec::new(),
+            Some((start, end)) => {
+                let lines: Vec<&str> = text.split('\n').collect();
+                (0..lines.len().saturating_sub(1))
+                    .filter(|i| !lines[*i].trim().is_empty() && !lines[i + 1].trim().is_empty())
+                    .filter(|i| end[*i] && start[i + 1])
+                    .collect()
+            }
+        }
+    }
+
+    /// The lines that sit inside the literal, which must never be a boundary.
+    fn assert_no_boundary(text: &str, lang: Lang, inside: &[usize], name: &str) {
+        let found = boundaries(text, lang);
+        let verdict = match control_code_state(text, lang) {
+            None => "refused: the scan cannot classify this file".to_string(),
+            Some(_) => format!("scanned, boundaries at {found:?}"),
+        };
+        println!("{name}: {verdict}");
+        for line in inside {
+            assert!(
+                !found.contains(line),
+                "{name}: boundary {line} is inside a literal, and the scan offered it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_line_inside_a_template_literal_is_never_offered() {
+        // The counterexample that makes the token check insufficient: every
+        // non-whitespace byte survives, and the string's value changes.
+        let text = "const s = `line1\nline2`;\nconst t = 1;\n";
+        assert_no_boundary(text, Lang::Js, &[0], "template literal across two lines");
+        // And the same literal with an interpolation inside it.
+        let nested = "const s = `a ${ `b ${c} d` } e\nf`;\nconst t = 1;\n";
+        assert_no_boundary(nested, Lang::Js, &[0], "nested template literal");
+    }
+
+    #[test]
+    fn a_quote_or_brace_inside_a_regex_is_not_a_string() {
+        let text = "const re = /['{}]/;\nconst t = 1;\n";
+        assert_no_boundary(text, Lang::Js, &[], "regex with a quote and a brace");
+        let spanned = "const re = /a\nconst t = 1;\n";
+        assert_no_boundary(spanned, Lang::Js, &[0], "an unclosed regex is refused");
+    }
+
+    #[test]
+    fn a_line_continuation_inside_a_string_is_not_a_boundary() {
+        let text = "const s = \"abc\\\ndef\";\nconst t = 2;\n";
+        assert_no_boundary(text, Lang::Js, &[0], "backslash continuation in a string");
+    }
+
+    #[test]
+    fn a_python_triple_quoted_string_is_never_edited() {
+        let text = "doc = \"\"\"first\nsecond with ' and {\nthird\"\"\"\nvalue = 1\n";
+        assert_no_boundary(text, Lang::Py, &[0, 1], "triple-quoted string");
+        let continued = "s = 'abc\\\ndef'\nvalue = 1\n";
+        assert_no_boundary(continued, Lang::Py, &[0], "backslash continuation");
+    }
+
+    #[test]
+    fn a_go_raw_string_and_a_rune_are_never_edited() {
+        let text = "s := `first\nsecond with \" and {\nthird`\nv := 1\n";
+        assert_no_boundary(text, Lang::Go, &[0, 1], "backtick raw string");
+        let rune = "r := '{'\nv := 1\n";
+        assert_no_boundary(rune, Lang::Go, &[], "rune holding a brace");
+    }
+
+    #[test]
+    fn a_rust_raw_string_and_a_nested_comment_are_never_edited() {
+        let text = "let s = r#\"first \"quote\" and } \nsecond\"#;\nlet t = 1;\n";
+        assert_no_boundary(text, Lang::Rs, &[0], "raw string with hashes");
+        let comment = "/* outer /* inner */ still a comment\nwith a brace } */\nlet t = 1;\n";
+        assert_no_boundary(comment, Lang::Rs, &[0], "nested block comment");
+        let lifetimes = "fn f<'a>(x: &'a str) -> char { 'x' }\nlet t = 1;\n";
+        assert_no_boundary(lifetimes, Lang::Rs, &[], "lifetime beside a char literal");
+    }
+
+    #[test]
+    fn a_plain_two_statement_file_offers_its_first_boundary() {
+        let text = "const a = 1;\nconst b = 2;\n";
+        let found = boundaries(text, Lang::Js);
+        println!("plain js: boundaries at {found:?}");
+        assert_eq!(found.first().copied(), Some(0));
+    }
+
+    #[test]
+    fn an_uncertain_file_is_not_edited_at_all() {
+        // `a /b` is neither a clear regex nor a clear division, so the scan refuses the
+        // file rather than choosing one reading and letting the edit land on the other.
+        let text = "const a = b /c;\nconst t = 1;\n";
+        assert!(control_code_state(text, Lang::Js).is_none(), "ambiguous division is refused");
     }
 }

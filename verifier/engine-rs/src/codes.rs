@@ -99,6 +99,11 @@ pub const CODES: &[Code] = &[
     Code { code: "evidence_pipe_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "toolchain_integrity", raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "public_surface_not_measured", raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code {
+        code: "control_mutant_killed",
+        raised: Raised::Here("main.rs"),
+        documented_in: &["engine-rs/README.md", "conformance/README.md"],
+    },
     // ── binding: a record that is wrong, and a record this binary cannot finish ──
     Code { code: "not_a_covenant_attestation", raised: Raised::Here("binding.rs"), documented_in: &[] },
     Code { code: "no_repository_url", raised: Raised::Here("binding.rs"), documented_in: &[] },

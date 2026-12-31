@@ -55,6 +55,11 @@ the independent reviewer, the language reference, and a case written from the ou
 in by someone who did not write the parser. That is why the reviewer is not optional,
 and why "it matches" is never the whole argument.
 
+A code both engines file can also be a rule that neither can measure alone. The
+control edit is the other way round: `control_mutant_killed` is filed by each side on
+its own tree, and a row where only one side files it is a DIFF rather than a match,
+because one engine's suite is watching bytes and the other's is not.
+
 A shared refusal code is not evidence of a shared rule. On 28 December both engines
 filed `public_surface_absent` and meant different conditions by it: the binary files it
 only when the absent surface is the only thing between the tree and a pass, and the
