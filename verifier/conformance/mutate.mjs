@@ -25,6 +25,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, sym
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { writeFileAtomic } from "./atomic.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -174,7 +175,7 @@ const store = existsSync(RESULTS) ? JSON.parse(readFileSync(RESULTS, "utf-8")) :
 if (!store.controls.baseline) {
   const base = harness(join(ROOT, "mcp", "dist"), guards[0].id);
   store.controls.baseline = { ok: base.problems.length === 0, problems: base.problems };
-  writeFileSync(RESULTS, JSON.stringify(store, null, 2) + "\n");
+  writeFileAtomic(RESULTS, JSON.stringify(store, null, 2) + "\n");
   if (!store.controls.baseline.ok) {
     console.error(`the unmutated engine already fails the harness: ${base.problems[0]}`);
     process.exit(2);
@@ -206,7 +207,7 @@ for (const g of guards) {
   if (!asJson) process.stderr.write(`  ${row.status.padEnd(8)} ${row.guard} ${row.code}\n`);
 }
 
-writeFileSync(RESULTS, JSON.stringify(store, null, 2) + "\n");
+writeFileAtomic(RESULTS, JSON.stringify(store, null, 2) + "\n");
 rmSync(MUT, { recursive: true, force: true });
 
 const all = Object.values(store.guards);

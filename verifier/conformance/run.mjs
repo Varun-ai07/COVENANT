@@ -31,6 +31,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { availableParallelism, homedir } from "node:os";
+import { writeFileAtomic } from "./atomic.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -727,7 +728,9 @@ if (record) {
   // A run that moved nothing writes nothing, so an unchanged golden does not pick up a new
   // timestamp every time someone checks it.
   if (added.length || changed.length) {
-    writeFileSync(goldenPath, JSON.stringify({
+    // Never in place: a golden interrupted mid-write is a shorter golden, and a shorter
+    // golden is believed. See atomic.mjs.
+    writeFileAtomic(goldenPath, JSON.stringify({
       engine: manifest.engine_reference,
       recorded_at: new Date().toISOString(),
       note: "Recorded from the reference engine. A candidate engine must reproduce every value.",

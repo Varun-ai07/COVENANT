@@ -20,7 +20,7 @@
  *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,17 @@ const only = flag("only", "");
 const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
 const OUT = join(WORK, "corpus-compare.jsonl");
+/**
+ * Rows are written here and published to OUT only when the run finishes clean.
+ *
+ * The rows are appended as they are measured so a long run is not lost to a crash, and that
+ * is exactly the problem: a crash between the append and any cleanup leaves a file of
+ * plausible readings that a reader has no way to tell from a complete comparison. One host
+ * fact produced forty-one such readings. A partial file is therefore a partial file, and the
+ * published name only ever holds a run that reached its end.
+ */
+const OUT_PARTIAL = `${OUT}.partial`;
+rmSync(OUT_PARTIAL, { force: true });
 
 /**
  * The cache root both engines share, and the clearing.
@@ -79,7 +90,7 @@ function perSideCacheRoot(id, side) {
     // engine half is that both engines must be able to report a host limitation at all
     // (todo-01MAVQ3T8B6G7BVSW30GNW6Z47), and neither half closes the other.
     console.error(`HOST FAILURE: could not create a cache root for ${id} (${side}): ${e.message}`);
-    try { rmSync(OUT, { force: true }); } catch { /* nothing to delete */ }
+    try { rmSync(OUT_PARTIAL, { force: true }); } catch { /* nothing to delete */ }
     console.error("No comparison was written: a host failure is not a reading.");
     process.exit(2);
   }
@@ -337,7 +348,7 @@ for (const id of cases) {
       // and either one alone lets a row agree on one and disagree on the other.
       engineRow.reason === binRow.reason;
   const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
-  appendFileSync(OUT, JSON.stringify(row) + "\n");
+  appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
   rows.push(row);
 }
 
@@ -441,3 +452,7 @@ if (replayed.length === 0) {
   );
   console.log("delete ~/.covenant-conformance/corpus/corpus-compare.jsonl, or pass --fresh, to measure them again");
 }
+
+// The run reached its end, so its rows become the published file. Everything above this line
+// could still have been a partial comparison; nothing below it can.
+if (existsSync(OUT_PARTIAL)) renameSync(OUT_PARTIAL, OUT);
