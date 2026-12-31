@@ -359,6 +359,23 @@ const source = (r) => {
   const at = r.head ? (r.head === head ? `${r.head} (same commit)` : `${r.head} (different commit)`) : "unrecorded commit";
   return `REPLAY ${when} @${r.head ?? "?"} ${r.head === head ? "(same commit)" : "(other commit)"}`;
 };
+// The one line a reader needs before the table, derived from the rows rather than
+// asserted here. A row carries install_namespace_required when an engine scored it without
+// an install namespace; on a runner that cannot sandbox that is most of them, and a green
+// there is a weaker claim than the same green on a host that can - the dependencies were
+// fetched and installed with no namespace. Printing the count is what makes that difference
+// legible instead of remembered, and it is what the CI sandbox item asked for: not "this
+// runner cannot sandbox" as a claim about the host, but "N of M rows in this run were
+// scored without an install namespace", which is what the run itself can prove.
+const withoutNamespace = rows.filter((r) =>
+  [r.engine, r.binary].some((side) => (side?.noticeCodes ?? []).includes("install_namespace_required")),
+).length;
+console.log(
+  withoutNamespace === 0
+    ? `install namespace: every one of ${rows.length} rows was scored with one`
+    : `install namespace: this runner cannot sandbox, and ${withoutNamespace} of ${rows.length} rows were scored without an install namespace - a green here is not the same claim as the same green on a host that can`,
+);
+console.log("");
 console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
 console.log("-".repeat(150));
 for (const r of rows) {
