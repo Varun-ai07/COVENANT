@@ -2857,7 +2857,15 @@ async function detectPlan(dir: string, files: string[], allowInstall: boolean): 
     const env = {
       GOPATH: gopath,
       GOMODCACHE: join(gopath, "pkg", "mod"),
-      GOFLAGS: "-mod=mod",
+      // -modcacherw is a HYGIENE flag here, not a performance one, and it does not weaken a
+      // boundary: the module cache lives under a root this run created for itself (see
+      // COVENANT_CACHE_ROOT), so a writable module cache is scoped to a directory nothing
+      // else uses. The argument for go's read-only cache - a shared cache anyone can poison -
+      // stopped applying when the root stopped being shared. What it buys: go writes 0555
+      // directories by default, which cannot be deleted, so a per-run root either leaves
+      // undeletable litter or fails its own cleanup. Measured on go1.26.6: without the flag
+      // the module and its .github directory are 0555, with it 0755.
+      GOFLAGS: "-mod=mod -modcacherw",
       ...(goRoot ? { GOROOT: goRoot } : {}),
       ...(goPath ? { PATH: goPath } : {}),
     };
@@ -3704,7 +3712,7 @@ function networkEnv(home: string): NodeJS.ProcessEnv {
     PIP_CACHE_DIR: join(cacheRoot(), "pip"),
     PIP_DISABLE_PIP_VERSION_CHECK: "1",
     PYTHONDONTWRITEBYTECODE: "1",
-    GOFLAGS: "-mod=mod",
+    GOFLAGS: "-mod=mod -modcacherw",
     GOPATH: join(cacheRoot(), "go"),
     GOCACHE: join(cacheRoot(), "go-build"),
   };

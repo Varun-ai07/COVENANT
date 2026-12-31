@@ -3461,7 +3461,12 @@ fn go_plan(root: &Path, allow_install: bool) -> Plan {
     let env = vec![
         ("GOPATH".to_string(), gopath.to_string_lossy().to_string()),
         ("GOMODCACHE".to_string(), gomodcache.to_string_lossy().to_string()),
-        ("GOFLAGS".to_string(), "-mod=mod".to_string()),
+        // -modcacherw is a hygiene flag, not a performance one: the module cache lives under a
+        // root this run created for itself (COVENANT_CACHE_ROOT), so a writable module cache is
+        // scoped to a directory nothing else uses, and go's default 0555 directories cannot be
+        // deleted - which leaves a per-run root either littered or un-cleanable. Measured on
+        // go1.26.6: 0555 without the flag, 0755 with it.
+        ("GOFLAGS".to_string(), "-mod=mod -modcacherw".to_string()),
     ];
     // The toolchain has to be inside the sandbox. /usr, /usr/local and the
     // other standard roots are bound by the sandbox itself, but a CI runner
