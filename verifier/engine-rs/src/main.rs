@@ -944,7 +944,38 @@ fn score(job: &Job) -> Result<Result_, String> {
     // The flag decides, not the number of install steps that ran: a tree with nothing to
     // install plans no step, and reading that as "this run did not install" would refuse a
     // tree that was allowed to install everything it declared.
-    if !build_passed && !job.install {
+    // What this run knows about the tree's dependencies, decided here rather than taken
+    // from the run's install flag. `job.install` says what the RUN was allowed to do;
+    // whether the tree declares dependencies is a fact about the TREE, and the two were
+    // being read as one. A tree that declares nothing, scored on a run that was not
+    // allowed to install, printed "not found", exited 127 and was excused as a limitation
+    // of the run: a verdict about the tree escaping through a fact about the invocation.
+    let declares_dependencies = tree_declares_dependencies(&tree);
+    let declared_but_not_installed = declares_dependencies.is_some() && install_steps == 0;
+
+    // A command the PLAN supplied that is not on this host is a toolchain condition: the
+    // verifier chose to run it, so the verifier owns whether it exists. This is the arm
+    // that must never become a verdict about the tree - blaming a real project for a gap
+    // in our own image is the worst direction this verifier can fail in - and it is
+    // checked before the tree's own excuses so it cannot be reached by them.
+    if !build_passed && build_exit == Some(127) {
+        if let Some(command) = missing_command_in(&build_output_seen) {
+            if plan_supplied_command(plan.build.as_ref().map(|b| b.cmd.as_str()), &command) {
+                metrics.insert("build_missing_command".into(), command.clone().into());
+                metrics.insert("build_diagnostic".into(), "environment".into());
+                return Ok(inconclusive(
+                    job,
+                    &tree,
+                    "ecosystem_toolchain_missing",
+                    &format!(
+                        "the build step the verifier planned could not run `{command}`, which this run supplies rather than the tree's own script naming it, so it is the host's condition and not the tree's; it is not scored rather than failed"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !build_passed && declared_but_not_installed {
         if let Some(missing) = missing_module_in(&build_output_seen) {
             if let Some(manifest) = declared_dependency(&tree, &missing, failing_file_in(&build_output_seen).as_deref()) {
                 metrics.insert("build_missing_declared_module".into(), missing.clone().into());
@@ -965,13 +996,13 @@ fn score(job: &Job) -> Result<Result_, String> {
                 ));
             }
         }
-        // A build that dies on a command the shell cannot find is the same class, decided by
-        // the install flag rather than by resolving which dependency would have provided the
-        // command: on a run that did not install, the verifier cannot tell whether the tree
-        // would have provided it, so it declines to judge. On a run that did install the same
-        // exit 127 stays a build failure, because install happened and the command is still
-        // absent - that tree is broken. Resolving the providing package would mean reading
-        // each dependency's own manifest, which a no-install run does not have.
+        // A build that dies on a command the shell cannot find, on a tree that declares
+        // dependencies none of which were installed, is the same class: the verifier
+        // cannot tell whether the tree would have provided it. Only the tree's OWN
+        // command reaches this arm - a plan-supplied one was refused above as the host's
+        // condition - and a tree that declares nothing never reaches it at all, because
+        // there is no install that could have provided the command. That tree's missing
+        // command is its own failure and the build gate says so.
         if build_exit == Some(127) {
             if let Some(command) = missing_command_in(&build_output_seen) {
                 metrics.insert("build_missing_command".into(), command.clone().into());
@@ -1932,6 +1963,128 @@ fn inconclusive_with_metrics(
 ) -> Result_ {
     let refusals = vec![Refusal { code, detail: detail.to_string(), path: None, line: None }];
     finish(job, tree, "", Band::Inconclusive, INCONCLUSIVE_SCORE, Vec::new(), Vec::new(), refusals, Vec::new(), metrics)
+}
+
+/// Whether this tree declares any dependency at all, and the manifest that says so.
+///
+/// The build gate needs a fact about the TREE, not about the run. A tree that declares
+/// dependencies and did not get them installed is the run's limitation, and a tree that
+/// declares none has no such limitation to blame. Read from the manifests rather than
+/// from the plan, because a plan built without permission to install carries no install
+/// steps whatever the tree declares - which is exactly the pair that was being confused.
+fn tree_declares_dependencies(tree: &Path) -> Option<String> {
+    for rel in walk_all(tree) {
+        if rel.split('/').any(|part| part == "node_modules" || part == ".git") {
+            continue;
+        }
+        let text = match std::fs::read_to_string(tree.join(&rel)) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        let declares = match name {
+            "package.json" => serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .map(|json| {
+                    ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+                        .iter()
+                        .any(|field| {
+                            json.get(*field)
+                                .and_then(|v| v.as_object())
+                                .map(|map| !map.is_empty())
+                                .unwrap_or(false)
+                        })
+                })
+                .unwrap_or(false),
+            "pyproject.toml" => {
+                let mut section = String::new();
+                let mut any = false;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') {
+                        section = trimmed.trim_matches(|c| c == '[' || c == ']').to_string();
+                        continue;
+                    }
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if section == "project" && trimmed.starts_with("dependencies") && trimmed.contains('=') {
+                        any = !trimmed.ends_with("[]");
+                    }
+                    if section == "tool.poetry.dependencies"
+                        && trimmed.contains('=')
+                        && !trimmed.starts_with("python")
+                    {
+                        any = true;
+                    }
+                }
+                any
+            }
+            "requirements.txt" => text.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('-')
+            }),
+            "Cargo.toml" => {
+                let mut section = String::new();
+                let mut any = false;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') {
+                        section = trimmed.trim_matches(|c| c == '[' || c == ']').to_string();
+                        continue;
+                    }
+                    if trimmed.contains('=')
+                        && !trimmed.starts_with('#')
+                        && matches!(section.as_str(), "dependencies" | "dev-dependencies" | "build-dependencies")
+                    {
+                        any = true;
+                    }
+                }
+                any
+            }
+            "go.mod" => text
+                .lines()
+                .any(|line| line.trim().starts_with("require ") || line.trim() == "require ("),
+            _ => false,
+        };
+        if declares {
+            return Some(rel);
+        }
+    }
+    None
+}
+
+/// Whether the command a shell could not find is one the PLAN chose to run.
+///
+/// The verifier owns the commands it plans and the toolchains it supplies; a 127 on one
+/// of those is this host's condition and never a verdict about the tree. Everything else
+/// a build cannot find was named by the tree's own script, which is the tree's failure.
+fn plan_supplied_command(plan_build_cmd: Option<&str>, command: &str) -> bool {
+    let name = command.rsplit('/').next().unwrap_or(command).trim();
+    if plan_build_cmd.map(|cmd| cmd == name).unwrap_or(false) {
+        return true;
+    }
+    matches!(
+        name,
+        "npm"
+            | "npx"
+            | "node"
+            | "make"
+            | "cargo"
+            | "rustc"
+            | "go"
+            | "mvn"
+            | "gradle"
+            | "pip"
+            | "pip3"
+            | "python"
+            | "python3"
+            | "cc"
+            | "gcc"
+            | "clang"
+            | "c++"
+            | "g++"
+    )
 }
 
 /// The command a shell said it could not find: `sh: 1: tsc: not found`, or the bash
@@ -4884,6 +5037,59 @@ fn js_toolchain() -> Result<std::path::PathBuf, String> {
     let _ = fs::write(&marker, format!("{hash}\n"));
     let _ = CACHE.set(dir.clone());
     Ok(dir)
+}
+
+#[cfg(test)]
+mod build_attribution_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("covenant-attribution-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp tree");
+        for (rel, body) in files {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("temp tree dir");
+            }
+            fs::write(path, body).expect("temp tree file");
+        }
+        dir
+    }
+
+    /// The arm that must never become a verdict about the tree: a 127 on a command the
+    /// plan itself supplies is this host's condition. Both directions, because a test that
+    /// only proves the positive would pass on a function that always returns true.
+    #[test]
+    fn a_plan_supplied_command_is_the_verifiers_condition_and_a_tree_supplied_one_is_not() {
+        assert!(super::plan_supplied_command(Some("npm"), "npm"));
+        assert!(super::plan_supplied_command(Some("npm run build"), "make"));
+        assert!(super::plan_supplied_command(None, "/usr/bin/node"));
+        assert!(!super::plan_supplied_command(Some("npm"), "missing-binary-xyz"));
+        assert!(!super::plan_supplied_command(None, "left-pad-build"));
+    }
+
+    /// A tree that declares nothing has no install that could have provided anything, so
+    /// its missing command is its own failure - the escape this predicate closes.
+    #[test]
+    fn a_tree_that_declares_nothing_is_not_a_tree_that_was_not_installed() {
+        let bare = temp_tree("bare", &[("package.json", r#"{"name":"bare","scripts":{"build":"missing-binary-xyz"}}"#)]);
+        assert_eq!(super::tree_declares_dependencies(&bare), None, "a manifest with no dependencies declares none");
+
+        let declared = temp_tree(
+            "declared",
+            &[("package.json", r#"{"name":"d","dependencies":{"left-pad":"^1.3.0"}}"#)],
+        );
+        assert_eq!(
+            super::tree_declares_dependencies(&declared),
+            Some("package.json".to_string()),
+            "a declared dependency is what makes a missing module the run's limitation"
+        );
+
+        let empty_map = temp_tree("emptymap", &[("package.json", r#"{"name":"e","dependencies":{}}"#)]);
+        assert_eq!(super::tree_declares_dependencies(&empty_map), None, "an empty map declares nothing");
+    }
 }
 
 #[cfg(test)]
