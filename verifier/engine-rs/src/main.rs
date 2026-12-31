@@ -2952,7 +2952,22 @@ fn collection_failure(exit_code: Option<i32>, output: &str, family: Family) -> O
             if exit_code.unwrap_or(0) == 0 {
                 return None;
             }
-            quote(&["could not compile"])
+            // The same two patterns the engine carries. Cargo prints
+            // `error[E...] ... --> tests/...` and then `error: could not compile ... (test
+            // "...")`, so the first matches today and the second is the shape an output
+            // without that summary looks like. One pattern here and two there meant a tree
+            // whose output lost the summary would be named by one engine and not the other,
+            // and a row that disagrees on reason looks like one of them is wrong about the
+            // tree.
+            quote(&["could not compile"]).or_else(|| {
+                output
+                    .lines()
+                    .find(|line| {
+                        let lower = line.to_lowercase();
+                        lower.contains("error[e") && lower.contains("tests/")
+                    })
+                    .map(|line| line.trim().chars().take(300).collect())
+            })
         }
         Family::GoJson | Family::Other => None,
     }

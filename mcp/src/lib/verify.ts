@@ -326,7 +326,13 @@ export interface SignalReport {
  * verifier/calibration/adversarial/run.mjs):
  *
  *   pytest  fires: exit 2 plus the collection banner, and the banner reaches stdout.
- *   cargo   fires: the compile error reaches stdout.
+ *   cargo   fires: the compile error reaches stdout, and the case
+ *           `cargo-test-binary-does-not-compile` proves it - a crate whose library builds
+ *           and whose `tests/` file does not, so the build gate passes and the test gate
+ *           names the collection failure. The summary line cargo prints means this arm
+ *           fires on its first pattern in both engines; the second pattern is kept because
+ *           it is what an output without that summary looks like, not because a row reaches
+ *           it.
  *   vitest  cannot fire, and there is nothing to build on: the two trees are identical in
  *           every observable the verifier reads - exit 1, both streams empty, zero case
  *           events, and a run-end event reporting zeros. The row keeps reading
@@ -343,6 +349,12 @@ export interface SignalReport {
  *           row reads "the runner emitted no test events on the verifier's pipe". Adding
  *           `ERR_MODULE_NOT_FOUND` and `Cannot find package` to this arm was tried and
  *           changed nothing, which is how that was found.
+ *
+ *           The pattern is not the blocker here and widening it again would be a change
+ *           with no reading behind it: the zero-evidence guard answers before the arm is
+ *           reached, so no pattern in this list can make mocha fire. What would is a
+ *           positive signal on the pipe for a run that loaded nothing, and that is a
+ *           different change.
  *   node    is not a collection failure at all: node reports a file that cannot load as one
  *           failing test (`# tests 1`, `# fail 1`) and prints no module text, so the row
  *           reads "1 executed tests failed". Terse, and not wrong.
@@ -372,6 +384,11 @@ function collectionFailure(exitCode: number | null, output: string, family: stri
       if (exitCode === 0 || exitCode === null) return null;
       return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
     case "cargo":
+      // Two patterns, and the binary carries the same two: cargo prints
+      // `error[E...] ... --> tests/...` and then `error: could not compile ... (test "...")`,
+      // so the first matches today and the second is the shape an output without that
+      // summary looks like. Both engines must name the same line for the same tree, or the
+      // row reads DIFF on reason and looks like one engine is wrong about the tree.
       if (exitCode === 0 || exitCode === null) return null;
       return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
     case "go":
