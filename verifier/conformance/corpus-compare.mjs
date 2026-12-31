@@ -20,7 +20,7 @@
  *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -55,8 +55,44 @@ const OUT = join(WORK, "corpus-compare.jsonl");
  * So each side starts cold. The cost is real - an install case fetches twice instead of
  * once - and the row carries it in seconds rather than leaving it to be guessed at.
  */
-const CACHE_ROOT = join(tmpdir(), "covenant-verify-cache");
-const coldStart = () => rmSync(CACHE_ROOT, { recursive: true, force: true });
+/**
+ * A cache root for one side of one case, created for the run rather than emptied before it.
+ *
+ * The harness used to clear one fixed root before each side, and that precondition stopped
+ * being true the first time a go case installed: go writes its module cache read-only, so
+ * the recursive remove could not empty it and threw EACCES. Every row after that one threw
+ * too, and forty-one of them were written down as divergences between the engines. None of
+ * them was a comparison.
+ *
+ * A root that was created seconds ago cannot be stale, and cold becomes a property of how
+ * the root came to exist rather than of a delete having worked. The sweep afterwards is
+ * best-effort: if it fails, the leftover directory is a leftover, not a reading.
+ */
+function perSideCacheRoot(id, side) {
+  try {
+    return mkdtempSync(join(tmpdir(), `covenant-cache-${side}-`));
+  } catch (e) {
+    // A host fact ends the run. It does not become a row, and it does not leave rows behind
+    // for someone to read: the rows already written are deleted with it, because a partial
+    // set of readings is exactly what a reader would take for the whole comparison. This is
+    // the harness half of the rule that a host limitation is never a tree verdict; the
+    // engine half is that both engines must be able to report a host limitation at all
+    // (todo-01MAVQ3T8B6G7BVSW30GNW6Z47), and neither half closes the other.
+    console.error(`HOST FAILURE: could not create a cache root for ${id} (${side}): ${e.message}`);
+    try { rmSync(OUT, { force: true }); } catch { /* nothing to delete */ }
+    console.error("No comparison was written: a host failure is not a reading.");
+    process.exit(2);
+  }
+}
+
+/** Remove a root we made, best effort. A failure here cannot reach a score. */
+function sweep(root) {
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // A read-only directory tree left behind is litter. Say nothing, change nothing.
+  }
+}
 
 /**
  * What a row is allowed to claim, versioned.
@@ -197,11 +233,15 @@ for (const id of cases) {
     mkdirSync(t, { recursive: true });
   }
   let engineRow;
+  // Cold because the root was created for this side of this case, not because a delete
+  // worked. A host that cannot make a temporary directory ends the run rather than becoming
+  // a row: no comparison is written for a host fact.
+  const engineCache = perSideCacheRoot(id, "engine");
+  const priorCache = process.env.COVENANT_CACHE_ROOT;
   try {
     CORPUS.materialiseCase(id, tree);
     CORPUS.materialiseCase(id, binTree);
-    // Cold before the first side, so neither side can be reading the other's warm cache.
-    coldStart();
+    process.env.COVENANT_CACHE_ROOT = engineCache;
     const engineStart = Date.now();
     // The case says which mode it is scored in, and the row carries it: a tree measured
     // without installing is a different question from one measured with its dependencies,
@@ -233,14 +273,18 @@ for (const id of cases) {
     };
   } catch (e) {
     engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
+  } finally {
+    if (priorCache === undefined) delete process.env.COVENANT_CACHE_ROOT;
+    else process.env.COVENANT_CACHE_ROOT = priorCache;
+    sweep(engineCache);
   }
   let binRow;
   const out = join(WORK, `${id}.json`);
   rmSync(out, { force: true });
+  const binCache = perSideCacheRoot(id, "binary");
   try {
-    coldStart();
     const binStart = Date.now();
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe" });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -257,6 +301,8 @@ for (const id of cases) {
     };
   } catch (e) {
     binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
+  } finally {
+    sweep(binCache);
   }
   // A host that cannot sandbox cannot install, and the binary needs a namespace to try:
   // on such a host the two sides are not measuring the same thing on any install-dependent
