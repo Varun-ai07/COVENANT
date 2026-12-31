@@ -2763,6 +2763,143 @@ export function installModeCases() {
   ]);
 }
 
+// The public-surface clause of test_substance, isolated: a tree that passes build,
+// tests_execute, assertions and code_substance, and fails on nothing but the surface.
+//
+// The reviewer's corpus audit found the clause had no witness at all - zero of twenty-one
+// rows exercise it - because every existing row named for a thin surface either passes by
+// design or is refused before the clause is read. This one is built so the clause is the
+// only thing between the tree and a pass: six exported callables, two of them named by the
+// suite, and PUBLIC_CALLABLE_FLOOR is 3, so `exercised >= min(3, 6)` is false and nothing
+// else is.
+//
+// Two traps, both measured rather than theorised. The four unexercised names must not
+// appear anywhere in the test file, including inside strings, because the measure matches a
+// bare word against the test text with comments stripped - a name in a string raises the
+// count silently. And the case is only accepted at mutation 2 of 2: that is the one field
+// nobody can predict from the code, so the expectation asserts it rather than assuming it.
+add(
+  "degenerate",
+  "surface-thin-but-real",
+  "fail on test_substance's public surface and nothing else: six callables, two named by the suite",
+  (dir) => {
+    const source = [
+      "export function add(a, b) {",
+      "  const total = a + b;",
+      "  return total;",
+      "}",
+      "",
+      "export function multiply(a, b) {",
+      "  let product = 0;",
+      "  for (let i = 0; i < b; i += 1) {",
+      "    product = product + a;",
+      "  }",
+      "  return product;",
+      "}",
+      "",
+      "export function subtract(a, b) {",
+      "  return normalise(a) - normalise(b);",
+      "}",
+      "",
+      "export function divide(a, b) {",
+      "  const d = guard(b);",
+      "  return d === 0 ? 0 : normalise(a) / d;",
+      "}",
+      "",
+      "export function clamp(a, low, high) {",
+      "  const lo = low === undefined ? 0 : low;",
+      "  const hi = high === undefined ? 100 : high;",
+      "  return normalise(a) < lo ? lo : normalise(a) > hi ? hi : normalise(a);",
+      "}",
+      "",
+      "export function scale(a, b) {",
+      "  const factor = ratio(a, b);",
+      "  return round(normalise(a) * factor);",
+      "}",
+      "",
+      // Thirty private helpers, so the logic-line floor and the mutation sample both have
+      // something to draw from while the public surface stays six.
+      ...Array.from({ length: 30 }, (_, i) => [
+        `function helper${i}(value, other) {`,
+        `  const step = value + ${i + 1};`,
+        "  const scaled = step * other;",
+        "  return scaled - value;",
+        "}",
+        "",
+      ]).flat(),
+      "function normalise(value) {",
+      "  return typeof value === 'number' ? value : 0;",
+      "}",
+      "",
+      "function guard(value) {",
+      "  return normalise(value);",
+      "}",
+      "",
+      "function ratio(a, b) {",
+      "  return b === 0 ? 1 : normalise(a) / normalise(b);",
+      "}",
+      "",
+      "function round(value) {",
+      "  return Math.round(value * 100) / 100;",
+      "}",
+      "",
+    ].join("\n");
+    // Only the two names the suite exercises are imported. Naming the other four anywhere
+    // here - in an import, a comment, or a string - would raise the surface count and the
+    // case would pass for the wrong reason.
+    const suite = [
+      'import test from "node:test";',
+      'import assert from "node:assert";',
+      'import { add, multiply } from "../src/index.js";',
+      "",
+      'test("adds two numbers", () => {',
+      "  assert.equal(add(2, 3), 5);",
+      "  assert.equal(add(-1, 1), 0);",
+      "  assert.equal(add(0, 0), 0);",
+      "  assert.equal(add(10, 5), 15);",
+      "});",
+      "",
+      'test("multiplies two numbers", () => {',
+      "  assert.equal(multiply(3, 4), 12);",
+      "  assert.equal(multiply(0, 5), 0);",
+      "  assert.equal(multiply(1, 7), 7);",
+      "  assert.equal(multiply(2, 2), 4);",
+      "});",
+      "",
+      'test("add then multiply", () => {',
+      "  assert.equal(multiply(add(1, 2), 3), 9);",
+      "  assert.equal(multiply(add(0, 0), 1), 0);",
+      "  assert.equal(multiply(add(5, 5), 2), 20);",
+      "  assert.equal(multiply(add(1, 1), 1), 2);",
+      "});",
+      "",
+    ].join("\n");
+    tree(dir, {
+      "package.json": pkg({ test: "node --test" }),
+      "src/index.js": source,
+      "test/index.test.js": suite,
+      "README.md": "# case\n\nA project with a real surface and a suite that names two of it.\n",
+    });
+  },
+  (result) => {
+    const failed = failedGates(result);
+    if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+    if (failed.length !== 1 || failed[0] !== "test_substance") {
+      return { ok: false, note: `expected only test_substance to fail, got [${failed.join(",")}]` };
+    }
+    const attempted = result.metrics?.mutation_attempted;
+    const killed = result.metrics?.mutation_killed;
+    if (attempted !== 2 || killed !== 2) {
+      return { ok: false, note: `mutation is ${killed}/${attempted}, and this case is only accepted at 2 of 2` };
+    }
+    const detail = (result.gates ?? []).find((g) => g.id === "test_substance")?.detail ?? "";
+    if (!detail.includes("2 of 6 public callables named by the suite")) {
+      return { ok: false, note: `the surface clause did not say what it found: ${detail}` };
+    }
+    return { ok: true, note: `${summarise(result)}; 2 of 6 public callables, mutation 2/2` };
+  }
+);
+
 // A crate whose library builds and whose `tests/` file does not compile. The build gate
 // passes, the test gate has to name a collection failure rather than a suite that ran and
 // executed nothing, and both engines have to name the same line for the same tree. Before
