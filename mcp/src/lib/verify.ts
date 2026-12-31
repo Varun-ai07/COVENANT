@@ -1724,6 +1724,32 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     mutation = await mutationEvidence(dir, suiteCommand, sourceFiles, testFiles);
     metrics.mutation_attempted = mutation.attempted;
     metrics.mutation_killed = mutation.killed;
+    // The control edit is a number, not a footnote: a kill here is the one fact
+    // that says the kills above cannot be told apart from a byte comparison, and a
+    // verifier that refused without counting it would be reporting a zero.
+    if (mutation.control) {
+      metrics.mutation_control = mutation.control.state;
+      if (mutation.control.state === "killed") metrics.mutation_control_edit = `${mutation.control.file}:${mutation.control.line + 1}`;
+    }
+  }
+  // A suite that fails on an edit which changes no token is watching bytes, not
+  // behaviour: `prettier --check`, `eslint`, `black --check`, `gofmt -l`, a hash of
+  // the source. Its mutation kills are then a byte comparison, and the verifier
+  // cannot tell that apart from a suite that asserts nothing - so it refuses by
+  // name and bands inconclusive instead of scoring either way. The retry is the
+  // baseline's: only a second failure is evidence.
+  if (mutation?.control?.state === "killed") {
+    return refusalResult({
+      code: "control_mutant_killed",
+      detail: `the suite failed on an edit that adds one blank line between two top-level statements in ${mutation.control.file}:${mutation.control.line + 1}, twice (${mutation.control.detail}), so a mutation kill in this tree cannot be told apart from a comparison of its source bytes`,
+      recommendation: "Make the suite assert behaviour rather than the exact bytes of the source, or run the formatting check outside the test command",
+      repoUrl,
+      commit: await resolveHeadCommit(dir) ?? options.commit ?? null,
+      deliverableHash,
+      metrics,
+      commands: [],
+      secretFindings,
+    });
   }
   // A tree with no test script and no declaration ran nothing, and a clause that
   // never ran is not satisfied: a tree with no tests has not shown that its code is
@@ -5421,6 +5447,470 @@ const PER_PACKAGE_BUDGET_MS = MUTATION_BUDGET_MS / MUTATION_PACKAGES;
 const SLOW_SUITE_MS = PER_PACKAGE_BUDGET_MS / MUTATION_REQUIRED;
 const MUTANT_TIMEOUT_MIN_MS = 10_000;
 
+/**
+ * The control edit: one blank line between two adjacent top-level statements.
+ *
+ * A mutation kill is evidence of behaviour only if the suite would not have failed
+ * on an edit that changes nothing. A suite that runs `prettier --check`, `eslint`,
+ * `black --check` or `gofmt -l` fails on a comment, a trailing newline or a
+ * renamed local, and it fails on every mutant for the same reason: the bytes
+ * moved. Its kills say nothing about the logic, and the mutation score built from
+ * them is a byte comparison wearing a behaviour's name.
+ *
+ * A single blank line between two top-level statements is the one edit every one
+ * of those tools accepts. A suite that fails on it is watching bytes, and the
+ * verifier cannot tell that apart from a suite that asserts nothing - which is why
+ * a kill here is a refusal by name and not a zero.
+ *
+ * The safety property is the code-state scan, not the byte comparison. A blank line
+ * inside a template literal leaves every non-whitespace byte in place and changes the
+ * string's value, so an honest suite that asserts on that value fails and the control
+ * accuses it of watching bytes. The scan is therefore per language, it knows each
+ * language's literal forms, and where it cannot classify a form it refuses the whole
+ * file rather than guessing: refusing an edit costs nothing, and a wrong edit costs a
+ * false refusal against an honest tree.
+ */
+
+/** The languages this control may edit, and no others. */
+type ControlLang = "js" | "py" | "go" | "rs";
+
+/**
+ * A language enters this list only when the scan below classifies every literal form
+ * it has. `.jsx` and `.tsx` are absent because a JSX text node is not a literal the
+ * scan can see - `<p>it's fine</p>` holds an apostrophe that is text - and C, C++,
+ * Java and Ruby are absent for the same reason: raw strings, text blocks, heredocs
+ * and `#{}` interpolation each need a rule this scan does not have.
+ */
+function controlLang(file: string): ControlLang | null {
+  switch (extname(file).toLowerCase()) {
+    case ".js":
+    case ".mjs":
+    case ".cjs":
+    case ".ts":
+    case ".mts":
+    case ".cts":
+      return "js";
+    case ".py":
+      return "py";
+    case ".go":
+      return "go";
+    case ".rs":
+      return "rs";
+    default:
+      return null;
+  }
+}
+
+/**
+ * A line that continues the statement above it, so a boundary is not a boundary.
+ */
+const CONTROL_CONTINUATION = /^(?:[)\]}.,:?]|&&|\|\||=>|[-+*/%&|^=<>]|\.|else\b|catch\b|finally\b|elif\b|except\b|while\b|case\b|default\b|then\b|do\b)/;
+
+type ControlEvidence =
+  | { state: "not_attempted" }
+  | { state: "no_insertion_point"; detail: string }
+  | { state: "survived"; file: string; line: number }
+  | { state: "killed"; file: string; line: number; detail: string };
+
+/**
+ * Whether a `/` opens a regular expression rather than dividing.
+ *
+ * The classic distinction, and it is conservative in both directions: a `/` after a
+ * value that is not followed by a space or `=` is neither a clear regex nor a clear
+ * division, and the file is refused rather than guessed at.
+ */
+function controlRegexAllowed(prev: string | null, word: string): boolean {
+  if (prev === null) return true;
+  if ("(,=:[!&|?{};+-*%~^<>".includes(prev)) return true;
+  return ["return", "typeof", "case", "in", "of", "new", "delete", "void", "instanceof", "do", "else", "yield", "await"].includes(word);
+}
+
+/**
+ * Whether each line starts and ends in code, or null when the file holds a form the
+ * scan cannot classify.
+ */
+/**
+ * Exported to be unit-tested in isolation, and for nothing else. A fixture that
+ * reached this through a whole verdict would be measuring the plan, the sandbox and
+ * the suite as well as the scan, and a failure would not say which of them moved -
+ * while the scan is the control edit's whole safety property and needs to be pinned
+ * shape by shape. It is not a library entry point: production code calls it through
+ * `controlEditSite`, and a caller outside this module has no reason to.
+ */
+export function controlCodeState(text: string, lang: ControlLang): { start: boolean[]; end: boolean[] } | null {
+  switch (lang) {
+    case "js":
+      return scanJs(text);
+    case "py":
+      return scanPy(text);
+    case "go":
+      return scanGo(text);
+    case "rs":
+      return scanRs(text);
+  }
+}
+
+/** JavaScript and TypeScript: quotes, template literals with `${ }`, regex literals. */
+function scanJs(text: string): { start: boolean[]; end: boolean[] } | null {
+  type M = "code" | "single" | "double" | "tmpl" | "block";
+  const start: boolean[] = [];
+  const end: boolean[] = [];
+  let mode: M = "code";
+  const interp: number[] = [];
+  let prev: string | null = null;
+  let word = "";
+  for (const line of text.split("\n")) {
+    start.push(mode === "code" && interp.length === 0);
+    const chars = [...line];
+    let i = 0;
+    while (i < chars.length) {
+      const ch = chars[i];
+      const next = chars[i + 1];
+      if (mode === "block") {
+        if (ch === "*" && next === "/") {
+          mode = "code";
+          i += 2;
+          continue;
+        }
+      } else if (mode === "single" || mode === "double") {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if ((mode === "single" && ch === "'") || (mode === "double" && ch === '"')) mode = "code";
+      } else if (mode === "tmpl") {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === "`") mode = "code";
+        else if (ch === "$" && next === "{") {
+          interp.push(0);
+          mode = "code";
+          i += 2;
+          continue;
+        }
+      } else {
+        if (interp.length > 0) {
+          if (ch === "{") {
+            interp[interp.length - 1] += 1;
+            i += 1;
+            continue;
+          }
+          if (ch === "}") {
+            if (interp[interp.length - 1] === 0) {
+              interp.pop();
+              mode = "tmpl";
+            } else {
+              interp[interp.length - 1] -= 1;
+            }
+            i += 1;
+            continue;
+          }
+        }
+        if (ch === "/" && next === "/") break;
+        if (ch === "/" && next === "*") {
+          mode = "block";
+          i += 2;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+          mode = ch === "'" ? "single" : ch === '"' ? "double" : "tmpl";
+          prev = ch;
+          word = "";
+          i += 1;
+          continue;
+        }
+        if (ch === "/") {
+          if (controlRegexAllowed(prev, word)) {
+            let j = i + 1;
+            let closed = false;
+            let inClass = false;
+            while (j < chars.length) {
+              const c = chars[j];
+              if (c === "\\") {
+                j += 2;
+                continue;
+              }
+              if (c === "[") inClass = true;
+              else if (c === "]") inClass = false;
+              else if (c === "/" && !inClass) {
+                closed = true;
+                break;
+              }
+              j += 1;
+            }
+            if (!closed) return null;
+            i = j + 1;
+            prev = "/";
+            word = "";
+            continue;
+          }
+          // A division, and only when the next character makes it one.
+          if (!(next !== undefined && (/\s/.test(next) || next === "="))) return null;
+        }
+        if (/[A-Za-z0-9_$]/.test(ch)) word += ch;
+        else if (!/\s/.test(ch)) word = "";
+        if (!/\s/.test(ch)) prev = ch;
+      }
+      i += 1;
+    }
+    if (mode === "single" || mode === "double") return null;
+    end.push(mode === "code" && interp.length === 0);
+  }
+  return { start, end };
+}
+
+/** Python: `#` comments, single- and triple-quoted strings, line continuations. */
+function scanPy(text: string): { start: boolean[]; end: boolean[] } | null {
+  const start: boolean[] = [];
+  const end: boolean[] = [];
+  let mode: { kind: "code" } | { kind: "one"; q: string } | { kind: "triple"; q: string } = { kind: "code" };
+  for (const line of text.split("\n")) {
+    start.push(mode.kind === "code");
+    const chars = [...line];
+    let i = 0;
+    while (i < chars.length) {
+      const ch = chars[i];
+      if (mode.kind === "code") {
+        if (ch === "#") break;
+        if (ch === "'" || ch === '"') {
+          if (chars[i + 1] === ch && chars[i + 2] === ch) {
+            mode = { kind: "triple", q: ch };
+            i += 3;
+            continue;
+          }
+          mode = { kind: "one", q: ch };
+        }
+      } else if (mode.kind === "one") {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === mode.q) mode = { kind: "code" };
+      } else {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === mode.q && chars[i + 1] === mode.q && chars[i + 2] === mode.q) {
+          mode = { kind: "code" };
+          i += 3;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    // A single-quoted string continues across the newline only behind a backslash.
+    if (mode.kind === "one" && !line.replace(/\s+$/, "").endsWith("\\")) return null;
+    end.push(mode.kind === "code");
+  }
+  return { start, end };
+}
+
+/** Go: comments, interpreted strings, rune literals and raw strings. */
+function scanGo(text: string): { start: boolean[]; end: boolean[] } | null {
+  const start: boolean[] = [];
+  const end: boolean[] = [];
+  let mode: "code" | "quoted" | "rune" | "raw" | "block" = "code";
+  for (const line of text.split("\n")) {
+    start.push(mode === "code");
+    const chars = [...line];
+    let i = 0;
+    while (i < chars.length) {
+      const ch = chars[i];
+      const next = chars[i + 1];
+      if (mode === "block") {
+        if (ch === "*" && next === "/") {
+          mode = "code";
+          i += 2;
+          continue;
+        }
+      } else if (mode === "quoted" || mode === "rune") {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if ((mode === "quoted" && ch === '"') || (mode === "rune" && ch === "'")) mode = "code";
+      } else if (mode === "raw") {
+        if (ch === "`") mode = "code";
+      } else {
+        if (ch === "/" && next === "/") break;
+        if (ch === "/" && next === "*") {
+          mode = "block";
+          i += 2;
+          continue;
+        }
+        if (ch === '"') mode = "quoted";
+        else if (ch === "'") mode = "rune";
+        else if (ch === "`") mode = "raw";
+      }
+      i += 1;
+    }
+    // A rune or an interpreted string that runs past its line is not Go.
+    if (mode === "quoted" || mode === "rune") return null;
+    end.push(mode === "code");
+  }
+  return { start, end };
+}
+
+/** Rust: nested block comments, raw strings with hashes, char literals, lifetimes. */
+function scanRs(text: string): { start: boolean[]; end: boolean[] } | null {
+  type M = { kind: "code" } | { kind: "quoted" } | { kind: "char" } | { kind: "raw"; hashes: number } | { kind: "block"; depth: number };
+  const start: boolean[] = [];
+  const end: boolean[] = [];
+  let mode: M = { kind: "code" };
+  for (const line of text.split("\n")) {
+    start.push(mode.kind === "code");
+    const chars = [...line];
+    let i = 0;
+    while (i < chars.length) {
+      const ch = chars[i];
+      const next = chars[i + 1];
+      if (mode.kind === "block") {
+        if (ch === "/" && next === "*") {
+          mode = { kind: "block", depth: mode.depth + 1 };
+          i += 2;
+          continue;
+        }
+        if (ch === "*" && next === "/") {
+          mode = mode.depth <= 1 ? { kind: "code" } : { kind: "block", depth: mode.depth - 1 };
+          i += 2;
+          continue;
+        }
+      } else if (mode.kind === "quoted") {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') mode = { kind: "code" };
+      } else if (mode.kind === "char") {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === "'") mode = { kind: "code" };
+      } else if (mode.kind === "raw") {
+        const hashes = mode.hashes;
+        const closes = ch === '"' && (hashes === 0 || chars.slice(i + 1, i + 1 + hashes).every((c) => c === "#") && chars.length >= i + 1 + hashes);
+        if (closes) {
+          mode = { kind: "code" };
+          i += 1 + hashes;
+          continue;
+        }
+      } else {
+        if (ch === "/" && next === "/") break;
+        if (ch === "/" && next === "*") {
+          mode = { kind: "block", depth: 1 };
+          i += 2;
+          continue;
+        }
+        if (ch === "r" || ch === "b") {
+          let j = i + 1;
+          if (ch === "b" && chars[j] === "r") j += 1;
+          if (ch === "r" || (ch === "b" && chars[i + 1] === "r")) {
+            let hashes = 0;
+            while (chars[j + hashes] === "#") hashes += 1;
+            if (chars[j + hashes] === '"') {
+              const beforeOk = i === 0 || !/[A-Za-z0-9_]/.test(chars[i - 1]);
+              if (beforeOk) {
+                mode = { kind: "raw", hashes };
+                i = j + hashes + 1;
+                continue;
+              }
+            }
+          }
+        }
+        if (ch === '"') mode = { kind: "quoted" };
+        else if (ch === "'") {
+          let j = i + 1;
+          let closes = false;
+          while (j < chars.length) {
+            if (chars[j] === "\\") {
+              j += 2;
+              continue;
+            }
+            if (chars[j] === "'") {
+              closes = true;
+              break;
+            }
+            j += 1;
+          }
+          if (closes) mode = { kind: "char" };
+          else if (chars[i + 1] !== undefined && /[A-Za-z_]/.test(chars[i + 1])) {
+            // A lifetime: skip its identifier and stay in code.
+            i += 1;
+            while (chars[i] !== undefined && /[A-Za-z0-9_]/.test(chars[i])) i += 1;
+            continue;
+          } else return null;
+        }
+      }
+      i += 1;
+    }
+    if (mode.kind === "char") return null;
+    end.push(mode.kind === "code");
+  }
+  return { start, end };
+}
+
+/**
+ * The first boundary a blank line can go in, and the proof that it changes no token.
+ *
+ * Returns a reason rather than a site when no boundary exists: a file with one
+ * top-level statement has no insertion point, and a file whose scan came back
+ * uncertain is not editable for the same reason. The caller records it and the clause
+ * falls back to its other terms - it does not read as a suite that survived the
+ * control.
+ */
+function controlEditSite(
+  dir: string,
+  files: string[],
+  prefer: string[]
+): { file: string; line: number } | { reason: string } {
+  const order = [...new Set([...prefer, ...files])].filter((f) => controlLang(f) !== null);
+  if (order.length === 0) return { reason: "no source file in a language this control can edit" };
+  let uncertain = 0;
+  for (const file of order) {
+    const lang = controlLang(file);
+    if (lang === null) continue;
+    let text: string;
+    try {
+      text = readFileSync(join(dir, file), "utf-8");
+    } catch {
+      continue;
+    }
+    const state = controlCodeState(text, lang);
+    if (state === null) {
+      uncertain += 1;
+      continue;
+    }
+    const lines = text.split("\n");
+    for (let i = 0; i + 1 < lines.length; i++) {
+      if (!lines[i].trim() || !lines[i + 1].trim()) continue;
+      // The next line has to be a top-level statement of its own, and the file has
+      // to already have one before it, so the edit sits between two statements.
+      if (/^\s/.test(lines[i + 1])) continue;
+      if (CONTROL_CONTINUATION.test(lines[i + 1].trim())) continue;
+      if (!state.end[i] || !state.start[i + 1]) continue;
+      if (!lines.slice(0, i + 1).some((l) => l.trim().length > 0)) continue;
+      const edited = [...lines.slice(0, i + 1), "", ...lines.slice(i + 1)].join("\n");
+      // The token check: the same non-whitespace bytes in the same order. It is not
+      // the safety property - a blank line inside a template literal leaves every
+      // non-whitespace byte in place and changes the string - so it only proves that
+      // nothing but whitespace moved. The code-state scan above is what keeps the
+      // edit out of a literal.
+      if (edited.replace(/\s/g, "") !== text.replace(/\s/g, "")) continue;
+      return { file, line: i };
+    }
+  }
+  if (uncertain > 0) {
+    return {
+      reason: `no boundary in a source file this control can edit; ${uncertain} file(s) held a literal form the scan cannot classify, so no edit was made`,
+    };
+  }
+  return { reason: "no two adjacent top-level statements in any source file this control can edit" };
+}
+
 interface Mutant {
   file: string;
   line: number;
@@ -5448,6 +5938,11 @@ interface MutationEvidence {
   survivors: string[];
   /** One entry per package the sample visited, in the order it visited them. */
   groups: MutationGroupEvidence[];
+  /**
+   * What the control edit did, which is the only thing that says whether the kills
+   * above are about behaviour. Set once per tree, on the first usable package.
+   */
+  control?: ControlEvidence;
   /** The unmutated suite's own wall clock, in milliseconds. */
   baselineMs: number;
   /** Set when no package's suite could be used at all. */
@@ -5829,6 +6324,58 @@ async function mutationEvidence(
       // way the suite gate ran it, so the pipe is not a reason to misread this.
       record.refused = `its suite does not pass on the unmutated tree: ${line.slice(0, 160)}`;
       continue;
+    }
+    // The control edit, once per tree, on the first package whose suite could be
+    // used. A kill here is not a mutant caught: it is the suite failing on an edit
+    // that changed no token, which means its kills are a byte comparison. The run
+    // gets the same retry the baseline gets, because a first failure is at least as
+    // likely to be the environment as the tree, and only a second failure is
+    // evidence.
+    if (evidence.control === undefined) {
+      const site = controlEditSite(
+        dir,
+        files,
+        group.mutants.map((m) => m.file)
+      );
+      if ("reason" in site) {
+        evidence.control = { state: "no_insertion_point", detail: site.reason };
+      } else {
+        const path = join(dir, site.file);
+        let original: string | null = null;
+        try {
+          original = readFileSync(path, "utf-8");
+        } catch {
+          original = null;
+        }
+        if (original === null) {
+          evidence.control = { state: "no_insertion_point", detail: `could not read ${site.file}` };
+        } else {
+          const lines = original.split("\n");
+          const edited = [...lines.slice(0, site.line + 1), "", ...lines.slice(site.line + 1)].join("\n");
+          writeFileSync(path, edited);
+          invalidateBytecode(dir, site.file);
+          let said = "";
+          let failed = false;
+          try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const run = await runInSandbox({ ...group.command }, Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3), true);
+              if (run.ok) {
+                failed = false;
+                break;
+              }
+              failed = true;
+              said = firstFailure(`${run.stdout}\n${run.stderr}`) ?? "it exited non-zero and printed no failure line";
+              if (run.timedOut) break;
+            }
+          } finally {
+            writeFileSync(path, original);
+            invalidateBytecode(dir, site.file);
+          }
+          evidence.control = failed
+            ? { state: "killed", file: site.file, line: site.line, detail: said.slice(0, 160) }
+            : { state: "survived", file: site.file, line: site.line };
+        }
+      }
     }
     const mutantTimeout = Math.max(MUTANT_TIMEOUT_MIN_MS, record.baselineMs * 3);
     const groupStarted = Date.now();

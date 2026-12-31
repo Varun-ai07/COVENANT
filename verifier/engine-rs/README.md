@@ -178,6 +178,19 @@ two different facts: `ecosystem_not_supported` means this verifier has no plan
 for the ecosystem at all, `ecosystem_toolchain_missing` means it has one and this
 host cannot run it.
 
+A suite that fails on an edit which changes no token is refused too,
+`control_mutant_killed`, 45/inconclusive with no gates. Before a sample is scored, one
+blank line is inserted between two adjacent top-level statements in a source file,
+after checking that the non-whitespace bytes are unchanged and that the boundary is
+not inside a string or a comment. A formatter, a linter and a hash of the source all
+treat that edit differently: the first two accept it and a hash fails it. A suite that
+fails on it is watching bytes rather than behaviour, and its mutation kills cannot be
+told apart from a comparison of the source text - so the verifier declines to score
+substance instead of scoring it as zero. `mutation_control` records what happened
+(`survived`, `killed` or `no_insertion_point`), and a file with one top-level statement
+has no insertion point, which is recorded and does not read as a suite that passed the
+control.
+
 A tree that names a program cargo would run during the fetch is refused by name,
 `tree_command_during_fetch`, 45/inconclusive. The fetch is the only step with the
 network, and cargo reads `.cargo/config.toml` from the tree, so a
