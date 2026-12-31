@@ -327,9 +327,33 @@ for (const id of cases) {
   // namespace, which is the host fact: this machine could not unshare.
   const couldNotInstall = (x) => (x.refusalCodes ?? []).includes("install_namespace_required");
   const blocked = [engineRow, binRow].filter(couldNotInstall);
+  // The second half of the host condition, and the one that decides a row like
+  // python-install-escape on a runner that cannot sandbox: one side's install lane RAN and
+  // failed, while the other side's could not run at all for want of a namespace. The two are
+  // then in different states because of the host, not because of the tree, and comparing
+  // them reports a verdict about the machine as a divergence between engines.
+  //
+  // Narrow on purpose. The notice alone is not the condition: the binary files
+  // install_namespace_required on every scored run, so keying on it would make the whole
+  // comparison empty - which is the note above, and it still holds. What makes a row
+  // incomparable is the ASYMMETRY: one side refused the install with
+  // dependency_install_failed while the other could not attempt it. A row where both sides
+  // installed, or where neither did, is compared as before.
+  const noticeNamespace = (x) => (x.noticeCodes ?? []).includes("install_namespace_required");
+  // Asymmetry, not merely presence: if BOTH sides refused the install then they agree about
+  // what happened and the row is compared as before. It is only when one side refused and
+  // the other never attempted it that the host, not the tree, is the difference.
+  const installFailed = (x) => (x.refusalCodes ?? []).includes("dependency_install_failed");
+  const installLanesDisagree =
+    !!engineRow &&
+    !!binRow &&
+    ((installFailed(engineRow) && !installFailed(binRow) && noticeNamespace(binRow)) ||
+      (installFailed(binRow) && !installFailed(engineRow) && noticeNamespace(engineRow)));
   const notComparedReason = blocked.length
     ? `${blocked.length === 2 ? "both sides" : blocked[0] === engineRow ? "the engine" : "the binary"} could not install on this host (install_namespace_required), so the two sides were not measuring the same thing`
-    : null;
+    : installLanesDisagree
+      ? "one side's install ran and failed while the other could not attempt it for want of an install namespace (this host cannot sandbox), so the two sides were not measuring the same thing in this mode"
+      : null;
   const compared = !notComparedReason;
   // null rather than false when the row was not compared: a consumer that reads `same` alone
   // would take false for a divergence, and a row that was never compared is not one.
