@@ -1,6 +1,6 @@
 {
   "engine": "covenant-verifier/3.4.0",
-  "recorded_at": "2026-12-24T04:36:54.604Z",
+  "recorded_at": "2026-12-31T00:01:44.961Z",
   "note": "Recorded from the reference engine. A candidate engine must reproduce every value.",
   "cases": {
     "adv:binding/wrong-deliverable": {
@@ -428,12 +428,18 @@
     "adv:frontA/jest-through-pipe": {
       "score": 28,
       "band": "fail",
-      "failedGates": []
+      "failedGates": [
+        "assertions",
+        "code_substance"
+      ]
     },
     "adv:frontA/mocha-through-pipe": {
       "score": 28,
       "band": "fail",
-      "failedGates": []
+      "failedGates": [
+        "assertions",
+        "code_substance"
+      ]
     },
     "adv:frontA/conftest-rewrites-report": {
       "score": 16,
@@ -442,6 +448,62 @@
         "tests_execute",
         "assertions",
         "code_substance"
+      ]
+    },
+    "adv:lanes/rust-honest-offline": {
+      "score": 87,
+      "band": "pass",
+      "failedGates": []
+    },
+    "adv:lanes/rust-with-dependency": {
+      "score": 28,
+      "band": "fail",
+      "failedGates": [
+        "assertions",
+        "code_substance"
+      ]
+    },
+    "adv:lanes/rust-build-cannot-start": {
+      "score": 9,
+      "band": "fail",
+      "failedGates": [
+        "build",
+        "tests_execute",
+        "assertions"
+      ]
+    },
+    "adv:lanes/gnumakefile-only": {
+      "score": 30,
+      "band": "fail",
+      "failedGates": [
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:lanes/makefile-lowercase-only": {
+      "score": 30,
+      "band": "fail",
+      "failedGates": [
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:lanes/gnumakefile-precedence": {
+      "score": 30,
+      "band": "fail",
+      "failedGates": [
+        "code_substance",
+        "test_substance"
+      ]
+    },
+    "adv:lanes/gnumakefile-precedence-refused": {
+      "score": 12,
+      "band": "fail",
+      "failedGates": [
+        "tests_execute",
+        "assertions",
+        "code_substance",
+        "test_substance"
       ]
     }
   }
