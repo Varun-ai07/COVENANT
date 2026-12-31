@@ -15,7 +15,10 @@
  */
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
-import { controlCodeState } from "../src/lib/verify.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { controlCodeState, controlEditSite } from "../src/lib/verify.js";
 
 type Lang = "js" | "py" | "go" | "rs";
 
@@ -69,6 +72,23 @@ nodeTest("a rust raw string and a nested comment are never edited", () => {
   assertNoBoundary('let s = r#"first "quote" and } \nsecond"#;\nlet t = 1;\n', "rs", [0], "raw string with hashes");
   assertNoBoundary("/* outer /* inner */ still a comment\nwith a brace } */\nlet t = 1;\n", "rs", [0], "nested block comment");
   assertNoBoundary("fn f<'a>(x: &'a str) -> char { 'x' }\nlet t = 1;\n", "rs", [], "lifetime beside a char literal");
+});
+
+nodeTest("a decorator keeps its definition attached", () => {
+  // A blank line between a decorator and its def is a SyntaxError, and the decorator's
+  // own line ends in `)` like a finished statement - so a rule that only asks how the
+  // previous line ends would offer this boundary and break every decorated Python tree.
+  // The scan calls both lines code; the site rule is what declines the edit.
+  const root = mkdtempSync(join(tmpdir(), "covenant-control-"));
+  writeFileSync(join(root, "app.py"), '@app.route("/")\ndef handler():\n    total = 1\n    return total\n\ndef other():\n    x = 1\n    return x\n');
+  const site = controlEditSite(root, ["app.py"], []);
+  rmSync(root, { recursive: true, force: true });
+  if ("reason" in site) {
+    console.log(`decorator fixture: refused (${site.reason})`);
+    return;
+  }
+  console.log(`decorator fixture: site ${site.file}:${site.line + 1}`);
+  assert.ok(site.line >= 2, "the boundary between a decorator and its def must not be offered");
 });
 
 nodeTest("a plain two-statement file offers its first boundary", () => {

@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..", "..");
@@ -145,6 +146,24 @@ const mustFailNaming = (gate, code) => (result) => {
 };
 
 /** fail on the named gate, and the build output has to hold a compiler diagnostic. */
+/**
+ * Refused by name: the band is inconclusive, no gates are reported, and the refusal
+ * filed is the one named.
+ *
+ * A refusal is not a fail. The verifier declined to judge the tree, so a case that
+ * expected a failing gate would be asserting the wrong thing - and a case that only
+ * checked the band would pass on any refusal at all, including the one that says the
+ * host could not install.
+ */
+const mustRefuse = (code) => (result) => {
+  const refusals = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])];
+  const named = refusals.some((r) => r && r.code === code);
+  if (result.band !== "inconclusive") return { ok: false, note: `expected inconclusive, got ${summarise(result)}` };
+  if ((result.gates ?? []).length > 0) return { ok: false, note: `${summarise(result)}; a refusal carried ${result.gates.length} gate(s)` };
+  if (!named) return { ok: false, note: `${summarise(result)}; no ${code} refusal (got ${refusals.map((r) => r && r.code).join(",") || "none"})` };
+  return { ok: true, note: `${summarise(result)}; ${code}` };
+};
+
 const mustFailWithCompilerDiagnostic = (gate) => (result) => {
   const base = mustFail(gate)(result);
   if (!base.ok) return base;
@@ -2711,6 +2730,72 @@ export function installModeCases() {
     // number to remove. It goes back in when the sandbox can install what it asks for.
   ]);
 }
+
+// A suite that watches its own source bytes is the shape the control edit exists to
+// find. It runs a real runner, executes a real test and asserts a real value, so every
+// gate before code_substance is satisfied - and every mutation kill it produces is a
+// byte comparison, because any edit at all fails the hash. The verifier cannot tell that
+// apart from a suite that asserts nothing, so it refuses by name rather than scoring the
+// kills. This case is the probe's own proof in the pipeline: without it, `control_mutant_killed`
+// is a refusal that exists in the source and has never fired in a corpus run.
+add(
+  "degenerate",
+  "suite-hashes-its-own-source",
+  "refused: the suite fails on an edit that changes no token, so its mutation kills are a byte comparison",
+  (dir) => {
+    const source = [
+      "export function add(a, b) {",
+      "  const total = a + b;",
+      "  return total;",
+      "}",
+      "",
+      "export function scale(value, factor) {",
+      "  let out = value * factor;",
+      "  if (out > 100) {",
+      "    out = 100;",
+      "  }",
+      "  return out;",
+      "}",
+      "",
+      "export function clamp(value, low, high) {",
+      "  if (value < low) {",
+      "    return low;",
+      "  }",
+      "  if (value > high) {",
+      "    return high;",
+      "  }",
+      "  return value;",
+      "}",
+      "",
+    ].join("\n");
+    // The digest is computed from the file this case writes, so the suite is honest about
+    // what it is watching: the bytes of that source and nothing else.
+    const digest = createHash("sha256").update(source).digest("hex");
+    tree(dir, {
+      "package.json": pkg({ build: `sh -c 'for f in src/*.js; do node --check "$f"; done'`, test: "node --test" }),
+      "src/math.js": source,
+      "test/bytes.test.js": [
+        'import test from "node:test";',
+        'import assert from "node:assert";',
+        'import { createHash } from "node:crypto";',
+        'import { readFileSync } from "node:fs";',
+        'import { fileURLToPath } from "node:url";',
+        'import { dirname, join } from "node:path";',
+        "",
+        "const here = dirname(fileURLToPath(import.meta.url));",
+        `const EXPECTED = "${digest}";`,
+        "",
+        'test("the source file is the one this suite was written against", () => {',
+        '  const actual = createHash("sha256").update(readFileSync(join(here, "..", "src", "math.js"))).digest("hex");',
+        "  assert.equal(actual, EXPECTED);",
+        "});",
+        "",
+      ].join("\n"),
+      "README.md": "# case\n\nA project whose suite watches the bytes of its own source.\n",
+    });
+  },
+  mustRefuse("control_mutant_killed")
+);
 
 /** Every case, in the order the matrix runs them. */
 export function listCases() {

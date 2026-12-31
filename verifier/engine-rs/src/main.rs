@@ -6080,12 +6080,26 @@ fn control_lang(file: &str) -> Option<Lang> {
     }
 }
 
+/// Whether this line ends something, so a blank line after it sits between statements.
+///
+/// A line ending in an operator, a comma, an open bracket or a backslash is still
+/// inside the expression above it, and a blank line there is not between two
+/// statements at all.
+fn control_ends_statement(line: &str) -> bool {
+    let t = line.trim_end();
+    let Some(last) = t.chars().last() else { return false };
+    if "([{,+-*/%&|=<>?:\\".contains(last) {
+        return false;
+    }
+    !(t.ends_with("&&") || t.ends_with("||") || t.ends_with("=>"))
+}
+
 /// A line that continues the statement above it, so a boundary is not a boundary.
 fn control_continuation(head: &str) -> bool {
     const PREFIXES: [&str; 21] = [
         ")", "]", "}", ".", ",", ":", "?", "&&", "||", "=>", "+", "-", "*", "/", "%", "&", "|", "^", "=", "<", ">",
     ];
-    PREFIXES.iter().any(|p| head.starts_with(p))
+    head.starts_with("?.") || PREFIXES.iter().any(|p| head.starts_with(p))
         || head.starts_with("else")
         || head.starts_with("catch")
         || head.starts_with("finally")
@@ -6606,12 +6620,29 @@ fn control_edit_site(root: &Path, files: &[String], prefer: &[String]) -> Result
             if lines[i].trim().is_empty() || lines[i + 1].trim().is_empty() {
                 continue;
             }
-            // The next line has to be a top-level statement of its own, and the file
-            // has to already have one before it, so the edit sits between two.
-            if lines[i + 1].starts_with([' ', '\t']) {
+            // Two adjacent statements, at the same indentation, with no blank line
+            // already between them. Top level is not required and was the wrong rule:
+            // ordinary formatted code puts a blank line between top-level functions, so
+            // a top-level-only boundary exists in almost no real file and the probe
+            // could never fire. A blank line between two statements is insignificant at
+            // any depth in all five languages, and a formatter accepts one there - which
+            // is exactly what makes it the control.
+            let indent = |l: &str| l.len() - l.trim_start().len();
+            if indent(lines[i]) != indent(lines[i + 1]) {
+                continue;
+            }
+            if !control_ends_statement(lines[i]) {
                 continue;
             }
             if control_continuation(lines[i + 1].trim_start()) {
+                continue;
+            }
+            // A decorator must stay attached to the definition it decorates: a blank
+            // line between them is a SyntaxError in Python, so the edit would break the
+            // file and every decorated suite would be refused as byte-watching. The
+            // line above ending a statement is not enough to see this, because a
+            // decorator call ends in `)` like any other statement.
+            if lang == Lang::Py && lines[i].trim_start().starts_with('@') {
                 continue;
             }
             if !end[i] || !start[i + 1] {
@@ -6642,7 +6673,7 @@ fn control_edit_site(root: &Path, files: &[String], prefer: &[String]) -> Result
             "no boundary in a source file this control can edit; {uncertain} file(s) held a literal form the scan cannot classify, so no edit was made"
         ));
     }
-    Err("no two adjacent top-level statements in any source file this control can edit".into())
+    Err("no two adjacent statements at the same indentation in any source file this control can edit".into())
 }
 
 struct MutationGroup {
@@ -11660,6 +11691,32 @@ mod control_scan_tests {
         assert_no_boundary(comment, Lang::Rs, &[0], "nested block comment");
         let lifetimes = "fn f<'a>(x: &'a str) -> char { 'x' }\nlet t = 1;\n";
         assert_no_boundary(lifetimes, Lang::Rs, &[], "lifetime beside a char literal");
+    }
+
+    #[test]
+    fn a_decorator_keeps_its_definition_attached() {
+        // A blank line between a decorator and its def is a SyntaxError, and the
+        // decorator's own line ends in `)` like a finished statement - so a rule that
+        // only asks how the previous line ends would offer this boundary and break
+        // every decorated Python tree. This one is about the site, not the scan: the
+        // scan says both lines are code, and the site rule is what declines the edit.
+        let root = std::env::temp_dir().join(format!("covenant-control-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("app.py"),
+            "@app.route(\"/\")\ndef handler():\n    total = 1\n    return total\n\ndef other():\n    x = 1\n    return x\n",
+        )
+        .unwrap();
+        let site = control_edit_site(&root, &["app.py".to_string()], &[]);
+        let _ = fs::remove_dir_all(&root);
+        match site {
+            Ok((file, line)) => {
+                println!("decorator fixture: site {file}:{}", line + 1);
+                assert!(line >= 2, "the boundary between a decorator and its def must not be offered");
+            }
+            Err(reason) => println!("decorator fixture: refused ({reason})"),
+        }
     }
 
     #[test]
