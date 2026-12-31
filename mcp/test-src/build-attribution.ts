@@ -28,6 +28,10 @@ const tree = (files: Record<string, string>): string => {
 
 test("a plan-supplied command is the verifier's condition and a tree-supplied one is not", () => {
   assert.equal(planSuppliedCommand("npm", "npm"), true);
+  // Provenance firing on its own: the plan's command carries arguments, so only the first
+  // word can match the tool name.
+  assert.equal(planSuppliedCommand("npm run build", "npm"), true);
+  assert.equal(planSuppliedCommand("cargo test --offline", "cargo"), true);
   assert.equal(planSuppliedCommand("npm run build", "make"), true);
   assert.equal(planSuppliedCommand(null, "/usr/bin/node"), true);
   assert.equal(planSuppliedCommand("npm", "missing-binary-xyz"), false);
