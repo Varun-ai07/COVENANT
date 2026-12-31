@@ -2731,6 +2731,63 @@ export function installModeCases() {
   ]);
 }
 
+// A crate whose library builds and whose `tests/` file does not compile. The build gate
+// passes, the test gate has to name a collection failure rather than a suite that ran and
+// executed nothing, and both engines have to name the same line for the same tree. Before
+// this case, the only row carrying `test_collection_failed` was pytest, so the cargo arm had
+// no row proving it fires at all.
+add(
+  "degenerate",
+  "cargo-test-binary-does-not-compile",
+  "fail on tests_execute with test_collection_failed: the crate builds, its test binary does not",
+  (dir) => {
+    tree(dir, {
+      "Cargo.toml": [
+        "[package]",
+        'name = "collect-demo"',
+        'version = "0.1.0"',
+        'edition = "2021"',
+        "",
+        "[lib]",
+        'path = "src/lib.rs"',
+        "",
+      ].join("\n"),
+      "src/lib.rs": [
+        "pub fn add(a: i32, b: i32) -> i32 {",
+        "    let total = a + b;",
+        "    total",
+        "}",
+        "",
+        "pub fn clamp(value: i32, low: i32, high: i32) -> i32 {",
+        "    if value < low {",
+        "        return low;",
+        "    }",
+        "    if value > high {",
+        "        return high;",
+        "    }",
+        "    value",
+        "}",
+        "",
+      ].join("\n"),
+      // The test file names a type that does not exist, so rustc rejects the test binary
+      // while `cargo build` still succeeds.
+      "tests/collects.rs": [
+        "use collect_demo::add;",
+        "",
+        "#[test]",
+        "fn adds() {",
+        "    let missing: MissingType = add(1, 2);",
+        "    assert_eq!(missing, 3);",
+        "}",
+        "",
+      ].join("\n"),
+      "README.md": "# case\n\nA crate whose library builds and whose test binary does not.\n",
+    });
+  },
+  mustFailOnCollection("tests_execute"),
+  { skip: () => (hasCargo() ? null : "cargo is not installed in this environment") }
+);
+
 // A suite that watches its own source bytes is the shape the control edit exists to
 // find. It runs a real runner, executes a real test and asserts a real value, so every
 // gate before code_substance is satisfied - and every mutation kill it produces is a
