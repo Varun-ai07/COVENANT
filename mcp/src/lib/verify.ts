@@ -5502,9 +5502,22 @@ function controlLang(file: string): ControlLang | null {
 }
 
 /**
+ * Whether this line ends something, so a blank line after it sits between statements.
+ *
+ * A line ending in an operator, a comma, an open bracket or a backslash is still inside
+ * the expression above it, and a blank line there is not between two statements at all.
+ */
+function controlEndsStatement(line: string): boolean {
+  const t = line.replace(/\s+$/, "");
+  const last = t.slice(-1);
+  if (last === "" || "([{,+-*/%&|=<>?:\\".includes(last)) return false;
+  return !(t.endsWith("&&") || t.endsWith("||") || t.endsWith("=>"));
+}
+
+/**
  * A line that continues the statement above it, so a boundary is not a boundary.
  */
-const CONTROL_CONTINUATION = /^(?:[)\]}.,:?]|&&|\|\||=>|[-+*/%&|^=<>]|\.|else\b|catch\b|finally\b|elif\b|except\b|while\b|case\b|default\b|then\b|do\b)/;
+const CONTROL_CONTINUATION = /^(?:\?\.|[)\]}.,:?]|&&|\|\||=>|[-+*/%&|^=<>]|\.|else\b|catch\b|finally\b|elif\b|except\b|while\b|case\b|default\b|then\b|do\b)/;
 
 type ControlEvidence =
   | { state: "not_attempted" }
@@ -5862,7 +5875,14 @@ function scanRs(text: string): { start: boolean[]; end: boolean[] } | null {
  * falls back to its other terms - it does not read as a suite that survived the
  * control.
  */
-function controlEditSite(
+/**
+ * Exported to be unit-tested in isolation, and for nothing else, on the same reasoning
+ * as `controlCodeState`: the boundary rules are a separate safety property from the
+ * literal scan - a decorator and its def are both in code state and only the site rule
+ * knows they must stay attached - and a test that reached this through a whole verdict
+ * could not say which of the two declined the edit.
+ */
+export function controlEditSite(
   dir: string,
   files: string[],
   prefer: string[]
@@ -5887,10 +5907,21 @@ function controlEditSite(
     const lines = text.split("\n");
     for (let i = 0; i + 1 < lines.length; i++) {
       if (!lines[i].trim() || !lines[i + 1].trim()) continue;
-      // The next line has to be a top-level statement of its own, and the file has
-      // to already have one before it, so the edit sits between two statements.
-      if (/^\s/.test(lines[i + 1])) continue;
+      // Two adjacent statements, at the same indentation, with no blank line already
+      // between them. Top level is not required and was the wrong rule: ordinary
+      // formatted code puts a blank line between top-level functions, so a top-level-only
+      // boundary exists in almost no real file and the probe could never fire. A blank
+      // line between two statements is insignificant at any depth, and a formatter
+      // accepts one there - which is what makes it the control.
+      const indentOf = (l: string) => l.length - l.replace(/^\s+/, "").length;
+      if (indentOf(lines[i]) !== indentOf(lines[i + 1])) continue;
+      if (!controlEndsStatement(lines[i])) continue;
       if (CONTROL_CONTINUATION.test(lines[i + 1].trim())) continue;
+      // A decorator must stay attached to the definition it decorates: a blank line
+      // between them is a SyntaxError in Python, so the edit would break the file and
+      // every decorated suite would be refused as byte-watching. The line above ending
+      // a statement is not enough to see this, because a decorator call ends in `)`.
+      if (lang === "py" && lines[i].trimStart().startsWith("@")) continue;
       if (!state.end[i] || !state.start[i + 1]) continue;
       if (!lines.slice(0, i + 1).some((l) => l.trim().length > 0)) continue;
       const edited = [...lines.slice(0, i + 1), "", ...lines.slice(i + 1)].join("\n");
@@ -5908,7 +5939,7 @@ function controlEditSite(
       reason: `no boundary in a source file this control can edit; ${uncertain} file(s) held a literal form the scan cannot classify, so no edit was made`,
     };
   }
-  return { reason: "no two adjacent top-level statements in any source file this control can edit" };
+  return { reason: "no two adjacent statements at the same indentation in any source file this control can edit" };
 }
 
 interface Mutant {
