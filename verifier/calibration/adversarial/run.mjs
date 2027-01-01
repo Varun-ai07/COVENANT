@@ -1877,7 +1877,7 @@ add("lanes", "rust-honest-offline", "pass: a crate with no dependencies, a real 
 }, (result) => {
   if (result.band !== "pass") return { ok: false, note: summarise(result) };
   return { ok: true, note: summarise(result) };
-});
+}, { skip: () => (hasCargo() ? null : "cargo is not installed in this environment") });
 
 add("lanes", "rust-with-dependency", "the lane: a crate with a real dependency fetches with the network and then builds offline; the row itself fails the assertion floor, because this fixture's suite has three assertions", (dir) => {
   tree(dir, rustCrate(RUST_HONEST));
