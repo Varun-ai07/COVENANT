@@ -1179,7 +1179,24 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       reason: "quick depth does not run the deliverable's tests",
     };
   } else {
+    // Three numbers, and they are three different questions:
+    //   planned   - what the plan said this tree needs
+    //   attempted - steps this run actually invoked, whatever came back
+    //   steps     - steps that exited 0, which is what "installs that happened" means
+    // The middle one is not derivable from the other two, and the row cannot be honest
+    // without it: a step refused at the namespace check and a step that exited non-zero
+    // both leave `steps` short of `attempted`, and a loop that stopped before invoking the
+    // next step leaves `attempted` short of `planned`. A row carrying only successes reads
+    // zero after a refused attempt, which is exactly the ambiguity that let the
+    // install-namespace notice claim nothing had been installed on rows where everything had.
+    const installPlanned = plan.install.length;
+    let installAttempted = 0;
     let installSteps = 0;
+    const recordInstallMetrics = () => {
+      metrics.install_planned = installPlanned;
+      metrics.install_attempted = installAttempted;
+      metrics.install_steps = installSteps;
+    };
     for (const step of plan.install) {
       // Dependency resolution needs the network, so it cannot use the fully
       // unshared namespace — but it does not need the host either. A package's
@@ -1196,8 +1213,21 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         ? await runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
         : await runIsolatedAsync(step.cmd, step.args, sandboxOptions);
       commands.push(commandEvidence("install", step, run));
+      // Counted before the outcome is read: this is "the step was invoked", not "the step
+      // succeeded". Everything below this line is about what came back.
+      installAttempted += 1;
       if (!run.namespaced) {
+        // The attempt fact, filed where the row can compare it. The step was invoked and the
+        // host would not give it a namespace, so what it changed cannot be told apart from
+        // what the tree shipped. A notice rather than a refusal: this run still says what it
+        // found, and this is the machine it found it on. The binary files the same code for
+        // the same condition, so the row can say which side's install lane the host stopped.
+        publishedNotices.push({
+          code: "install_namespace_required",
+          detail: `install step \`${step.cmd} ${step.args.join(" ")}\` was attempted and the host would not give it an install namespace (${run.stderr || "bubblewrap is unavailable"}), so what it changed cannot be told apart from what the tree shipped`,
+        });
         environmentError = `dependency install cannot run without the install namespace (${run.stderr || "bubblewrap is unavailable"})`;
+        recordInstallMetrics();
         break;
       }
       if (!run.ok) {
@@ -1236,6 +1266,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           // name, so nothing is erased and nothing is misfiled as a supply-chain
           // attempt either.
           egressRecord("native_build_egress");
+          recordInstallMetrics();
           return refusalResult({
             code: "ecosystem_native_build_needs_network",
             detail: `the tree depends on ${native.module}, a native module that has to be compiled on this host, and compiling it needs ${where}; the sandbox that installs a deliverable has no network, so ${native.module} could not be installed and nothing was executed${egress.length > 0 ? `; the install step also tried to reach ${[...new Set(egress.map((e) => e.host))].join(" and ")} and that attempt is recorded` : ""}`,
@@ -1293,6 +1324,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       // is what keeps that refusal from being overwritten, not this counter.
       installSteps += 1;
     }
+    recordInstallMetrics();
 
     if (plan.build) {
       beforeBuild = snapshotTree(dir);
