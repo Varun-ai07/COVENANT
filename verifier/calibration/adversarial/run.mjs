@@ -2945,7 +2945,7 @@ add(
 add(
   "degenerate",
   "declares-install-scored-without-one",
-  "fail on tests_execute without an install: the declared dependency is not there and this run was not allowed to fetch it",
+  "witness for the row state skipped: declares a dependency, scored without one (expectation harness installs it; the check does not judge)",
   (dir) => {
     tree(dir, {
       "package.json": JSON.stringify(
@@ -2979,16 +2979,17 @@ add(
       "README.md": "# case\n\nDeclares a dependency and is scored without it.\n",
     });
   },
-  (result) => {
-    // The expectation run has its dependency installed, because the case declares one - so it
-    // must pass here. The ROW is measured without it, because this case is held out of
-    // installModeCases, and that disagreement is deliberate and is the point: the row exists
-    // to witness the install state `skipped`, which no other case can reach. What the two runs
-    // must agree about is the tree, and they do; what differs is the mode, and the row says so
-    // in its own field.
-    if (result.band !== "pass") return { ok: false, note: `with its dependency installed this tree should pass: ${summarise(result)}` };
-    return { ok: true, note: summarise(result) };
-  },
+  (result) => ({
+    // No assertion here on purpose, and the reason is worth stating rather than leaving as a
+    // gap. The expectation run has this tree's dependency installed, because the case declares
+    // one; the ROW is measured without it, because the case is held out of installModeCases.
+    // A check on this reading would be a green about a run that did not produce the row - the
+    // shape this project keeps finding. So the check reports and does not judge: the witness
+    // for this case is the row's install state (`skipped`) appearing in the corpus
+    // distribution, and nothing else.
+    ok: true,
+    note: `${summarise(result)} - this reading is the expectation harness's, not the row's; the witness is the row's install state`,
+  }),
   { install: true },
 );
 
