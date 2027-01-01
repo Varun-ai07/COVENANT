@@ -951,7 +951,17 @@ fn score(job: &Job) -> Result<Result_, String> {
     // allowed to install, printed "not found", exited 127 and was excused as a limitation
     // of the run: a verdict about the tree escaping through a fact about the invocation.
     let declares_dependencies = tree_declares_dependencies(&tree);
-    let declared_but_not_installed = declares_dependencies.is_some() && install_steps == 0;
+    // Nothing downstream of the install may overwrite the install's own verdict. If the
+    // loop already filed a refusal - the install ran and failed, or the host could not give
+    // it a namespace - then that is this run's answer about the install and the build arms
+    // below must not replace it with one of their own. Without this guard a failed install
+    // was read as "nothing was installed" (install_steps counts successes), the build arm
+    // returned dependencies_unavailable, and the dependency_install_failed the loop had
+    // just filed disappeared from the row. typescript-zod found it on the first run that
+    // exercised it.
+    let install_verdict_filed = !refusals.is_empty();
+    let declared_but_not_installed =
+        declares_dependencies.is_some() && !install_verdict_filed && install_steps == 0;
 
     // A command the PLAN supplied that is not on this host is a toolchain condition: the
     // verifier chose to run it, so the verifier owns whether it exists. This is the arm
