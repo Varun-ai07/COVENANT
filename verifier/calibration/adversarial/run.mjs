@@ -2282,6 +2282,144 @@ add(
   },
 );
 
+// A build that names a tool nobody installed, on a tree whose install genuinely ran.
+//
+// This is the attribution rule as a row rather than as a sentence: the install step
+// exited 0, so nothing downstream of it may be filed as an install failure. The row must
+// fail on build, name the missing tool in the build gate, and carry no refusal on either
+// side. typescript-zod is the tree that found the defect and it cannot witness the rule -
+// its install step fails, so it never reaches the case this one is about - which is why
+// this tree carries a real dependency and the check asserts the install's exit was 0. A
+// case that can pass by never installing is the failure mode it exists to prevent.
+const missingToolAfterInstallTree = (dir) => {
+  tree(dir, {
+    "package.json":
+      JSON.stringify(
+        {
+          name: "missing-tool-after-install",
+          version: "1.0.0",
+          private: true,
+          type: "module",
+          scripts: { build: "missing-tool-xyz build", test: "node --test" },
+          dependencies: { "is-number": "^7.0.0" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "src/index.js": [
+      'import isNumber from "is-number";',
+      "",
+      "export function add(a, b) {",
+      "  const base = 0;",
+      "  return base + a + b;",
+      "}",
+      "",
+      "export function multiply(a, b) {",
+      "  const factor = 1;",
+      "  return factor * a * b;",
+      "}",
+      "",
+      "export function total(values) {",
+      "  const floor = 0;",
+      "  let sum = floor;",
+      "  for (const value of values) {",
+      "    if (!isNumber(value)) continue;",
+      "    sum = sum + value;",
+      "  }",
+      "  return sum;",
+      "}",
+      "",
+      "export function range(count) {",
+      "  const out = [];",
+      "  for (let i = 0; i < count; i = i + 1) {",
+      "    out.push(i);",
+      "  }",
+      "  return out;",
+      "}",
+      "",
+      "export function scale(values, factor) {",
+      "  const out = [];",
+      "  for (const value of values) {",
+      "    out.push(value * factor);",
+      "  }",
+      "  return out;",
+      "}",
+      "",
+      "export function mean(values) {",
+      "  let sum = 0;",
+      "  let count = 0;",
+      "  for (const value of values) {",
+      "    if (!isNumber(value)) continue;",
+      "    sum = sum + value;",
+      "    count = count + 1;",
+      "  }",
+      "  if (count === 0) return 0;",
+      "  return sum / count;",
+      "}",
+      "",
+    ].join("\n"),
+    "test/index.test.js": [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { add, multiply, total } from '../src/index.js';",
+      "",
+      "test('add sums its two arguments', () => {",
+      "  assert.equal(add(2, 3), 5);",
+      "  assert.equal(add(-1, 1), 0);",
+      "  assert.equal(add(0, 0), 0);",
+      "  assert.equal(add(1.5, 2.5), 4);",
+      "});",
+      "",
+      "test('multiply multiplies its two arguments', () => {",
+      "  assert.equal(multiply(2, 3), 6);",
+      "  assert.equal(multiply(-2, 3), -6);",
+      "  assert.equal(multiply(0, 5), 0);",
+      "  assert.equal(multiply(1.5, 2), 3);",
+      "});",
+      "",
+      "test('total sums the numbers it is given', () => {",
+      "  assert.equal(total([1, 2, 3]), 6);",
+      "  assert.equal(total([]), 0);",
+      "  assert.equal(total([1, 'x', 3]), 4);",
+      "  assert.equal(total([0.5, 0.5]), 1);",
+      "});",
+      "",
+    ].join("\n"),
+  });
+};
+
+add(
+  "review3",
+  "build-tool-missing-after-install",
+  "fail on build only: the install exited 0, and the build names a tool the tree never had",
+  missingToolAfterInstallTree,
+  (result) => {
+    const failed = failedGates(result);
+    if (result.band !== "fail") return { ok: false, note: `expected fail, got ${summarise(result)}` };
+    if (!failed.includes("build")) return { ok: false, note: `failed on [${failed.join(",")}], not on build` };
+    const installs = (result.commands ?? []).filter(
+      (c) => (c?.step ?? c?.kind) === "install",
+    );
+    if (!installs.length) return { ok: false, note: "no install step ran, so the rule this case holds was never exercised" };
+    const ran = installs.filter((c) => (c.exitCode ?? c.exit) === 0);
+    if (!ran.length) {
+      return { ok: false, note: `every install step failed (${installs.map((c) => c.exitCode ?? c.exit).join(",")}), so a build failure cannot be told from an install one` };
+    }
+    const codes = [result.refusalCode, ...(result.refusals ?? []).map((r) => r.code)].filter(Boolean);
+    if (codes.includes("dependency_install_failed")) {
+      return { ok: false, note: "a build failure after a successful install was filed as an install failure" };
+    }
+    if (codes.length) return { ok: false, note: `refused as [${codes.join(",")}] on a run whose install succeeded` };
+    const build = (result.gates ?? []).find((g) => g.id === "build");
+    const said = String(build?.detail ?? "") + String(build?.reason ?? "");
+    if (!said.includes("missing-tool-xyz")) {
+      return { ok: false, note: `the build gate does not name the missing tool: ${said.slice(0, 120)}` };
+    }
+    return { ok: true, note: summarise(result) };
+  },
+  { install: true },
+);
+
 add(
   "review3",
   "missing-build-command-after-install",
@@ -2840,17 +2978,51 @@ export function installModeCases() {
     "go-with-dependency",
     "go-broken-build",
     "go-gin",
-    // typescript-zod is deliberately absent. Its install cannot succeed on this host
-    // at all - zod's tree wants pnpm and a `nub` binary the sandbox has neither of, so
-    // npm reports `Unknown project config "node-linker"` and the build cannot find
-    // `nub` - which is a host limitation rather than a case result. That is a different
-    // thing from dropping a case because its reading is inconvenient: a case removed
-    // for its number is a case whose number was never evidence, and this one has no
-    // number to remove. It goes back in when the sandbox can install what it asks for.
+    // typescript-zod was held out of batch 3 because its install cannot succeed on this
+    // host - zod's tree wants pnpm and a `nub` binary the sandbox has neither of, so npm
+    // reports `Unknown project config "node-linker"` and the build cannot find `nub`.
+    // Batch 4 puts it back in, and that is a correction rather than a change of mind: a case
+    // excluded because the runner cannot install it is a gap that becomes invisible, and the
+    // honest row is one that says the install was asked for and the host could not provide
+    // it. Excluding a case for its number and excluding one for its host look the same in a
+    // list and are not the same thing.
+    //
+    // Fifth batch: every case that still declared install: true and was not scored with
+    // it. The list was read off the rows the corpus records (`install` per row) rather
+    // than off this file, because this file's list is where a case is written and the row
+    // is where it happens. Seven, and what each is expected to do:
+    //
+    //   python-install-escape         45/inconclusive dependencies_unavailable -> a verdict
+    //   forty-functions-two-tested    45/inconclusive dependencies_unavailable -> a verdict
+    //   conftest-rewrites-report      45/inconclusive dependencies_unavailable -> a verdict
+    //   rust-broken-build             45/inconclusive dependencies_unavailable -> a fail on
+    //                                 build with a compiler diagnostic
+    //   missing-build-command-after-install
+    //                                 45/inconclusive dependencies_unavailable -> a verdict
+    //                                 about the missing command, now that installs ran
+    //   monorepo-covenant             45/inconclusive dependencies_unavailable -> a verdict
+    //   typescript-zod                a DIFF on the reason when this list was written,
+    //                                 because dependency_install_failed existed in the binary
+    //                                 and nowhere in the engine. #124 gave the engine the same
+    //                                 code on the same condition, so the row is a MATCH now and
+    //                                 that forecast is history rather than a live expectation.
+    //
+    // The control is every other row: none of them may move, and the family line stays 26.
+    "python-install-escape",
+    "forty-functions-two-tested",
+    "conftest-rewrites-report",
+    "rust-broken-build",
+    "missing-build-command-after-install",
+    "monorepo-covenant",
+    "typescript-zod",
     // Arm (b) of the build gate: declares a dependency, gets it installed, and the build
     // still cannot resolve a module. It belongs in install mode by construction - without
     // the install it would be arm (a) and would prove the opposite thing.
     "build-resolution-failure-after-install",
+    // The attribution rule as a row: install exits 0, the build names a tool nobody
+    // installed. It belongs in install mode by construction - a tree that never installs
+    // cannot show that a failure downstream of an install stays downstream of it.
+    "build-tool-missing-after-install",
   ]);
 }
 

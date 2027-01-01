@@ -384,13 +384,16 @@ function collectionFailure(exitCode: number | null, output: string, family: stri
       if (exitCode === 0 || exitCode === null) return null;
       return quote([/Test suite failed to run/i, /Cannot find module/i, /failed to collect/i]);
     case "cargo":
-      // Two patterns, and the binary carries the same two: cargo prints
-      // `error[E...] ... --> tests/...` and then `error: could not compile ... (test "...")`,
-      // so the first matches today and the second is the shape an output without that
-      // summary looks like. Both engines must name the same line for the same tree, or the
-      // row reads DIFF on reason and looks like one engine is wrong about the tree.
+      // One pattern, and the test target is part of it: `could not compile ... (test "...")`
+      // is cargo's summary for a test binary that did not build. The second pattern this
+      // arm used to carry - `error[E...]` on a line naming `tests/` - could not fire, because
+      // cargo's human output puts the error on one line and the `--> tests/...` span on the
+      // next, and the verifier does not ask for `--message-format=short`. A pattern that
+      // cannot fire claims a capability nobody has seen work, so it is gone from both
+      // engines, and both now require the test target for the same reason: a library that
+      // does not compile is the build gate's finding, not a suite that could not be collected.
       if (exitCode === 0 || exitCode === null) return null;
-      return quote([/could not compile .*\(test/i, /error\[E\d+\]: .*tests?\//i]);
+      return quote([/could not compile .*\(test/i]);
     case "go":
       // A go test binary that does not build is the build gate's finding, not a collection
       // failure: `go test` reports the package that did not compile, and the build gate
@@ -1193,12 +1196,6 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         ? await runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
         : await runIsolatedAsync(step.cmd, step.args, sandboxOptions);
       commands.push(commandEvidence("install", step, run));
-      // Counted before the outcome is read: this is "an install step ran", not "an
-      // install step succeeded". A failed install is arm (c) and is refused by the
-      // install-failure predicate; what the build gate needs to know is only whether
-      // anything was attempted, so a tree that never got an install at all cannot be
-      // read as one that installed and still failed.
-      installSteps += 1;
       if (!run.namespaced) {
         environmentError = `dependency install cannot run without the install namespace (${run.stderr || "bubblewrap is unavailable"})`;
         break;
@@ -1276,8 +1273,25 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         }
         egressRecord("attempted_egress");
         environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
+        // Named, not absorbed. The binary has filed this code since the install loop
+        // existed and the engine only set environmentError, so a tree whose install step
+        // exited non-zero read inconclusive-45 with no reason on this side and
+        // dependency_install_failed on the other. It stayed invisible for as long as such
+        // a tree was never installed; typescript-zod was the first one scored with its
+        // install on (batch 4) and the row went DIFF on the reason and nothing else.
+        //
+        // The condition is the binary's own, and it is narrow on purpose: the install
+        // step itself exited non-zero. Nothing downstream of a successful install may
+        // carry this code - a build that exits 127 for a tool the tree never had is a
+        // build failure, and the build gate says so.
+        ruleRefusals.push({ code: "dependency_install_failed", detail: environmentError });
         break;
       }
+      // Counted only when the step succeeded, which is what the binary's install_steps
+      // means: "installs that happened", not "attempts made". A failed install is arm (c)
+      // and is refused by the install-failure predicate above; the guard on the build arms
+      // is what keeps that refusal from being overwritten, not this counter.
+      installSteps += 1;
     }
 
     if (plan.build) {
@@ -1360,7 +1374,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     // install, printed "not found", exited 127 and was excused as a limitation of the
     // run: a verdict about the tree escaping through a fact about the invocation.
     const declares = declaresDependencies(dir, files);
-    const declaredButNotInstalled = declares !== null && installSteps === 0;
+    // Nothing downstream of the install may overwrite the install's own verdict: if the loop
+    // already filed a refusal - the install ran and failed, or the host could not give it a
+    // namespace - that is this run's answer about the install, and the build arms must not
+    // replace it. The counter below counts successes, like the binary's install_steps, so
+    // this guard is what keeps a failed install from reading as "nothing was installed".
+    const installVerdictFiled = environmentError !== null || ruleRefusals.length > 0;
+    const declaredButNotInstalled = declares !== null && !installVerdictFiled && installSteps === 0;
 
     // A command the PLAN supplied that is not on this host is a toolchain condition: the
     // verifier chose to run it, so the verifier owns whether it exists. This arm is
