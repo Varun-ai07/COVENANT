@@ -1593,6 +1593,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       }
       if (!decision.ok) {
         ruleRefusals.push({ code: decision.condition, detail: decision.reason });
+        // What the run actually reported, before the refusal discounts it. `executed_tests`
+        // below stays what scoring counted - a refused declaration must not satisfy the
+        // assertions gate - but the two are different facts and a row that shows only the
+        // credited number says nothing ran when four tests ran and passed.
+        metrics.executed_before_refusal = tally.executed;
+        metrics.failed_before_refusal = tally.failed;
       }
       metrics.execution_evidence = "declared";
       metrics.evidence_events = tally.cases.length;
@@ -1836,6 +1842,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             ? `the declared test command (\`${refused}\`) is not a recognised test runner, so execution cannot be proven from its output`
             : "the repository declares no test command, so no test was executed",
       };
+      // Filed as a code, not only as a gate sentence: a refusal the row cannot see is one a
+      // reader cannot check, and the compared reason was empty on both sides of three rows
+      // that refused the command. The binary files the same code for the same condition.
+      if (typeof refused === "string") {
+        ruleRefusals.push({ code: "test_command_refused", detail: refused });
+      }
     }
   }
 

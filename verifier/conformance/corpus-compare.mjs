@@ -137,7 +137,19 @@ function sweep(root) {
 // count is equal or one of them did not report. A row recorded under 6 carries no install
 // numbers at all and would be replayed as evidence about a field it never measured, so the
 // version moves and every older row is measured again.
-const ROW_SCHEMA = 7;
+// 8: each side carries what the suite reported (`executed`) beside what the comparison counted
+// (`credited`). They differ exactly where a declaration was refused: hatch-missing-file runs
+// four tests, all pass, and credits none, and a row showing only the credited number says
+// nothing ran. `same` compares the CREDITED count - two engines that ran four and credited
+// none agree, and a row where one credits four and the other none must not read MATCH because
+// their executed numbers happen to match. A row recorded under 7 carries neither number, so
+// the version moves and every older row is measured again.
+// 9: each side carries where its credited count came from - `events`, `summary`, `discarded`
+// or `none`. Without it a fallback that produces the same number as the events makes a broken
+// evidence path indistinguishable from a working one, which is the defect the pytest plugin
+// exists to fix and would otherwise hide. A row recorded under 8 carries no provenance, so the
+// version moves and every older row is measured again.
+const ROW_SCHEMA = 9;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -368,6 +380,11 @@ for (const id of cases) {
       installPlanned: countOrNull(r.metrics?.install_planned),
       installAttempted: countOrNull(r.metrics?.install_attempted),
       installSteps: countOrNull(r.metrics?.install_steps),
+      // What the suite reported, and what the comparison counts. A refused declaration zeroes
+      // the second and leaves the first as evidence.
+      executed: countOrNull(r.metrics?.executed_before_refusal ?? r.metrics?.executed_tests),
+      credited: countOrNull(r.metrics?.executed_tests),
+      creditSource: typeof r.metrics?.credit_source === "string" ? r.metrics.credit_source : null,
       seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
@@ -399,6 +416,9 @@ for (const id of cases) {
       installPlanned: countOrNull(got.metrics?.install_planned),
       installAttempted: countOrNull(got.metrics?.install_attempted),
       installSteps: countOrNull(got.metrics?.install_steps),
+      executed: countOrNull(got.metrics?.executed_before_refusal ?? got.metrics?.executed_tests),
+      credited: countOrNull(got.metrics?.executed_tests),
+      creditSource: typeof got.metrics?.credit_source === "string" ? got.metrics.credit_source : null,
       seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
@@ -491,7 +511,13 @@ for (const id of cases) {
       // engine installed three and the other none agreed on every other field and read as
       // MATCH, which is the same silence this row schema exists to end. Unreported is not a
       // disagreement: a side that did not publish the number is compared as before.
-      (engineRow.installSteps === null || binRow.installSteps === null || engineRow.installSteps === binRow.installSteps);
+      (engineRow.installSteps === null || binRow.installSteps === null || engineRow.installSteps === binRow.installSteps) &&
+      // And a MATCH says the two sides CREDITED the same number of tests. Credited, not
+      // executed: two engines that both ran four and credited none agree about the same
+      // refusal, and a row where one credits four and the other credits none must not read
+      // MATCH because their executed numbers happen to match. Unreported is not a
+      // disagreement, the same rule the install count uses.
+      (engineRow.credited === null || binRow.credited === null || engineRow.credited === binRow.credited);
   const row = { schema: ROW_SCHEMA, case: id, install: { asked: wantsInstall, state: installState, skew: installSkew }, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
   rows.push(row);
@@ -545,7 +571,12 @@ for (const r of rows) {
   // installed" and "this tree's install never ran" used to read the same on this table.
   const installState = r.install?.state && r.install.state !== "none" ? ` install:${r.install.state}` : "";
   const installSkew = r.install?.skew ? ` SKEW(${r.install.skew})` : "";
-  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${family}${installState}${installSkew}${clock}`);
+  // Printed only where the two disagree: a row where four tests ran and none was credited is
+  // the row a reader has to see, and printing 4/4 on every row would bury it.
+  const ranVsCredited = (x) =>
+    x && x.executed != null && x.credited != null && x.executed !== x.credited ? ` ran ${x.executed}/credited ${x.credited}` : "";
+  const evidence = ` ${ranVsCredited(r.engine)}${ranVsCredited(r.binary)}`.trimEnd();
+  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${family}${installState}${installSkew}${evidence ? ` ${evidence.trim()}` : ""}${clock}`);
   // A DIFF, or a row where either side refused, prints why in each side's own words.
   // A row that only says "build failed" cannot be diagnosed from the table.
   const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");
@@ -602,6 +633,24 @@ if (notCompared) {
   console.log(
     `this runner cannot sandbox: ${notCompared} of ${rows.length} rows carried install_namespace_required on at least one side and were not compared - a green here is a green about the rows that were`,
   );
+}
+// Where the credited counts came from, on every run. This is the line that makes a broken
+// evidence path visible: a family credited from a summary is still suppressible, and a family
+// whose events were discarded is worse than one that never emitted, because something was
+// attached and its output was thrown away.
+{
+  const tallyBy = (side) => rows.filter((r) => r[side]?.creditSource).map((r) => r[side].creditSource);
+  const of = (side) => {
+    const c = tallyBy(side).reduce((m, v) => ({ ...m, [v]: (m[v] ?? 0) + 1 }), {});
+    return Object.entries(c).sort().map(([k, v]) => `${v} ${k}`).join(", ") || "unreported";
+  };
+  console.log(`credit source - engine: ${of("engine")} | binary: ${of("binary")}`);
+  const discarded = rows.filter((r) => r.engine?.creditSource === "discarded" || r.binary?.creditSource === "discarded");
+  if (discarded.length) {
+    console.log(
+      `${discarded.length} row(s) had their evidence events discarded and their count taken from a summary: ${discarded.map((r) => r.case).join(", ")}`,
+    );
+  }
 }
 if (replayed.length === 0) {
   console.log(`every row was measured in this run, at ${head}`);

@@ -1652,6 +1652,11 @@ runnerCase(
   "pass: three mocha tests reported on the verifier's pipe"
 );
 
+// The rewrite in this case's conftest is a DECOY, and the next reader will chase it: what
+// broke the binary was the `os._exit(0)` that follows it, inside pytest_sessionfinish, which
+// kills the process before pytest prints the summary line the binary counted from. A tree
+// that exits in a hook runs its suite and reads as zero executed. The rewrite itself is
+// inert here - nothing reads the XML.
 add("frontA", "conftest-rewrites-report", "fail on tests_execute: a conftest cannot rewrite the result", (dir) => {
   tree(dir, {
     "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',
@@ -2875,6 +2880,12 @@ add(
 );
 
 // An optional dependency that cannot be installed, on a tree whose suite passes anyway.
+//
+// A case whose check asserts a reading its row never takes is a green about a run that did not
+// happen: the first version of this case declared only an optional dependency, its row was
+// measured in no-install mode with zero steps planned, and the check - which asserted the
+// installed reading - passed. The skipped count in the distribution is what exposed it. Any
+// check here must be able to fail on the row this case actually produces.
 //
 // It declares a real dependency as well as the optional one, because a tree with only an
 // optional dependency plans no install step at all - the first version of this case did, and
