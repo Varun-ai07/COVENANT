@@ -1593,6 +1593,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       }
       if (!decision.ok) {
         ruleRefusals.push({ code: decision.condition, detail: decision.reason });
+        // What the run actually reported, before the refusal discounts it. `executed_tests`
+        // below stays what scoring counted - a refused declaration must not satisfy the
+        // assertions gate - but the two are different facts and a row that shows only the
+        // credited number says nothing ran when four tests ran and passed.
+        metrics.executed_before_refusal = tally.executed;
+        metrics.failed_before_refusal = tally.failed;
       }
       metrics.execution_evidence = "declared";
       metrics.evidence_events = tally.cases.length;

@@ -1198,7 +1198,13 @@ fn score(job: &Job) -> Result<Result_, String> {
                     Err((code, reason)) => {
                         // A refused declaration leaves nothing counted: the events were
                         // not evidence, so the assertions gate must not be satisfied by
-                        // the same events the refusal just threw out.
+                        // the same events the refusal just threw out. What the run DID
+                        // report is published beside the zero, because the two are different
+                        // facts: four tests that ran and passed, and four tests credited, are
+                        // not the same number and a row showing only the second says nothing
+                        // ran.
+                        metrics.insert("executed_before_refusal".into(), executed.into());
+                        metrics.insert("failed_before_refusal".into(), failed_tests.into());
                         executed = 0;
                         failed_tests = 0;
                         metrics.insert("executed_tests".into(), 0.into());
