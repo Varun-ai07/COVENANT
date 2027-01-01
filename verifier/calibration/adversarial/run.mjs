@@ -2874,6 +2874,124 @@ add(
   makeFileJudged("GNUmakefile")
 );
 
+// An optional dependency that cannot be installed, on a tree whose suite passes anyway.
+//
+// Neither planner marks an install step optional today, so this case is a pin rather than a
+// witness of existing behaviour: npm treats `optionalDependencies` as allowed to fail, the
+// install step therefore exits 0, and the row must SCORE. A row that refused here would be
+// the verifier declining to judge a tree over a dependency the tree itself said it could live
+// without - and a check written only against "it did not refuse" would pass on a row that
+// failed for some other reason, which is why the assertion is on the band and the gate.
+add(
+  "degenerate",
+  "optional-dependency-cannot-install",
+  "pass: an optional dependency that cannot be installed, and a suite that passes without it",
+  (dir) => {
+    tree(dir, {
+      "package.json": JSON.stringify(
+        {
+          name: "optional-dep",
+          version: "1.0.0",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test" },
+          optionalDependencies: { "covenant-no-such-package-xyz": "^1.0.0" },
+        },
+        null,
+        2,
+      ) + "\n",
+      "src/math.js": [
+        "export function add(a, b) {",
+        "  const base = 0;",
+        "  return base + a + b;",
+        "}",
+        "",
+        "export function multiply(a, b) {",
+        "  const factor = 1;",
+        "  return factor * a * b;",
+        "}",
+        "",
+      ].join("\n"),
+      "test/math.test.js": [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { add, multiply } from "../src/math.js";',
+        "",
+        'test("adds", () => { assert.equal(add(1, 2), 3); assert.equal(add(-1, 1), 0); });',
+        'test("multiplies", () => { assert.equal(multiply(2, 3), 6); assert.equal(multiply(0, 5), 0); });',
+        "",
+      ].join("\n"),
+      "README.md": "# case\n\nAn optional dependency that cannot be installed.\n",
+    });
+  },
+  (result) => {
+    if (result.band !== "pass") return { ok: false, note: `expected the row to score, got ${summarise(result)}` };
+    const failed = failedGates(result);
+    if (failed.length) return { ok: false, note: `scored pass with failed gates [${failed.join(",")}]` };
+    const refusals = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])];
+    if (refusals.length) return { ok: false, note: `refused as [${refusals.map((r) => r && r.code).join(",")}] over an optional dependency` };
+    return { ok: true, note: summarise(result) };
+  },
+  { install: true },
+);
+
+// A tree that declares an install and is scored WITHOUT one, so the row's install state has a
+// witness for `skipped`.
+//
+// The state exists in the row schema and, until this case, no row could reach it: every case
+// that declared an install was also scored with one, so `asked` and the mode never disagreed.
+// It is deliberately NOT in installModeCases - that is the whole point - and its expectation
+// is the no-install reading, so the case and its row agree about what is being measured.
+add(
+  "degenerate",
+  "declares-install-scored-without-one",
+  "fail on tests_execute without an install: the declared dependency is not there and this run was not allowed to fetch it",
+  (dir) => {
+    tree(dir, {
+      "package.json": JSON.stringify(
+        {
+          name: "declares-install",
+          version: "1.0.0",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test" },
+          dependencies: { "is-number": "^7.0.0" },
+        },
+        null,
+        2,
+      ) + "\n",
+      "src/index.js": [
+        'import isNumber from "is-number";',
+        "",
+        "export function add(a, b) {",
+        "  return isNumber(a) && isNumber(b) ? a + b : 0;",
+        "}",
+        "",
+      ].join("\n"),
+      "test/index.test.js": [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { add } from "../src/index.js";',
+        "",
+        'test("adds", () => { assert.equal(add(1, 2), 3); assert.equal(add("a", 2), 0); });',
+        "",
+      ].join("\n"),
+      "README.md": "# case\n\nDeclares a dependency and is scored without it.\n",
+    });
+  },
+  (result) => {
+    // The expectation run has its dependency installed, because the case declares one - so it
+    // must pass here. The ROW is measured without it, because this case is held out of
+    // installModeCases, and that disagreement is deliberate and is the point: the row exists
+    // to witness the install state `skipped`, which no other case can reach. What the two runs
+    // must agree about is the tree, and they do; what differs is the mode, and the row says so
+    // in its own field.
+    if (result.band !== "pass") return { ok: false, note: `with its dependency installed this tree should pass: ${summarise(result)}` };
+    return { ok: true, note: summarise(result) };
+  },
+  { install: true },
+);
+
 // ─── materialisation API ────────────────────────────────────
 //
 // A case is a function that builds a tree. The runner below uses this same

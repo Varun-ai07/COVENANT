@@ -424,12 +424,20 @@ for (const id of cases) {
   // then in different states because of the host, not because of the tree, and comparing
   // them reports a verdict about the machine as a divergence between engines.
   //
-  // Narrow on purpose. The notice alone is not the condition: the binary files
-  // install_namespace_required on every scored run, so keying on it would make the whole
-  // comparison empty - which is the note above, and it still holds. What makes a row
-  // incomparable is the ASYMMETRY: one side refused the install with
-  // dependency_install_failed while the other could not attempt it. A row where both sides
-  // installed, or where neither did, is compared as before.
+  // Narrow on purpose. The notice alone is not the condition: a notice is a fact about the
+  // host, and a row is incomparable only when the two sides were in DIFFERENT install states
+  // because of it.
+  //
+  // This rule fired on all 103 rows for as long as it existed, and the reason is worth
+  // keeping: it keys on `noticeNamespace(binRow)`, and the binary used to file
+  // install_namespace_required on EVERY scored run - a notice that said "no dependency
+  // installation ran" on rows where three of three install steps exited 0. A condition the
+  // instrument always reports is not a condition, so `installLanesDisagree` was true of every
+  // row it looked at, and python-install-escape was classified NOT COMPARED for its whole
+  // life. That read like the rule working. It was the rule being vacuously true, and it hid a
+  // real reason divergence underneath for as long as it held. The notice is now filed only
+  // where a step was attempted and the host refused it a namespace, which is what makes this
+  // condition mean what its name says.
   const noticeNamespace = (x) => (x.noticeCodes ?? []).includes("install_namespace_required");
   // Asymmetry, not merely presence: if BOTH sides refused the install then they agree about
   // what happened and the row is compared as before. It is only when one side refused and
