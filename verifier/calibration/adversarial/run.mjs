@@ -2876,7 +2876,11 @@ add(
 
 // An optional dependency that cannot be installed, on a tree whose suite passes anyway.
 //
-// Neither planner marks an install step optional today, so this case is a pin rather than a
+// It declares a real dependency as well as the optional one, because a tree with only an
+// optional dependency plans no install step at all - the first version of this case did, and
+// its row was measured in no-install mode with zero steps planned, which proved nothing while
+// reading as a green. The install lane has to exist for the optional failure to happen inside
+// it. Neither planner marks an install step optional today, so this is a pin rather than a
 // witness of existing behaviour: npm treats `optionalDependencies` as allowed to fail, the
 // install step therefore exits 0, and the row must SCORE. A row that refused here would be
 // the verifier declining to judge a tree over a dependency the tree itself said it could live
@@ -2885,7 +2889,7 @@ add(
 add(
   "degenerate",
   "optional-dependency-cannot-install",
-  "pass: an optional dependency that cannot be installed, and a suite that passes without it",
+  "scores rather than refusing: an optional dependency that cannot be installed, on a tree that declares a real one too",
   (dir) => {
     tree(dir, {
       "package.json": JSON.stringify(
@@ -2895,6 +2899,7 @@ add(
           private: true,
           type: "module",
           scripts: { test: "node --test" },
+          dependencies: { "is-number": "^7.0.0" },
           optionalDependencies: { "covenant-no-such-package-xyz": "^1.0.0" },
         },
         null,
@@ -2925,12 +2930,19 @@ add(
     });
   },
   (result) => {
-    if (result.band !== "pass") return { ok: false, note: `expected the row to score, got ${summarise(result)}` };
-    const failed = failedGates(result);
-    if (failed.length) return { ok: false, note: `scored pass with failed gates [${failed.join(",")}]` };
+    // Three things, and the third is the one the first version of this case was missing: the
+    // install lane has to have RUN, or the optional failure never happens and a green here says
+    // nothing. The band is asserted as "scored" rather than "passed" - a fail band is still a
+    // verdict about the tree, and this fixture is small enough to lose on the assertion floor,
+    // which is a fact about the fixture rather than about optional dependencies. What must not
+    // happen is a refusal: a row that went inconclusive over a dependency the tree called
+    // optional is the defect this case exists to catch.
+    const planned = Number(result.metrics?.install_planned ?? 0);
+    if (!(planned > 0)) return { ok: false, note: `no install step was planned, so the optional failure never happened: ${summarise(result)}` };
+    if (result.band === "inconclusive") return { ok: false, note: `refused over an optional dependency: ${summarise(result)}` };
     const refusals = [...(result.refusals ?? []), ...(result.refusalCode ? [{ code: result.refusalCode }] : [])];
     if (refusals.length) return { ok: false, note: `refused as [${refusals.map((r) => r && r.code).join(",")}] over an optional dependency` };
-    return { ok: true, note: summarise(result) };
+    return { ok: true, note: `${summarise(result)}; ${planned} install step(s) planned` };
   },
   { install: true },
 );
@@ -3142,6 +3154,9 @@ export function installModeCases() {
     // installed. It belongs in install mode by construction - a tree that never installs
     // cannot show that a failure downstream of an install stays downstream of it.
     "build-tool-missing-after-install",
+    // The optional-dependency pin. It is here because a case outside this list is measured in
+    // no-install mode, where it plans no steps and proves nothing about the install lane.
+    "optional-dependency-cannot-install",
   ]);
 }
 
