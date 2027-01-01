@@ -98,6 +98,7 @@ pub const CODES: &[Code] = &[
     Code { code: "dependency_spec_rejected", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "protocol_not_supported", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "test_collection_failed", raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "test_command_refused", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "evidence_pipe_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "toolchain_integrity", raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "public_surface_not_measured", raised: Raised::Here("main.rs"), documented_in: &[] },

@@ -1836,6 +1836,12 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             ? `the declared test command (\`${refused}\`) is not a recognised test runner, so execution cannot be proven from its output`
             : "the repository declares no test command, so no test was executed",
       };
+      // Filed as a code, not only as a gate sentence: a refusal the row cannot see is one a
+      // reader cannot check, and the compared reason was empty on both sides of three rows
+      // that refused the command. The binary files the same code for the same condition.
+      if (typeof refused === "string") {
+        ruleRefusals.push({ code: "test_command_refused", detail: refused });
+      }
     }
   }
 

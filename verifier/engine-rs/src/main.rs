@@ -1632,6 +1632,14 @@ fn score(job: &Job) -> Result<Result_, String> {
             },
         },
     };
+    // A test command the plan refused never ran, and until now that fact reached the row only
+    // as a gate sentence - so three corpus rows (a symlinked suite, a directory, an uppercase
+    // filename) refused the command and filed no code at all, and the compared reason was
+    // empty on both sides. A refusal the row cannot see is not a refusal a reader can check;
+    // this is the same defect as a notice that says nothing, one field over.
+    if let Some(r) = &refused {
+        refusals.push(Refusal { code: "test_command_refused", detail: r.clone(), path: None, line: None });
+    }
     gates.push(tests_gate);
 
     // ── static substance, as the engine measures it ──────────
