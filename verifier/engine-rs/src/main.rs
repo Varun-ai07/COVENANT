@@ -761,6 +761,16 @@ fn score(job: &Job) -> Result<Result_, String> {
         environment_error = Some(format!(
             "dependency spec `{spec}` is not a bare package name - it is a path, a VCS URL or a direct archive reference, any of which would run the tree's own code on the way to building it - so it was not installed; the run cannot prove the suite"
         ));
+        // Filed as a refusal and not only as a sentence. The run declined because of what
+        // the tree declared, which is a fact about the tree; held only in the inconclusive
+        // reason it never reached the compared row, so a reader of this document could not
+        // see why the run stopped. The engine files the same code for the same condition.
+        refusals.push(Refusal {
+            code: "dependency_spec_rejected",
+            detail: environment_error.clone().unwrap_or_default(),
+            path: None,
+            line: None,
+        });
     }
     let mut records: Vec<CommandRecord> = Vec::new();
     let mut install_steps = 0;

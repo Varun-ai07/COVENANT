@@ -1159,6 +1159,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
    * engines.
    */
   const ruleRefusals: { code: string; detail: string }[] = [];
+  // The tree's own declaration was refused before anything ran, and that is a refusal in its
+  // own right: the run declined because of what the tree wrote, not because of the host. It
+  // is filed here rather than where the spec is rejected because the list does not exist yet
+  // at that point - and a fact held only in a sentence is a refusal a reader of the row
+  // cannot see. The binary files the same code for the same condition.
+  if (plan.rejectedSpec) {
+    ruleRefusals.push({
+      code: "dependency_spec_rejected",
+      detail: environmentError ?? `dependency spec \`${plan.rejectedSpec}\` is not a bare package name, so it was not installed`,
+    });
+  }
   const commands: CommandEvidence[] = [];
 
   if (depth === "quick") {
@@ -1303,19 +1314,26 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           continue;
         }
         egressRecord("attempted_egress");
-        environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
-        // Named, not absorbed. The binary has filed this code since the install loop
-        // existed and the engine only set environmentError, so a tree whose install step
-        // exited non-zero read inconclusive-45 with no reason on this side and
-        // dependency_install_failed on the other. It stayed invisible for as long as such
-        // a tree was never installed; typescript-zod was the first one scored with its
-        // install on (batch 4) and the row went DIFF on the reason and nothing else.
-        //
-        // The condition is the binary's own, and it is narrow on purpose: the install
-        // step itself exited non-zero. Nothing downstream of a successful install may
-        // carry this code - a build that exits 127 for a tool the tree never had is a
-        // build failure, and the build gate says so.
-        ruleRefusals.push({ code: "dependency_install_failed", detail: environmentError });
+        // A step that failed for want of a spec this run had already refused is the same
+        // fact wearing a different coat: the cause is the tree's declaration, and filing
+        // both would give one defect two names on one row. The binary has always kept the
+        // first and dropped the second; this is the engine doing the same, rather than
+        // overwriting the sentence a reader needs with the one that follows from it.
+        if (!plan.rejectedSpec) {
+          environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
+          // Named, not absorbed. The binary has filed this code since the install loop
+          // existed and the engine only set environmentError, so a tree whose install step
+          // exited non-zero read inconclusive-45 with no reason on this side and
+          // dependency_install_failed on the other. It stayed invisible for as long as such
+          // a tree was never installed; typescript-zod was the first one scored with its
+          // install on (batch 4) and the row went DIFF on the reason and nothing else.
+          //
+          // The condition is the binary's own, and it is narrow on purpose: the install
+          // step itself exited non-zero. Nothing downstream of a successful install may
+          // carry this code - a build that exits 127 for a tool the tree never had is a
+          // build failure, and the build gate says so.
+          ruleRefusals.push({ code: "dependency_install_failed", detail: environmentError });
+        }
         break;
       }
       // Counted only when the step succeeded, which is what the binary's install_steps
