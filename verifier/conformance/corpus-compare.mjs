@@ -128,7 +128,16 @@ function sweep(root) {
 // corpus is a gate people learn to ignore. The divergence is stated in the summary on every
 // run instead, green or red, so a MATCH cannot be read as "the plans agree". A row recorded
 // under 5 carries no family at all and would under-count that summary, so the version moves.
-const ROW_SCHEMA = 6;
+// 7: the row says what the install did, in one of five states, and each side carries the
+// three numbers that state is derived from - planned, attempted, ran. Under 6 a row said
+// only whether the case asked for an install, so a row whose install never ran and a row
+// whose three steps all exited 0 read the same, and the install-namespace notice was filed
+// on both. The counts are per side because a single number would have to pick an engine,
+// and the plans do not always agree; `same` gains one term, that both sides' succeeded-step
+// count is equal or one of them did not report. A row recorded under 6 carries no install
+// numbers at all and would be replayed as evidence about a field it never measured, so the
+// version moves and every older row is measured again.
+const ROW_SCHEMA = 7;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -137,14 +146,26 @@ const head = (() => {
     return "unknown";
   }
 })();
-/** The last recorded row per case, and nothing else: a case measured twice is one row. */
+/**
+ * The last recorded row per case AND per mode, and nothing else: a case measured twice is
+ * one row.
+ *
+ * The mode is part of the key because it is part of the measurement. A row recorded in
+ * no-install mode says what a tree scored without its dependencies; replaying it as an
+ * install-mode row would report a comparison about an install that never happened - the
+ * same defect as the schema-3 row that replayed as compared, and the same defect as the
+ * row from before the C-tree fix. The flag is in the key so it cannot happen by accident.
+ */
 const checkpoint = new Map();
+const checkpointKey = (id, mode) => `${id}|${mode}`;
 if (!fresh && existsSync(OUT)) {
   for (const line of readFileSync(OUT, "utf-8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
-      if (row && typeof row.case === "string" && row.schema === ROW_SCHEMA) checkpoint.set(row.case, row);
+      if (row && typeof row.case === "string" && row.schema === ROW_SCHEMA && typeof row.mode === "string") {
+        checkpoint.set(checkpointKey(row.case, row.mode), row);
+      }
     } catch {
       /* a half-written line from a killed run */
     }
@@ -194,6 +215,63 @@ const refusalOf = (codes) => reasonOf((codes ?? []).filter((c) => c && !NOTICE_C
 const noticeOf = (notices) => reasonOf((notices ?? []).map((n) => n && n.code));
 
 /**
+ * A count a side reported, or null when it reported none.
+ *
+ * Not defaulted to 0: "this side installed no steps" and "this side did not say" are
+ * different facts, and the second one is what a side that errored or an engine that does
+ * not publish the number says. Defaulting it would make an unreported install read as a
+ * successful install of nothing.
+ */
+const countOrNull = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/**
+ * What one side's install did, in one of five states.
+ *
+ * Derived from three numbers the side publishes - planned, attempted, ran - plus the one
+ * notice that says the host refused a step a namespace. Asserted nowhere, because a field
+ * someone sets is a field someone can set wrongly; the counts are the evidence and this is
+ * the reading.
+ *
+ *   none      the plan carried no install step, so there was nothing to install
+ *   skipped   the case asked for its dependencies and this run was not allowed to fetch them
+ *   passed    every planned step ran and exited 0
+ *   failed    a step ran and did not succeed - the tree's install script, or the network
+ *   blocked   a step the plan carried never ran: the host would not give it a namespace, or
+ *             the loop stopped before invoking it. The second half is the verifier's own
+ *             machinery and it is the reason this is not folded into `failed`.
+ *
+ * `failed` and `blocked` are the two the row used to merge, and they deserve different
+ * sentences: one is a finding about the tree, the other about the machine it ran on.
+ */
+const installStateOf = (side, { asked, mode }) => {
+  if (!side || side.error) return null;
+  if (mode === "no-install") return asked ? "skipped" : "none";
+  const planned = side.installPlanned;
+  const attempted = side.installAttempted;
+  const ran = side.installSteps;
+  if (planned === null || attempted === null || ran === null) return null;
+  if (planned === 0) return "none";
+  if ((side.noticeCodes ?? []).includes("install_namespace_required")) return "blocked";
+  if (attempted < planned) return "blocked";
+  if (ran < attempted) return "failed";
+  return "passed";
+};
+/**
+ * The row's state when the two sides are read together, worst first.
+ *
+ * A row has one state only when the sides agree; when they do not, the row carries the
+ * worse of the two and `skew` names both, because a row that says "passed" while one engine
+ * could not run its install is the reading this whole change exists to stop.
+ */
+const INSTALL_STATE_ORDER = ["blocked", "failed", "skipped", "passed", "none"];
+const rowInstallState = (engineState, binaryState) => {
+  if (!engineState) return binaryState;
+  if (!binaryState) return engineState;
+  if (engineState === binaryState) return engineState;
+  return INSTALL_STATE_ORDER.find((s) => s === engineState || s === binaryState) ?? engineState;
+};
+
+/**
  * What a failing side said, in its own words.
  *
  * The row has always carried the score, the band and the failed gate ids, so a DIFF
@@ -223,7 +301,12 @@ const INSTALL_MODE_CASES = CORPUS.installModeCases();
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
 const rows = [];
 for (const id of cases) {
-  const resumed = checkpoint.get(id);
+  // What the case declares, and what this run does about it, read before the checkpoint so
+  // the row is looked up under the mode it was measured in rather than under its case id
+  // alone.
+  const wantsInstall = CASE_META.get(id)?.install === true;
+  const installed = wantsInstall && INSTALL_MODE_CASES.has(id);
+  const resumed = checkpoint.get(checkpointKey(id, installed ? "install" : "no-install"));
   if (resumed) {
     rows.push({ ...resumed, fromCheckpoint: true });
     continue;
@@ -235,8 +318,6 @@ for (const id of cases) {
   // install and were measured without one, which is the same label as a case that never
   // asked for one; the row carries both facts instead of one ambiguous one. Declared here
   // because the row is built outside the scoring block.
-  const wantsInstall = CASE_META.get(id)?.install === true;
-  const installed = wantsInstall && INSTALL_MODE_CASES.has(id);
   const tree = join(WORK, `${id}-engine`);
   const binTree = join(WORK, `${id}-bin`);
   for (const t of [tree, binTree]) {
@@ -280,6 +361,13 @@ for (const id of cases) {
       // What this side's plan decided the tree is. Not defaulted to a family: a run that
       // never planned a test command has no family, and "unrecorded" is the honest value.
       family: String(r.metrics?.plan_family ?? "unrecorded"),
+      // What the install did, as three numbers: planned, attempted, ran. The middle one is
+      // the attempt fact, and it is the one the row could not do without - a refused step and
+      // a failed step both leave `installSteps` short, and only `installAttempted` says
+      // whether the step was ever invoked.
+      installPlanned: countOrNull(r.metrics?.install_planned),
+      installAttempted: countOrNull(r.metrics?.install_attempted),
+      installSteps: countOrNull(r.metrics?.install_steps),
       seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
@@ -308,6 +396,9 @@ for (const id of cases) {
       refusalCodes: (got.refusals ?? []).map((x) => x.code).filter(Boolean),
       why: firstFailedDetail(got.gates),
       family: String(got.metrics?.plan_family ?? "unrecorded"),
+      installPlanned: countOrNull(got.metrics?.install_planned),
+      installAttempted: countOrNull(got.metrics?.install_attempted),
+      installSteps: countOrNull(got.metrics?.install_steps),
       seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
@@ -333,12 +424,20 @@ for (const id of cases) {
   // then in different states because of the host, not because of the tree, and comparing
   // them reports a verdict about the machine as a divergence between engines.
   //
-  // Narrow on purpose. The notice alone is not the condition: the binary files
-  // install_namespace_required on every scored run, so keying on it would make the whole
-  // comparison empty - which is the note above, and it still holds. What makes a row
-  // incomparable is the ASYMMETRY: one side refused the install with
-  // dependency_install_failed while the other could not attempt it. A row where both sides
-  // installed, or where neither did, is compared as before.
+  // Narrow on purpose. The notice alone is not the condition: a notice is a fact about the
+  // host, and a row is incomparable only when the two sides were in DIFFERENT install states
+  // because of it.
+  //
+  // This rule fired on all 103 rows for as long as it existed, and the reason is worth
+  // keeping: it keys on `noticeNamespace(binRow)`, and the binary used to file
+  // install_namespace_required on EVERY scored run - a notice that said "no dependency
+  // installation ran" on rows where three of three install steps exited 0. A condition the
+  // instrument always reports is not a condition, so `installLanesDisagree` was true of every
+  // row it looked at, and python-install-escape was classified NOT COMPARED for its whole
+  // life. That read like the rule working. It was the rule being vacuously true, and it hid a
+  // real reason divergence underneath for as long as it held. The notice is now filed only
+  // where a step was attempted and the host refused it a namespace, which is what makes this
+  // condition mean what its name says.
   const noticeNamespace = (x) => (x.noticeCodes ?? []).includes("install_namespace_required");
   // Asymmetry, not merely presence: if BOTH sides refused the install then they agree about
   // what happened and the row is compared as before. It is only when one side refused and
@@ -355,6 +454,23 @@ for (const id of cases) {
       ? "one side's install ran and failed while the other could not attempt it for want of an install namespace (this host cannot sandbox), so the two sides were not measuring the same thing in this mode"
       : null;
   const compared = !notComparedReason;
+  // What the install did, read from the counts each side published and stated as one of five
+  // states. The row carries the worse of the two sides and names both when they differ: a
+  // row that said "passed" while one engine never ran its install would be the same kind of
+  // claim the notice made before this change.
+  const engineInstall = installStateOf(engineRow, { asked: wantsInstall, mode: installed ? "install" : "no-install" });
+  const binaryInstall = installStateOf(binRow, { asked: wantsInstall, mode: installed ? "install" : "no-install" });
+  const installState = rowInstallState(engineInstall, binaryInstall);
+  const bothReported =
+    engineRow && !engineRow.error && binRow && !binRow.error && engineRow.installSteps !== null && binRow.installSteps !== null;
+  const installSkew = bothReported
+    ? engineInstall === binaryInstall &&
+      engineRow.installPlanned === binRow.installPlanned &&
+      engineRow.installAttempted === binRow.installAttempted &&
+      engineRow.installSteps === binRow.installSteps
+      ? null
+      : `engine ${engineInstall} ${engineRow.installPlanned ?? "?"}/${engineRow.installAttempted ?? "?"}/${engineRow.installSteps ?? "?"}, binary ${binaryInstall} ${binRow.installPlanned ?? "?"}/${binRow.installAttempted ?? "?"}/${binRow.installSteps ?? "?"}`
+    : null;
   // null rather than false when the row was not compared: a consumer that reads `same` alone
   // would take false for a divergence, and a row that was never compared is not one.
   const same = !compared
@@ -370,8 +486,13 @@ for (const id of cases) {
       // And a MATCH on a refusal says the two agreed on why. Both conditions are needed:
       // a build diagnostic and a refusal reason are different questions about the same row,
       // and either one alone lets a row agree on one and disagree on the other.
-      engineRow.reason === binRow.reason;
-  const row = { schema: ROW_SCHEMA, case: id, install: wantsInstall, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+      engineRow.reason === binRow.reason &&
+      // And a MATCH says the two sides installed the same number of steps. A row where one
+      // engine installed three and the other none agreed on every other field and read as
+      // MATCH, which is the same silence this row schema exists to end. Unreported is not a
+      // disagreement: a side that did not publish the number is compared as before.
+      (engineRow.installSteps === null || binRow.installSteps === null || engineRow.installSteps === binRow.installSteps);
+  const row = { schema: ROW_SCHEMA, case: id, install: { asked: wantsInstall, state: installState, skew: installSkew }, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
   rows.push(row);
 }
@@ -384,20 +505,20 @@ const source = (r) => {
   return `REPLAY ${when} @${r.head ?? "?"} ${r.head === head ? "(same commit)" : "(other commit)"}`;
 };
 // The one line a reader needs before the table, derived from the rows rather than
-// asserted here. A row carries install_namespace_required when an engine scored it without
-// an install namespace; on a runner that cannot sandbox that is most of them, and a green
-// there is a weaker claim than the same green on a host that can - the dependencies were
-// fetched and installed with no namespace. Printing the count is what makes that difference
-// legible instead of remembered, and it is what the CI sandbox item asked for: not "this
-// runner cannot sandbox" as a claim about the host, but "N of M rows in this run were
-// scored without an install namespace", which is what the run itself can prove.
+// asserted here. The notice is filed only where an install step was ATTEMPTED and the host
+// would not give it a namespace, so this count is the number of rows whose install lane this
+// machine could not isolate - not, as it was before, the number of rows that happened to be
+// scored on the machine. The old notice was filed on every scored run, with a sentence that
+// said no installation had happened; it said that about rows where three of three steps
+// exited 0, and a notice that is true on 99 of 103 rows tells a reader nothing about any of
+// them.
 const withoutNamespace = rows.filter((r) =>
   [r.engine, r.binary].some((side) => (side?.noticeCodes ?? []).includes("install_namespace_required")),
 ).length;
 console.log(
   withoutNamespace === 0
-    ? `install namespace: every one of ${rows.length} rows was scored with one`
-    : `install namespace: this runner cannot sandbox, and ${withoutNamespace} of ${rows.length} rows were scored without an install namespace - a green here is not the same claim as the same green on a host that can`,
+    ? `install namespace: on every one of ${rows.length} rows the install either ran inside a namespace or had nothing to install`
+    : `install namespace: on ${withoutNamespace} of ${rows.length} rows an install step was attempted and this host would not give it a namespace, so what the install changed cannot be told apart from what the tree shipped`,
 );
 console.log("");
 console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
@@ -419,7 +540,12 @@ for (const r of rows) {
   const family = r.engine?.family && r.binary?.family && r.engine.family !== r.binary.family
     ? ` family ${r.engine.family}/${r.binary.family}`
     : "";
-  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${family}${clock}`);
+  // The install state, printed where it is not the uneventful one. A row that planned nothing
+  // to install says nothing; every other row says what its install did, because "this tree
+  // installed" and "this tree's install never ran" used to read the same on this table.
+  const installState = r.install?.state && r.install.state !== "none" ? ` install:${r.install.state}` : "";
+  const installSkew = r.install?.skew ? ` SKEW(${r.install.skew})` : "";
+  console.log(`${pad(r.case, 32)} ${pad(status, 7)} ${pad(source(r), 56)} ${fmt(r.engine)} / ${fmt(r.binary)}${family}${installState}${installSkew}${clock}`);
   // A DIFF, or a row where either side refused, prints why in each side's own words.
   // A row that only says "build failed" cannot be diagnosed from the table.
   const why = (x) => [x.reason ? `[${x.reason}]` : "", x.why ?? ""].filter(Boolean).join(" ");

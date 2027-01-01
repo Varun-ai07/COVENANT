@@ -761,9 +761,25 @@ fn score(job: &Job) -> Result<Result_, String> {
         environment_error = Some(format!(
             "dependency spec `{spec}` is not a bare package name - it is a path, a VCS URL or a direct archive reference, any of which would run the tree's own code on the way to building it - so it was not installed; the run cannot prove the suite"
         ));
+        // Filed as a refusal and not only as a sentence. The run declined because of what
+        // the tree declared, which is a fact about the tree; held only in the inconclusive
+        // reason it never reached the compared row, so a reader of this document could not
+        // see why the run stopped. The engine files the same code for the same condition.
+        refusals.push(Refusal {
+            code: "dependency_spec_rejected",
+            detail: environment_error.clone().unwrap_or_default(),
+            path: None,
+            line: None,
+        });
     }
     let mut records: Vec<CommandRecord> = Vec::new();
     let mut install_steps = 0;
+    // The attempt fact, and it is its own number: a step the host refused a namespace and a
+    // step that exited non-zero both leave `install_steps` short, so a count of successes
+    // cannot say whether the install was attempted at all. That is the ambiguity the
+    // install-namespace notice was reading as "nothing was installed".
+    let mut install_attempted = 0usize;
+    let mut namespace_refused = false;
     // What was planned, so `install_steps` can be read as k of n: the loop stops on a host
     // condition, and a bare count of successes cannot say whether one of three ran or all
     // three did.
@@ -771,6 +787,8 @@ fn score(job: &Job) -> Result<Result_, String> {
     let mut installs_truncated: Option<String> = None;
     for install in &plan.install {
         let run = run_step(install, &tree, 240_000);
+        // Counted before the outcome is read: this is "the step was invoked".
+        install_attempted += 1;
         missing_mounts.extend(run.missing_binds.iter().cloned());
         if run.home_failure.is_some() {
             // Recorded before the break: a step that stopped the loop is still a step that
@@ -783,6 +801,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         }
         records.push(record("install", &install.label(), &run));
         if !run.namespaced {
+            namespace_refused = true;
             environment_error = Some(
                 "dependency install cannot run without the install namespace (bubblewrap is unavailable)".into(),
             );
@@ -812,6 +831,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         install_steps += 1;
     }
     metrics.insert("install_steps".into(), install_steps.into());
+    metrics.insert("install_attempted".into(), install_attempted.into());
     metrics.insert("install_planned".into(), install_planned.into());
     if let Some(label) = &installs_truncated {
         // The gates after this point ran against a plan whose dependencies were not all
@@ -1868,19 +1888,19 @@ fn score(job: &Job) -> Result<Result_, String> {
         code: "toolchain_integrity",
         detail: format!("the verifier ran {} with the host toolchain; the owned-toolchain check is not implemented", plan.test.as_ref().map(|t| t.label()).unwrap_or_else(|| "no runner".into())),
     });
-    notices.push(Notice {
-        code: "install_namespace_required",
-        detail: if install_steps > 0 {
-            // The sentence this used to carry said no installation ran, which is false on
-            // exactly the runs that matter: an install did run, without a namespace, so what
-            // it changed cannot be told apart from what the tree shipped.
-            format!(
-                "{install_steps} install step(s) ran without an install namespace on this host, so the install cannot be separated from what the tree shipped"
-            )
-        } else {
-            "no dependency installation ran, so no install namespace was needed".into()
-        },
-    });
+    // Filed only when the host actually refused a step a namespace. It used to be filed on
+    // every scored run, with a sentence that said no installation had happened - which was
+    // false on exactly the runs where one had, and made the notice say the same thing about
+    // 99 of 103 rows. A notice that is true on every row tells a reader nothing about any of
+    // them; this one now names the rows where the install lane could not be isolated.
+    if namespace_refused {
+        notices.push(Notice {
+            code: "install_namespace_required",
+            detail: format!(
+                "{install_attempted} install step(s) were attempted and the host would not give one an install namespace, so what the install changed cannot be told apart from what the tree shipped ({install_steps} of {install_planned} had already succeeded)"
+            ),
+        });
+    }
 
     // ── signals: only meaningful inside the pass band ────────
     let signals = vec![

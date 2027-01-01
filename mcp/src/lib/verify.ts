@@ -1159,6 +1159,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
    * engines.
    */
   const ruleRefusals: { code: string; detail: string }[] = [];
+  // The tree's own declaration was refused before anything ran, and that is a refusal in its
+  // own right: the run declined because of what the tree wrote, not because of the host. It
+  // is filed here rather than where the spec is rejected because the list does not exist yet
+  // at that point - and a fact held only in a sentence is a refusal a reader of the row
+  // cannot see. The binary files the same code for the same condition.
+  if (plan.rejectedSpec) {
+    ruleRefusals.push({
+      code: "dependency_spec_rejected",
+      detail: environmentError ?? `dependency spec \`${plan.rejectedSpec}\` is not a bare package name, so it was not installed`,
+    });
+  }
   const commands: CommandEvidence[] = [];
 
   if (depth === "quick") {
@@ -1179,7 +1190,24 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       reason: "quick depth does not run the deliverable's tests",
     };
   } else {
+    // Three numbers, and they are three different questions:
+    //   planned   - what the plan said this tree needs
+    //   attempted - steps this run actually invoked, whatever came back
+    //   steps     - steps that exited 0, which is what "installs that happened" means
+    // The middle one is not derivable from the other two, and the row cannot be honest
+    // without it: a step refused at the namespace check and a step that exited non-zero
+    // both leave `steps` short of `attempted`, and a loop that stopped before invoking the
+    // next step leaves `attempted` short of `planned`. A row carrying only successes reads
+    // zero after a refused attempt, which is exactly the ambiguity that let the
+    // install-namespace notice claim nothing had been installed on rows where everything had.
+    const installPlanned = plan.install.length;
+    let installAttempted = 0;
     let installSteps = 0;
+    const recordInstallMetrics = () => {
+      metrics.install_planned = installPlanned;
+      metrics.install_attempted = installAttempted;
+      metrics.install_steps = installSteps;
+    };
     for (const step of plan.install) {
       // Dependency resolution needs the network, so it cannot use the fully
       // unshared namespace — but it does not need the host either. A package's
@@ -1196,8 +1224,21 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         ? await runIsolatedWithNetwork(step.cmd, step.args, sandboxOptions)
         : await runIsolatedAsync(step.cmd, step.args, sandboxOptions);
       commands.push(commandEvidence("install", step, run));
+      // Counted before the outcome is read: this is "the step was invoked", not "the step
+      // succeeded". Everything below this line is about what came back.
+      installAttempted += 1;
       if (!run.namespaced) {
+        // The attempt fact, filed where the row can compare it. The step was invoked and the
+        // host would not give it a namespace, so what it changed cannot be told apart from
+        // what the tree shipped. A notice rather than a refusal: this run still says what it
+        // found, and this is the machine it found it on. The binary files the same code for
+        // the same condition, so the row can say which side's install lane the host stopped.
+        publishedNotices.push({
+          code: "install_namespace_required",
+          detail: `install step \`${step.cmd} ${step.args.join(" ")}\` was attempted and the host would not give it an install namespace (${run.stderr || "bubblewrap is unavailable"}), so what it changed cannot be told apart from what the tree shipped`,
+        });
         environmentError = `dependency install cannot run without the install namespace (${run.stderr || "bubblewrap is unavailable"})`;
+        recordInstallMetrics();
         break;
       }
       if (!run.ok) {
@@ -1236,6 +1277,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           // name, so nothing is erased and nothing is misfiled as a supply-chain
           // attempt either.
           egressRecord("native_build_egress");
+          recordInstallMetrics();
           return refusalResult({
             code: "ecosystem_native_build_needs_network",
             detail: `the tree depends on ${native.module}, a native module that has to be compiled on this host, and compiling it needs ${where}; the sandbox that installs a deliverable has no network, so ${native.module} could not be installed and nothing was executed${egress.length > 0 ? `; the install step also tried to reach ${[...new Set(egress.map((e) => e.host))].join(" and ")} and that attempt is recorded` : ""}`,
@@ -1272,19 +1314,26 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           continue;
         }
         egressRecord("attempted_egress");
-        environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
-        // Named, not absorbed. The binary has filed this code since the install loop
-        // existed and the engine only set environmentError, so a tree whose install step
-        // exited non-zero read inconclusive-45 with no reason on this side and
-        // dependency_install_failed on the other. It stayed invisible for as long as such
-        // a tree was never installed; typescript-zod was the first one scored with its
-        // install on (batch 4) and the row went DIFF on the reason and nothing else.
-        //
-        // The condition is the binary's own, and it is narrow on purpose: the install
-        // step itself exited non-zero. Nothing downstream of a successful install may
-        // carry this code - a build that exits 127 for a tool the tree never had is a
-        // build failure, and the build gate says so.
-        ruleRefusals.push({ code: "dependency_install_failed", detail: environmentError });
+        // A step that failed for want of a spec this run had already refused is the same
+        // fact wearing a different coat: the cause is the tree's declaration, and filing
+        // both would give one defect two names on one row. The binary has always kept the
+        // first and dropped the second; this is the engine doing the same, rather than
+        // overwriting the sentence a reader needs with the one that follows from it.
+        if (!plan.rejectedSpec) {
+          environmentError = `dependency install failed (${step.cmd} ${step.args.join(" ")} exit ${run.exitCode})`;
+          // Named, not absorbed. The binary has filed this code since the install loop
+          // existed and the engine only set environmentError, so a tree whose install step
+          // exited non-zero read inconclusive-45 with no reason on this side and
+          // dependency_install_failed on the other. It stayed invisible for as long as such
+          // a tree was never installed; typescript-zod was the first one scored with its
+          // install on (batch 4) and the row went DIFF on the reason and nothing else.
+          //
+          // The condition is the binary's own, and it is narrow on purpose: the install
+          // step itself exited non-zero. Nothing downstream of a successful install may
+          // carry this code - a build that exits 127 for a tool the tree never had is a
+          // build failure, and the build gate says so.
+          ruleRefusals.push({ code: "dependency_install_failed", detail: environmentError });
+        }
         break;
       }
       // Counted only when the step succeeded, which is what the binary's install_steps
@@ -1293,6 +1342,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       // is what keeps that refusal from being overwritten, not this counter.
       installSteps += 1;
     }
+    recordInstallMetrics();
 
     if (plan.build) {
       beforeBuild = snapshotTree(dir);

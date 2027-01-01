@@ -64,6 +64,7 @@ test("a replayed row says when it was recorded and at which commit", () => {
       JSON.stringify({
         schema: ROW_SCHEMA,
         case: "c-public-surface-unread",
+        mode: "no-install",
         same: false,
         engine: { score: 30, band: "fail", failed: ["code_substance", "test_substance"] },
         binary: { score: 0, band: "fail", failed: ["build", "tests_execute"] },
@@ -90,6 +91,7 @@ test("--fresh measures the case again and says every row is from this run", () =
       JSON.stringify({
         schema: ROW_SCHEMA,
         case: "c-public-surface-unread",
+        mode: "no-install",
         same: false,
         engine: { score: 30, band: "fail", failed: ["code_substance"] },
         binary: { score: 0, band: "fail", failed: ["build"] },
@@ -132,6 +134,7 @@ test("a replayed row with no recorded commit says so, not \"a different commit\"
       JSON.stringify({
         schema: ROW_SCHEMA,
         case: "c-public-surface-unread",
+        mode: "no-install",
         same: false,
         engine: { score: 30, band: "fail", failed: [] },
         binary: { score: 0, band: "fail", failed: ["build"] },
@@ -160,6 +163,7 @@ test("a row recorded before the row schema carried a reason is measured again", 
       JSON.stringify({
         schema: OLDER_SCHEMA,
         case: "c-public-surface-unread",
+        mode: "no-install",
         same: true,
         engine: { score: 45, band: "inconclusive", failed: [] },
         binary: { score: 45, band: "inconclusive", failed: [] },
@@ -170,6 +174,39 @@ test("a row recorded before the row schema carried a reason is measured again", 
     const out = run(home, ["--only", "c-public-surface-unread"]);
     assert.doesNotMatch(out, /REPLAY/, "a row from an older schema is not replayed");
     assert.match(out, /every row was measured in this run, at /, "it was measured again instead");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a row recorded in the other install mode is measured again, not replayed", () => {
+  // The checkpoint is keyed on the case AND the mode, because the mode is part of the
+  // measurement. A row recorded in no-install mode says what a tree scored without its
+  // dependencies; replayed as an install-mode row it would report a comparison about an
+  // install that never happened. The fixture is the same case and the same schema as the
+  // replay test above, with one field changed, so the only thing that can keep it from
+  // replaying is the key.
+  const home = mkdtempSync(join(tmpdir(), "covenant-replay-"));
+  try {
+    const work = join(home, ".covenant-conformance", "corpus");
+    mkdirSync(work, { recursive: true });
+    writeFileSync(
+      join(work, "corpus-compare.jsonl"),
+      JSON.stringify({
+        schema: ROW_SCHEMA,
+        case: "c-public-surface-unread",
+        mode: "install",
+        install: { asked: true, state: "passed", skew: null },
+        same: true,
+        engine: { score: 30, band: "fail", failed: [] },
+        binary: { score: 30, band: "fail", failed: [] },
+        recordedAt: "2026-12-24T22:47:00.000Z",
+        head: "2fc1d36",
+      }) + "\n",
+    );
+    const out = run(home, ["--only", "c-public-surface-unread"]);
+    assert.doesNotMatch(out, /REPLAY/, "a row from the other mode is not replayed");
+    assert.match(out, /every row was measured in this run, at /, "it is measured in the mode this run uses");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
