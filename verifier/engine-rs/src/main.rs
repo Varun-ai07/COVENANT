@@ -1471,7 +1471,25 @@ fn score(job: &Job) -> Result<Result_, String> {
         Some(gate) => gate,
         None => match test_steps.first() {
             Some(test) => {
-                let run = run_step(&test.step, &tree, 300_000);
+                // python is credited from per-test events, not from the summary line.
+                //
+                // The line is printed after the session's finish hooks, so a conftest that
+                // calls os._exit there suppresses it and the suite reads as zero executed
+                // while it ran. The plugin writes one event per test as the test finishes,
+                // which no later hook can unwrite. The run is chosen BEFORE the command
+                // executes, so the suite still runs exactly once.
+                let pytest_evidence = if test.family == Family::Pytest {
+                    evidence_dir().ok().map(|dir| (dir, format!("{}{}", now_secs(), std::process::id())))
+                } else {
+                    None
+                };
+                let (run, pytest_events) = match &pytest_evidence {
+                    Some((dir, tok)) => {
+                        let (r, events) = run_with_evidence(&test.step, &tree, 300_000, dir, tok, &sandbox_home());
+                        (r, Some((events, tok.clone())))
+                    }
+                    None => (run_step(&test.step, &tree, 300_000), None),
+                };
                 missing_mounts.extend(run.missing_binds.iter().cloned());
                 note_home_failure(&run, &mut environment_error, &mut refusals);
                 records.push(record("test", &test.step.label(), &run));
@@ -1547,7 +1565,31 @@ fn score(job: &Job) -> Result<Result_, String> {
                     }
                     Gate { evaluated: true, id: "tests_execute", passed, weight: weight("tests_execute"), detail }
                 } else {
-                    let (ex, fa) = tally(&run.stdout, plan.family);
+                    let (mut ex, mut fa) = tally(&run.stdout, plan.family);
+                    // Where the number came from, stated rather than inferred. A fallback
+                    // that produces the same count as the events would otherwise make a
+                    // broken evidence path indistinguishable from a working one: `events`
+                    // means the plugin's stream was credited, `discarded` means events
+                    // arrived and every one was thrown away (a token or format failure) and
+                    // the summary was used instead, `summary` means the stream was empty,
+                    // and `none` means neither gave a count.
+                    let mut credit_source = "summary";
+                    if let Some((events, tok)) = &pytest_events {
+                        let t = parse_evidence(events, tok);
+                        if t.cases > 0 {
+                            ex = t.executed;
+                            fa = t.failed;
+                            credit_source = "events";
+                            metrics.insert("evidence_events".into(), t.cases.into());
+                        } else if t.rejected > 0 {
+                            credit_source = "discarded";
+                            metrics.insert("evidence_rejected".into(), t.rejected.into());
+                        }
+                    }
+                    if credit_source == "summary" && ex == 0 && fa == 0 {
+                        credit_source = "none";
+                    }
+                    metrics.insert("credit_source".into(), credit_source.into());
                     executed = ex;
                     failed_tests = fa;
                     let passed = run.ok && fa == 0 && ex > 0;
@@ -2481,7 +2523,46 @@ const REVIEWABLE_LOGIC_FLOOR: usize = 20;
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// pytest is launched by us, from the verifier's own bootstrap, so the tree
 /// cannot replace the plugin that reports what ran.
-const PYTEST_BOOTSTRAP: &str = "import os,sys\nsys.path[:0]=[p for p in ('src','.') if os.path.isdir(p)]\nimport pytest\nraise SystemExit(pytest.main(['-q','--no-header','-p','no:cacheprovider']))";
+const PYTEST_BOOTSTRAP: &str = "import os,sys\nsys.path[:0]=[p for p in ('src','.') if os.path.isdir(p)]\nimport pytest\nraise SystemExit(pytest.main(['-q','--no-header','-p','no:cacheprovider','-p','covenant_pytest_plugin']))";
+
+/// The engine's pytest plugin, shipped by the binary so the two credit python the same way.
+///
+/// It writes one JSON line per test to the verifier's pipe as the test finishes, which is
+/// before any sessionfinish hook can kill the process - so a tree that calls os._exit in
+/// conftest still reports the tests it ran. The summary line it used to be counted from is
+/// printed after those hooks, which is why one tree was enough to make the count zero.
+const PYTEST_PLUGIN_PY: &str = r#""""pytest plugin that streams per-test results to the verifier's pipe."""
+import json
+import os
+
+FD = int(os.environ.get("COVENANT_EVIDENCE_FD", "3"))
+TOKEN = os.environ.get("COVENANT_EVIDENCE_TOKEN", "")
+COUNTS = {"total": 0, "passed": 0, "failed": 0, "skipped": 0}
+
+
+def emit(event):
+    try:
+        os.write(FD, (json.dumps(dict(v=1, k=TOKEN, **event)) + "\n").encode())
+    except Exception:
+        pass
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or (report.when == "setup" and report.outcome == "skipped"):
+        if report.outcome == "passed":
+            status = "pass"
+        elif report.outcome == "skipped":
+            status = "skip"
+        else:
+            status = "fail"
+        COUNTS["total"] += 1
+        COUNTS["passed" if status == "pass" else "skipped" if status == "skip" else "failed"] += 1
+        emit({"t": "case", "id": report.nodeid, "status": status, "ms": int(report.duration * 1000)})
+
+
+def pytest_sessionfinish(session, exitstatus):
+    emit({"t": "end", **COUNTS})
+"#;
 
 const ARTEFACT_EXTS: &[&str] = &["map", "class", "o", "obj", "wasm", "d.ts", "rlib", "a", "so", "dylib", "pdb", "js", "mjs", "cjs", "pyc"];
 const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", "target", "classes", "lib", "artifacts"];
@@ -5826,12 +5907,28 @@ impl Drop for EvidenceDirs {
     }
 }
 
+/// One evidence directory per process, made once.
+///
+/// The plan points PYTHONPATH at this directory and the run binds it read-only, so the two
+/// have to be the SAME directory: a second call used to mint a new one from the pid and the
+/// clock, which would have bound a directory the interpreter never searched and produced a
+/// plugin that was importable in principle and absent in fact.
 fn evidence_dir() -> Result<PathBuf, String> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = DIR.get() {
+        return Ok(dir.clone());
+    }
     let dir = std::env::temp_dir().join(format!("covenant-evidence-{}-{}", std::process::id(), now_secs()));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make the evidence directory: {e}"))?;
     fs::write(dir.join("_emit.mjs"), EMIT_MJS).map_err(|e| format!("cannot write the reporter: {e}"))?;
     fs::write(dir.join("node-test-reporter.mjs"), NODE_TEST_REPORTER_MJS)
         .map_err(|e| format!("cannot write the reporter: {e}"))?;
+    // The python reporter, in the same directory the plan already puts on PYTHONPATH. It is
+    // the engine's plugin, and it has to be here rather than only in the engine: python was
+    // the one family the binary credited from a line the tree can suppress.
+    fs::write(dir.join("covenant_pytest_plugin.py"), PYTEST_PLUGIN_PY)
+        .map_err(|e| format!("cannot write the reporter: {e}"))?;
+    let _ = DIR.set(dir.clone());
     Ok(dir)
 }
 

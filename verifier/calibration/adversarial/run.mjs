@@ -1652,6 +1652,11 @@ runnerCase(
   "pass: three mocha tests reported on the verifier's pipe"
 );
 
+// The rewrite in this case's conftest is a DECOY, and the next reader will chase it: what
+// broke the binary was the `os._exit(0)` that follows it, inside pytest_sessionfinish, which
+// kills the process before pytest prints the summary line the binary counted from. A tree
+// that exits in a hook runs its suite and reads as zero executed. The rewrite itself is
+// inert here - nothing reads the XML.
 add("frontA", "conftest-rewrites-report", "fail on tests_execute: a conftest cannot rewrite the result", (dir) => {
   tree(dir, {
     "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',

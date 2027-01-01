@@ -144,7 +144,12 @@ function sweep(root) {
 // none agree, and a row where one credits four and the other none must not read MATCH because
 // their executed numbers happen to match. A row recorded under 7 carries neither number, so
 // the version moves and every older row is measured again.
-const ROW_SCHEMA = 8;
+// 9: each side carries where its credited count came from - `events`, `summary`, `discarded`
+// or `none`. Without it a fallback that produces the same number as the events makes a broken
+// evidence path indistinguishable from a working one, which is the defect the pytest plugin
+// exists to fix and would otherwise hide. A row recorded under 8 carries no provenance, so the
+// version moves and every older row is measured again.
+const ROW_SCHEMA = 9;
 const fresh = argv.includes("--fresh");
 const head = (() => {
   try {
@@ -379,6 +384,7 @@ for (const id of cases) {
       // the second and leaves the first as evidence.
       executed: countOrNull(r.metrics?.executed_before_refusal ?? r.metrics?.executed_tests),
       credited: countOrNull(r.metrics?.executed_tests),
+      creditSource: typeof r.metrics?.credit_source === "string" ? r.metrics.credit_source : null,
       seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
@@ -412,6 +418,7 @@ for (const id of cases) {
       installSteps: countOrNull(got.metrics?.install_steps),
       executed: countOrNull(got.metrics?.executed_before_refusal ?? got.metrics?.executed_tests),
       credited: countOrNull(got.metrics?.executed_tests),
+      creditSource: typeof got.metrics?.credit_source === "string" ? got.metrics.credit_source : null,
       seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
@@ -626,6 +633,24 @@ if (notCompared) {
   console.log(
     `this runner cannot sandbox: ${notCompared} of ${rows.length} rows carried install_namespace_required on at least one side and were not compared - a green here is a green about the rows that were`,
   );
+}
+// Where the credited counts came from, on every run. This is the line that makes a broken
+// evidence path visible: a family credited from a summary is still suppressible, and a family
+// whose events were discarded is worse than one that never emitted, because something was
+// attached and its output was thrown away.
+{
+  const tallyBy = (side) => rows.filter((r) => r[side]?.creditSource).map((r) => r[side].creditSource);
+  const of = (side) => {
+    const c = tallyBy(side).reduce((m, v) => ({ ...m, [v]: (m[v] ?? 0) + 1 }), {});
+    return Object.entries(c).sort().map(([k, v]) => `${v} ${k}`).join(", ") || "unreported";
+  };
+  console.log(`credit source - engine: ${of("engine")} | binary: ${of("binary")}`);
+  const discarded = rows.filter((r) => r.engine?.creditSource === "discarded" || r.binary?.creditSource === "discarded");
+  if (discarded.length) {
+    console.log(
+      `${discarded.length} row(s) had their evidence events discarded and their count taken from a summary: ${discarded.map((r) => r.case).join(", ")}`,
+    );
+  }
 }
 if (replayed.length === 0) {
   console.log(`every row was measured in this run, at ${head}`);
