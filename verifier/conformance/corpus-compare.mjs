@@ -541,11 +541,13 @@ const source = (r) => {
 const withoutNamespace = rows.filter((r) =>
   [r.engine, r.binary].some((side) => (side?.noticeCodes ?? []).includes("install_namespace_required")),
 ).length;
-console.log(
+// Printed with the other coverage lines at the end of the run rather than alone at the top:
+// four unrelated caveats in four places is how a reader learns to skip them, and one heading
+// that says what the run could not see reads as a statement about the instrument instead.
+const namespaceLine =
   withoutNamespace === 0
     ? `install namespace: on every one of ${rows.length} rows the install either ran inside a namespace or had nothing to install`
-    : `install namespace: on ${withoutNamespace} of ${rows.length} rows an install step was attempted and this host would not give it a namespace, so what the install changed cannot be told apart from what the tree shipped`,
-);
+    : `install namespace: on ${withoutNamespace} of ${rows.length} rows an install step was attempted and this host would not give it a namespace, so what the install changed cannot be told apart from what the tree shipped`;
 console.log("");
 console.log(`${pad("case", 32)} ${pad("status", 7)} ${pad("source", 52)} engine / binary`);
 console.log("-".repeat(150));
@@ -619,10 +621,12 @@ console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${
   const divergent = [...pairs.values()].reduce((a, b) => a + b, 0);
   const said = [...pairs.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([k, v]) => `${k} ${v}`).join(", ");
+  console.log("what this run could not see:");
+  console.log(`  ${namespaceLine}`);
   console.log(
     divergent === 0
-      ? "plans: every row's two plans chose the same family"
-      : `plans classified ${divergent} of ${rows.length} trees differently: ${said} - the scores above agree; the plans do not`,
+      ? "  plans: every row's two plans chose the same family"
+      : `  plans: classified ${divergent} of ${rows.length} trees differently (${said}) - the scores agree, the plans do not`,
   );
 }
 // Said once, where a reader of the summary sees it: this runner cannot sandbox, so every
@@ -644,11 +648,11 @@ if (notCompared) {
     const c = tallyBy(side).reduce((m, v) => ({ ...m, [v]: (m[v] ?? 0) + 1 }), {});
     return Object.entries(c).sort().map(([k, v]) => `${v} ${k}`).join(", ") || "unreported";
   };
-  console.log(`credit source - engine: ${of("engine")} | binary: ${of("binary")}`);
+  console.log(`  credit source: engine ${of("engine")} | binary ${of("binary")}`);
   const discarded = rows.filter((r) => r.engine?.creditSource === "discarded" || r.binary?.creditSource === "discarded");
   if (discarded.length) {
     console.log(
-      `${discarded.length} row(s) had their evidence events discarded and their count taken from a summary: ${discarded.map((r) => r.case).join(", ")}`,
+      `  discarded: ${discarded.length} row(s) had their evidence events discarded and their count taken from a summary: ${discarded.map((r) => r.case).join(", ")}`,
     );
   }
 }
