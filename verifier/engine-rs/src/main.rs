@@ -1129,7 +1129,7 @@ fn score(job: &Job) -> Result<Result_, String> {
         test_steps.clear();
         refused = Some(reason.clone());
         refusals.push(Refusal {
-            code: Box::leak("test_command_refused".to_string().into_boxed_str()),
+            code: "test_command_refused",
             detail: reason.clone(),
             path: None,
             line: None,
@@ -1195,7 +1195,7 @@ fn score(job: &Job) -> Result<Result_, String> {
                             ),
                         });
                     }
-                    Err((code, reason)) => {
+                    Err(refusal) => {
                         // A refused declaration leaves nothing counted: the events were
                         // not evidence, so the assertions gate must not be satisfied by
                         // the same events the refusal just threw out. What the run DID
@@ -1208,7 +1208,8 @@ fn score(job: &Job) -> Result<Result_, String> {
                         executed = 0;
                         failed_tests = 0;
                         metrics.insert("executed_tests".into(), 0.into());
-                        refusals.push(Refusal { code: Box::leak(code.into_boxed_str()), detail: reason.clone(), path: None, line: None });
+                        let reason = refusal.detail.clone();
+                        refusals.push(refusal);
                         metrics.insert("declaration_refused".into(), reason.clone().into());
                         tests_gate = Some(Gate {
                             evaluated: true,
@@ -6199,6 +6200,13 @@ fn read_evidence_declaration(root: &Path) -> Option<EvidenceDeclaration> {
 }
 
 /// The conditions a declared run has to satisfy, in the engine's order and words.
+/// The codes the declaration judge refuses with, written in the emitter position the code
+/// check reads.
+///
+/// The judge used to return the code as a formatted `String`, which meant these four codes
+/// were emitted without ever being written as a literal anywhere the check could see them:
+/// the row that names a code could be deleted and the judge would keep emitting it. Returning
+/// the `Refusal` itself puts the code in the shape every other emitter in this file uses.
 fn judge_declared_evidence(
     declaration: &EvidenceDeclaration,
     tally: &EvidenceTally,
@@ -6206,12 +6214,14 @@ fn judge_declared_evidence(
     exit_ok: bool,
     listing: &[String],
     root: &Path,
-) -> Result<(), (String, String)> {
+) -> Result<(), Refusal> {
     if cases.is_empty() {
-        return Err((
-            "declaration_silent".into(),
-            "the declared command emitted no evidence events on the verifier's pipe, so nothing was executed that the verifier can see".into(),
-        ));
+        return Err(Refusal {
+            code: "declaration_silent",
+            detail: "the declared command emitted no evidence events on the verifier's pipe, so nothing was executed that the verifier can see".into(),
+            path: None,
+            line: None,
+        });
     }
     for (id, _status) in cases {
         let file = declaration_file_of(id);
@@ -6221,10 +6231,12 @@ fn judge_declared_evidence(
         // `../` that resolves back inside the tree, and a path through a symlinked
         // directory - four ways to name a file that ran nothing.
         if !listing.iter().any(|f| f == &file) {
-            return Err((
-                "declaration_foreign_ids".into(),
-                format!("the run reported \"{id}\", and {file} is not a test file this tree has"),
-            ));
+            return Err(Refusal {
+                code: "declaration_foreign_ids",
+                detail: format!("the run reported \"{id}\", and {file} is not a test file this tree has"),
+                path: None,
+                line: None,
+            });
         }
     }
     for claim in &declaration.claims {
@@ -6232,16 +6244,18 @@ fn judge_declared_evidence(
         let path = root.join(&file);
         let ok = fs::symlink_metadata(&path).map(|m| m.file_type().is_file()).unwrap_or(false);
         if !ok {
-            return Err((
-                "declaration_missing_file".into(),
-                format!("the declaration claims \"{claim}\", and {file} does not exist in the tree"),
-            ));
+            return Err(Refusal {
+                code: "declaration_missing_file",
+                detail: format!("the declaration claims \"{claim}\", and {file} does not exist in the tree"),
+                path: None,
+                line: None,
+            });
         }
     }
     if !exit_ok || tally.failed > 0 || tally.executed == 0 {
-        return Err((
-            "declaration_contradicts".into(),
-            if exit_ok {
+        return Err(Refusal {
+            code: "declaration_contradicts",
+            detail: if exit_ok {
                 format!(
                     "{} of {} executed tests failed; the declaration does not change that",
                     tally.failed, tally.executed
@@ -6249,7 +6263,9 @@ fn judge_declared_evidence(
             } else {
                 "the declared command exited non-zero; the declaration does not change that".into()
             },
-        ));
+            path: None,
+            line: None,
+        });
     }
     Ok(())
 }
