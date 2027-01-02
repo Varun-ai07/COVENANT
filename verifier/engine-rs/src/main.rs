@@ -4499,6 +4499,17 @@ fn sandbox_refused_the_run(run: &Run) -> Option<String> {
     // trivial one anybody can. The unforgeable fix is a marker the sandbox creates before it
     // execs the command, which is a payload change to every sandboxed run and belongs in its
     // own change rather than here.
+    //
+    // That was the position, and it is still right about the prefix: a prefix match on its own
+    // decides nothing. What changed is that a prefix match is no longer the thing that
+    // decides. A namespaced step that fails with bwrap's own error now drops the cached probe
+    // and asks again - see the sandbox-failure predicate below - and the answer to the second
+    // probe is what files a refusal. On a healthy host the probe passes, the prefix buys
+    // nothing, and the failure is scored as the command's exactly as it was before; only a
+    // host that cannot start a namespace twice files anything, and no tree can arrange that
+    // from stderr. The marker is still the eventual answer, because it would make the question
+    // unforgeable rather than unprofitable to forge; the re-probe is what makes the prefix
+    // safe until then.
     None
 }
 

@@ -20,7 +20,7 @@
  *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -311,8 +311,90 @@ const CASE_META = new Map(CORPUS.listCases().map((c) => [c.id, c]));
  */
 const INSTALL_MODE_CASES = CORPUS.installModeCases();
 const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.split(",").includes(id));
+
+/**
+ * One case at a time on this host, and the reason is measured rather than cautious.
+ *
+ * Four concurrent sandboxed commands from four processes are safe here. Eight are not: bwrap
+ * fails to create a namespace, and the rows that hit it fall fifty to eighty points for
+ * reasons that have nothing to do with the trees. Two corpora run in parallel on this host
+ * did not corrupt anything - they took a fifty-minute run past an hour - but the margin
+ * between contention and false fails is not one worth discovering by accident.
+ *
+ * The lock is a file because the two invocations are separate processes, often in different
+ * terminals, and a file is the only thing they share. It carries who holds it so a refusal
+ * can name them, and it is removed on the way out and on SIGINT/SIGTERM so a Ctrl-C does not
+ * leave the next run blocked. A SIGKILL cannot be caught, which is why staleness is decided
+ * by asking the process whether it is alive: without that, the first kill -9 makes someone
+ * delete the lock as a reflex and the lock is gone for good.
+ */
+const LOCK = join(WORK, ".lock");
+const startedAt = new Date().toISOString();
+/** Take it exclusively; every later call rewrites it with the case in progress. */
+const writeLock = (current, exclusive = false) =>
+  writeFileSync(
+    LOCK,
+    JSON.stringify({ pid: process.pid, startedAt, head, case: current }, null, 2),
+    exclusive ? { flag: "wx" } : {},
+  );
+const heldByALiveProcess = (held) => {
+  const pid = Number(held?.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // ESRCH is the only answer that means "not running". EPERM means it is running and we
+    // may not signal it, which is still a live holder.
+    return e.code !== "ESRCH";
+  }
+};
+const takeLock = () => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeLock(cases[0] ?? null, true);
+      return;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      let held = null;
+      try {
+        held = JSON.parse(readFileSync(LOCK, "utf-8"));
+      } catch {
+        /* a half-written lock is a stale lock */
+      }
+      if (heldByALiveProcess(held)) {
+        console.error(
+          `another corpus run holds ${LOCK}: pid ${held.pid}, started ${held.startedAt ?? "at an unrecorded time"}, at ${held.head ?? "an unrecorded commit"}, on case ${held.case ?? "unrecorded"}.`,
+        );
+        console.error(
+          "This harness runs one case at a time on purpose: four concurrent sandboxed commands from four processes are measured safe on this host, and eight produced namespace failures and fifty to eighty point false fails about trees that were fine. Let that run finish, or stop it, rather than starting a second.",
+        );
+        process.exit(1);
+      }
+      console.log(`replaced a stale lock from pid ${Number(held?.pid) || "unknown"}, which is no longer running`);
+      rmSync(LOCK, { force: true });
+    }
+  }
+  throw new Error(`could not take ${LOCK} after replacing a stale one`);
+};
+const releaseLock = () => {
+  try {
+    rmSync(LOCK, { force: true });
+  } catch {}
+};
+takeLock();
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    releaseLock();
+    process.exit(130);
+  });
+}
+// A throw anywhere below leaves by way of this, so a failed run does not block the next one.
+process.on("exit", releaseLock);
+
 const rows = [];
 for (const id of cases) {
+  writeLock(id);
   // What the case declares, and what this run does about it, read before the checkpoint so
   // the row is looked up under the mode it was measured in rather than under its case id
   // alone.
@@ -688,3 +770,4 @@ if (replayed.length === 0) {
 // The run reached its end, so its rows become the published file. Everything above this line
 // could still have been a partial comparison; nothing below it can.
 if (existsSync(OUT_PARTIAL)) renameSync(OUT_PARTIAL, OUT);
+releaseLock();
