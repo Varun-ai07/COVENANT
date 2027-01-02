@@ -1137,7 +1137,19 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     environmentError = `dependency spec \`${plan.rejectedSpec}\` is not a bare package name - it is a path, a VCS URL or a direct archive reference, any of which would run the tree's own code on the way to building it - so it was not installed; the run cannot prove the suite`;
   }
   let build: GateReport;
-  let tests: GateReport;
+  // Initialised, not merely declared. Every arm below assigns it, and the type checker still
+  // found a path that reaches the gates without one - which means there is a path, whether or
+  // not this branch can name it. Rather than a cast that hides the question, the value it
+  // starts as is a gate that says in words that no suite was run, so a row that ever reaches
+  // the gates this way says so instead of failing to compile or reading as a passed gate.
+  let tests: GateReport = {
+    id: "tests_execute",
+    evaluated: false,
+    passed: false,
+    weight: GATE_WEIGHTS.tests_execute,
+    detail: "no suite was run for this tree, so the tests gate was not evaluated",
+    reason: "the run reached the gates without running a suite, which is a gap in this engine rather than a property of the tree",
+  };
   // The command that actually ran the suite. The plan's own command is what the
   // tree declares, and on a tree whose script is `node --test test/` that is not
   // always the invocation that works: the evidence command is the one the suite
