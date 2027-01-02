@@ -51,20 +51,20 @@ export interface SandboxResult {
 let bwrapProbe: boolean | null = null;
 
 /**
- * Re-probes left in this scoring run.
+ * The re-probe's answer for this scoring run, and nothing until it is asked.
  *
  * A cached "bubblewrap works here" is a fact about the host at one moment, and the host
- * changes under a run: the namespace limit is a threshold, so the same build scores
- * green at four concurrent sandboxes and files namespace failures at eight. The cache
- * is what turns that into a whole run of false fails, so a step that fails with bwrap's
- * own words asks again. Once per run, not once per step: a host that is genuinely out
- * of slots would otherwise pay a five-second probe on every command of every case.
+ * changes under a run: the namespace limit is a threshold, so the same build scores green at
+ * four concurrent sandboxes and files namespace failures at eight. The cache is what turns
+ * that into a whole run of false fails, so a step that fails with bwrap's own words asks
+ * again. Once per run, not once per step: a host that is genuinely out of slots would
+ * otherwise pay a five-second probe on every command of every case.
  */
-let reprobesLeft = 1;
+let reprobe: boolean | null = null;
 
-/** Start a scoring run. The re-probe budget belongs to the run, not to the process. */
+/** Start a scoring run. The re-probe's answer belongs to the run, not to the process. */
 export function beginSandboxRun(): void {
-  reprobesLeft = 1;
+  reprobe = null;
 }
 
 /** Probe bubblewrap without touching the cache. */
@@ -106,9 +106,13 @@ export function sandboxAvailable(): boolean {
 function sandboxFailure(stderr: string, exitCode: number | null, namespaced: boolean): boolean {
   if (!namespaced || exitCode === null || exitCode === 0) return false;
   if (!stderr.startsWith("bwrap: ")) return false;
-  if (reprobesLeft <= 0) return true;
-  reprobesLeft -= 1;
-  return !probeBwrap();
+  // The probe's ANSWER is what is remembered, not a budget of probes. A prefix is not only a
+  // host failure: bwrap reports a command it cannot exec the same way, so a tree whose venv
+  // binary is missing fails with "bwrap: execvp ...: No such file or directory" - and a budget
+  // already spent read that as a dead host. One probe per run, and its answer stands for the
+  // whole run, which is what "one re-probe" was for.
+  if (reprobe === null) reprobe = probeBwrap();
+  return !reprobe;
 }
 
 /**

@@ -490,8 +490,8 @@ fn conformance(args: &[String]) -> ExitCode {
 // ─── scoring ────────────────────────────────────────────────
 
 fn score(job: &Job) -> Result<Result_, String> {
-    // One sandbox re-probe per scoring run.
-    SANDBOX_REPROBES_LEFT.store(1, std::sync::atomic::Ordering::SeqCst);
+    // One sandbox re-probe per scoring run, and its answer is kept for the run.
+    SANDBOX_REPROBE.store(-1, std::sync::atomic::Ordering::SeqCst);
     // A brief is a job this engine cannot judge, and it says so before it reads
     // anything. The criteria matcher is the TypeScript engine's
     // (mcp/src/lib/brief-criteria.ts, wired into its verify.ts); porting it half
@@ -4524,14 +4524,26 @@ fn sandbox_failed_the_run(stderr: &str, status: Option<std::process::ExitStatus>
     if !stderr.starts_with("bwrap: ") {
         return false;
     }
-    if SANDBOX_REPROBES_LEFT.swap(0, std::sync::atomic::Ordering::SeqCst) == 0 {
-        return true;
+    // The probe's ANSWER is what is remembered, not a budget of probes. A prefix is not only
+    // a host failure: bwrap reports a command it cannot exec the same way, so a tree whose
+    // venv binary is missing fails with "bwrap: execvp ...: No such file or directory" and a
+    // budget that had already been spent read that as a dead host. It did: on CI, a python
+    // case that is meant to be refused for its dependency spec came back as
+    // sandbox_unavailable on the step after the first prefix. One probe per run, and its
+    // answer stands for the whole run - which is what "one re-probe" was for.
+    match SANDBOX_REPROBE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => false,
+        0 => true,
+        _ => {
+            let ok = sandbox_available();
+            SANDBOX_REPROBE.store(if ok { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+            !ok
+        }
     }
-    !sandbox_available()
 }
 
-/// Re-probes left in this scoring run.
-static SANDBOX_REPROBES_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// The one re-probe's answer in this scoring run: -1 until it is asked, then 0 or 1.
+static SANDBOX_REPROBE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
 fn probe_temp_root() -> Result<(), String> {
     let root = std::env::temp_dir();
