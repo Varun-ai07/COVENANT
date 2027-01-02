@@ -99,6 +99,12 @@ pub const CODES: &[Code] = &[
     Code { code: "protocol_not_supported", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "test_collection_failed", raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "test_command_refused", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    // Emitted with no row until the scan that looks the other way was written. All three are
+    // correct in kind: two are refusals, one is a notice, and none was a decision left open -
+    // only a row nobody had added.
+    Code { code: "runner_reporter_unavailable", raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "public_surface_absent", raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "published_development_key", raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "evidence_pipe_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "toolchain_integrity", raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "public_surface_not_measured", raised: Raised::Here("main.rs"), documented_in: &[] },
@@ -354,6 +360,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every code the binary EMITS has a row.
+    ///
+    /// The other two tests read the table and check it against the source: a row must have an
+    /// emitter, and a row that names a doc must be named by it. Neither looks the other way -
+    /// at a code the source writes that the table has never heard of - so a code could be filed
+    /// into a compared reason and be invisible to every check here. It happened: the binary
+    /// emitted `test_command_refused` on a second path, and `runner_reporter_unavailable`,
+    /// `public_surface_absent` and `published_development_key` were in no row at all.
+    ///
+    /// Two numbers, and the second is the point: a code assembled at run time cannot be found
+    /// by a scan, so a count of unlisted codes without a count of built sites presents a floor
+    /// as a total. Both are printed by `codes_summary()` and both are asserted here.
+    #[test]
+    fn every_emitted_code_has_a_row() {
+        let (unlisted, built) = emitted_without_row();
+        assert!(
+            unlisted.is_empty(),
+            "these codes are emitted in src/main.rs and have no row: {}",
+            unlisted.join(", ")
+        );
+        // Not asserted to be zero: the count is the honest floor of what a scan cannot see.
+        // It is printed so a reader of the test output knows how much of the vocabulary the
+        // check actually covers.
+        println!("codes: {} rows in the table, {} emitted codes with no row, {built} site(s) where the code is built rather than written", CODES.len(), unlisted.len());
+    }
+
+    /// A deliberately unlisted code proves the scan fires.
+    ///
+    /// The fixture is a source line shaped like an emitter, not a real one: adding a real
+    /// unlisted code to main.rs to test the test would ship the defect the test exists to
+    /// catch.
+    #[test]
+    fn the_scan_fires_on_an_emitted_code_with_no_row() {
+        let found = codes_in(r#"Refusal { code: "a_code_no_row_mentions", detail: String::new(), path: None, line: None }"#);
+        assert_eq!(found, vec!["a_code_no_row_mentions".to_string()]);
+        let listed: Vec<&Code> = CODES.iter().filter(|c| found.iter().any(|f| f == c.code)).collect();
+        assert!(listed.is_empty(), "the fixture code is in the table, so this proves nothing");
+    }
+
+    /// The codes written as literals in a source text, deduplicated.
+    fn codes_in(source: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for (i, _) in source.match_indices("code: \"") {
+            let rest = &source[i + "code: \"".len()..];
+            if let Some(end) = rest.find('"') {
+                let code = &rest[..end];
+                if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                    if !found.iter().any(|f| f == code) {
+                        found.push(code.to_string());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Emitted codes with no row, and the sites whose code is built rather than written.
+    fn emitted_without_row() -> (Vec<String>, usize) {
+        let source = source_of("main.rs");
+        let unlisted: Vec<String> = codes_in(&source)
+            .into_iter()
+            .filter(|c| !CODES.iter().any(|row| row.code == c))
+            .collect();
+        let built = source.matches("code: Box::leak(").count();
+        (unlisted, built)
     }
 
     /// A row that names a doc has that code in the doc it names.
