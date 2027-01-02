@@ -67,6 +67,7 @@ export interface SecretShapes {
     separator: string;
     quotes: string[];
     minValueLength: number;
+    valueCharset: string;
     minEntropyBitsPerChar: number;
     skipCommentedLines: boolean;
     placeholderPrefixes: string[];
@@ -304,13 +305,19 @@ export function matchAssignmentRule(shapes: SecretShapes, line: string): ShapeHi
   const rule = shapes.assignmentRule;
   if (!rule || !rule.keys?.length) return null;
   if (rule.skipCommentedLines && isCommentLine(line)) return null;
-  const quotes = rule.quotes.map((q) => q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const re = new RegExp(
-    `\\b(?:${rule.keys.join("|")})\\s*${rule.separator}\\s*(?:${quotes})([A-Za-z0-9_-]{${rule.minValueLength},})`,
-  );
+  // The value is what sits between the quotes: captured whole and then validated, not a run
+  // scanned from the name to its end. The difference shows on a value whose last character is
+  // outside the charset - a scan stops early and calls the shorter run the value, which is how
+  // two engines end up disagreeing about the same line.
+  const re = new RegExp(`\\b(?:${rule.keys.join("|")})\\s*${rule.separator}\\s*(["'])([^"']*)\\1`);
   const match = re.exec(line);
   if (!match) return null;
-  const value = match[1];
+  const value = match[2];
+  if (value.length < rule.minValueLength) return null;
+  // The charset is a validation on the captured value: every character must be one the table
+  // allows, so a dotted value (usually a hostname) is not a key and a base64 value with +, / or
+  // = padding is.
+  if (!new RegExp(`^[${rule.valueCharset}]+$`).test(value)) return null;
   if (isPlaceholderValue(value, rule)) return null;
   if (entropyPerChar(value) < rule.minEntropyBitsPerChar) return null;
   return { rule: rule.id, value, start: match.index };
