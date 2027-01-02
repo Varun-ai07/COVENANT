@@ -10473,7 +10473,7 @@ fn secret_files(root: &Path) -> Vec<String> {
 // of 22 fixtures, on a gate that disqualifies a tree in both.
 const SECRET_SHAPES_JSON: &str = include_str!("../../shared/secret-shapes.json");
 
-/// Whether `c` is in a charset written the way the table writes them: `A-Za-z0-9_-`.
+/// Whether one character is in a charset written the way the table writes them: A-Za-z0-9_- .
 fn charset_has(charset: &str, c: char) -> bool {
     let chars: Vec<char> = charset.chars().collect();
     let mut i = 0;
@@ -10493,7 +10493,7 @@ fn charset_has(charset: &str, c: char) -> bool {
     false
 }
 
-/// The run of characters at `from` that the charset allows, as a byte length.
+/// The run of characters at the start offset that the charset allows, as a byte length.
 fn charset_run(line: &str, from: usize, charset: &str) -> usize {
     let mut len = 0;
     for c in line[from..].chars() {
@@ -10505,7 +10505,7 @@ fn charset_run(line: &str, from: usize, charset: &str) -> usize {
     len
 }
 
-/// The character before `at`, or None at the start of the line.
+/// The character before the match offset, or None at the start of the line.
 fn char_before(line: &str, at: usize) -> Option<char> {
     line[..at].chars().next_back()
 }
@@ -10662,6 +10662,13 @@ fn line_has_credential(
                     let body = &line[at + prefix.len()..];
                     let len = charset_run(body, 0, charset);
                     if accepts_body(&body[..len]) {
+                        // Provider documentation ships example keys, and the table names the
+                        // allowlist that excuses them as a suffix on the matched value rather
+                        // than on the line: a real key and an example can sit in one sentence.
+                        let value = format!("{}{}", prefix, &body[..len]);
+                        if id == "aws-access-key-id" && value.ends_with("EXAMPLE") {
+                            continue;
+                        }
                         return true;
                     }
                 }
