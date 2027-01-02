@@ -103,9 +103,29 @@ export function sandboxAvailable(): boolean {
  * namespaced, so the next step is attempted in the same sandbox and files the same
  * condition, instead of quietly running the deliverable's code unsandboxed.
  */
+/**
+ * Did bwrap fail to make a namespace, rather than fail to run the command?
+ *
+ * `bwrap: ` alone is too wide: bwrap reports a command it cannot exec with the same prefix -
+ * `bwrap: execvp .../pytest: No such file or directory` is a fact about the tree's own venv,
+ * and reading it as a dead host turns a legitimate refusal into the verifier's condition. The
+ * namespace failure names the namespace, so the first line has to contain that word.
+ *
+ * This is the narrower of two guards, and the reason there are two: a probe answer is a fact
+ * about the host at one moment, and this is a fact about the string. If bwrap ever rewords the
+ * message the match stops firing, and the failure mode is the pre-existing one - a namespace
+ * failure under contention scores as a command failure - rather than a false refusal, which is
+ * the direction that costs a tree its verdict. The binary matches the same word for the same
+ * reason, and the two must agree or a row reads differently on the two sides.
+ */
+function namespacedFailure(stderr: string): boolean {
+  const first = stderr.split("\n")[0] ?? "";
+  return first.startsWith("bwrap: ") && first.includes("namespace");
+}
+
 function sandboxFailure(stderr: string, exitCode: number | null, namespaced: boolean): boolean {
   if (!namespaced || exitCode === null || exitCode === 0) return false;
-  if (!stderr.startsWith("bwrap: ")) return false;
+  if (!namespacedFailure(stderr)) return false;
   // The probe's ANSWER is what is remembered, not a budget of probes. A prefix is not only a
   // host failure: bwrap reports a command it cannot exec the same way, so a tree whose venv
   // binary is missing fails with "bwrap: execvp ...: No such file or directory" - and a budget
