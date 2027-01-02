@@ -61,7 +61,18 @@ export interface SecretShapes {
   };
   prefixRules: PrefixRule[];
   structuralRules: StructuralRule[];
-  assignmentRule: { id: string; minimum?: number; minEntropy?: number };
+  assignmentRule: {
+    id: string;
+    keys: string[];
+    separator: string;
+    quotes: string[];
+    minValueLength: number;
+    minEntropyBitsPerChar: number;
+    skipCommentedLines: boolean;
+    placeholderPrefixes: string[];
+    placeholderInterpolation: string;
+    placeholderAllSame: string[];
+  };
   allowlists: Record<string, { kind?: string; suffix?: string; values?: unknown[] }>;
 }
 
@@ -254,3 +265,53 @@ export function skippedPath(shapes: SecretShapes, file: string): boolean {
 
 /** Whether a line is a comment, for the rules whose comment policy skips them. */
 export const isCommentLine = (line: string): boolean => /^\s*(?:\/\/|#|\*)/.test(line);
+
+
+/** Shannon entropy per character, the measure the assignment rule's floor is stated in. */
+export function entropyPerChar(value: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of value) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let h = 0;
+  for (const n of counts.values()) {
+    const p = n / value.length;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
+/**
+ * The placeholder shapes the table names: a known prefix, an interpolation, or a value made of
+ * one repeated character. These are how a documented example is told from a live value without
+ * an allowlist entry per example.
+ */
+function isPlaceholderValue(value: string, rule: SecretShapes["assignmentRule"]): boolean {
+  if (value.includes(rule.placeholderInterpolation)) return true;
+  const lower = value.toLowerCase();
+  if (rule.placeholderPrefixes.some((p) => lower.startsWith(p.toLowerCase()))) return true;
+  return rule.placeholderAllSame.some((c) => new RegExp(`^${c.replace(/[*]/g, "\\*")}+$`).test(value));
+}
+
+/**
+ * The assignment rule: a key name, a separator, a quoted value, and a value that is neither a
+ * placeholder nor low-entropy.
+ *
+ * Every number and every word here comes from the table - the names, the separator, the quote
+ * characters, the length floor, the entropy floor, the placeholder shapes and whether a
+ * commented line is skipped. The value's own charset is the one thing the table does not name,
+ * so it stays the engine's: [A-Za-z0-9_-].
+ */
+export function matchAssignmentRule(shapes: SecretShapes, line: string): ShapeHit | null {
+  const rule = shapes.assignmentRule;
+  if (!rule || !rule.keys?.length) return null;
+  if (rule.skipCommentedLines && isCommentLine(line)) return null;
+  const quotes = rule.quotes.map((q) => q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const re = new RegExp(
+    `\\b(?:${rule.keys.join("|")})\\s*${rule.separator}\\s*(?:${quotes})([A-Za-z0-9_-]{${rule.minValueLength},})`,
+  );
+  const match = re.exec(line);
+  if (!match) return null;
+  const value = match[1];
+  if (isPlaceholderValue(value, rule)) return null;
+  if (entropyPerChar(value) < rule.minEntropyBitsPerChar) return null;
+  return { rule: rule.id, value, start: match.index };
+}

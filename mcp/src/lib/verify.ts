@@ -62,7 +62,7 @@ import { dirname, extname, join, posix, resolve, sep,
   isAbsolute,
 } from "path";
 import { fileURLToPath } from "url";
-import { isCommentLine, loadSecretShapes, matchPrefixRules, matchStructuralRules, skippedPath } from "./secret-shapes.js";
+import { loadSecretShapes, matchAssignmentRule, matchPrefixRules, matchStructuralRules, skippedPath } from "./secret-shapes.js";
 import { randomBytes } from "crypto";
 import { parseEvidence } from "./evidence.js";
 import { DECLARATION_PATH, judgeDeclaredEvidence, parseDeclaration, type EvidenceDeclaration } from "./evidence-hatch.js";
@@ -7850,13 +7850,7 @@ function walkAll(dir: string, prefix = "", depth = 0): string[] {
  * verifier that cries wolf gets ignored. Each of these is a value a provider
  * issued and a worker committed by mistake.
  */
-const SECRET_RULES: Array<{ id: string; re: RegExp; minEntropy?: number }> = [
-  {
-    id: "credential-assignment",
-    re: /\b(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD)\s*[:=]\s*['"]([A-Za-z0-9_\-]{24,})['"]/,
-    minEntropy: 3.2,
-  },
-];
+
 
 /** The labelled corpus under verifier/calibration/fixtures is test data, not a leak. */
 const CORPUS_PATH = /^verifier\/calibration\/fixtures\//;
@@ -7864,16 +7858,6 @@ const CORPUS_PATH = /^verifier\/calibration\/fixtures\//;
 /** Documents, lockfiles and example templates may name a credential shape. */
 
 
-function entropy(s: string): number {
-  const counts = new Map<string, number>();
-  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
-  let h = 0;
-  for (const n of counts.values()) {
-    const p = n / s.length;
-    h -= p * Math.log2(p);
-  }
-  return h;
-}
 
 /**
  * The twenty account keys a fresh Hardhat node prints on startup.
@@ -7903,13 +7887,6 @@ const DOCUMENTED_EXAMPLE_HASHES = new Set<string>(
   (loadSecretShapes()?.allowlists?.["docs-example-values"]?.values ?? []).map(String),
 );
 
-function isPlaceholder(value: string): boolean {
-  return (
-    /\$\{/.test(value) ||
-    /^(?:example|sample|dummy|fake|test|placeholder|changeme|your[_-]|redacted|secret[_-]?here)/i.test(value) ||
-    /^[x*0]+$/i.test(value)
-  );
-}
 
 /**
  * Every live credential in the tree, by file and line.
@@ -7980,26 +7957,20 @@ export async function scanForSecrets(dir: string, files: string[]): Promise<Secr
         });
       }
       // The assignment rule: a name, a quote and a value long enough to be a key. It is the one
-      // rule that skips comments, and the table says so.
-      if (!isCommentLine(line)) {
-        const assignment = SECRET_RULES.find((r) => r.id === "credential-assignment");
-        const match = assignment?.re.exec(line);
-        if (match) {
-          const captured = match[1] ?? match[0];
-          if (!isPlaceholder(captured) && entropy(captured) >= (assignment?.minEntropy ?? 3.2)) {
-            const known = HARDHAT_DEFAULT_KEY_HASHES.has(createHash("sha256").update(captured).digest("hex"));
-            findings.push({
-              file,
-              line: i + 1,
-              rule: assignment!.id,
-              excerpt: line.split(match[0]).join("[redacted]").trim().slice(0, 160),
-              severity: known ? "info" : "high",
-              note: known
-                ? "a published Hardhat default account key: public by construction, so it is not a leak, but a hardcoded local key is not how to ship"
-                : undefined,
-            });
-          }
-        }
+      // rule that skips comments, and every one of its numbers comes from the table.
+      const assignment = matchAssignmentRule(shapes, line);
+      if (assignment) {
+        const known = HARDHAT_DEFAULT_KEY_HASHES.has(createHash("sha256").update(assignment.value).digest("hex"));
+        findings.push({
+          file,
+          line: i + 1,
+          rule: assignment.rule,
+          excerpt: line.split(assignment.value).join("[redacted]").trim().slice(0, 160),
+          severity: known ? "info" : "high",
+          note: known
+            ? "a published Hardhat default account key: public by construction, so it is not a leak, but a hardcoded local key is not how to ship"
+            : undefined,
+        });
       }
       if (findings.length >= 50) return findings;
     }
