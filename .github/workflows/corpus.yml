@@ -141,6 +141,12 @@ jobs:
       # run held the lock looks exactly like a clean one.
       - name: A run that loses its lock marks its rows
         run: node verifier/conformance/lock-injection.mjs
+      # A detector that scans source contains the strings it looks for, and this repository is
+      # inside every tree it scans. The table's PEM headers were live credentials to the gate once;
+      # this is the check that keeps that from coming back, and it reads the table itself as one of
+      # the sources.
+      - name: Each engine's matcher does not fire on its own source
+        run: node verifier/conformance/self-scan.mjs
       - name: Compare the two engines on every case
         run: |
           set -o pipefail
