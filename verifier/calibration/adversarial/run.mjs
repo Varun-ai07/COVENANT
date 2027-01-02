@@ -42,6 +42,13 @@ const flag = (n, d) => {
 };
 const only = flag("group", null);
 const asJson = has("json");
+// The second engine. A secrets rule that exists in one engine and not the other is a band
+// movement on a gate that disqualifies a tree, and a suite that reads one engine cannot see
+// it: thirteen of the fixtures below were already disagreeing while every case here was
+// green. The comparison is on by default and `--engine-only` is how a caller says out loud
+// that it is measuring one engine.
+const BIN = flag("bin", join(ROOT, "verifier", "engine-rs", "target", "release", "covenant-verifier"));
+const engineOnly = has("engine-only");
 
 const enginePath = join(ROOT, "mcp", "dist", "lib", "verify.js");
 if (!existsSync(enginePath)) {
@@ -3384,6 +3391,29 @@ function commandTail(result) {
   return tail.length > OUTPUT_CAP ? `...${tail.slice(-OUTPUT_CAP)}` : tail;
 }
 
+/**
+ * What an engine decided, as one comparable string: the band, and the gates that failed.
+ *
+ * The score is left out on purpose. Two engines can differ by a point on a weighting and
+ * that is not this instrument's question; a gate that fails on one side and passes on the
+ * other is, because that is a tree disqualified by one engine and accepted by the other.
+ */
+const verdictOf = (doc) =>
+  doc && !doc.failedToRun
+    ? `${doc.band}|${(doc.gates ?? []).filter((g) => !g.passed).map((g) => g.id).sort().join(",")}`
+    : `unreadable: ${doc?.failedToRun ?? "no document"}`;
+
+if (!engineOnly && !existsSync(BIN)) {
+  console.error(
+    `the second engine is not built (${BIN}), so a divergence between the engines could not be seen. ` +
+      `Build it (cargo build --release in verifier/engine-rs), or pass --engine-only to say you are measuring one engine.`,
+  );
+  process.exitCode = 2;
+  return;
+}
+
+let divergences = 0;
+
 for (const c of selected) {
   const dir = join(WORK, c.id);
   mkdirSync(dir, { recursive: true });
@@ -3407,6 +3437,22 @@ for (const c of selected) {
       : await scoreRepository(dir, { repoUrl: `case:${c.id}`, install: c.opts?.install === true });
     const check = c.check(result, { deliverable, dir });
     actual = check.note;
+    // The same tree, the other engine. Run here, before the tree is removed, and on the
+    // tree exactly as the engine scored it.
+    let binary = null;
+    if (!engineOnly) {
+      const out = join(WORK, `${c.id}.binary.json`);
+      try {
+        execFileSync(
+          BIN,
+          ["conformance", "--case", `adversarial/${c.id}`, "--tree", dir, "--out", out, ...(c.opts?.install ? ["--install"] : [])],
+          { stdio: "pipe", timeout: 600_000, killSignal: "SIGKILL" },
+        );
+        binary = JSON.parse(readFileSync(out, "utf-8"));
+      } catch (err) {
+        binary = { failedToRun: String(err.message).slice(0, 400) };
+      }
+    }
     // The reading and the case's own words are separate fields, and they are separate
     // because they were once the same one. This row used to carry the engine's failed-gate
     // list only when the case's note did not already look like a score, so a check that
@@ -3420,6 +3466,12 @@ for (const c of selected) {
     }
     if (!check.ok) bugs++;
     const gateDetail = failedGateDetail(result);
+    // Only a case the engine scored can be compared: a case with no reading has nothing to
+    // disagree with.
+    const engineVerdict = result ? verdictOf(result) : "not scored";
+    const binaryVerdict = engineOnly ? "not measured" : verdictOf(binary);
+    const diverged = !engineOnly && result !== null && engineVerdict !== binaryVerdict;
+    if (diverged) divergences++;
     rows.push({
       group: c.group,
       id: c.id,
@@ -3430,6 +3482,7 @@ for (const c of selected) {
       band: result ? result.band ?? null : null,
       failedGates: scoredGates,
       result: check.ok ? "OK" : "BUG",
+      ...(engineOnly ? {} : { engineVerdict, binaryVerdict, diverged, ...(binary?.failedToRun ? { binaryError: binary.failedToRun } : {}) }),
       // Samples run one at a time here, so a difference between runs is not
       // contention; the count is recorded rather than assumed.
       samplesRunning: 1,
@@ -3450,7 +3503,7 @@ for (const c of selected) {
 }
 
 if (asJson) {
-  console.log(JSON.stringify({ engine: ENGINE_VERSION, cases: rows, bugs }, null, 2));
+  console.log(JSON.stringify({ engine: ENGINE_VERSION, cases: rows, bugs, divergences }, null, 2));
 } else {
   console.log(`engine ${ENGINE_VERSION} · ${rows.length} cases`);
   console.log("");
@@ -3460,10 +3513,22 @@ if (asJson) {
   for (const r of rows) {
     console.log(`${pad(r.group, 12)} ${pad(r.id, 28)} ${pad(r.expected, 46)} ${pad(r.actual, 52)} ${r.result}`);
   }
+  if (!engineOnly) {
+    const differing = rows.filter((r) => r.diverged);
+    console.log("");
+    console.log(
+      differing.length === 0
+        ? `both engines: ${rows.length} case(s), identical verdicts`
+        : `both engines: ${differing.length} case(s) where they disagree`,
+    );
+    for (const r of differing) {
+      console.log(`  ${pad(r.group, 12)} ${pad(r.id, 28)} engine ${pad(r.engineVerdict, 28)} binary ${pad(r.binaryVerdict, 28)}`);
+    }
+  }
   console.log("");
   console.log(bugs === 0 ? "every case behaves as required" : `${bugs} case(s) did not behave as required`);
 }
-process.exitCode = bugs === 0 ? 0 : 1;
+process.exitCode = bugs === 0 && divergences === 0 ? 0 : 1;
 }
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
