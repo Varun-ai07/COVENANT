@@ -20,8 +20,8 @@
  *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, appendFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -39,7 +39,57 @@ const bin = resolve(flag("bin", join(ROOT, "verifier", "engine-rs", "target", "r
 const only = flag("only", "");
 const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
-const OUT = join(WORK, "corpus-compare.jsonl");
+/**
+ * Where the run publishes its rows.
+ *
+ * Default: the durable record. `--out` sends a run somewhere else, which is what lets a filtered
+ * run publish at all: the guard below refuses to replace the durable record from a --only run, so
+ * a test that wants to read a published file gives the run a path of its own.
+ */
+const DURABLE_OUT = join(WORK, "corpus-compare.jsonl");
+const outFlag = flag("out", "");
+const OUT = outFlag ? resolve(outFlag) : DURABLE_OUT;
+/**
+ * A path as the filesystem sees it: the real directory, then the name.
+ *
+ * resolve() only makes a path absolute and normalises it, so a symlinked parent directory reaches
+ * the durable record by a different string - measured: with --out through a symlink into WORK the
+ * rename replaced the record and it went from the whole corpus to one filtered case. realpathSync
+ * is used, and its native form, because the harness has to run on case-insensitive volumes too
+ * where two spellings are one file - and that only helps if the whole path is asked about, not
+ * just the directory: on APFS or NTFS, CORPUS-COMPARE.JSONL is the record, and so is a name with
+ * a trailing dot or space that Windows strips. So the full path is resolved when it exists, and
+ * only a path that does not exist yet is split into its real directory and its name. A directory
+ * that does not exist is a path this run cannot publish to, so the throw from the fallback is
+ * the right refusal rather than something to catch.
+ *
+ * The case folding is realpath's documented behaviour on the platform, not something this
+ * repo's CI exercises: its runners are case-sensitive, so the half of this guarantee that
+ * matters on APFS and NTFS is the platform's, and only the rest is measured here.
+ */
+const canonical = (path) => {
+  const full = resolve(path);
+  try {
+    return realpathSync.native(full);
+  } catch {
+    return join(realpathSync.native(dirname(full)), basename(full));
+  }
+};
+
+// A path of its own is a path of its own: pointing --out at the durable record would let the two
+// rules together - a filtered run may publish when given a path, a run given a path publishes -
+// replace the record from a --only run, which is the truncation the guard exists to prevent,
+// reached by naming the path. And the harness's own files in WORK are not publication targets
+// either: a run that renamed its rows over .lock would eat the lock on the way out.
+if (outFlag) {
+  const target = canonical(OUT);
+  const reserved = [DURABLE_OUT, `${DURABLE_OUT}.partial`, join(WORK, ".lock")].map(canonical);
+  if (reserved.includes(target)) {
+    throw new Error(
+      `--out ${OUT} is a file this harness owns (${target}); a run may publish the durable record only by measuring the whole corpus, and may not replace the lock or a partial file, so give --out a path of its own`,
+    );
+  }
+}
 /**
  * Rows are written here and published to OUT only when the run finishes clean.
  *
@@ -330,71 +380,271 @@ const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.s
  */
 const LOCK = join(WORK, ".lock");
 const startedAt = new Date().toISOString();
+/**
+ * This run's identity, and the only thing that makes a lock ours to remove.
+ *
+ * A pid is not an identity: pids are reused, so a lock left behind by a killed run can name
+ * a pid that a later, unrelated process now owns, and an unguarded "remove the file" then
+ * drops a lock a live run is holding. The token is written by the run that takes the lock
+ * and compared before anything is removed or rewritten. It is portable, where /proc is
+ * Linux-only and this harness has to run on macOS and Windows too.
+ */
+const runToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+/**
+ * The heartbeat, and the staleness it decides.
+ *
+ * The holder rewrites the lock while it works, so its mtime is a liveness signal that
+ * survives a SIGKILL, a reused pid and a host where the pid cannot be asked. A lock whose
+ * mtime is older than the longest a case can take is stale whatever its pid says, because a
+ * live holder would have rewritten it. The window is several times the longest case measured
+ * on this host (build-hangs, about eight minutes), so a live run cannot be declared stale
+ * between two beats.
+ */
+const HEARTBEAT_MS = 30_000;
+/**
+ * The longest a single case may run before the harness kills it.
+ *
+ * This is what makes the staleness bound enforced rather than observed. execFileSync blocks the
+ * event loop, so no heartbeat can fire while a case runs; without a timeout the case could hold a
+ * lock whose mtime ages past STALE_MS while the holder is alive and behaving as designed, and a
+ * second run would rightly declare it stale. The timeout below bounds the blocking, and STALE_MS
+ * is set above it plus a margin, so a live run can no longer be replaced however long a step runs.
+ * Twenty minutes is well above the longest case measured here (build-hangs, about eight). A
+ * synchronous step on the engine half is bounded by its own per-command timeout rather than by
+ * this one - the install lane is the longest of them at INSTALL_TIMEOUT_MS - which is why the
+ * staleness window is derived from both.
+ */
+const CASE_TIMEOUT_MS = 20 * 60_000;
+/**
+ * The engine half's install lane, which runs through spawnSync and so blocks the event loop
+ * exactly as the binary half does. The number lives in mcp/src/lib/verify.ts and is repeated
+ * here because this script cannot import a TypeScript module; keep the two in step, and note
+ * that STALE_MS is derived from it, so a change there moves this bound rather than leaving it
+ * six minutes short.
+ */
+const INSTALL_TIMEOUT_MS = 240_000;
+/**
+ * The two numbers must be equal, and the harness refuses to start if they are not.
+ *
+ * A copy with a comment beside it is still a copy: raise the install timeout in verify.ts and
+ * this file keeps 240s, the margin the staleness window is computed from is silently gone, and
+ * the comment still says the bound is derived. So the value is read out of verify.ts on every
+ * run and compared, and the person who moves it sees the failure here rather than a lock that
+ * ages while a live run holds it.
+ */
+{
+  const verifyTs = join(HERE, "..", "..", "mcp", "src", "lib", "verify.ts");
+  // Exactly one declaration, anchored at the start of a line. An unanchored, comment-blind match
+  // is made to pass by the most ordinary edit there is: comment out the old declaration, write a
+  // new one, and the first thing that looks like a declaration is the old number.
+  const found = [...readFileSync(verifyTs, "utf-8").matchAll(/^[ \t]*const INSTALL_TIMEOUT_MS\s*=\s*([0-9_]+)/gm)];
+  if (found.length !== 1) {
+    throw new Error(
+      `INSTALL_TIMEOUT_MS is declared ${found.length} time(s) in ${verifyTs}; the staleness window is derived from exactly one declaration, so this harness cannot compute a bound`,
+    );
+  }
+  const theirs = Number(found[0][1].replace(/_/g, ""));
+  if (theirs !== INSTALL_TIMEOUT_MS) {
+    throw new Error(
+      `INSTALL_TIMEOUT_MS is ${theirs} in verify.ts and ${INSTALL_TIMEOUT_MS} here; the staleness window (CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS + 10 minutes) is derived from both, so they must agree`,
+    );
+  }
+}
+/**
+ * How long a lock may go unrewritten before another run may replace it.
+ *
+ * The interval above is not the guarantee. The harness runs each side's case through
+ * execFileSync, which blocks the event loop for the whole case, so no timer can fire while a
+ * step is running: the honest statement is "beats every thirty seconds except while a
+ * synchronous step runs", and the number that matters is the longest single step, not the
+ * longest case. The lock is therefore also rewritten the moment a case returns, which bounds
+ * staleness to one case, and this margin is set well above the longest case measured on this
+ * host (build-hangs, about eight minutes) rather than just above the interval.
+ */
+// The worst gap between two writes: one beat at the top of a case, then the engine half's
+// install lane (INSTALL_TIMEOUT_MS) and the binary half (CASE_TIMEOUT_MS) with no beat possible
+// in between. Ten minutes of margin on top, so the window holds even if a step runs to its
+// limit - and it moves with either number rather than resting on one of them.
+const STALE_MS = CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS + 10 * 60_000;
+/** What the lock did, printed with the other coverage lines rather than left to be inferred. */
+const lockCounters = { staleReplaced: 0, forceUnlocked: 0, foreignRefusals: 0, beats: 0 };
+const takenAtMs = Date.now();
+const readLock = () => {
+  try {
+    return JSON.parse(readFileSync(LOCK, "utf-8"));
+  } catch {
+    return null;
+  }
+};
+const lockIsOurs = () => readLock()?.token === runToken;
 /** Take it exclusively; every later call rewrites it with the case in progress. */
 const writeLock = (current, exclusive = false) =>
   writeFileSync(
     LOCK,
-    JSON.stringify({ pid: process.pid, startedAt, head, case: current }, null, 2),
+    JSON.stringify(
+      { pid: process.pid, token: runToken, startedAt, head, case: current, heartbeatAt: new Date().toISOString() },
+      null,
+      2,
+    ),
     exclusive ? { flag: "wx" } : {},
   );
-const heldByALiveProcess = (held) => {
+/**
+ * Why this lock cannot be honoured, or null when it can.
+ *
+ * Alive and fresh means honour it. Either one dead means replace it, and the answer says
+ * which, so a reader can tell "that run died" from "that run stopped beating".
+ */
+const whyStale = (held) => {
+  let age;
+  try {
+    age = Date.now() - statSync(LOCK).mtimeMs;
+  } catch {
+    return "it disappeared while it was being read";
+  }
+  if (!Number.isFinite(age) || age > STALE_MS) {
+    // Not "a live run rewrites it every 30 seconds": that was true only between cases. What is
+    // true is that a live run rewrites it every 30 seconds except while a case is running, and a
+    // case cannot run longer than CASE_TIMEOUT_MS - which is why the bound holds.
+    return `its heartbeat is ${Math.round(age / 60000)} minutes old, and a live run rewrites it every ${HEARTBEAT_MS / 1000} seconds except while a case runs, for at most ${Math.round((CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS) / 60000)} minutes of step time inside a ${Math.round(STALE_MS / 60000)}-minute window`;
+  }
   const pid = Number(held?.pid);
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 0) return "it records no usable pid";
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e) {
     // ESRCH is the only answer that means "not running". EPERM means it is running and we
     // may not signal it, which is still a live holder.
-    return e.code !== "ESRCH";
+    if (e.code === "ESRCH") return `pid ${pid} is no longer running`;
   }
+  return null;
 };
 const takeLock = () => {
+  const force = argv.includes("--force-unlock");
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       writeLock(cases[0] ?? null, true);
       return;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      let held = null;
-      try {
-        held = JSON.parse(readFileSync(LOCK, "utf-8"));
-      } catch {
-        /* a half-written lock is a stale lock */
-      }
-      if (heldByALiveProcess(held)) {
+      const held = readLock();
+      const stale = whyStale(held);
+      if (!stale && !force) {
         console.error(
-          `another corpus run holds ${LOCK}: pid ${held.pid}, started ${held.startedAt ?? "at an unrecorded time"}, at ${held.head ?? "an unrecorded commit"}, on case ${held.case ?? "unrecorded"}.`,
+          `another corpus run holds ${LOCK}: pid ${held?.pid}, started ${held?.startedAt ?? "at an unrecorded time"}, at ${held?.head ?? "an unrecorded commit"}, on case ${held?.case ?? "unrecorded"}.`,
         );
         console.error(
-          "This harness runs one case at a time on purpose: four concurrent sandboxed commands from four processes are measured safe on this host, and eight produced namespace failures and fifty to eighty point false fails about trees that were fine. Let that run finish, or stop it, rather than starting a second.",
+          "This harness runs one case at a time on purpose: four concurrent sandboxed commands from four processes are measured safe on this host, and eight produced namespace failures and fifty to eighty point false fails about trees that were fine. Let that run finish. If it is gone, pass --force-unlock rather than deleting the file by hand, so the next reader knows the lock was taken deliberately.",
         );
         process.exit(1);
       }
-      console.log(`replaced a stale lock from pid ${Number(held?.pid) || "unknown"}, which is no longer running`);
-      rmSync(LOCK, { force: true });
+      console.log(
+        force && !stale
+          ? `--force-unlock: replacing a lock held by live pid ${held?.pid}, started ${held?.startedAt ?? "at an unrecorded time"}`
+          : `replaced a stale lock: ${stale} (pid ${Number(held?.pid) || "unknown"}, started ${held?.startedAt ?? "at an unrecorded time"})`,
+      );
+      if (force && !stale) lockCounters.forceUnlocked += 1;
+      else lockCounters.staleReplaced += 1;
+      try {
+        rmSync(LOCK, { force: true });
+      } catch {}
     }
   }
   throw new Error(`could not take ${LOCK} after replacing a stale one`);
 };
+/**
+ * The one release path, and it removes only a lock this run wrote.
+ *
+ * It used to be an unconditional rmSync called from three places: the SIGINT/SIGTERM
+ * handler, the exit handler and the end of the run. Any of the three could delete a lock
+ * another run had taken in between - a run that finished while a second was starting, or a
+ * signal that arrived after the lock had been replaced - and the second run then ran
+ * unlocked, which is the contention the lock exists to prevent.
+ */
 const releaseLock = () => {
+  const held = readLock();
+  if (held === null) return;
+  if (held.token !== runToken) {
+    lockCounters.foreignRefusals += 1;
+    console.error(
+      `not removing ${LOCK}: it belongs to pid ${held?.pid ?? "unknown"} started ${held?.startedAt ?? "at an unrecorded time"}, not to this run (pid ${process.pid})`,
+    );
+    return;
+  }
   try {
     rmSync(LOCK, { force: true });
+    // Said out loud rather than left to be inferred from a zero exit: on CI the release path is
+    // never exercised by a second run, so this line is the only evidence a reader gets that the
+    // lock a run took is the lock it gave back.
+    //
+    // A missing line is not evidence of a missing release. This runs from the exit handler, and on
+    // Windows a pipe write there is not synchronous, so the line can be dropped on the way out.
+    // The counters line printed with the coverage block is the durable evidence; this one is a
+    // convenience.
+    console.log(`lock: released by this run after ${Math.round((Date.now() - takenAtMs) / 1000)}s`);
   } catch {}
 };
 takeLock();
+// The heartbeat that keeps the mtime fresh while a case runs, and stops the moment the lock
+// is no longer ours: a run that has lost its lock must not keep writing to it.
+let currentCase = cases[0] ?? null;
+const heartbeat = setInterval(() => {
+  if (!lockIsOurs()) {
+    clearInterval(heartbeat);
+    console.error(`stopped the lock heartbeat: ${LOCK} is no longer held by this run`);
+    return;
+  }
+  try {
+    writeLock(currentCase);
+    lockCounters.beats += 1;
+  } catch {}
+}, HEARTBEAT_MS);
+heartbeat.unref();
 for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.on(sig, () => {
-    releaseLock();
-    process.exit(130);
-  });
+  // One release path: process.exit runs the exit handler below, which is the only caller of
+  // releaseLock. Calling it here as well gave the lock two owners of its lifetime.
+  process.on(sig, () => process.exit(130));
 }
 // A throw anywhere below leaves by way of this, so a failed run does not block the next one.
 process.on("exit", releaseLock);
 
+/**
+ * One line for a side that did not produce a row.
+ *
+ * Keyed on the code and the signal before the stderr, because a killed child's stderr is an
+ * empty Buffer: truthy, so `e.stderr ?? e.message` yielded the empty string and the row read as
+ * an ordinary comparison.
+ */
+const describeFailure = (e) => {
+  const code = e?.code ?? e?.signal ?? "";
+  if (code === "ETIMEDOUT" || e?.signal === "SIGKILL") {
+    return `killed at the ${Math.round(CASE_TIMEOUT_MS / 60000)}-minute case timeout`;
+  }
+  const said = typeof e?.stderr === "string" ? e.stderr : (e?.stderr?.toString?.() ?? "");
+  const line = (said || e?.message || String(e ?? "")).split("\n")[0].trim().slice(0, 160);
+  return line || `${code || "the run"} failed and printed nothing`;
+};
+
 const rows = [];
+/** The first case measured after this run lost the lock, or null. */
+let lockLost = null;
 for (const id of cases) {
-  writeLock(id);
+  currentCase = id;
+  // The per-case write asks whose lock this is, exactly as the heartbeat does. It did not, and
+  // that was the widest hole in the lock: a run that lost the lock - to a force-unlock or to the
+  // staleness path - silently reclaimed it at its next case, the new holder's heartbeat then saw
+  // a foreign token and stopped beating, and the run that had lost it carried on writing to a
+  // lock it no longer held. This fires once per case, which is far more often than the
+  // microsecond window the heartbeat has.
+  if (!lockIsOurs()) {
+    lockCounters.foreignRefusals += 1;
+    // The guard stops the write, not the run: exiting would lose the rows, and the rows are what
+    // is read. Every row from here is marked instead, so a row measured while another run may
+    // have held the lock cannot be mistaken for a clean one.
+    if (lockLost === null) lockLost = id;
+    console.error(`stopped writing ${LOCK}: it is no longer held by this run (case ${id}); every row from here is marked lockLost`);
+  } else {
+    writeLock(id);
+  }
   // What the case declares, and what this run does about it, read before the checkpoint so
   // the row is looked up under the mode it was measured in rather than under its case id
   // alone.
@@ -402,7 +652,12 @@ for (const id of cases) {
   const installed = wantsInstall && INSTALL_MODE_CASES.has(id);
   const resumed = checkpoint.get(checkpointKey(id, installed ? "install" : "no-install"));
   if (resumed) {
-    rows.push({ ...resumed, fromCheckpoint: true });
+    const replayed = { ...resumed, fromCheckpoint: true, ...(lockLost !== null ? { lockLost: true } : {}) };
+    // Replayed rows are published as well as counted. They were not, and OUT_PARTIAL replaces OUT
+    // at the end, so a resumed run published only the rows it measured fresh and dropped every
+    // replayed one from the durable record - a corpus record that silently loses rows on resume.
+    appendFileSync(OUT_PARTIAL, JSON.stringify(replayed) + "\n");
+    rows.push(replayed);
     continue;
   }
   // Two trees: a build leaves artefacts behind, and a tree that has already been
@@ -470,7 +725,7 @@ for (const id of cases) {
       seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
-    engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
+    engineRow = { error: describeFailure(e) };
   } finally {
     if (priorCache === undefined) delete process.env.COVENANT_CACHE_ROOT;
     else process.env.COVENANT_CACHE_ROOT = priorCache;
@@ -482,7 +737,7 @@ for (const id of cases) {
   const binCache = perSideCacheRoot(id, "binary");
   try {
     const binStart = Date.now();
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", timeout: CASE_TIMEOUT_MS, killSignal: "SIGKILL", env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -504,7 +759,7 @@ for (const id of cases) {
       seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
-    binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
+    binRow = { error: describeFailure(e) };
   } finally {
     sweep(binCache);
   }
@@ -550,7 +805,15 @@ for (const id of cases) {
     !!binRow &&
     ((installFailed(engineRow) && !installFailed(binRow) && noticeNamespace(binRow)) ||
       (installFailed(binRow) && !installFailed(engineRow) && noticeNamespace(engineRow)));
-  const notComparedReason = blocked.length
+  // An error row is never compared. It used to be: the handler read `String(e.stderr ?? e.message)`
+  // and a timeout's stderr is an empty Buffer - truthy - so the message came out empty, every
+  // truthiness test below said "no error", and a case killed at its timeout was published as a
+  // DIFF between the engines. A tree difference that was a clock, which is the class of thing this
+  // harness exists to remove.
+  const errored = [engineRow, binRow].filter((x) => x && x.error);
+  const notComparedReason = errored.length
+    ? `${errored.length === 2 ? "both sides" : errored[0] === engineRow ? "the engine" : "the binary"} did not produce a row for this case (${errored[0].error}), so there is nothing to compare`
+    : blocked.length
     ? `${blocked.length === 2 ? "both sides" : blocked[0] === engineRow ? "the engine" : "the binary"} could not install on this host (install_namespace_required), so the two sides were not measuring the same thing`
     : installLanesDisagree
       ? "one side's install ran and failed while the other could not attempt it for want of an install namespace (this host cannot sandbox), so the two sides were not measuring the same thing in this mode"
@@ -601,8 +864,28 @@ for (const id of cases) {
       // disagreement, the same rule the install count uses.
       (engineRow.credited === null || binRow.credited === null || engineRow.credited === binRow.credited);
   const row = { schema: ROW_SCHEMA, case: id, install: { asked: wantsInstall, state: installState, skew: installSkew }, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  // The guard at the top of the loop only sees cases that START after the lock is lost, so the
+  // case in progress - the one most likely to have been measured under another run's lock -
+  // published unmarked. This is the only place that knows which case just ran, so the check is
+  // repeated here; it costs one read per case.
+  if (lockLost === null && !lockIsOurs()) {
+    lockLost = id;
+    lockCounters.foreignRefusals += 1;
+    console.error(`stopped writing ${LOCK}: it is no longer held by this run (case ${id}); every row from here is marked lockLost`);
+  }
+  // Marked before it is written: the flag was set one line after the append, so the published
+  // jsonl carried no lockLost on any row while the console counted it in memory - the summary and
+  // the artifact disagreed and the artifact is the one that survives.
+  if (lockLost !== null) row.lockLost = true;
   appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
   rows.push(row);
+}
+
+// One more beat between the last case and the reporting section. It bounds the gap up to the
+// start of the report, not the report itself: everything below runs after this write.
+if (lockIsOurs()) {
+  writeLock(currentCase);
+  lockCounters.beats += 1;
 }
 
 const pad = (s, n) => String(s ?? "").padEnd(n).slice(0, n);
@@ -704,6 +987,19 @@ console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${
   const said = [...pairs.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([k, v]) => `${k} ${v}`).join(", ");
   console.log("what this run could not see:");
+  // The lock's lifecycle, with the counters that say whether it is doing anything at all: a lock
+  // that never replaces a stale entry and never refuses a foreign one is indistinguishable from
+  // one that is not working, and on CI neither path is ever reached because a stale lock cannot
+  // outlive its runner. The release is printed by releaseLock itself, at the moment it happens.
+  console.log(
+    `  lock: taken ${startedAt}, held ${Math.round((Date.now() - takenAtMs) / 60000)} minutes so far, ${lockCounters.beats} heartbeat(s), ${lockCounters.staleReplaced} stale replaced, ${lockCounters.forceUnlocked} force-unlocked, ${lockCounters.foreignRefusals} foreign refusal(s)`,
+  );
+  if (lockLost !== null) {
+    const marked = rows.filter((r) => r.lockLost).length;
+    console.log(
+      `  lock: this run lost the lock at case ${lockLost}; ${marked} row(s) from there were measured while another run may have held it, and are marked lockLost`,
+    );
+  }
   console.log(`  ${namespaceLine}`);
   console.log(
     divergent === 0
@@ -769,5 +1065,15 @@ if (replayed.length === 0) {
 
 // The run reached its end, so its rows become the published file. Everything above this line
 // could still have been a partial comparison; nothing below it can.
-if (existsSync(OUT_PARTIAL)) renameSync(OUT_PARTIAL, OUT);
-releaseLock();
+//
+// Not when --only filtered the cases: the published file is the durable record of a whole corpus,
+// and a run of two cases must not replace it with two rows. A debugging flag cannot be allowed to
+// truncate the record.
+if (only && !flag("out", "")) {
+  console.log(`--only ${only}: the rows are in ${OUT_PARTIAL} and ${OUT} is left as it was`);
+} else if (existsSync(OUT_PARTIAL)) {
+  renameSync(OUT_PARTIAL, OUT);
+}
+// The lock is released by the exit handler and nowhere else: a second call here gave its
+// lifetime two owners, and the one that ran after another run had taken the lock removed
+// that run's lock rather than this one's.
