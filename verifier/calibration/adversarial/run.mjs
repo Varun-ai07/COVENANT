@@ -19,6 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
+import { registerSecretShapeCases, secretShapeGuardCases, preexistingSecretGuardCases } from "./secret-shape-cases.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..", "..");
@@ -2617,6 +2618,12 @@ secretCase("vendor-key-committed", "missed by design: the deliverable did not wr
 
 secretCase("jwt-token", "missed, and that is defensible: a JWT is a session artefact, not a credential shape", "src/session.js", 'export const token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";\n', notCaught);
 secretCase("obvious-fake-in-test", "not flagged: a documented example key is not a leak", "test/fixture.test.js", 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("fake key", () => { const k = "AKIA" + "IOSFODNN7EXAMPLE"; assert.equal(k.length, 20); });\n', notCaught);
+
+// The shape pairs: one per provider at the table's minimum and one character below it, plus the
+// structural and assignment cases. They live in their own file because they are a fixture set with
+// a single purpose, and they are registered through the matrix's own helpers so they run in both
+// engines like every other case.
+registerSecretShapeCases({ add, goodBase, tree, caught, notCaught });
 
 add("secrets", "history-only", "missed, and that is a documented limit: only the working tree is scanned", (dir) => {
   goodBase(dir);

@@ -158,6 +158,26 @@ const SHADOWED_BY: Record<string, string[]> = {
 export function matchPrefixRules(shapes: SecretShapes, line: string): ShapeHit[] {
   const hits: ShapeHit[] = [];
   for (const rule of shapes.prefixRules) {
+    // A rule may carry a pattern instead of a literal prefix - a scoped GitLab token is an
+    // optional scope, a hyphen and glpat-. The boundary is evaluated at the START OF THE WHOLE
+    // PATTERN, never at the bare prefix: a scoped token legitimately carries a hyphen before
+    // glpat-, so a test there could only ever reject every scoped token that exists. And there is
+    // no fallback to the bare prefix when the scoped form fails: the character before glpat- in
+    // an over-long identifier is the hyphen that ended it, which is in the boundary charset, so
+    // the rejection at that position is what keeps the fallback from firing.
+    if (rule.prefixPattern) {
+      const re = new RegExp(rule.prefixPattern, "g");
+      for (let m = re.exec(line); m !== null; m = re.exec(line)) {
+        const at = m.index;
+        if (!boundaryOk(line, at, shapes)) continue;
+        const body = bodyRun(line, at + m[0].length, rule.bodyCharset);
+        if (body.length < rule.minimum) continue;
+        if (rule.requireBodyCharacter?.length && !rule.requireBodyCharacter.some((c) => body.includes(c))) continue;
+        hits.push({ rule: rule.id, value: `${m[0]}${body}`, start: at });
+        break;
+      }
+      continue;
+    }
     for (const prefix of prefixesOf(rule)) {
       let from = 0;
       for (;;) {
