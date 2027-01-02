@@ -413,37 +413,118 @@ mod tests {
     /// as a total. Both are printed by the check below and both are asserted here.
     #[test]
     fn every_emitted_code_has_a_row() {
-        let (unlisted, built) = emitted_without_row();
-        // Two-sided, and the second half is the one that matters: a scan that stops matching
-        // anything reports zero unlisted codes and passes. So the number of codes the scan can
-        // SEE is asserted too - if it drops, the gate went blind rather than the tree got
-        // cleaner, and that is a red. The floor is every code literal src/main.rs emits. It went
-        // from 12 to 16 when the four declaration refusals stopped being formatted strings and
-        // started being written where they are raised: the floor moves with the fix, so undoing
-        // the fix takes the scan blind and this reds instead of passing.
-        let seen = codes_in(&source_of("main.rs")).len();
-        assert!(
-            seen >= 16,
-            "the scan found only {seen} code literals in src/main.rs; it has gone blind rather than the tree getting cleaner"
-        );
+        let source = source_of("main.rs");
+        // Set equality, both directions, and no floor. A floor is hand-edited at exactly the
+        // moment blindness is introduced - raise it and a blinded scan passes, lower it and a
+        // code can vanish - and it says nothing about a row that claims an emitter the source no
+        // longer has. Comparing the two sets names the difference instead, so a site that goes
+        // blind fails unless its row is deleted in the same change.
+        let scanned: std::collections::BTreeSet<String> = codes_in(&source).into_iter().collect();
+        let tabled: std::collections::BTreeSet<String> = CODES
+            .iter()
+            .filter(|c| matches!(c.raised, Raised::Here("main.rs")))
+            .map(|c| c.code.to_string())
+            .collect();
+        let unlisted: Vec<&String> = scanned.difference(&tabled).collect();
+        let unraised: Vec<&String> = tabled.difference(&scanned).collect();
         assert!(
             unlisted.is_empty(),
             "these codes are emitted in src/main.rs and have no row: {}",
-            unlisted.join(", ")
+            unlisted.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
         );
-        // A site whose code is built rather than written is a site this check cannot see, so the
-        // honest number of them is zero and it is a red rather than a line: while it was a line
-        // the two sites were there, hiding four codes, and the check reported that as a count.
-        assert_eq!(
-            built, 0,
-            "{built} site(s) in src/main.rs build the code string instead of writing it; write the code where it is raised, so the scan can see it"
+        assert!(
+            unraised.is_empty(),
+            "these rows say src/main.rs raises them, and no literal in it does: {} - a blinded site passes this only if its row is deleted in the same change",
+            unraised.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        // A code assembled at run time has no literal for either set to compare, so the equality
+        // above is silent about it in both directions and this count is what covers it. A site
+        // whose code is built is a red rather than a line: while it was a line the two Box::leak
+        // sites were there, hiding four codes, and the check reported that as a count.
+        let built = built_code_sites(&source);
+        assert!(
+            built.is_empty(),
+            "{} site(s) in src/main.rs build the code string instead of writing it: {}; write the code where it is raised, so the scan can see it",
+            built.len(),
+            built.iter().map(|(line, text)| format!("line {line}: {text}")).collect::<Vec<_>>().join(" | ")
         );
         let refusals = CODES.iter().filter(|c| c.kind == Kind::Refusal).count();
         let notices_n = CODES.iter().filter(|c| c.kind == Kind::Notice).count();
         println!(
-            "codes: {refusals} refusals, {notices_n} notices, 0 gates, {} with no row, {built} site(s) where the code is built rather than written",
-            unlisted.len()
+            "codes: {refusals} refusals, {notices_n} notices, 0 gates, {} with no row, {} row(s) naming main.rs with no literal, {} site(s) where the code is built rather than written",
+            unlisted.len(),
+            unraised.len(),
+            built.len()
         );
+    }
+
+    /// Lines in `source` where a code is built at the raise site rather than written as a
+    /// literal, with their line numbers.
+    ///
+    /// One rule rather than a list of shapes: the first character after `code:` decides. A quote
+    /// is a literal the scan can see; anything else - an identifier, `format!`, `concat!`,
+    /// `String::from`, `Box::leak` - is a site that assembles the string at run time, and the
+    /// five shapes are five instances of that one fact rather than five patterns to keep in step.
+    ///
+    /// Two exclusions, and both are there because a widened matcher would otherwise count prose:
+    /// a comment line, and a `code:` that sits inside a string on its line, which is a sentence
+    /// that mentions the shape rather than a site that is one.
+    fn built_code_sites(source: &str) -> Vec<(usize, String)> {
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for (index, line) in source.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let mut from = 0usize;
+            while let Some(at) = line[from..].find("code:") {
+                let pos = from + at;
+                let boundary = pos == 0 || !ident_byte(bytes[pos - 1]);
+                let inside_a_string = line[..pos].bytes().filter(|b| *b == b'"').count() % 2 == 1;
+                let after = line[pos + "code:".len()..].trim_start();
+                if boundary && !inside_a_string && !after.starts_with('"') {
+                    found.push((index + 1, line.trim().to_string()));
+                    break; // one report per line is enough to point at it
+                }
+                from = pos + "code:".len();
+            }
+        }
+        found
+    }
+
+    /// The built-site scanner, in both directions.
+    ///
+    /// Five positives, one per shape that can build a code, each asserted to be counted - and
+    /// four negatives, each asserted not to be. A false built site is a red with no unlisted code
+    /// behind it, which is debugged as if it were one; the bwrap matcher's six strings are the
+    /// same lesson.
+    #[test]
+    fn the_built_site_scanner_sees_each_shape_and_no_prose() {
+        for line in [
+            "    refusals.push(Refusal { code: SOME_CODE, detail: String::new(), path: None, line: None });",
+            "        code: format!(\"{}_missing\", what),",
+            "        code: &format!(\"x\"),",
+            "        code: concat!(\"a\", \"b\"),",
+            "        code: String::from(\"x\"),",
+            "        code: Box::leak(\"x\".to_string().into_boxed_str()),",
+        ] {
+            assert_eq!(
+                built_code_sites(line).len(),
+                1,
+                "`{line}` builds a code at a raise site and the scanner did not count it"
+            );
+        }
+        for line in [
+            "        code: \"literal_code\",",
+            "    // the arm writes code: format!(\"{}\", x) today, and should not",
+            "/// a refusal whose `code:` field is built rather than written",
+            "    let detail = \"the refusal code: none was filed\";",
+        ] {
+            assert!(
+                built_code_sites(line).is_empty(),
+                "`{line}` is not a built raise site and the scanner counted it"
+            );
+        }
     }
 
     /// A deliberately unlisted code proves the scan fires.
