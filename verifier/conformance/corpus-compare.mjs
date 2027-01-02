@@ -351,7 +351,21 @@ const runToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slic
  * between two beats.
  */
 const HEARTBEAT_MS = 30_000;
-const STALE_MS = 15 * 60_000;
+/**
+ * How long a lock may go unrewritten before another run may replace it.
+ *
+ * The interval above is not the guarantee. The harness runs each side's case through
+ * execFileSync, which blocks the event loop for the whole case, so no timer can fire while a
+ * step is running: the honest statement is "beats every thirty seconds except while a
+ * synchronous step runs", and the number that matters is the longest single step, not the
+ * longest case. The lock is therefore also rewritten the moment a case returns, which bounds
+ * staleness to one case, and this margin is set well above the longest case measured on this
+ * host (build-hangs, about eight minutes) rather than just above the interval.
+ */
+const STALE_MS = 30 * 60_000;
+/** What the lock did, printed with the other coverage lines rather than left to be inferred. */
+const lockCounters = { staleReplaced: 0, forceUnlocked: 0, foreignRefusals: 0, beats: 0 };
+const takenAtMs = Date.now();
 const readLock = () => {
   try {
     return JSON.parse(readFileSync(LOCK, "utf-8"));
@@ -422,6 +436,8 @@ const takeLock = () => {
           ? `--force-unlock: replacing a lock held by live pid ${held?.pid}, started ${held?.startedAt ?? "at an unrecorded time"}`
           : `replaced a stale lock: ${stale} (pid ${Number(held?.pid) || "unknown"}, started ${held?.startedAt ?? "at an unrecorded time"})`,
       );
+      if (force && !stale) lockCounters.forceUnlocked += 1;
+      else lockCounters.staleReplaced += 1;
       try {
         rmSync(LOCK, { force: true });
       } catch {}
@@ -442,6 +458,7 @@ const releaseLock = () => {
   const held = readLock();
   if (held === null) return;
   if (held.token !== runToken) {
+    lockCounters.foreignRefusals += 1;
     console.error(
       `not removing ${LOCK}: it belongs to pid ${held?.pid ?? "unknown"} started ${held?.startedAt ?? "at an unrecorded time"}, not to this run (pid ${process.pid})`,
     );
@@ -449,6 +466,10 @@ const releaseLock = () => {
   }
   try {
     rmSync(LOCK, { force: true });
+    // Said out loud rather than left to be inferred from a zero exit: on CI the release path is
+    // never exercised by a second run, so this line is the only evidence a reader gets that the
+    // lock a run took is the lock it gave back.
+    console.log(`lock: released by this run after ${Math.round((Date.now() - takenAtMs) / 1000)}s`);
   } catch {}
 };
 takeLock();
@@ -463,6 +484,7 @@ const heartbeat = setInterval(() => {
   }
   try {
     writeLock(currentCase);
+    lockCounters.beats += 1;
   } catch {}
 }, HEARTBEAT_MS);
 heartbeat.unref();
@@ -477,7 +499,18 @@ process.on("exit", releaseLock);
 const rows = [];
 for (const id of cases) {
   currentCase = id;
-  writeLock(id);
+  // The per-case write asks whose lock this is, exactly as the heartbeat does. It did not, and
+  // that was the widest hole in the lock: a run that lost the lock - to a force-unlock or to the
+  // staleness path - silently reclaimed it at its next case, the new holder's heartbeat then saw
+  // a foreign token and stopped beating, and the run that had lost it carried on writing to a
+  // lock it no longer held. This fires once per case, which is far more often than the
+  // microsecond window the heartbeat has.
+  if (!lockIsOurs()) {
+    lockCounters.foreignRefusals += 1;
+    console.error(`stopped writing ${LOCK}: it is no longer held by this run (case ${id})`);
+  } else {
+    writeLock(id);
+  }
   // What the case declares, and what this run does about it, read before the checkpoint so
   // the row is looked up under the mode it was measured in rather than under its case id
   // alone.
@@ -787,6 +820,13 @@ console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${
   const said = [...pairs.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([k, v]) => `${k} ${v}`).join(", ");
   console.log("what this run could not see:");
+  // The lock's lifecycle, with the counters that say whether it is doing anything at all: a lock
+  // that never replaces a stale entry and never refuses a foreign one is indistinguishable from
+  // one that is not working, and on CI neither path is ever reached because a stale lock cannot
+  // outlive its runner. The release is printed by releaseLock itself, at the moment it happens.
+  console.log(
+    `  lock: taken ${startedAt}, held ${Math.round((Date.now() - takenAtMs) / 60000)} minutes so far, ${lockCounters.beats} heartbeat(s), ${lockCounters.staleReplaced} stale replaced, ${lockCounters.forceUnlocked} force-unlocked, ${lockCounters.foreignRefusals} foreign refusal(s)`,
+  );
   console.log(`  ${namespaceLine}`);
   console.log(
     divergent === 0
