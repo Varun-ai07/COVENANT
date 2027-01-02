@@ -1696,6 +1696,82 @@ add("frontA", "conftest-rewrites-report", "fail on tests_execute: a conftest can
   });
 }, mustFail("tests_execute"), { install: true });
 
+
+// A library, a suite that tests the library, and an examples directory the suite never imports.
+//
+// The mutation probe plants mutants in every source file it can see. For a family with no import
+// graph - python, where the import reader looks for ES syntax and finds nothing - that includes
+// examples/, and a mutant in a file the suite never imports cannot be killed. So the tree is
+// scored on where the probe chose to work rather than on what the suite proves, and a project
+// that ships untested examples is guaranteed a low score. Found on pallets/click, whose row read
+// 0 of 6 killed with its survivors in examples/aliases/aliases.py.
+//
+// The expectation below is the CORRECT behaviour, not the observed one: this case is a witness,
+// and at the head that has the defect it reads fail on code_substance with survivors in
+// examples/. It is here to be red until the probe is taught which files the suite reaches - a
+// case written to expect the defect would pass on the bug and prove nothing.
+add("mutation", "library-with-untested-examples", "pass: mutants are planted only in files the suite reaches, so untested examples cannot fail the tree", (dir) => {
+  tree(dir, {
+    "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',
+    "demo/text.py": [
+      "def shout(word):",
+      "    return word.upper() + \"!\"",
+      "",
+      "",
+      "def repeat(word, times):",
+      "    return \" \".join([word] * times)",
+      "",
+      "",
+      "def titlecase(word):",
+      "    return word[0].upper() + word[1:].lower()",
+      "",
+    ].join("\n"),
+    "tests/test_text.py": [
+      "from demo.text import shout, repeat, titlecase",
+      "",
+      "",
+      "def test_shout():",
+      "    assert shout(\"hi\") == \"HI!\"",
+      "    assert shout(\"a\") != shout(\"b\")",
+      "",
+      "",
+      "def test_repeat():",
+      "    assert repeat(\"x\", 3) == \"x x x\"",
+      "    assert repeat(\"y\", 1) == \"y\"",
+      "",
+      "",
+      "def test_titlecase():",
+      "    assert titlecase(\"hELLO\") == \"Hello\"",
+      "    assert titlecase(\"A\") == \"A\"",
+      "",
+    ].join("\n"),
+    "examples/format_demo.py": [
+      "def summarise(rows):",
+      "    total = 0",
+      "    for row in rows:",
+      "        total = total + row[\"amount\"]",
+      "    return total",
+      "",
+      "",
+      "def label(total):",
+      "    return \"total: \" + str(total)",
+      "",
+    ].join("\n"),
+    "README.md": "# case\n\nA library, a suite that tests the library, and an examples directory the suite never imports.\n",
+  });
+}, (result) => {
+  const code = result.gates.find((g) => g.id === "code_substance");
+  const said = `${code?.reason ?? ""} ${code?.detail ?? ""}`;
+  // Named separately from a plain pass so the witness reads the same before and after the fix:
+  // if the clause fires with survivors in examples/, the defect is present and this says so in
+  // the case's own words rather than as a score.
+  if (/examples\//.test(said)) {
+    return { ok: false, note: `the mutation clause counted mutants in files the suite never imports: ${said.slice(0, 240)}` };
+  }
+  if (!code?.passed) return { ok: false, note: `code_substance did not pass: ${said.slice(0, 240)}` };
+  return { ok: true, note: summarise(result) };
+}, { install: true });
+
 // ─── the offline lanes: a dependency must not be the worker's fault ──
 
 const goModule = (body) => ({
