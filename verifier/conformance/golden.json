@@ -1,6 +1,6 @@
 {
   "engine": "covenant-verifier/3.4.0",
-  "recorded_at": "2026-12-31T00:01:44.961Z",
+  "recorded_at": "2027-01-02T15:28:53.910Z",
   "note": "Recorded from the reference engine. A candidate engine must reproduce every value.",
   "cases": {
     "adv:binding/wrong-deliverable": {
@@ -505,6 +505,18 @@
         "code_substance",
         "test_substance"
       ]
+    },
+    "adv:secrets/build-output-in-the-tree": {
+      "score": 39,
+      "band": "fail",
+      "failedGates": [
+        "secrets"
+      ]
+    },
+    "adv:secrets/clean-export-drops-build-output": {
+      "score": 89,
+      "band": "pass",
+      "failedGates": []
     }
   }
 }
