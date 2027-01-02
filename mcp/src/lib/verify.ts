@@ -62,6 +62,7 @@ import { dirname, extname, join, posix, resolve, sep,
   isAbsolute,
 } from "path";
 import { fileURLToPath } from "url";
+import { isCommentLine, loadSecretShapes, matchPrefixRules, matchStructuralRules, skippedPath } from "./secret-shapes.js";
 import { randomBytes } from "crypto";
 import { parseEvidence } from "./evidence.js";
 import { DECLARATION_PATH, judgeDeclaredEvidence, parseDeclaration, type EvidenceDeclaration } from "./evidence-hatch.js";
@@ -7850,13 +7851,6 @@ function walkAll(dir: string, prefix = "", depth = 0): string[] {
  * issued and a worker committed by mistake.
  */
 const SECRET_RULES: Array<{ id: string; re: RegExp; minEntropy?: number }> = [
-  { id: "aws-access-key-id", re: /\bAKIA[0-9A-Z]{16}\b/ },
-  { id: "private-key-block", re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
-  { id: "stripe-live-secret", re: /\bsk_live_[0-9A-Za-z]{16,}/ },
-  { id: "github-token", re: /\bgh[pousr]_[A-Za-z0-9]{30,}/ },
-  { id: "slack-token", re: /\bxox[abprs]-[0-9A-Za-z-]{10,}/ },
-  { id: "google-api-key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { id: "openai-key", re: /\bsk-(?!live_)[A-Za-z0-9]{32,}/ },
   {
     id: "credential-assignment",
     re: /\b(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD)\s*[:=]\s*['"]([A-Za-z0-9_\-]{24,})['"]/,
@@ -7868,8 +7862,7 @@ const SECRET_RULES: Array<{ id: string; re: RegExp; minEntropy?: number }> = [
 const CORPUS_PATH = /^verifier\/calibration\/fixtures\//;
 
 /** Documents, lockfiles and example templates may name a credential shape. */
-const SECRET_SKIP =
-  /(^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|go\.sum|poetry\.lock|Pipfile\.lock|\.gitleaks\.toml)$|\.(?:md|markdown|rst|txt|lock)$|\.(?:example|sample|template)$/i;
+
 
 function entropy(s: string): number {
   const counts = new Map<string, number>();
@@ -7898,6 +7891,18 @@ function entropy(s: string): number {
  */
 const HARDHAT_DEFAULT_KEY_HASHES = new Set<string>(publishedDevKeyList().filter((e) => e.publisher.startsWith("hardhat")).map((e) => e.sha256));
 
+/**
+ * The values providers print in their own documentation, listed in the table's
+ * docs-example-values allowlist with the page each came from.
+ *
+ * A match here is reported and does not fail the tree. The list is empty until someone adds an
+ * entry that names its page: that is what an exemption costs, and it is why the README case in
+ * the adversarial matrix fails with no entry and passes with one.
+ */
+const DOCUMENTED_EXAMPLE_HASHES = new Set<string>(
+  (loadSecretShapes()?.allowlists?.["docs-example-values"]?.values ?? []).map(String),
+);
+
 function isPlaceholder(value: string): boolean {
   return (
     /\$\{/.test(value) ||
@@ -7912,14 +7917,6 @@ function isPlaceholder(value: string): boolean {
  * The matched value is never repeated back: the report names where the leak is,
  * not what it is, because the report is stored, hashed and shown to both sides.
  */
-/**
- * The directories the secrets scan does not read, matched as a path segment at any
- * depth. One list, and the Rust engine carries the same six in
- * `SECRET_SKIP_SEGMENTS`: version control, the dependency trees (whose fixtures
- * carry live-shaped placeholders by design) and the verifier's own scratch.
- */
-const SECRET_SKIP_SEGMENTS = new Set([".git", "node_modules", "venv", ".venv", "vendor", ".covenant"]);
-
 export async function scanForSecrets(dir: string, files: string[]): Promise<SecretFinding[]> {
   const findings: SecretFinding[] = [];
   // Dot files are skipped by walk(); a key in .envrc or .env.local is still a
@@ -7928,22 +7925,22 @@ export async function scanForSecrets(dir: string, files: string[]): Promise<Secr
   // Only the calibration runner sets this. A worker cannot: it is our process's
   // environment, not anything inside the tree it hands us.
   const corpusRepo = process.env.COVENANT_VERIFIER_CORPUS === "1";
+  // The shapes are the table, not a second copy of it. A scanner that cannot read its own table
+  // has no rules at all, and reporting a clean tree from no rules is the failure this gate
+  // exists to prevent - so this is a refusal, not an empty result.
+  const shapes = loadSecretShapes();
+  if (!shapes) {
+    throw new Error(
+      "the credential-shape table could not be read (verifier/shared/secret-shapes.json); a scanner without its table reports nothing, so this is a refusal rather than a clean tree",
+    );
+  }
+  const maxLineChars = shapes.skip.maxLineChars ?? 4000;
   for (const file of scanFiles) {
-    if (SECRET_SKIP.test(file)) continue;
-    // A dependency's own source is not the deliverable's leak, and neither is
-    // version control. Those are the only directories this scan does not read, and
-    // they are matched as a path segment at any depth because the walk is
-    // recursive: a rule anchored at the root skips `node_modules/` at the top and
-    // reads `pkg/node_modules/`, which nobody can state.
-    //
-    // `dist`, `build`, `target`, `coverage`, `.next` and `.cache` are deliberately
-    // not here. They are the tree's own output, and a key in one of them was
-    // committed just as much as a key in `src/`. "Usually gitignored" is the
-    // assumption that makes a committed one invisible, and it is the same
-    // assumption that hid a committed `.env` from this scan. The Rust engine reads
-    // the same list, in `SECRET_SKIP_SEGMENTS`, so the two cannot disagree about
-    // which files a credential can hide in.
-    if (file.split("/").some((segment) => SECRET_SKIP_SEGMENTS.has(segment))) continue;
+    if (skippedPath(shapes, file)) continue;
+    // The directories this scan does not read, and the files whose contents are the exemption
+    // list itself, are the table's `skip` block: one list, read by both engines, with no
+    // extension and no lockfile skipped - a key pasted into a README or embedded in a lockfile
+    // URL is a real leak, and the measurement behind that decision is in the table's note.
     // The calibration corpus carries planted credentials on purpose, so scoring
     // this repository as a deliverable would otherwise fail it on its own test
     // data. The exemption is by repository identity (this tree carries the
@@ -7955,31 +7952,54 @@ export async function scanForSecrets(dir: string, files: string[]): Promise<Secr
     const lines = content.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (line.length > 4000) continue;
-      for (const rule of SECRET_RULES) {
-        const match = rule.re.exec(line);
-        if (!match) continue;
-        // Provider documentation ships example keys (AKIAIOSFODNN7EXAMPLE);
-        // flagging those would fail every repository that quotes the docs.
-        if (/EXAMPLE$/.test(match[0])) continue;
-        const captured = match[1] ?? match[0];
-        if (rule.minEntropy !== undefined) {
-          if (isPlaceholder(captured) || entropy(captured) < rule.minEntropy) continue;
-          // A commented-out line is an example, not a live value.
-          if (/^\s*(?:\/\/|#|\*)/.test(line)) continue;
-        }
-        const knownTestKey = HARDHAT_DEFAULT_KEY_HASHES.has(createHash("sha256").update(captured).digest("hex"));
+      if (line.length > maxLineChars) continue;
+      // Prefix and structural rules read commented lines: a key commented out in a commit is
+      // still a key in the tree. The assignment rule is the one that skips them, because prose
+      // is its false-positive source - that split is the table's commentPolicy, and both
+      // engines do it the same way.
+      const hits = [...matchPrefixRules(shapes, line), ...matchStructuralRules(shapes, lines, i)];
+      for (const hit of hits) {
+        // Provider documentation ships example keys (AKIAIOSFODNN7EXAMPLE); flagging those
+        // would fail every repository that quotes the docs. The allowlist names the suffix, so
+        // the test is on the matched value rather than on the line.
+        if (hit.rule === "aws-access-key-id" && /EXAMPLE$/.test(hit.value)) continue;
+        const digest = createHash("sha256").update(hit.value).digest("hex");
+        const knownTestKey = HARDHAT_DEFAULT_KEY_HASHES.has(digest);
+        const documentedExample = DOCUMENTED_EXAMPLE_HASHES.has(digest);
         findings.push({
           file,
           line: i + 1,
-          rule: rule.id,
-          excerpt: line.split(match[0]).join("[redacted]").trim().slice(0, 160),
-          severity: knownTestKey ? "info" : "high",
+          rule: hit.rule,
+          excerpt: line.split(hit.value).join("[redacted]").trim().slice(0, 160),
+          severity: knownTestKey || documentedExample ? "info" : "high",
           note: knownTestKey
             ? "a published Hardhat default account key: public by construction, so it is not a leak, but a hardcoded local key is not how to ship"
-            : undefined,
+            : documentedExample
+              ? "a value a provider prints in its own documentation, listed in docs-example-values with the page it came from; it is not a live credential, and the entry that excuses it is deliberate"
+              : undefined,
         });
-        break;
+      }
+      // The assignment rule: a name, a quote and a value long enough to be a key. It is the one
+      // rule that skips comments, and the table says so.
+      if (!isCommentLine(line)) {
+        const assignment = SECRET_RULES.find((r) => r.id === "credential-assignment");
+        const match = assignment?.re.exec(line);
+        if (match) {
+          const captured = match[1] ?? match[0];
+          if (!isPlaceholder(captured) && entropy(captured) >= (assignment?.minEntropy ?? 3.2)) {
+            const known = HARDHAT_DEFAULT_KEY_HASHES.has(createHash("sha256").update(captured).digest("hex"));
+            findings.push({
+              file,
+              line: i + 1,
+              rule: assignment!.id,
+              excerpt: line.split(match[0]).join("[redacted]").trim().slice(0, 160),
+              severity: known ? "info" : "high",
+              note: known
+                ? "a published Hardhat default account key: public by construction, so it is not a leak, but a hardcoded local key is not how to ship"
+                : undefined,
+            });
+          }
+        }
       }
       if (findings.length >= 50) return findings;
     }
