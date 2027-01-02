@@ -10,8 +10,8 @@
 // The assertion is two-sided on purpose. "Something is marked" passes on a regression that marks
 // every row, so the first row - written before the lock was taken - must be unmarked, and a row
 // after it must be marked.
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +25,40 @@ const PARTIAL = `${OUT}.partial`;
 // Three cases: the first is slow enough that its row lands before the injection, so the run has
 // a clean row to protect and at least one later row to mark.
 const CASES = "assert-nothing-at-volume,empty-directory,single-file";
+
+// The publication refusals, asserted rather than read. A guard exercised only by hand is a guard
+// with no test, and the symlink case is the one that truncated the durable record when it was run
+// by hand - so it is the one that must be here.
+const harnessRefuses = (args, expected) => {
+  const run = spawnSync(process.execPath, [join(here, "corpus-compare.mjs"), ...args], { encoding: "utf-8" });
+  const said = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+  if (run.status === 0) return `accepted ${args.join(" ")}; it should have refused`;
+  if (!said.includes(expected)) return `refused ${args.join(" ")} for the wrong reason: ${said.split("\n").find((l) => l.includes("Error")) ?? said.slice(0, 200)}`;
+  return null;
+};
+
+const linkDir = join(WORK, "..", "corpus-symlink");
+rmSync(linkDir, { force: true });
+try {
+  symlinkSync(WORK, linkDir, "dir");
+} catch {}
+const refusals = [
+  [["--out", join(WORK, "corpus-compare.jsonl")], "is a file this harness owns"],
+  [["--out", join(WORK, ".lock")], "is a file this harness owns"],
+  [["--out", join(linkDir, "corpus-compare.jsonl")], "is a file this harness owns"],
+  [["--out", join(WORK, "no-such-directory", "rows.jsonl")], "ENOENT"],
+];
+for (const [args, expected] of refusals) {
+  const wrong = harnessRefuses(args, expected);
+  if (wrong) {
+    console.error(`FAIL: ${wrong}`);
+    try {
+      rmSync(LOCK, { force: true });
+    } catch {}
+    process.exit(1);
+  }
+}
+console.log(`ok: ${refusals.length} publication targets refused - the durable record, the lock, a symlink to the record, and a directory that does not exist`);
 
 rmSync(LOCK, { force: true });
 // A stale file from a previous run would be read as this run's published rows.
