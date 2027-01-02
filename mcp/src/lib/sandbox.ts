@@ -35,24 +35,80 @@ export interface SandboxResult {
   namespaced: boolean;
   /** what the child wrote to the evidence pipe (fd 3), when one was opened */
   evidence?: string;
+  /**
+   * true when a run that was meant to be namespaced failed because bubblewrap could
+   * not start, rather than because the command did.
+   *
+   * This is a fact about the host, so it must not reach a score: eight concurrent
+   * sandboxes exhaust a namespace limit and bwrap says so in words that read like a
+   * disk error, and a row that scored that would be a false fail about the tree. Set
+   * only when bwrap failed twice - once in the step, once in a re-probe - so a tree
+   * that prints a bwrap-prefixed line on a healthy host cannot file it.
+   */
+  sandboxFailed?: boolean;
 }
 
 let bwrapProbe: boolean | null = null;
 
-/** Is bubblewrap usable here? Probed once, then cached. */
-export function sandboxAvailable(): boolean {
-  if (bwrapProbe !== null) return bwrapProbe;
+/**
+ * Re-probes left in this scoring run.
+ *
+ * A cached "bubblewrap works here" is a fact about the host at one moment, and the host
+ * changes under a run: the namespace limit is a threshold, so the same build scores
+ * green at four concurrent sandboxes and files namespace failures at eight. The cache
+ * is what turns that into a whole run of false fails, so a step that fails with bwrap's
+ * own words asks again. Once per run, not once per step: a host that is genuinely out
+ * of slots would otherwise pay a five-second probe on every command of every case.
+ */
+let reprobesLeft = 1;
+
+/** Start a scoring run. The re-probe budget belongs to the run, not to the process. */
+export function beginSandboxRun(): void {
+  reprobesLeft = 1;
+}
+
+/** Probe bubblewrap without touching the cache. */
+function probeBwrap(): boolean {
   try {
     const probe = spawnSync(
       "bwrap",
       ["--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--", "/bin/true"],
       { timeout: 5000, stdio: "pipe" }
     );
-    bwrapProbe = probe.status === 0;
+    return probe.status === 0;
   } catch {
-    bwrapProbe = false;
+    return false;
   }
+}
+
+/** Is bubblewrap usable here? Probed once, then cached. */
+export function sandboxAvailable(): boolean {
+  if (bwrapProbe !== null) return bwrapProbe;
+  bwrapProbe = probeBwrap();
   return bwrapProbe;
+}
+
+/**
+ * Did this step fail because the sandbox could not start, rather than because the
+ * command did?
+ *
+ * Three conditions, and each one is doing work. The run had to be meant for a
+ * namespace, or there is no sandbox to blame. The child had to exit non-zero, or
+ * nothing failed. And bwrap had to say so itself, in the prefix it prints when it
+ * cannot set up: a command that fails for its own reasons does not begin that way.
+ *
+ * Then the re-probe decides. A passing re-probe means the sandbox works now, so the
+ * failure is the command's and is scored as it always was; a failing re-probe means
+ * the host is the cause. The re-probe is deliberately not cached: the run stays
+ * namespaced, so the next step is attempted in the same sandbox and files the same
+ * condition, instead of quietly running the deliverable's code unsandboxed.
+ */
+function sandboxFailure(stderr: string, exitCode: number | null, namespaced: boolean): boolean {
+  if (!namespaced || exitCode === null || exitCode === 0) return false;
+  if (!stderr.startsWith("bwrap: ")) return false;
+  if (reprobesLeft <= 0) return true;
+  reprobesLeft -= 1;
+  return !probeBwrap();
 }
 
 /**
@@ -232,6 +288,7 @@ export async function runIsolatedAsync(
       });
     });
 
+    const sandboxFailed = sandboxFailure(stderr, child.exitCode, namespaced);
     return {
       ok: !timedOut && !outputLimit && child.exitCode === 0,
       exitCode: child.exitCode,
@@ -241,6 +298,7 @@ export async function runIsolatedAsync(
       timedOut,
       outputLimit,
       namespaced,
+      ...(sandboxFailed ? { sandboxFailed: true } : {}),
     } as SandboxResult;
   } finally {
     try {
@@ -392,6 +450,7 @@ function toResult(
   const outputLimit = code === "ENOBUFS";
   const timedOut =
     (code === "ETIMEDOUT" || proc.signal === "SIGKILL") && !outputLimit;
+  const sandboxFailed = sandboxFailure(stderr, proc.status, namespaced);
   return {
     ok: proc.status === 0,
     stdout,
@@ -402,6 +461,7 @@ function toResult(
     outputLimit,
     networkIsolated,
     namespaced,
+    ...(sandboxFailed ? { sandboxFailed: true } : {}),
   };
 }
 

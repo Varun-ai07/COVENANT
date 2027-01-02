@@ -56,6 +56,7 @@ sentence in `refusals`:
 | code | when |
 | --- | --- |
 | `sandbox_home_unavailable` | the temp root, a sandbox home, its log files, an evidence directory or a compile check's sandbox could not be created on this host; the sentence names the path |
+| `sandbox_unavailable` | the host could not start a sandbox at all: a namespaced step failed with bwrap's own error and a re-probe agreed, so nothing the tree did was measured; a namespace limit is a threshold, so this is the verifier's condition and never a verdict about the tree |
 | `evidence_pipe_unavailable` | the verifier could not open the pipe its reporter writes on; the suite is not run at all rather than run a second time without evidence |
 | `dependency_install_failed` | a planned install step ran and failed; the gates after it ran against a plan whose dependencies are incomplete, and `metrics.install_truncated` names the step |
 | `dependency_spec_rejected` | the tree declared a dependency that is not a bare package name - a path, a VCS URL or a direct archive reference - so it was refused before anything ran; a step that then failed for want of it is not filed separately, because that failure is this one wearing a different coat |

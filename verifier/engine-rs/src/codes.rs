@@ -116,6 +116,10 @@ pub const CODES: &[Code] = &[
     Code { code: "vendored_runner", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "install_namespace_required", kind: Kind::Notice, raised: Raised::Here("main.rs"), documented_in: &["conformance/README.md"] },
     Code { code: "sandbox_home_unavailable", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    // A namespace limit is a threshold, so at enough concurrency bwrap cannot start and
+    // every step after it fails the same way. Keyed on the bwrap prefix only after a
+    // re-probe agrees, so a tree that prints the prefix on a healthy host buys nothing.
+    Code { code: "sandbox_unavailable", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "dependency_install_failed", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "dependency_spec_rejected", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "protocol_not_supported", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },

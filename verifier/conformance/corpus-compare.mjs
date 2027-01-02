@@ -628,6 +628,18 @@ console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${
       ? "  plans: every row's two plans chose the same family"
       : `  plans: classified ${divergent} of ${rows.length} trees differently (${said}) - the scores agree, the plans do not`,
   );
+  // A host that cannot start a sandbox is a threshold, not a constant: the same build scores
+  // green at four concurrent sandboxes and files namespace failures at eight. A row carrying
+  // the code was not scored, and a green over it says nothing about the tree - so the count is
+  // printed beside the other things this run could not see, zero included.
+  const sandboxRows = rows.filter((r) =>
+    [...(r.engine?.refusals ?? []), ...(r.binary?.refusals ?? [])].some((x) => (x?.code ?? x) === "sandbox_unavailable"),
+  ).length;
+  console.log(
+    sandboxRows === 0
+      ? "  sandbox: no row met a host that could not start a sandbox"
+      : `  sandbox: ${sandboxRows} of ${rows.length} rows carried sandbox_unavailable on at least one side - those rows were not scored, so a green over them is not a verdict about the tree`,
+  );
 }
 // Said once, where a reader of the summary sees it: this runner cannot sandbox, so every
 // install-dependent row here is a comparison that could not be made. The count is the number
