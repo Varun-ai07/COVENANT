@@ -27,6 +27,9 @@ const PARTIAL = `${OUT}.partial`;
 const CASES = "assert-nothing-at-volume,empty-directory,single-file";
 
 rmSync(LOCK, { force: true });
+// A stale file from a previous run would be read as this run's published rows.
+rmSync(OUT, { force: true });
+rmSync(PARTIAL, { force: true });
 
 // --out gives the run a published file of its own. The run is filtered, and a filtered run is
 // refused the durable record by design - so without --out this test could only read the partial
