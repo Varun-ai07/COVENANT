@@ -14,7 +14,7 @@
  *   node verifier/calibration/adversarial/run.mjs --json
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -3442,15 +3442,22 @@ for (const c of selected) {
     let binary = null;
     if (!engineOnly) {
       const out = join(WORK, `${c.id}.binary.json`);
+      rmSync(out, { force: true });
+      // spawnSync, not execFileSync: the binary exits non-zero when its own verdict is fail,
+      // and execFileSync throws on that - which read as "the binary did not run" for every
+      // case that failed, and turned seventeen agreements into seventeen disagreements. The
+      // document is the result; the exit status only says whether there is one.
+      const run = spawnSync(
+        BIN,
+        ["conformance", "--case", `adversarial/${c.id}`, "--tree", dir, "--out", out, ...(c.opts?.install ? ["--install"] : [])],
+        { encoding: "utf-8", timeout: 600_000, killSignal: "SIGKILL" },
+      );
       try {
-        execFileSync(
-          BIN,
-          ["conformance", "--case", `adversarial/${c.id}`, "--tree", dir, "--out", out, ...(c.opts?.install ? ["--install"] : [])],
-          { stdio: "pipe", timeout: 600_000, killSignal: "SIGKILL" },
-        );
         binary = JSON.parse(readFileSync(out, "utf-8"));
-      } catch (err) {
-        binary = { failedToRun: String(err.message).slice(0, 400) };
+      } catch {
+        binary = {
+          failedToRun: `no readable document (exit ${run.status ?? "none"}${run.signal ? `, ${run.signal}` : ""}): ${String(run.stderr ?? "").trim().slice(0, 300)}`,
+        };
       }
     }
     // The reading and the case's own words are separate fields, and they are separate
