@@ -2,8 +2,8 @@
 node_modules/
 # A symlink of that name is not matched by the trailing-slash rule, so a local install
 # linked into place can be staged by `git add -A` and committed - which put one in the
-# tree at d6e958b, where every job that installs died on npm's ENOTDIR before it ran a
-# test. Both forms are listed so a workaround made for one machine cannot leave this one.
+# tree twice on 2 Jan, where every job that installs died on npm's ENOTDIR before it ran
+# a test. Both forms are listed so a workaround made for one machine cannot leave this one.
 node_modules
 
 # Environment files
