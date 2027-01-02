@@ -958,7 +958,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       deliverableHash,
       commands: [],
       secretFindings: [],
-      inconclusiveReason: "bubblewrap is not available, so no deliverable code was executed",
+      // The same code and the same sentence the binary files for this condition: `same` compares
+      // the reason, and an engine reason of "" against the binary's "sandbox" is a DIFF on every
+      // row of a host with no bubblewrap.
+      refusalCode: "sandbox",
+      refusals: [
+        {
+          code: "sandbox",
+          detail: "bubblewrap is not available on this host, so nothing was executed",
+        },
+      ],
+      inconclusiveReason: "bubblewrap is not available on this host, so nothing was executed",
       timestamp: Date.now(),
     };
   }
@@ -1393,6 +1403,16 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       buildExitCode = run.exitCode ?? null;
       commands.push(commandEvidence("build", plan.build, run));
       const exited = run.ok && !run.timedOut;
+      // The host's own failure is named before anything reads the exit status, as the
+      // install, declaration, suite and plan lanes already do. It was not: the binary
+      // refuses this step on a namespace failure - note_home_failure runs at the build arm -
+      // and the engine scored the same step as a failed build, so a saturated host produced
+      // a DIFF neither tree could explain. The gate is left unevaluated rather than failed:
+      // a build that never started is not a build that failed.
+      const buildHostFailed = fileSandboxFailure(
+        run,
+        `running the build (\`${plan.build.cmd} ${plan.build.args.join(" ")}\`)`
+      );
       // An exit code proves a process ran, not that anything was built. A build
       // counts when it changed the tree, or when it ran a compiler or type checker
       // (which may write nothing: `node --check` compiles in memory). A script
@@ -1405,31 +1425,45 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       // `if (build.passed)` could only downgrade it. Both halves then failed the
       // same trees, so deleting either one left the other still failing them, and a
       // mutation could take out half the guard with the corpus none the wiser.
-      const proof = await proveCompiled(dir, plan, beforeBuild);
-      const passed = exited && proof.proven;
+      const proof = buildHostFailed ? null : await proveCompiled(dir, plan, beforeBuild);
+      const passed = proof !== null && exited && proof.proven;
       // What a failed build's output is evidence of, recorded beside the exit code:
       // rust-broken-build reads the same gates whether rustc rejected the source or
       // the build died on a read-only CARGO_HOME. A build that passed carries none,
       // because there is nothing to discriminate.
       // A pass says "none" because there is nothing to classify; a failure carries what
       // it was. Written as one value so a failure cannot be recorded as a pass.
-      const buildOutcome: { passed: true } | { passed: false; diagnostic: BuildDiagnostic } = passed
-        ? { passed: true }
-        : { passed: false, diagnostic: buildDiagnostic(buildOutput) };
-      metrics.build_diagnostic = buildOutcome.passed ? "none" : buildOutcome.diagnostic;
-      build = {
+      const buildOutcome: { passed: true } | { passed: false; diagnostic: BuildDiagnostic } | null = buildHostFailed
+        ? null
+        : passed
+          ? { passed: true }
+          : { passed: false, diagnostic: buildDiagnostic(buildOutput) };
+      if (buildOutcome !== null) {
+        metrics.build_diagnostic = buildOutcome.passed ? "none" : buildOutcome.diagnostic;
+      }
+      build = buildHostFailed
+        ? {
+            id: "build",
+            evaluated: false,
+            passed: false,
+            weight: GATE_WEIGHTS.build,
+            detail: "the sandbox could not start on this host, so the build did not run",
+            reason:
+              "sandbox_unavailable: the host could not start a sandbox, which is the verifier's condition rather than the tree's",
+          }
+        : {
         id: "build",
         passed,
         weight: GATE_WEIGHTS.build,
-        detail: `${plan.build.cmd} ${plan.build.args.join(" ")} -> exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}${run.outputLimit ? " (output limit exceeded)" : ""}; ${proof.detail}`,
+        detail: `${plan.build.cmd} ${plan.build.args.join(" ")} -> exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}${run.outputLimit ? " (output limit exceeded)" : ""}; ${proof!.detail}`,
         reason: passed
           ? undefined
           : !exited
             ? run.outputLimit
               ? "the build printed more than the 16MB output limit and was killed"
               : firstFailure(buildOutput) || "the build did not exit 0"
-            : proof.reason,
-      };
+            : proof!.reason,
+          };
     } else {
       // A tree with nothing to build still fails the build gate, and a failed gate
       // carries what the failure was. Leaving the field unset let the comparison read it
@@ -2170,7 +2204,19 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // contained. The gate is built from a static scan of the source plus a count from the
   // test step, and a count from a process that never produced a build is not evidence -
   // it also made the answer depend on which compiler printed the output.
-  if (!build.passed) {
+  // A build that did not RUN is not a build that failed. When the host could not start the
+  // sandbox the build gate is unevaluated, and downgrading assertions on it would file a false
+  // claim about the tree ("nothing under test was built") for a fact about the host. The gate is
+  // marked unevaluated with a sentence that says which happened; the binary does the same with
+  // the same words, so the row reads the same on both sides.
+  if (build.evaluated === false) {
+    for (const g of gates) {
+      if (g.id === "assertions") {
+        g.evaluated = false;
+        g.detail = `${g.detail}; the build did not run on this host, so assertions are not credited`;
+      }
+    }
+  } else if (!build.passed) {
     for (const g of gates) {
       if (g.id === "assertions" && g.passed) {
         g.passed = false;

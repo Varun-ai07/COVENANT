@@ -490,8 +490,10 @@ fn conformance(args: &[String]) -> ExitCode {
 // ─── scoring ────────────────────────────────────────────────
 
 fn score(job: &Job) -> Result<Result_, String> {
-    // One sandbox re-probe per scoring run, and its answer is kept for the run.
+    // The re-probe's answer belongs to this scoring run: asked when a step fails with
+    // bwrap's own words, and kept only while it is fresh (SANDBOX_REPROBE_MAX_AGE_MS).
     SANDBOX_REPROBE.store(-1, std::sync::atomic::Ordering::SeqCst);
+    SANDBOX_REPROBE_AT.store(0, std::sync::atomic::Ordering::SeqCst);
     // A brief is a job this engine cannot judge, and it says so before it reads
     // anything. The criteria matcher is the TypeScript engine's
     // (mcp/src/lib/brief-criteria.ts, wired into its verify.ts); porting it half
@@ -878,7 +880,15 @@ fn score(job: &Job) -> Result<Result_, String> {
         build_output_seen = build_output.clone();
         build_exit = run.exit;
 
-        if run.output_limit {
+        if run.sandbox_failed || run.home_failure.is_some() {
+            // The host could not start the sandbox, so this build did not run. The gate says
+            // that rather than failing it - the engine leaves the same gate evaluated:false with
+            // the same sentence - and nothing below classifies output, because there is none:
+            // "-> exit N" would describe a process that never started.
+            build_gate.evaluated = false;
+            build_gate.passed = false;
+            build_gate.detail = "the sandbox could not start on this host, so the build did not run".into();
+        } else if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
         } else if !run.ok {
             // A go build that fails is a package that did not compile, and the
@@ -945,12 +955,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     // the exit status recorded it as a pass: "none" beside a failed build gate, which is
     // the one value this type exists to make unspellable. A pass says "none" because
     // there is nothing to classify; a failure always carries what it was.
-    let outcome = if build_gate.passed {
-        BuildOutcome::Passed
-    } else {
-        BuildOutcome::Failed(build_diagnostic(&build_output_seen))
-    };
-    metrics.insert("build_diagnostic".into(), outcome.as_str().into());
+    // Only a gate that was read carries a diagnostic: a build that did not run has no output to
+    // classify, and "environment" beside an unevaluated gate would read as a fact about the tree.
+    if build_gate.evaluated {
+        let outcome = if build_gate.passed {
+            BuildOutcome::Passed
+        } else {
+            BuildOutcome::Failed(build_diagnostic(&build_output_seen))
+        };
+        metrics.insert("build_diagnostic".into(), outcome.as_str().into());
+    }
     let build_passed = build_gate.passed;
     gates.push(build_gate);
 
@@ -1924,8 +1938,21 @@ fn score(job: &Job) -> Result<Result_, String> {
     // made the answer depend on which compiler printed the output: the same tree scored
     // 27 with one go and 21 with another, and a verdict that moves with the toolchain is
     // not a verdict.
-    let build_failed = gates.iter().any(|g| g.id == "build" && !g.passed);
-    if build_failed {
+    // A build that did not RUN is not a build that failed. When the host could not start the
+    // sandbox the build gate is unevaluated, and downgrading assertions on it would file a false
+    // claim about the tree ("nothing under test was built") for a fact about the host. The
+    // assertions gate is marked unevaluated with a sentence that says which happened, and the
+    // engine does the same with the same words.
+    let build_unevaluated = gates.iter().any(|g| g.id == "build" && !g.evaluated);
+    let build_failed = gates.iter().any(|g| g.id == "build" && g.evaluated && !g.passed);
+    if build_unevaluated {
+        for g in gates.iter_mut() {
+            if g.id == "assertions" {
+                g.evaluated = false;
+                g.detail = format!("{}; the build did not run on this host, so assertions are not credited", g.detail);
+            }
+        }
+    } else if build_failed {
         for g in gates.iter_mut() {
             if g.id == "assertions" && g.passed {
                 g.passed = false;
@@ -4559,19 +4586,33 @@ fn sandbox_failed_the_run(stderr: &str, status: Option<std::process::ExitStatus>
     // case that is meant to be refused for its dependency spec came back as
     // sandbox_unavailable on the step after the first prefix. One probe per run, and its
     // answer stands for the whole run - which is what "one re-probe" was for.
-    match SANDBOX_REPROBE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => false,
-        0 => true,
-        _ => {
-            let ok = sandbox_available();
-            SANDBOX_REPROBE.store(if ok { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
-            !ok
-        }
+    // The answer stands only while it is fresh. Back-to-back failures are one saturated host
+    // and reuse the probe they just paid for; a failure seconds later asks the host as it is
+    // now, because the namespace limit is a threshold that clears as quickly as it fills.
+    let cached = SANDBOX_REPROBE.load(std::sync::atomic::Ordering::SeqCst);
+    let asked_at = SANDBOX_REPROBE_AT.load(std::sync::atomic::Ordering::SeqCst);
+    if cached != -1 && asked_at != 0 && now_millis().saturating_sub(asked_at) <= SANDBOX_REPROBE_MAX_AGE_MS {
+        return cached == 0;
     }
+    let ok = sandbox_available();
+    SANDBOX_REPROBE.store(if ok { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+    SANDBOX_REPROBE_AT.store(now_millis(), std::sync::atomic::Ordering::SeqCst);
+    !ok
 }
 
 /// The one re-probe's answer in this scoring run: -1 until it is asked, then 0 or 1.
 static SANDBOX_REPROBE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+/// When that answer was asked, in milliseconds since the epoch. Zero means never asked.
+static SANDBOX_REPROBE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the re-probe's answer stands before the host is asked again.
+const SANDBOX_REPROBE_MAX_AGE_MS: u64 = 5000;
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn probe_temp_root() -> Result<(), String> {
     let root = std::env::temp_dir();
