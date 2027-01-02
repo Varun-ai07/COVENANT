@@ -38,8 +38,23 @@ pub enum Raised {
     Elsewhere(&'static str),
 }
 
+/// What a code is for, recorded rather than inferred.
+///
+/// The table covers every code a reader can meet in a row, notices included: a notice that
+/// appears in an artifact and is absent from the table is an unexplained string, which is the
+/// harm. Recording the kind is what stops that from being a quiet widening of the table's
+/// remit - the line the check prints says the composition rather than a mixed total.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A code a run files when it declines to judge, or a gate-level finding.
+    Refusal,
+    /// A code a run attaches without declining: the run still says what it found.
+    Notice,
+}
+
 pub struct Code {
     pub code: &'static str,
+    pub kind: Kind,
     pub raised: Raised,
     /// The docs in the tree that name it, so the row records the promise as well
     /// as the emitter.
@@ -50,77 +65,86 @@ pub const CODES: &[Code] = &[
     // ── scoring: the three answers to "can this tree be judged?" ──
     Code {
         code: "brief_not_supported",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     Code {
         code: "ecosystem_not_supported",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md"],
     },
     Code {
         code: "ecosystem_toolchain_missing",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     Code {
         code: "tree_command_during_fetch",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     Code {
         code: "ecosystem_toolchain_too_old",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     Code {
         code: "ecosystem_native_build_needs_network",
+        kind: Kind::Refusal,
         raised: Raised::Elsewhere("mcp/src/lib/verify.ts"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     Code {
         code: "no_execution_quick",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &[],
     },
     // ── the deliverable could not be fetched, so nothing was judged ──
-    Code { code: "repo_url_invalid", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "commit_invalid", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "commit_not_found", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "repo_unreachable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "repo_url_invalid", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "commit_invalid", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "commit_not_found", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "repo_unreachable", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     // ── the tree is not one this verifier may run ──
-    Code { code: "sandbox", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "vendored_tree", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "vendored_runner", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "install_namespace_required", raised: Raised::Here("main.rs"), documented_in: &["conformance/README.md"] },
-    Code { code: "sandbox_home_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "dependency_install_failed", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "dependency_spec_rejected", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "protocol_not_supported", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "test_collection_failed", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "test_command_refused", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "sandbox", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "vendored_tree", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "vendored_runner", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "install_namespace_required", kind: Kind::Notice, raised: Raised::Here("main.rs"), documented_in: &["conformance/README.md"] },
+    Code { code: "sandbox_home_unavailable", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "dependency_install_failed", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "dependency_spec_rejected", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "protocol_not_supported", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "test_collection_failed", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "test_command_refused", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     // Emitted with no row until the scan that looks the other way was written. All three are
     // correct in kind: two are refusals, one is a notice, and none was a decision left open -
     // only a row nobody had added.
-    Code { code: "runner_reporter_unavailable", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "public_surface_absent", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "published_development_key", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "evidence_pipe_unavailable", raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "toolchain_integrity", raised: Raised::Here("main.rs"), documented_in: &[] },
-    Code { code: "public_surface_not_measured", raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "runner_reporter_unavailable", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "public_surface_absent", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "published_development_key", kind: Kind::Notice, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "evidence_pipe_unavailable", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "toolchain_integrity", kind: Kind::Notice, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "public_surface_not_measured", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
     Code {
         code: "control_mutant_killed",
+        kind: Kind::Refusal,
         raised: Raised::Here("main.rs"),
         documented_in: &["engine-rs/README.md", "conformance/README.md"],
     },
     // ── binding: a record that is wrong, and a record this binary cannot finish ──
-    Code { code: "not_a_covenant_attestation", raised: Raised::Here("binding.rs"), documented_in: &[] },
-    Code { code: "no_repository_url", raised: Raised::Here("binding.rs"), documented_in: &[] },
-    Code { code: "expectation_required", raised: Raised::Here("binding.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "tree_id_unverified", raised: Raised::Here("binding.rs"), documented_in: &["engine-rs/README.md"] },
-    Code { code: "tree_id_mismatch", raised: Raised::Here("binding.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "not_a_covenant_attestation", kind: Kind::Refusal, raised: Raised::Here("binding.rs"), documented_in: &[] },
+    Code { code: "no_repository_url", kind: Kind::Refusal, raised: Raised::Here("binding.rs"), documented_in: &[] },
+    Code { code: "expectation_required", kind: Kind::Refusal, raised: Raised::Here("binding.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "tree_id_unverified", kind: Kind::Refusal, raised: Raised::Here("binding.rs"), documented_in: &["engine-rs/README.md"] },
+    Code { code: "tree_id_mismatch", kind: Kind::Refusal, raised: Raised::Here("binding.rs"), documented_in: &["engine-rs/README.md"] },
     Code {
         code: "signer_recovery_not_supported",
+        kind: Kind::Refusal,
         raised: Raised::Here("binding.rs"),
         documented_in: &["engine-rs/README.md"],
     },
@@ -394,7 +418,12 @@ mod tests {
         // Not asserted to be zero: the count is the honest floor of what a scan cannot see.
         // It is printed so a reader of the test output knows how much of the vocabulary the
         // check actually covers.
-        println!("codes: {} rows in the table, {} emitted codes with no row, {built} site(s) where the code is built rather than written", CODES.len(), unlisted.len());
+        let refusals = CODES.iter().filter(|c| c.kind == Kind::Refusal).count();
+        let notices_n = CODES.iter().filter(|c| c.kind == Kind::Notice).count();
+        println!(
+            "codes: {refusals} refusals, {notices_n} notices, 0 gates, {} with no row, {built} site(s) where the code is built rather than written",
+            unlisted.len()
+        );
     }
 
     /// A deliberately unlisted code proves the scan fires.
