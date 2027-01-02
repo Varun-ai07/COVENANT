@@ -352,6 +352,17 @@ const runToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slic
  */
 const HEARTBEAT_MS = 30_000;
 /**
+ * The longest a single case may run before the harness kills it.
+ *
+ * This is what makes the staleness bound enforced rather than observed. execFileSync blocks the
+ * event loop, so no heartbeat can fire while a case runs; without a timeout the case could hold a
+ * lock whose mtime ages past STALE_MS while the holder is alive and behaving as designed, and a
+ * second run would rightly declare it stale. The timeout below bounds the blocking, and STALE_MS
+ * is set above it plus a margin, so a live run can no longer be replaced however long a step runs.
+ * Twenty minutes is well above the longest case measured here (build-hangs, about eight).
+ */
+const CASE_TIMEOUT_MS = 20 * 60_000;
+/**
  * How long a lock may go unrewritten before another run may replace it.
  *
  * The interval above is not the guarantee. The harness runs each side's case through
@@ -362,7 +373,7 @@ const HEARTBEAT_MS = 30_000;
  * staleness to one case, and this margin is set well above the longest case measured on this
  * host (build-hangs, about eight minutes) rather than just above the interval.
  */
-const STALE_MS = 30 * 60_000;
+const STALE_MS = CASE_TIMEOUT_MS + 10 * 60_000;
 /** What the lock did, printed with the other coverage lines rather than left to be inferred. */
 const lockCounters = { staleReplaced: 0, forceUnlocked: 0, foreignRefusals: 0, beats: 0 };
 const takenAtMs = Date.now();
@@ -399,7 +410,10 @@ const whyStale = (held) => {
     return "it disappeared while it was being read";
   }
   if (!Number.isFinite(age) || age > STALE_MS) {
-    return `its heartbeat is ${Math.round(age / 60000)} minutes old, and a live run rewrites it every ${HEARTBEAT_MS / 1000} seconds`;
+    // Not "a live run rewrites it every 30 seconds": that was true only between cases. What is
+    // true is that a live run rewrites it every 30 seconds except while a case is running, and a
+    // case cannot run longer than CASE_TIMEOUT_MS - which is why the bound holds.
+    return `its heartbeat is ${Math.round(age / 60000)} minutes old, and a live run rewrites it every ${HEARTBEAT_MS / 1000} seconds except while a case runs, for at most ${Math.round(CASE_TIMEOUT_MS / 60000)} minutes`;
   }
   const pid = Number(held?.pid);
   if (!Number.isInteger(pid) || pid <= 0) return "it records no usable pid";
@@ -469,6 +483,11 @@ const releaseLock = () => {
     // Said out loud rather than left to be inferred from a zero exit: on CI the release path is
     // never exercised by a second run, so this line is the only evidence a reader gets that the
     // lock a run took is the lock it gave back.
+    //
+    // A missing line is not evidence of a missing release. This runs from the exit handler, and on
+    // Windows a pipe write there is not synchronous, so the line can be dropped on the way out.
+    // The counters line printed with the coverage block is the durable evidence; this one is a
+    // convenience.
     console.log(`lock: released by this run after ${Math.round((Date.now() - takenAtMs) / 1000)}s`);
   } catch {}
 };
@@ -497,6 +516,8 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 process.on("exit", releaseLock);
 
 const rows = [];
+/** The first case measured after this run lost the lock, or null. */
+let lockLost = null;
 for (const id of cases) {
   currentCase = id;
   // The per-case write asks whose lock this is, exactly as the heartbeat does. It did not, and
@@ -507,7 +528,11 @@ for (const id of cases) {
   // microsecond window the heartbeat has.
   if (!lockIsOurs()) {
     lockCounters.foreignRefusals += 1;
-    console.error(`stopped writing ${LOCK}: it is no longer held by this run (case ${id})`);
+    // The guard stops the write, not the run: exiting would lose the rows, and the rows are what
+    // is read. Every row from here is marked instead, so a row measured while another run may
+    // have held the lock cannot be mistaken for a clean one.
+    if (lockLost === null) lockLost = id;
+    console.error(`stopped writing ${LOCK}: it is no longer held by this run (case ${id}); every row from here is marked lockLost`);
   } else {
     writeLock(id);
   }
@@ -518,7 +543,7 @@ for (const id of cases) {
   const installed = wantsInstall && INSTALL_MODE_CASES.has(id);
   const resumed = checkpoint.get(checkpointKey(id, installed ? "install" : "no-install"));
   if (resumed) {
-    rows.push({ ...resumed, fromCheckpoint: true });
+    rows.push({ ...resumed, fromCheckpoint: true, ...(lockLost !== null ? { lockLost: true } : {}) });
     continue;
   }
   // Two trees: a build leaves artefacts behind, and a tree that has already been
@@ -598,7 +623,7 @@ for (const id of cases) {
   const binCache = perSideCacheRoot(id, "binary");
   try {
     const binStart = Date.now();
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", timeout: CASE_TIMEOUT_MS, env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -718,7 +743,16 @@ for (const id of cases) {
       (engineRow.credited === null || binRow.credited === null || engineRow.credited === binRow.credited);
   const row = { schema: ROW_SCHEMA, case: id, install: { asked: wantsInstall, state: installState, skew: installSkew }, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
   appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
+  if (lockLost !== null) row.lockLost = true;
   rows.push(row);
+}
+
+// One more beat between the last case and the reporting section. Without it the tail - the last
+// case plus everything printed below - is as unbounded as a case was before the timeout, and a
+// long report on a slow host could age the lock past STALE_MS while this run is alive.
+if (lockIsOurs()) {
+  writeLock(currentCase);
+  lockCounters.beats += 1;
 }
 
 const pad = (s, n) => String(s ?? "").padEnd(n).slice(0, n);
@@ -827,6 +861,12 @@ console.log(Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", "), `(${
   console.log(
     `  lock: taken ${startedAt}, held ${Math.round((Date.now() - takenAtMs) / 60000)} minutes so far, ${lockCounters.beats} heartbeat(s), ${lockCounters.staleReplaced} stale replaced, ${lockCounters.forceUnlocked} force-unlocked, ${lockCounters.foreignRefusals} foreign refusal(s)`,
   );
+  if (lockLost !== null) {
+    const marked = rows.filter((r) => r.lockLost).length;
+    console.log(
+      `  lock: this run lost the lock at case ${lockLost}; ${marked} row(s) from there were measured while another run may have held it, and are marked lockLost`,
+    );
+  }
   console.log(`  ${namespaceLine}`);
   console.log(
     divergent === 0
