@@ -374,6 +374,28 @@ const CASE_TIMEOUT_MS = 20 * 60_000;
  */
 const INSTALL_TIMEOUT_MS = 240_000;
 /**
+ * The two numbers must be equal, and the harness refuses to start if they are not.
+ *
+ * A copy with a comment beside it is still a copy: raise the install timeout in verify.ts and
+ * this file keeps 240s, the margin the staleness window is computed from is silently gone, and
+ * the comment still says the bound is derived. So the value is read out of verify.ts on every
+ * run and compared, and the person who moves it sees the failure here rather than a lock that
+ * ages while a live run holds it.
+ */
+{
+  const verifyTs = join(HERE, "..", "..", "mcp", "src", "lib", "verify.ts");
+  const declared = /const INSTALL_TIMEOUT_MS\s*=\s*([0-9_]+)/.exec(readFileSync(verifyTs, "utf-8"));
+  if (!declared) {
+    throw new Error(`INSTALL_TIMEOUT_MS is not declared in ${verifyTs}; the staleness window is derived from it, so this harness cannot compute a bound`);
+  }
+  const theirs = Number(declared[1].replace(/_/g, ""));
+  if (theirs !== INSTALL_TIMEOUT_MS) {
+    throw new Error(
+      `INSTALL_TIMEOUT_MS is ${theirs} in verify.ts and ${INSTALL_TIMEOUT_MS} here; the staleness window (CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS + 10 minutes) is derived from both, so they must agree`,
+    );
+  }
+}
+/**
  * How long a lock may go unrewritten before another run may replace it.
  *
  * The interval above is not the guarantee. The harness runs each side's case through
