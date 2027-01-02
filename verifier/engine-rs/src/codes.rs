@@ -121,6 +121,15 @@ pub const CODES: &[Code] = &[
     Code { code: "protocol_not_supported", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
     Code { code: "test_collection_failed", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
     Code { code: "test_command_refused", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &["engine-rs/README.md"] },
+    // The declaration judge's four. They were emitted for as long as the judge existed and the
+    // table never had a row for any of them: the judge returned the code as a formatted String,
+    // so there was no literal for the raise-site check to find and no literal for the emit scan
+    // to miss. The scan could not see them because the shape they were written in was invisible
+    // to it, which is the failure the two-sided assertion exists to make loud.
+    Code { code: "declaration_silent", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "declaration_foreign_ids", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "declaration_missing_file", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
+    Code { code: "declaration_contradicts", kind: Kind::Refusal, raised: Raised::Here("main.rs"), documented_in: &[] },
     // Emitted with no row until the scan that looks the other way was written. All three are
     // correct in kind: two are refusals, one is a notice, and none was a decision left open -
     // only a row nobody had added.
@@ -397,17 +406,20 @@ mod tests {
     ///
     /// Two numbers, and the second is the point: a code assembled at run time cannot be found
     /// by a scan, so a count of unlisted codes without a count of built sites presents a floor
-    /// as a total. Both are printed by `codes_summary()` and both are asserted here.
+    /// as a total. Both are printed by the check below and both are asserted here.
     #[test]
     fn every_emitted_code_has_a_row() {
         let (unlisted, built) = emitted_without_row();
         // Two-sided, and the second half is the one that matters: a scan that stops matching
         // anything reports zero unlisted codes and passes. So the number of codes the scan can
         // SEE is asserted too - if it drops, the gate went blind rather than the tree got
-        // cleaner, and that is a red.
+        // cleaner, and that is a red. The floor is every code literal src/main.rs emits. It went
+        // from 12 to 16 when the four declaration refusals stopped being formatted strings and
+        // started being written where they are raised: the floor moves with the fix, so undoing
+        // the fix takes the scan blind and this reds instead of passing.
         let seen = codes_in(&source_of("main.rs")).len();
         assert!(
-            seen >= 12,
+            seen >= 16,
             "the scan found only {seen} code literals in src/main.rs; it has gone blind rather than the tree getting cleaner"
         );
         assert!(
@@ -415,9 +427,13 @@ mod tests {
             "these codes are emitted in src/main.rs and have no row: {}",
             unlisted.join(", ")
         );
-        // Not asserted to be zero: the count is the honest floor of what a scan cannot see.
-        // It is printed so a reader of the test output knows how much of the vocabulary the
-        // check actually covers.
+        // A site whose code is built rather than written is a site this check cannot see, so the
+        // honest number of them is zero and it is a red rather than a line: while it was a line
+        // the two sites were there, hiding four codes, and the check reported that as a count.
+        assert_eq!(
+            built, 0,
+            "{built} site(s) in src/main.rs build the code string instead of writing it; write the code where it is raised, so the scan can see it"
+        );
         let refusals = CODES.iter().filter(|c| c.kind == Kind::Refusal).count();
         let notices_n = CODES.iter().filter(|c| c.kind == Kind::Notice).count();
         println!(
