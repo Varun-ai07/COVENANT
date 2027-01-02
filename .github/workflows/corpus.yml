@@ -135,6 +135,12 @@ jobs:
       - name: Build the verifier binary
         working-directory: verifier/engine-rs
         run: cargo build --release
+      # The one lock path a fresh runner never reaches. A second run taking the lock cannot
+      # happen here, so the guard that marks rows after a lost lock is exercised by nothing
+      # unless this runs - and the failure it guards is silent: a row measured while another
+      # run held the lock looks exactly like a clean one.
+      - name: A run that loses its lock marks its rows
+        run: node verifier/conformance/lock-injection.mjs
       - name: Compare the two engines on every case
         run: |
           set -o pipefail

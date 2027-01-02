@@ -359,9 +359,20 @@ const HEARTBEAT_MS = 30_000;
  * lock whose mtime ages past STALE_MS while the holder is alive and behaving as designed, and a
  * second run would rightly declare it stale. The timeout below bounds the blocking, and STALE_MS
  * is set above it plus a margin, so a live run can no longer be replaced however long a step runs.
- * Twenty minutes is well above the longest case measured here (build-hangs, about eight).
+ * Twenty minutes is well above the longest case measured here (build-hangs, about eight). A
+ * synchronous step on the engine half is bounded by its own per-command timeout rather than by
+ * this one - the install lane is the longest of them at INSTALL_TIMEOUT_MS - which is why the
+ * staleness window is derived from both.
  */
 const CASE_TIMEOUT_MS = 20 * 60_000;
+/**
+ * The engine half's install lane, which runs through spawnSync and so blocks the event loop
+ * exactly as the binary half does. The number lives in mcp/src/lib/verify.ts and is repeated
+ * here because this script cannot import a TypeScript module; keep the two in step, and note
+ * that STALE_MS is derived from it, so a change there moves this bound rather than leaving it
+ * six minutes short.
+ */
+const INSTALL_TIMEOUT_MS = 240_000;
 /**
  * How long a lock may go unrewritten before another run may replace it.
  *
@@ -373,7 +384,11 @@ const CASE_TIMEOUT_MS = 20 * 60_000;
  * staleness to one case, and this margin is set well above the longest case measured on this
  * host (build-hangs, about eight minutes) rather than just above the interval.
  */
-const STALE_MS = CASE_TIMEOUT_MS + 10 * 60_000;
+// The worst gap between two writes: one beat at the top of a case, then the engine half's
+// install lane (INSTALL_TIMEOUT_MS) and the binary half (CASE_TIMEOUT_MS) with no beat possible
+// in between. Ten minutes of margin on top, so the window holds even if a step runs to its
+// limit - and it moves with either number rather than resting on one of them.
+const STALE_MS = CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS + 10 * 60_000;
 /** What the lock did, printed with the other coverage lines rather than left to be inferred. */
 const lockCounters = { staleReplaced: 0, forceUnlocked: 0, foreignRefusals: 0, beats: 0 };
 const takenAtMs = Date.now();
@@ -515,6 +530,23 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 // A throw anywhere below leaves by way of this, so a failed run does not block the next one.
 process.on("exit", releaseLock);
 
+/**
+ * One line for a side that did not produce a row.
+ *
+ * Keyed on the code and the signal before the stderr, because a killed child's stderr is an
+ * empty Buffer: truthy, so `e.stderr ?? e.message` yielded the empty string and the row read as
+ * an ordinary comparison.
+ */
+const describeFailure = (e) => {
+  const code = e?.code ?? e?.signal ?? "";
+  if (code === "ETIMEDOUT" || e?.signal === "SIGKILL") {
+    return `killed at the ${Math.round(CASE_TIMEOUT_MS / 60000)}-minute case timeout`;
+  }
+  const said = typeof e?.stderr === "string" ? e.stderr : (e?.stderr?.toString?.() ?? "");
+  const line = (said || e?.message || String(e ?? "")).split("\n")[0].trim().slice(0, 160);
+  return line || `${code || "the run"} failed and printed nothing`;
+};
+
 const rows = [];
 /** The first case measured after this run lost the lock, or null. */
 let lockLost = null;
@@ -543,7 +575,12 @@ for (const id of cases) {
   const installed = wantsInstall && INSTALL_MODE_CASES.has(id);
   const resumed = checkpoint.get(checkpointKey(id, installed ? "install" : "no-install"));
   if (resumed) {
-    rows.push({ ...resumed, fromCheckpoint: true, ...(lockLost !== null ? { lockLost: true } : {}) });
+    const replayed = { ...resumed, fromCheckpoint: true, ...(lockLost !== null ? { lockLost: true } : {}) };
+    // Replayed rows are published as well as counted. They were not, and OUT_PARTIAL replaces OUT
+    // at the end, so a resumed run published only the rows it measured fresh and dropped every
+    // replayed one from the durable record - a corpus record that silently loses rows on resume.
+    appendFileSync(OUT_PARTIAL, JSON.stringify(replayed) + "\n");
+    rows.push(replayed);
     continue;
   }
   // Two trees: a build leaves artefacts behind, and a tree that has already been
@@ -611,7 +648,7 @@ for (const id of cases) {
       seconds: Math.round((Date.now() - engineStart) / 100) / 10,
     };
   } catch (e) {
-    engineRow = { error: String(e.message ?? e).split("\n")[0].slice(0, 160) };
+    engineRow = { error: describeFailure(e) };
   } finally {
     if (priorCache === undefined) delete process.env.COVENANT_CACHE_ROOT;
     else process.env.COVENANT_CACHE_ROOT = priorCache;
@@ -623,7 +660,7 @@ for (const id of cases) {
   const binCache = perSideCacheRoot(id, "binary");
   try {
     const binStart = Date.now();
-    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", timeout: CASE_TIMEOUT_MS, env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
+    execFileSync(bin, ["conformance", "--case", `corpus/${id}`, "--tree", binTree, "--out", out, ...(installed ? ["--install"] : [])], { stdio: "pipe", timeout: CASE_TIMEOUT_MS, killSignal: "SIGKILL", env: { ...process.env, COVENANT_CACHE_ROOT: binCache } });
     const got = JSON.parse(readFileSync(out, "utf-8"));
     binRow = {
       score: got.verdict.score,
@@ -645,7 +682,7 @@ for (const id of cases) {
       seconds: Math.round((Date.now() - binStart) / 100) / 10,
     };
   } catch (e) {
-    binRow = { error: String(e.stderr ?? e.message).split("\n")[0].slice(0, 160) };
+    binRow = { error: describeFailure(e) };
   } finally {
     sweep(binCache);
   }
@@ -691,7 +728,15 @@ for (const id of cases) {
     !!binRow &&
     ((installFailed(engineRow) && !installFailed(binRow) && noticeNamespace(binRow)) ||
       (installFailed(binRow) && !installFailed(engineRow) && noticeNamespace(engineRow)));
-  const notComparedReason = blocked.length
+  // An error row is never compared. It used to be: the handler read `String(e.stderr ?? e.message)`
+  // and a timeout's stderr is an empty Buffer - truthy - so the message came out empty, every
+  // truthiness test below said "no error", and a case killed at its timeout was published as a
+  // DIFF between the engines. A tree difference that was a clock, which is the class of thing this
+  // harness exists to remove.
+  const errored = [engineRow, binRow].filter((x) => x && x.error);
+  const notComparedReason = errored.length
+    ? `${errored.length === 2 ? "both sides" : errored[0] === engineRow ? "the engine" : "the binary"} did not produce a row for this case (${errored[0].error}), so there is nothing to compare`
+    : blocked.length
     ? `${blocked.length === 2 ? "both sides" : blocked[0] === engineRow ? "the engine" : "the binary"} could not install on this host (install_namespace_required), so the two sides were not measuring the same thing`
     : installLanesDisagree
       ? "one side's install ran and failed while the other could not attempt it for want of an install namespace (this host cannot sandbox), so the two sides were not measuring the same thing in this mode"
@@ -742,14 +787,16 @@ for (const id of cases) {
       // disagreement, the same rule the install count uses.
       (engineRow.credited === null || binRow.credited === null || engineRow.credited === binRow.credited);
   const row = { schema: ROW_SCHEMA, case: id, install: { asked: wantsInstall, state: installState, skew: installSkew }, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
-  appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
+  // Marked before it is written: the flag was set one line after the append, so the published
+  // jsonl carried no lockLost on any row while the console counted it in memory - the summary and
+  // the artifact disagreed and the artifact is the one that survives.
   if (lockLost !== null) row.lockLost = true;
+  appendFileSync(OUT_PARTIAL, JSON.stringify(row) + "\n");
   rows.push(row);
 }
 
-// One more beat between the last case and the reporting section. Without it the tail - the last
-// case plus everything printed below - is as unbounded as a case was before the timeout, and a
-// long report on a slow host could age the lock past STALE_MS while this run is alive.
+// One more beat between the last case and the reporting section. It bounds the gap up to the
+// start of the report, not the report itself: everything below runs after this write.
 if (lockIsOurs()) {
   writeLock(currentCase);
   lockCounters.beats += 1;
