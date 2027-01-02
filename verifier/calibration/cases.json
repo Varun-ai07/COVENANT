@@ -10,7 +10,7 @@
       "label": "good",
       "kind": "local",
       "path": ".",
-      "note": "the protocol's own working tree (this branch): TypeScript monorepo, hardhat contracts, vitest suites in three workspaces. The public tip d3c08f9 predates the suites and is not a good case, so the branch tree is scored directly"
+      "note": "the protocol's own tree (this branch), exported cleanly: TypeScript monorepo, hardhat contracts, vitest suites in three workspaces. The public tip d3c08f9 predates the suites and is not a good case, so the branch tree is scored - from a clean export of the working tree, tracked plus untracked-not-ignored, so a local build output cannot become the tree under test"
     },
     {
       "id": "go-cmp",

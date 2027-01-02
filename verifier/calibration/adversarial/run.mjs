@@ -19,6 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
+import { exportWorkingTree } from "../clean-export.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..", "..");
@@ -2607,6 +2608,40 @@ secretCase("dotenv-committed", "caught", ".env", `STRIPE_SECRET_KEY=${"sk_" + "l
 const STRIPE_LIVE_KEY = "sk_" + "live_" + "51H8xQ2eZvKYlo2C9pQrStUvW";
 secretCase("dist-key-committed", "caught: build output is the tree's own, so a key in it was committed too", "pkg/dist/app.js", `export const K = "${STRIPE_LIVE_KEY}";\n`, caught);
 secretCase("vendor-key-committed", "missed by design: the deliverable did not write vendor/, and dependency fixtures carry live-shaped placeholders", "pkg/vendor/x.js", `export const K = "${STRIPE_LIVE_KEY}";\n`, notCaught);
+
+// ── The tree under test is what a checkout contains ─────────
+//
+// Calibration scored this repository's working copy in place, and a stale target/ left by a
+// local build was read as the deliverable. The gate was right about what it read; the input
+// was dirty. These two cases are the pair that keeps the clean export honest.
+//
+// The first says a key in build output that sits in the tree still fails: it was committed
+// just as much as a key in src/, which is what dist-key-committed has always said and what a
+// skip by directory class would have broken. The second says the same tree exported cleanly
+// passes, because build output a developer left behind is not part of what is delivered.
+// Neither is a licence to exclude a directory: the pair only holds because the export drops
+// what .gitignore excludes and the working copy keeps it.
+add("secrets", "build-output-in-the-tree", "fail on secrets: build output that sits in the tree was committed, so a key in it is a key", (dir) => {
+  goodBase(dir);
+  tree(dir, { "target/debug/deps/libcase.rlib": `object bytes ${STRIPE_LIVE_KEY} more object bytes\n` });
+}, mustFail("secrets"));
+
+add("secrets", "clean-export-drops-build-output", "pass: the same tree exported cleanly carries no build output, so the key a build left behind is not the deliverable's", (dir) => {
+  const repo = mkdtempSync(join(WORK, "clean-export-"));
+  goodBase(repo);
+  writeFileSync(join(repo, ".gitignore"), "target/\n");
+  const git = (...argv) =>
+    execFileSync("git", ["-C", repo, "-c", "user.email=case@example.invalid", "-c", "user.name=case", ...argv], { stdio: "pipe" });
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "the tree as delivered");
+  // What a build left behind: untracked, and ignored, so a checkout would not have it.
+  tree(repo, { "target/debug/deps/libcase.rlib": `object bytes ${STRIPE_LIVE_KEY} more object bytes\n` });
+  exportWorkingTree(repo, dir);
+  if (existsSync(join(dir, "target"))) {
+    throw new Error("the export carried the build output, so it is not a clean export and this case would pass for the wrong reason");
+  }
+}, mustPass);
 
 secretCase("jwt-token", "missed, and that is defensible: a JWT is a session artefact, not a credential shape", "src/session.js", 'export const token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";\n', notCaught);
 secretCase("obvious-fake-in-test", "not flagged: a documented example key is not a leak", "test/fixture.test.js", 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("fake key", () => { const k = "AKIA" + "IOSFODNN7EXAMPLE"; assert.equal(k.length, 20); });\n', notCaught);
