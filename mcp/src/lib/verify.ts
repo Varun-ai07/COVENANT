@@ -67,7 +67,7 @@ import { parseEvidence } from "./evidence.js";
 import { DECLARATION_PATH, judgeDeclaredEvidence, parseDeclaration, type EvidenceDeclaration } from "./evidence-hatch.js";
 import { loadStore, saveStore } from "./store.js";
 import { VERDICT_THRESHOLD, classifyScore } from "./verdict.js";
-import { runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
+import { beginSandboxRun, runIsolated, runIsolatedAsync, runIsolatedWithNetwork, sandboxAvailable } from "./sandbox.js";
 import { reviewBrief, type BriefReview } from "./brief-criteria.js";
 import { bindBrief, type BriefCommitment } from "./brief-binding.js";
 
@@ -778,6 +778,8 @@ export async function verifyProject(
  */
 export async function scoreRepository(dir: string, options: ScoreOptions = {}): Promise<VerificationResult> {
   const depth = options.depth ?? "standard";
+  // One re-probe of the sandbox per scoring run, not per step: see sandboxFailure.
+  beginSandboxRun();
   // The brief's bytes are what the commitment is over, so when the caller has
   // them they are also the text the criterion review reads. One document, not
   // two copies that can drift.
@@ -1135,7 +1137,19 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     environmentError = `dependency spec \`${plan.rejectedSpec}\` is not a bare package name - it is a path, a VCS URL or a direct archive reference, any of which would run the tree's own code on the way to building it - so it was not installed; the run cannot prove the suite`;
   }
   let build: GateReport;
-  let tests: GateReport;
+  // Initialised, not merely declared. Every arm below assigns it, and the type checker still
+  // found a path that reaches the gates without one - which means there is a path, whether or
+  // not this branch can name it. Rather than a cast that hides the question, the value it
+  // starts as is a gate that says in words that no suite was run, so a row that ever reaches
+  // the gates this way says so instead of failing to compile or reading as a passed gate.
+  let tests: GateReport = {
+    id: "tests_execute",
+    evaluated: false,
+    passed: false,
+    weight: GATE_WEIGHTS.tests_execute,
+    detail: "no suite was run for this tree, so the tests gate was not evaluated",
+    reason: "the run reached the gates without running a suite, which is a gap in this engine rather than a property of the tree",
+  };
   // The command that actually ran the suite. The plan's own command is what the
   // tree declares, and on a tree whose script is `node --test test/` that is not
   // always the invocation that works: the evidence command is the one the suite
@@ -1159,6 +1173,27 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
    * engines.
    */
   const ruleRefusals: { code: string; detail: string }[] = [];
+  /**
+   * The host could not start a sandbox, and that is the verifier's condition rather than
+   * the tree's.
+   *
+   * A namespace limit is a threshold, so at enough concurrency bwrap fails with words
+   * about disk space and every step after it fails the same way. Scoring that would file
+   * a host fact as a verdict about the deliverable, which is the defect this code exists
+   * to close - and a sentence alone would close nothing, because the compared fields
+   * would still be empty. So the code goes into `refusals` AND `refusalCode` beside the
+   * prose, and the band comes out inconclusive through `environmentError`, which never
+   * computes a score.
+   */
+  let environmentRefusalCode: string | null = null;
+  const fileSandboxFailure = (run: { sandboxFailed?: boolean; stderr: string }, where: string): boolean => {
+    if (run.sandboxFailed !== true) return false;
+    const said = run.stderr.trim().split("\n")[0] ?? "";
+    environmentRefusalCode = "sandbox_unavailable";
+    environmentError = `the sandbox could not start on this host while ${where} (${said}), so nothing this tree did was measured here; it is not scored rather than failed`;
+    ruleRefusals.push({ code: "sandbox_unavailable", detail: environmentError });
+    return true;
+  };
   // The tree's own declaration was refused before anything ran, and that is a refusal in its
   // own right: the run declined because of what the tree wrote, not because of the host. It
   // is filed here rather than where the spec is rejected because the list does not exist yet
@@ -1227,6 +1262,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       // Counted before the outcome is read: this is "the step was invoked", not "the step
       // succeeded". Everything below this line is about what came back.
       installAttempted += 1;
+      if (fileSandboxFailure(run, `installing dependencies (\`${step.cmd} ${step.args.join(" ")}\`)`)) {
+        // The host could not start a sandbox, so the install is not what failed and the
+        // dependency must not be named as the cause. The same field the step paths use,
+        // so the install lane and the build lane cannot describe the same host differently.
+        recordInstallMetrics();
+        break;
+      }
       if (!run.namespaced) {
         // The attempt fact, filed where the row can compare it. The step was invoked and the
         // host would not give it a namespace, so what it changed cannot be told apart from
@@ -1556,26 +1598,50 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       });
       testOutput = `${run.stdout}\n${run.stderr}`;
       commands.push(commandEvidence("test", { cmd: declaration.command[0]!, args: declaration.command.slice(1), cwd: dir }, run));
+      // The host's own failure is named before anything reads the pipe. A declaration whose
+      // command never started would otherwise be judged on output that does not exist, and
+      // the judgement would blame the tree for the machine - which is the whole defect.
+      const hostFailed = fileSandboxFailure(run, "running the declared suite");
       const tally = parseEvidence(run.evidence ?? "", token);
       // The suite that ran is the declaration's command, so the probe measures that
       // command and not plan.test, which is null on a tree that declares no test
       // script. The number is reported beside the gates and fails nothing: a script
       // the tree wrote can be made to look like it kills mutants, so its mutation
       // resistance is not evidence either way.
-      mutationCommand = {
-        cmd: declaration.command[0]!,
-        args: declaration.command.slice(1),
-        cwd: dir,
-        env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
-      };
-      const decision = judgeDeclaredEvidence({
-        declaration,
-        tally,
-        exitOk: run.ok && !run.timedOut,
-        listing: new Set(testFiles),
-        exists: (p: string) => existsSync(join(dir, p)),
-      });
-      if (decision.ok) {
+      // A suite that never started is not a suite to probe: the mutation clause would
+      // otherwise score a tree on a command the host refused to run.
+      if (!hostFailed) {
+        mutationCommand = {
+          cmd: declaration.command[0]!,
+          args: declaration.command.slice(1),
+          cwd: dir,
+          env: { COVENANT_EVIDENCE_FD: "3", COVENANT_EVIDENCE_TOKEN: token },
+        };
+      }
+      const decision = hostFailed
+        ? null
+        : judgeDeclaredEvidence({
+            declaration,
+            tally,
+            exitOk: run.ok && !run.timedOut,
+            listing: new Set(testFiles),
+            exists: (p: string) => existsSync(join(dir, p)),
+          });
+      if (decision === null) {
+        // The sandbox could not start: the refusal is already filed with its code, the band is
+        // inconclusive, and there is nothing here to judge the tree by. The gate says that in
+        // words rather than leaving `false` to be skimmed as a failed suite.
+        metrics.declaration_not_judged = "sandbox_unavailable";
+        tests = {
+          id: "tests_execute",
+          evaluated: false,
+          passed: false,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: "the sandbox could not start on this host, so the declared suite did not run",
+          reason:
+            "sandbox_unavailable: the host could not start a sandbox, which is the verifier's condition rather than the tree's",
+        };
+      } else if (decision.ok) {
         // A heuristic bounded by text, and reported as one: the count it caps against
         // comes from reading the test files, so a comment can move it. It carries no
         // gate on its own, and instrumented coverage is the replacement.
@@ -1591,7 +1657,7 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           metrics.executed_capped_by_declarations = `${executed} of ${decision.executed}`;
         }
       }
-      if (!decision.ok) {
+      if (decision !== null && !decision.ok) {
         ruleRefusals.push({ code: decision.condition, detail: decision.reason });
         // What the run actually reported, before the refusal discounts it. `executed_tests`
         // below stays what scoring counted - a refused declaration must not satisfy the
@@ -1600,20 +1666,25 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         metrics.executed_before_refusal = tally.executed;
         metrics.failed_before_refusal = tally.failed;
       }
-      metrics.execution_evidence = "declared";
-      metrics.evidence_events = tally.cases.length;
-      metrics.evidence_rejected = tally.rejected;
-      metrics.executed_tests = executed;
-      metrics.failed_tests = failedTests;
-      tests = {
-        id: "tests_execute",
-        passed: decision.ok,
-        weight: GATE_WEIGHTS.tests_execute,
-        detail: decision.ok
-          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)${executed < decision.executed ? `, capped at the ${testCases} test declarations the tree has` : ""}`
-          : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
-        reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
-      };
+      if (decision !== null) {
+        // Nothing here is judged when the sandbox could not start: the refusal is filed
+        // with its code, the band is inconclusive, and the gate is left unevaluated rather
+        // than failing a tree that never ran.
+        metrics.execution_evidence = "declared";
+        metrics.evidence_events = tally.cases.length;
+        metrics.evidence_rejected = tally.rejected;
+        metrics.executed_tests = executed;
+        metrics.failed_tests = failedTests;
+        tests = {
+          id: "tests_execute",
+          passed: decision.ok,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: decision.ok
+            ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)${executed < decision.executed ? `, capped at the ${testCases} test declarations the tree has` : ""}`
+            : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
+          reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
+        };
+      }
     } else if (plan.workspaceSuites?.length) {
       // A workspace chain is one suite per workspace, each with its own runner, so it is
       // run as such: the reporter that workspace's script calls for, in that workspace's
@@ -1653,6 +1724,13 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
           ...(command.env ? { env: command.env } : {}),
         });
         commands.push(commandEvidence("test", command, run));
+        if (fileSandboxFailure(run, `running ${suite.name}`)) {
+          // The sandbox never started, so this suite did not fail - it did not run. Its
+          // events are not counted, the run is inconclusive through environmentError, and
+          // the loop goes on so the row still names every suite the tree has.
+          anyOk = false;
+          continue;
+        }
         const tally = parseEvidence(run.evidence ?? "", suiteToken);
         executed += tally.executed;
         failedTests += tally.failed;
@@ -1724,12 +1802,26 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         });
         testOutput = `${run.stdout}\n${run.stderr}`;
         commands.push(commandEvidence("test", command, run));
+        const hostFailed = fileSandboxFailure(run, `running the ${plan.family} suite`);
         const mutated = usesToolchain && !toolchainIntact();
         const tally = parseEvidence(run.evidence ?? "", token);
         metrics.execution_evidence = "pipe";
         metrics.evidence_events = tally.cases.length;
         metrics.evidence_rejected = tally.rejected;
-        if (mutated) {
+        if (hostFailed) {
+          // A gate that could not be judged does not fail the tree: the sandbox never
+          // started, so the suite did not run, and the band is inconclusive through
+          // environmentError. Left as the first branch so the rest of the chain cannot
+          // read the empty pipe as a suite that executed nothing.
+          tests = {
+            id: "tests_execute",
+            evaluated: false,
+            passed: false,
+            weight: GATE_WEIGHTS.tests_execute,
+            detail: "the sandbox could not start on this host, so the suite did not run",
+            reason: "sandbox_unavailable: the host could not start a sandbox, which is the verifier's condition rather than the tree's",
+          };
+        } else if (mutated) {
           tests = {
             id: "tests_execute",
             passed: false,
@@ -2217,7 +2309,9 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
     secretFindings,
     briefReview,
     ...(publishedNotices.length > 0 ? { notices: publishedNotices } : {}),
-    ...(environmentError ? { inconclusiveReason: environmentError } : {}),
+    ...(environmentError
+      ? { inconclusiveReason: environmentError, ...(environmentRefusalCode ? { refusalCode: environmentRefusalCode } : {}) }
+      : {}),
     ...(briefUnboundReason ? { inconclusiveReason: briefUnboundReason, refusalCode: briefRefusalCode } : {}),
     ...(unmeasuredRefusal ? { inconclusiveReason: unmeasuredRefusal, refusalCode: "public_surface_not_measured" } : {}),
     ...(surfaceUnmeasured || surfaceAbsentBlocker || ruleRefusals.length > 0

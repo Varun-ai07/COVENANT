@@ -490,6 +490,8 @@ fn conformance(args: &[String]) -> ExitCode {
 // ─── scoring ────────────────────────────────────────────────
 
 fn score(job: &Job) -> Result<Result_, String> {
+    // One sandbox re-probe per scoring run, and its answer is kept for the run.
+    SANDBOX_REPROBE.store(-1, std::sync::atomic::Ordering::SeqCst);
     // A brief is a job this engine cannot judge, and it says so before it reads
     // anything. The criteria matcher is the TypeScript engine's
     // (mcp/src/lib/brief-criteria.ts, wired into its verify.ts); porting it half
@@ -4201,6 +4203,14 @@ struct Run {
     /// in it. Carried to the row as an environment error rather than as a step that
     /// failed, which is what a missing HOME used to look like.
     home_failure: Option<String>,
+    /// The host could not start a sandbox, and a re-probe agreed.
+    ///
+    /// A namespace limit is a threshold: at enough concurrency bwrap fails with words
+    /// about disk space, every step after it fails the same way, and the rows that fall
+    /// are false fails about the tree. This is the verifier's condition, so it must not
+    /// reach a score: the host-condition note that every scoring site already routes a
+    /// run through files it down the same path a missing sandbox home takes.
+    sandbox_failed: bool,
     /// The code the refusal takes when this run is scored. A home the host could not make and
     /// an evidence pipe it could not open are different host conditions, and a consumer
     /// routing on codes should see them as different.
@@ -4412,6 +4422,7 @@ fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
         output_limit: false,
         namespaced: false,
         missing_binds: Vec::new(),
+        sandbox_failed: false,
         home_failure: Some(format!(
             "the sandbox home at {} could not be created on this host ({e}), so nothing could be run in it here",
             home.display()
@@ -4425,6 +4436,14 @@ fn home_failure_run(home: &Path, e: &std::io::Error) -> Run {
 /// failed tests gate at another and a syntax error at a third, which is three verdicts
 /// about a tree that never ran.
 fn note_home_failure(run: &Run, environment_error: &mut Option<String>, refusals: &mut Vec<Refusal>) {
+    if run.sandbox_failed {
+        let said = run.stderr.lines().next().unwrap_or("").trim().to_string();
+        let sentence = format!(
+            "the sandbox could not start on this host while this step ran ({said}), so nothing this tree did was measured here; it is not scored rather than failed"
+        );
+        note_host_failure_with(Some(&sentence), Some("sandbox_unavailable"), environment_error, refusals);
+        return;
+    }
     note_host_failure_with(run.home_failure.as_ref(), run.host_code, environment_error, refusals);
 }
 
@@ -4482,6 +4501,66 @@ fn sandbox_refused_the_run(run: &Run) -> Option<String> {
     // own change rather than here.
     None
 }
+
+/// The host could not start a sandbox, and the re-probe agrees.
+///
+/// This reads the bwrap prefix, which the older sandbox-refusal predicate deliberately
+/// does not, and the difference is the re-probe. That function's objection was that a prefix is a
+/// line the tree can print: a suite that wrote `bwrap: ...` and exited non-zero bought
+/// itself an inconclusive row for one string. The re-probe is what closes that - on a
+/// healthy host the probe passes, so the prefix buys nothing and the failure is scored as
+/// the command's, exactly as before. Only a host that genuinely cannot start a namespace
+/// twice files this, and a tree cannot arrange that from stderr.
+///
+/// One re-probe per scoring run, not one per step: a host that is out of slots would
+/// otherwise pay a five-second probe on every command of every case. The probe is
+/// deliberately not cached - the run stays namespaced, so the next step is attempted in
+/// the same sandbox and files the same condition instead of quietly running the
+/// deliverable's code unsandboxed.
+/// Did bwrap fail to make a namespace, rather than fail to run the command?
+///
+/// `bwrap: ` alone is too wide: bwrap reports a command it cannot exec with the same prefix -
+/// `bwrap: execvp .../pytest: No such file or directory` is a fact about the tree's own venv,
+/// and reading it as a dead host would turn a legitimate refusal into the verifier's condition.
+/// The namespace failure names the namespace, so the first line has to contain that word.
+///
+/// This is the narrower of two guards, and the reason there are two: a probe answer is a fact
+/// about the host at one moment, and this is a fact about the string. If bwrap ever rewords the
+/// message the match stops firing, and the failure mode is the pre-existing one - a
+/// namespace failure under contention scores as a command failure - rather than a false
+/// refusal, which is the direction that costs a tree its verdict.
+fn sandbox_namespace_failure(stderr: &str) -> bool {
+    let first = stderr.lines().next().unwrap_or("");
+    first.starts_with("bwrap: ") && first.contains("namespace")
+}
+
+fn sandbox_failed_the_run(stderr: &str, status: Option<std::process::ExitStatus>, missing_binds: &[String]) -> bool {
+    if !missing_binds.is_empty() || status.map(|s| s.success()).unwrap_or(true) {
+        return false;
+    }
+    if !sandbox_namespace_failure(stderr) {
+        return false;
+    }
+    // The probe's ANSWER is what is remembered, not a budget of probes. A prefix is not only
+    // a host failure: bwrap reports a command it cannot exec the same way, so a tree whose
+    // venv binary is missing fails with "bwrap: execvp ...: No such file or directory" and a
+    // budget that had already been spent read that as a dead host. It did: on CI, a python
+    // case that is meant to be refused for its dependency spec came back as
+    // sandbox_unavailable on the step after the first prefix. One probe per run, and its
+    // answer stands for the whole run - which is what "one re-probe" was for.
+    match SANDBOX_REPROBE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => false,
+        0 => true,
+        _ => {
+            let ok = sandbox_available();
+            SANDBOX_REPROBE.store(if ok { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+            !ok
+        }
+    }
+}
+
+/// The one re-probe's answer in this scoring run: -1 until it is asked, then 0 or 1.
+static SANDBOX_REPROBE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
 fn probe_temp_root() -> Result<(), String> {
     let root = std::env::temp_dir();
@@ -4613,6 +4692,7 @@ fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
     // bwrap leaves a namespace-init child behind; with the subreaper flag set it
     // comes back to us, and it is reaped here rather than accumulating.
     reap_orphans();
+    let sandbox_failed = sandbox_failed_the_run(&stderr, status, &missing_binds);
     Run {
         ok: status.map(|s| s.success()).unwrap_or(false),
         exit: status.and_then(|s| s.code()),
@@ -4621,6 +4701,7 @@ fn run_step_in(step: &Step, tree: &Path, timeout_ms: u64, home: &Path) -> Run {
         output_limit: limit_hit,
         namespaced: true,
         missing_binds,
+        sandbox_failed,
         home_failure: None,
         host_code: None,
     }
@@ -6105,6 +6186,7 @@ fn run_with_evidence(
     let events = reader.join().unwrap_or_default();
     let _ = fs::remove_dir_all(&home);
     reap_orphans();
+    let sandbox_failed = sandbox_failed_the_run(&stderr, status, &missing_binds);
     (
         Run {
             ok: status.map(|s| s.success()).unwrap_or(false),
@@ -6114,6 +6196,7 @@ fn run_with_evidence(
             output_limit: limit_hit,
             namespaced: true,
             missing_binds,
+            sandbox_failed,
             home_failure: None,
             host_code: None,
         },
@@ -10482,6 +10565,26 @@ mod tests {
     /// by passing a path under a regular file, which no host can create.
     /// The classifier the mutation probe uses: a sandbox that aborted is not a suite that
     /// ran, and a suite that failed is not a sandbox that aborted. Constructed Runs, because
+    /// The namespace matcher, on the two strings that must not be confused.
+    ///
+    /// Both begin with `bwrap: `, and one of them is a fact about the tree: a missing venv
+    /// binary execs as `bwrap: execvp ...: No such file or directory`. Reading that as a dead
+    /// host turned local:python-path-dependency - a case built to be refused for its dependency
+    /// spec - into sandbox_unavailable on CI, which is what the narrower match is for.
+    #[test]
+    fn a_namespace_failure_is_told_apart_from_a_command_bwrap_could_not_exec() {
+        assert!(sandbox_namespace_failure(
+            "bwrap: Creating new namespace failed: No space left on device"
+        ));
+        assert!(sandbox_namespace_failure("bwrap: No permissions to creating new namespace, see bwrap --help"));
+        assert!(!sandbox_namespace_failure(
+            "bwrap: execvp /tmp/covenant-venv-x/bin/pytest: No such file or directory"
+        ));
+        assert!(!sandbox_namespace_failure("bwrap: Can't find source path /tmp/covenant-venv-x"));
+        assert!(!sandbox_namespace_failure("Error: something the suite printed"));
+        assert!(!sandbox_namespace_failure(""));
+    }
+
     /// these shapes are what the probe branches on - and the one it deliberately does not.
     #[test]
     fn a_sandbox_refusal_is_told_apart_from_a_suite_that_failed() {
@@ -10493,6 +10596,7 @@ mod tests {
             output_limit: false,
             namespaced: true,
             missing_binds: missing,
+            sandbox_failed: false,
             home_failure: None,
             host_code: None,
         };
