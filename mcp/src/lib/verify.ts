@@ -1616,9 +1616,19 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
             exists: (p: string) => existsSync(join(dir, p)),
           });
       if (decision === null) {
-        // The sandbox could not start: the refusal is already filed with its code, the
-        // band is inconclusive, and there is nothing here to judge the tree by.
+        // The sandbox could not start: the refusal is already filed with its code, the band is
+        // inconclusive, and there is nothing here to judge the tree by. The gate says that in
+        // words rather than leaving `false` to be skimmed as a failed suite.
         metrics.declaration_not_judged = "sandbox_unavailable";
+        tests = {
+          id: "tests_execute",
+          evaluated: false,
+          passed: false,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: "the sandbox could not start on this host, so the declared suite did not run",
+          reason:
+            "sandbox_unavailable: the host could not start a sandbox, which is the verifier's condition rather than the tree's",
+        };
       } else if (decision.ok) {
         // A heuristic bounded by text, and reported as one: the count it caps against
         // comes from reading the test files, so a comment can move it. It carries no
@@ -1644,20 +1654,25 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
         metrics.executed_before_refusal = tally.executed;
         metrics.failed_before_refusal = tally.failed;
       }
-      metrics.execution_evidence = "declared";
-      metrics.evidence_events = tally.cases.length;
-      metrics.evidence_rejected = tally.rejected;
-      metrics.executed_tests = executed;
-      metrics.failed_tests = failedTests;
-      tests = {
-        id: "tests_execute",
-        passed: decision.ok,
-        weight: GATE_WEIGHTS.tests_execute,
-        detail: decision.ok
-          ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)${executed < decision.executed ? `, capped at the ${testCases} test declarations the tree has` : ""}`
-          : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
-        reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
-      };
+      if (decision !== null) {
+        // Nothing here is judged when the sandbox could not start: the refusal is filed
+        // with its code, the band is inconclusive, and the gate is left unevaluated rather
+        // than failing a tree that never ran.
+        metrics.execution_evidence = "declared";
+        metrics.evidence_events = tally.cases.length;
+        metrics.evidence_rejected = tally.rejected;
+        metrics.executed_tests = executed;
+        metrics.failed_tests = failedTests;
+        tests = {
+          id: "tests_execute",
+          passed: decision.ok,
+          weight: GATE_WEIGHTS.tests_execute,
+          detail: decision.ok
+            ? `declared ${declaration.command.join(" ")} -> exit ${run.exitCode}, ${executed} executed, ${decision.failed} failed (evidence: ${tally.cases.length} events)${executed < decision.executed ? `, capped at the ${testCases} test declarations the tree has` : ""}`
+            : `declared ${declaration.command.join(" ")} -> refused: ${decision.condition}`,
+          reason: decision.ok ? undefined : `${decision.condition}: ${decision.reason}`,
+        };
+      }
     } else if (plan.workspaceSuites?.length) {
       // A workspace chain is one suite per workspace, each with its own runner, so it is
       // run as such: the reporter that workspace's script calls for, in that workspace's
