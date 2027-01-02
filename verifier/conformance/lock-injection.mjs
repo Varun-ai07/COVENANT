@@ -30,8 +30,12 @@ const CASES = "assert-nothing-at-volume,empty-directory,single-file";
 // with no test, and the symlink case is the one that truncated the durable record when it was run
 // by hand - so it is the one that must be here.
 const harnessRefuses = (args, expected) => {
-  const run = spawnSync(process.execPath, [join(here, "corpus-compare.mjs"), ...args], { encoding: "utf-8" });
+  const run = spawnSync(process.execPath, [join(here, "corpus-compare.mjs"), ...args], {
+    encoding: "utf-8",
+    timeout: 120_000,
+  });
   const said = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+  if (run.error) return `${args.join(" ")} did not refuse, it ${run.error.code === "ETIMEDOUT" ? "hung until the test killed it" : `failed to run: ${run.error.message}`}`;
   if (run.status === 0) return `accepted ${args.join(" ")}; it should have refused`;
   if (!said.includes(expected)) return `refused ${args.join(" ")} for the wrong reason: ${said.split("\n").find((l) => l.includes("Error")) ?? said.slice(0, 200)}`;
   return null;
@@ -39,13 +43,20 @@ const harnessRefuses = (args, expected) => {
 
 const linkDir = join(WORK, "..", "corpus-symlink");
 rmSync(linkDir, { force: true });
+let linked = true;
 try {
   symlinkSync(WORK, linkDir, "dir");
-} catch {}
+} catch {
+  linked = false;
+}
+// A host that cannot make a symlink would otherwise fail this case with ENOENT - the right
+// outcome for the wrong reason, which is the failure mode this whole branch is about.
+if (!linked) console.log("ok: the symlinked-parent case was SKIPPED - this host would not create a symlink");
 const refusals = [
   [["--out", join(WORK, "corpus-compare.jsonl")], "is a file this harness owns"],
+  [["--out", join(WORK, "corpus-compare.jsonl.partial")], "is a file this harness owns"],
   [["--out", join(WORK, ".lock")], "is a file this harness owns"],
-  [["--out", join(linkDir, "corpus-compare.jsonl")], "is a file this harness owns"],
+  ...(linked ? [[["--out", join(linkDir, "corpus-compare.jsonl")], "is a file this harness owns"]] : []),
   [["--out", join(WORK, "no-such-directory", "rows.jsonl")], "ENOENT"],
 ];
 for (const [args, expected] of refusals) {
@@ -58,7 +69,7 @@ for (const [args, expected] of refusals) {
     process.exit(1);
   }
 }
-console.log(`ok: ${refusals.length} publication targets refused - the durable record, the lock, a symlink to the record, and a directory that does not exist`);
+console.log(`ok: ${refusals.length} publication targets refused - the durable record, its partial file, the lock,${linked ? " a symlink to the record," : ""} and a directory that does not exist`);
 
 rmSync(LOCK, { force: true });
 // A stale file from a previous run would be read as this run's published rows.

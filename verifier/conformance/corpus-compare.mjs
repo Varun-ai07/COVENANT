@@ -56,10 +56,21 @@ const OUT = outFlag ? resolve(outFlag) : DURABLE_OUT;
  * the durable record by a different string - measured: with --out through a symlink into WORK the
  * rename replaced the record and it went from the whole corpus to one filtered case. realpathSync
  * is used, and its native form, because the harness has to run on case-insensitive volumes too
- * where two spellings are one file. A directory that does not exist is a path this run cannot
- * publish to, so the throw is the right refusal rather than something to catch.
+ * where two spellings are one file - and that only helps if the whole path is asked about, not
+ * just the directory: on APFS or NTFS, CORPUS-COMPARE.JSONL is the record, and so is a name with
+ * a trailing dot or space that Windows strips. So the full path is resolved when it exists, and
+ * only a path that does not exist yet is split into its real directory and its name. A directory
+ * that does not exist is a path this run cannot publish to, so the throw from the fallback is
+ * the right refusal rather than something to catch.
  */
-const canonical = (path) => join(realpathSync.native(dirname(resolve(path))), basename(resolve(path)));
+const canonical = (path) => {
+  const full = resolve(path);
+  try {
+    return realpathSync.native(full);
+  } catch {
+    return join(realpathSync.native(dirname(full)), basename(full));
+  }
+};
 
 // A path of its own is a path of its own: pointing --out at the durable record would let the two
 // rules together - a filtered run may publish when given a path, a run given a path publishes -
