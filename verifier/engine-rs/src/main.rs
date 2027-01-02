@@ -10288,36 +10288,10 @@ struct SecretHit {
 
 /// Credential-shaped assignments in the tree. Deliberately narrow: a rule that
 /// fires on prose is a rule a worker learns to avoid with a comment.
-fn entropy(value: &str) -> f64 {
-    let mut counts: std::collections::BTreeMap<char, usize> = std::collections::BTreeMap::new();
-    for ch in value.chars() {
-        *counts.entry(ch).or_insert(0) += 1;
-    }
-    let len = value.chars().count() as f64;
-    counts.values().fold(0.0, |acc, n| {
-        let p = *n as f64 / len;
-        acc - p * p.log2()
-    })
-}
 
 /// Provider documentation ships example keys, and a template names a shape
 /// without holding a value. Neither is a leak.
-fn is_placeholder(value: &str) -> bool {
-    let lower = value.to_lowercase();
-    value.contains("${")
-        || ["example", "sample", "dummy", "fake", "test", "placeholder", "changeme", "your_", "your-", "redacted", "secret_here", "secret-here"]
-            .iter()
-            .any(|p| lower.starts_with(p))
-        || value.chars().all(|c| c == 'x' || c == '*' || c == '0')
-}
 
-fn alnum_run(line: &str, at: usize, min: usize) -> Option<String> {
-    let run: String = line[at..]
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if run.len() >= min { Some(run) } else { None }
-}
 
 /// Every live credential in the tree, by file and line. The matched value is
 /// never repeated back: the report names where the leak is, not what it is.
@@ -10332,7 +10306,6 @@ fn alnum_run(line: &str, at: usize, min: usize) -> Option<String> {
 /// those was committed just as much as a key in src/. "Usually gitignored" is the
 /// assumption that makes a committed one invisible, and it is the same assumption
 /// that hid `.env` from this gate.
-const SECRET_SKIP_SEGMENTS: &[&str] = &[".git", "node_modules", "venv", ".venv", "vendor", ".covenant"];
 
 /// The `.env` files a tree commits, which is a finding whatever they hold.
 ///
@@ -10491,102 +10464,390 @@ fn secret_files(root: &Path) -> Vec<String> {
     walk_all(root)
 }
 
-fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
-    let mut hits = Vec::new();
-    for rel in files {
-        let lower = rel.to_lowercase();
-        if [".md", ".markdown", ".rst", ".txt", ".lock", ".example", ".sample", ".template"].iter().any(|e| lower.ends_with(e)) {
-            continue;
+
+// ─── the credential shapes, from the one table both engines read ─────────────
+//
+// verifier/shared/secret-shapes.json is the specification. The TypeScript engine reads it at
+// runtime and this one embeds it at compile time, so a moved path breaks the build instead of
+// letting two hand-written copies drift - which is what they did: the two engines disagreed on 13
+// of 22 fixtures, on a gate that disqualifies a tree in both.
+const SECRET_SHAPES_JSON: &str = include_str!("../../shared/secret-shapes.json");
+
+/// Whether `c` is in a charset written the way the table writes them: `A-Za-z0-9_-`.
+fn charset_has(charset: &str, c: char) -> bool {
+    let chars: Vec<char> = charset.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' {
+            if chars[i] <= c && c <= chars[i + 2] {
+                return true;
+            }
+            i += 3;
+        } else {
+            if chars[i] == c {
+                return true;
+            }
+            i += 1;
         }
-        if rel.split('/').any(|segment| SECRET_SKIP_SEGMENTS.contains(&segment)) {
-            continue;
+    }
+    false
+}
+
+/// The run of characters at `from` that the charset allows, as a byte length.
+fn charset_run(line: &str, from: usize, charset: &str) -> usize {
+    let mut len = 0;
+    for c in line[from..].chars() {
+        if !charset_has(charset, c) {
+            break;
         }
-        // A gitleaks config is an allowlist: it names the exact values it permits, so
-        // scanning it for those values is circular - the file exists to hold them. The
-        // engine skips this filename for the same reason. Without it the binary flagged
-        // this repository's own .gitleaks.toml on three lines (the allowlisted AWS key,
-        // private key and secret key) and read a tree the engine reads clean as carrying
-        // three live credentials.
-        if lower.ends_with(".gitleaks.toml") || lower == "gitleaks.toml" {
-            continue;
+        len += c.len_utf8();
+    }
+    len
+}
+
+/// The character before `at`, or None at the start of the line.
+fn char_before(line: &str, at: usize) -> Option<char> {
+    line[..at].chars().next_back()
+}
+
+/// The boundary: the character before the match is absent or outside the default charset.
+fn boundary_ok(line: &str, at: usize, charset: &str) -> bool {
+    match char_before(line, at) {
+        None => true,
+        Some(c) => !charset_has(charset, c),
+    }
+}
+
+/// Shannon entropy per character, the measure the assignment rule's floor is stated in.
+fn entropy_per_char(value: &str) -> f64 {
+    let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    for c in value.chars() {
+        *counts.entry(c).or_insert(0) += 1;
+    }
+    let n = value.chars().count() as f64;
+    let mut h = 0.0;
+    for count in counts.values() {
+        let p = *count as f64 / n;
+        h -= p * p.log2();
+    }
+    h
+}
+
+fn is_placeholder_value(value: &str, rule: &serde_json::Value) -> bool {
+    if let Some(interp) = rule.get("placeholderInterpolation").and_then(|v| v.as_str()) {
+        if value.contains(interp) {
+            return true;
         }
-        let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
-        for (n, line) in text.lines().enumerate() {
-            if line.len() > 4000 {
+    }
+    let lower = value.to_lowercase();
+    if let Some(prefixes) = rule.get("placeholderPrefixes").and_then(|v| v.as_array()) {
+        for p in prefixes.iter().filter_map(|v| v.as_str()) {
+            if lower.starts_with(&p.to_lowercase()) {
+                return true;
+            }
+        }
+    }
+    if let Some(same) = rule.get("placeholderAllSame").and_then(|v| v.as_array()) {
+        for c in same.iter().filter_map(|v| v.as_str()) {
+            if !value.is_empty() && value.chars().all(|x| x.to_string() == c) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The literal at the end of a rule's `prefixPattern`, and the scope width before it.
+///
+/// The only pattern the table carries is `(?:[A-Za-z0-9]{1,20}-)?glpat-`: an optional scope of up
+/// to twenty alphanumerics and a hyphen, then the literal. This is that shape written out, because
+/// the binary carries no regex engine. The boundary is tested at the start of the whole segment -
+/// a scoped token legitimately carries a hyphen before glpat-, so a test at the bare literal could
+/// only ever reject every scoped token that exists - and there is no fallback to the bare literal
+/// when the scope is too long: the character before it is then the hyphen that ended the scope,
+/// which is in the boundary charset, and that rejection is what keeps the fallback from firing.
+fn scoped_prefix_at(line: &str, literal: &str, max_scope: usize) -> Option<usize> {
+    let at = line.find(literal)?;
+    if at == 0 {
+        return Some(at);
+    }
+    // Walk back over the scope: alphanumerics then a hyphen.
+    let before = &line[..at];
+    let hyphen = before.ends_with('-');
+    if !hyphen {
+        return Some(at);
+    }
+    let scope_end = before.len() - 1;
+    let mut start = scope_end;
+    while start > 0 {
+        let c = before[..start].chars().next_back()?;
+        if !c.is_ascii_alphanumeric() {
+            break;
+        }
+        start -= c.len_utf8();
+    }
+    let scope = &before[start..scope_end];
+    if !scope.is_empty() && scope.len() <= max_scope {
+        return Some(start);
+    }
+    None
+}
+
+/// Whether one line carries a credential, by the table's rules.
+///
+/// Prefix and structural rules read commented lines - a key commented out in a commit is still a
+/// key in the tree. The assignment rule skips them, because prose is its false-positive source;
+/// that split is the table's commentPolicy, and both engines do it the same way.
+fn line_has_credential(
+    shapes: &serde_json::Value,
+    line: &str,
+    lines: &[&str],
+    index: usize,
+    boundary_charset: &str,
+) -> bool {
+    let is_comment = {
+        let t = line.trim_start();
+        t.starts_with("//") || t.starts_with('#') || t.starts_with('*')
+    };
+
+    if let Some(rules) = shapes.get("prefixRules").and_then(|v| v.as_array()) {
+        for rule in rules {
+            let Some(id) = rule.get("id").and_then(|v| v.as_str()) else { continue };
+            let minimum = rule.get("minimum").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let charset = rule.get("bodyCharset").and_then(|v| v.as_str()).unwrap_or("");
+            let require: Vec<&str> = rule
+                .get("requireBodyCharacter")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let accepts_body = |body: &str| -> bool {
+                body.len() >= minimum && (require.is_empty() || require.iter().any(|c| body.contains(c)))
+            };
+            if let Some(pattern) = rule.get("prefixPattern").and_then(|v| v.as_str()) {
+                // The one pattern shape the table carries; see scoped_prefix_at.
+                let literal = "glpat-";
+                if pattern.contains(literal) {
+                    if let Some(at) = scoped_prefix_at(line, literal, 20) {
+                        if boundary_ok(line, at, boundary_charset) {
+                            let body = &line[at + literal.len()..];
+                            let len = charset_run(body, 0, charset);
+                            if accepts_body(&body[..len]) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
-            let trimmed = line.trim_start();
-            // A commented-out line is an example, not a live value.
-            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
-                continue;
-            }
-            // A listed development default is a notice, not a credential: the tool that
-            // ships it publishes it, so a tree that hardcodes it is not leaking anything.
-            // It is reported in `notices` by the caller and never counted here.
-            if published_hash_in(line).is_some() {
-                continue;
-            }
-            let mut hit = false;
-            // A provider key has a shape, not just a prefix: the prefix alone is
-            // what a pattern's own source text looks like.
-            if let Some(i) = line.find("AKIA") {
-                if let Some(run) = alnum_run(line, i + 4, 16) {
-                    if run.len() == 16 && run.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) && !line[i..].starts_with("AKIAIOSFODNN7EXAMPLE") {
-                        hit = true;
+            let prefixes: Vec<&str> = match rule.get("prefix") {
+                Some(serde_json::Value::String(v)) => vec![v.as_str()],
+                Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
+                _ => Vec::new(),
+            };
+            for prefix in prefixes {
+                let mut from = 0;
+                while let Some(found) = line[from..].find(prefix) {
+                    let at = from + found;
+                    from = at + 1;
+                    if !boundary_ok(line, at, boundary_charset) {
+                        continue;
+                    }
+                    // A looser rule must not swallow a narrower one's prefix: sk- is excluded
+                    // where a project or Anthropic key starts.
+                    if id == "openai-key"
+                        && ["sk_live_", "sk_test_", "sk-ant-", "sk-proj-"].iter().any(|s| line[at..].starts_with(s))
+                    {
+                        continue;
+                    }
+                    let body = &line[at + prefix.len()..];
+                    let len = charset_run(body, 0, charset);
+                    if accepts_body(&body[..len]) {
+                        return true;
                     }
                 }
             }
-            // The dashes are part of the pattern, not decoration: a real PEM block is
-            // delimited by them, and a file that merely names the header - a detector's own
-            // pattern table, this one included - does not carry a key. Without them the
-            // binary read its own source as a credential.
-            //
-            // Which is also why the headers below are assembled instead of written out. A
-            // detector that scans source will always contain the strings it looks for, and
-            // this file sits inside the trees it scans: written whole, these three literals
-            // were three live credentials in the verifier's own tree - the protocol's own
-            // calibration run scored 39 on the secrets gate because of them, and the host's
-            // scanner flagged the same line. Split the pattern so the source never holds a
-            // contiguous header. Any detector added here owes the same: assemble its literals,
-            // or match a shape that cannot appear in prose.
-            if !hit {
-                const PEM_HEADERS: [&str; 3] = [
-                    concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
-                    concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
-                    concat!("-----BEGIN ", "EC PRIVATE KEY-----"),
-                ];
-                if PEM_HEADERS.iter().any(|header| line.contains(header)) {
-                    hit = true;
-                }
-            }
-            if !hit {
-                for (prefix, min) in [("sk_live_", 24usize), ("ghp_", 30), ("xoxb-", 10), ("glpat-", 20)] {
-                    if let Some(i) = line.find(prefix) {
-                        if alnum_run(line, i + prefix.len(), min).is_some() {
-                            hit = true;
+        }
+    }
+
+    if let Some(rules) = shapes.get("structuralRules").and_then(|v| v.as_array()) {
+        for rule in rules {
+            let Some(id) = rule.get("id").and_then(|v| v.as_str()) else { continue };
+            if id == "private-key-block" {
+                let Some(labels) = rule.get("beginLabels").and_then(|v| v.as_array()) else { continue };
+                let begin_t = rule.get("beginTemplate").and_then(|v| v.as_str()).unwrap_or("");
+                let end_t = rule.get("endTemplate").and_then(|v| v.as_str()).unwrap_or("");
+                let body_charset = rule
+                    .get("requires")
+                    .and_then(|r| r.get("body"))
+                    .and_then(|b| b.get("charset"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("A-Za-z0-9+/=");
+                let min_len = rule
+                    .get("requires")
+                    .and_then(|r| r.get("body"))
+                    .and_then(|b| b.get("minLineLength"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(40) as usize;
+                let within = rule
+                    .get("requires")
+                    .and_then(|r| r.get("body"))
+                    .and_then(|b| b.get("withinNonEmptyLinesAfterBegin"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5) as usize;
+                let ahead = rule
+                    .get("requires")
+                    .and_then(|r| r.get("end"))
+                    .and_then(|b| b.get("searchAheadLines"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(400) as usize;
+                for label in labels.iter().filter_map(|v| v.as_str()) {
+                    let begin = begin_t.replace("{label}", label);
+                    if !line.contains(&begin) {
+                        continue;
+                    }
+                    let mut seen = 0;
+                    let mut has_body = false;
+                    for next in lines.iter().skip(index + 1) {
+                        if seen >= within {
                             break;
+                        }
+                        if next.trim().is_empty() {
+                            continue;
+                        }
+                        seen += 1;
+                        let t = next.trim();
+                        if t.len() >= min_len && t.chars().all(|c| charset_has(body_charset, c)) {
+                            has_body = true;
+                            break;
+                        }
+                    }
+                    if !has_body {
+                        continue;
+                    }
+                    // The END is built from the same label as the BEGIN: label equality is
+                    // structural, not a second check that can drift.
+                    let end = end_t.replace("{label}", label);
+                    if lines.iter().skip(index + 1).take(ahead).any(|l| l.contains(&end)) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            // Slack: prefix, digit groups, then a long alphanumeric secret.
+            if let Some(shape) = rule.get("shape").and_then(|s| s.get("regex")).and_then(|v| v.as_str()) {
+                let _ = shape;
+                let prefixes: Vec<&str> = match rule.get("prefix") {
+                    Some(serde_json::Value::String(v)) => vec![v.as_str()],
+                    Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
+                    _ => Vec::new(),
+                };
+                for prefix in prefixes {
+                    let Some(at) = line.find(prefix) else { continue };
+                    if !boundary_ok(line, at, boundary_charset) {
+                        continue;
+                    }
+                    let tail = &line[at + prefix.len()..];
+                    let digits = tail.chars().take_while(|c| c.is_ascii_digit()).count();
+                    if digits == 0 {
+                        continue;
+                    }
+                    let mut rest = &tail[digits..];
+                    while let Some(stripped) = rest.strip_prefix('-') {
+                        let more = stripped.chars().take_while(|c| c.is_ascii_digit()).count();
+                        if more == 0 {
+                            break;
+                        }
+                        rest = &stripped[more..];
+                    }
+                    if let Some(stripped) = rest.strip_prefix('-') {
+                        let secret = stripped.chars().take_while(|c| c.is_ascii_alphanumeric()).count();
+                        if secret >= 10 && secret == stripped.chars().count() {
+                            return true;
                         }
                     }
                 }
             }
-            // A credential assigned to a credential-shaped name, with enough
-            // entropy to be a value rather than a word.
-            if !hit {
-                for key in ["API_KEY", "SECRET_KEY", "ACCESS_TOKEN", "PRIVATE_KEY", "PASSWORD"] {
-                    let Some(at) = line.find(key) else { continue };
-                    let tail = line[at + key.len()..].trim_start();
-                    let tail = tail.strip_prefix(':').or_else(|| tail.strip_prefix('=')).map(|t| t.trim_start());
-                    let Some(tail) = tail else { continue };
-                    let Some(quote) = tail.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
-                    let Some(end) = tail[1..].find(quote) else { continue };
-                    let value = &tail[1..1 + end];
-                    if value.len() >= 24 && !is_placeholder(value) && entropy(value) >= 3.2 {
-                        hit = true;
-                        break;
-                    }
+        }
+    }
+
+    if let Some(rule) = shapes.get("assignmentRule") {
+        let skip_comments = rule.get("skipCommentedLines").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !(skip_comments && is_comment) {
+            let keys: Vec<&str> = rule
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let quotes: Vec<char> = rule
+                .get("quotes")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| s.chars().next()).collect())
+                .unwrap_or_default();
+            let min_len = rule.get("minValueLength").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+            let charset = rule.get("valueCharset").and_then(|v| v.as_str()).unwrap_or("A-Za-z0-9_-");
+            let floor = rule.get("minEntropyBitsPerChar").and_then(|v| v.as_f64()).unwrap_or(3.2);
+            for key in keys {
+                let Some(at) = line.find(key) else { continue };
+                let tail = line[at + key.len()..].trim_start();
+                let tail = tail.strip_prefix(':').or_else(|| tail.strip_prefix('=')).map(|t| t.trim_start());
+                let Some(tail) = tail else { continue };
+                let Some(quote) = tail.chars().next().filter(|c| quotes.contains(c)) else { continue };
+                let Some(end) = tail[1..].find(quote) else { continue };
+                let value = &tail[1..1 + end];
+                // The charset is a validation on the captured value, not a run scanned to its
+                // end: a dotted value is a hostname, and a base64 value with +, / or = is a key.
+                if value.len() >= min_len
+                    && value.chars().all(|c| charset_has(charset, c))
+                    && !is_placeholder_value(value, rule)
+                    && entropy_per_char(value) >= floor
+                {
+                    return true;
                 }
             }
-            if hit {
+        }
+    }
+
+    false
+}
+
+fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
+    let Ok(shapes) = serde_json::from_str::<serde_json::Value>(SECRET_SHAPES_JSON) else {
+        // A scanner that cannot read its table has no rules, and reporting a clean tree from no
+        // rules is the failure this gate exists to prevent. Line 0 marks a hit that is not a line
+        // of content.
+        return vec![SecretHit { path: "verifier/shared/secret-shapes.json".into(), line: 0 }];
+    };
+    let boundary_charset = shapes["boundaryDefault"]["charset"].as_str().unwrap_or("A-Za-z0-9_-");
+    let max_line_chars = shapes["skip"]["maxLineChars"].as_u64().unwrap_or(4000) as usize;
+    let segments: Vec<&str> = shapes["skip"]["segments"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let filenames: Vec<&str> = shapes["skip"]["filenames"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut hits = Vec::new();
+    for rel in files {
+        if rel.split('/').any(|segment| segments.contains(&segment)) {
+            continue;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if filenames.contains(&name) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        for (n, line) in lines.iter().enumerate() {
+            if line.chars().count() > max_line_chars {
+                continue;
+            }
+            // A listed development default is a notice, not a credential: the tool that ships it
+            // publishes it, so a tree that hardcodes it is not leaking anything.
+            if published_hash_in(line).is_some() {
+                continue;
+            }
+            if line_has_credential(&shapes, line, &lines, n, boundary_charset) {
                 hits.push(SecretHit { path: rel.clone(), line: n as u64 + 1 });
                 break;
             }
@@ -10595,9 +10856,8 @@ fn scan_secrets(root: &Path, files: &[String]) -> Vec<SecretHit> {
             break;
         }
     }
-    // A committed `.env` is a finding on its name, whatever it holds. Line 0 is how
-    // a hit from this rule is told apart from a hit on a line of content: no
-    // content rule reports line 0, because lines start at 1.
+    // A committed `.env` is a finding on its name, whatever it holds. Line 0 is how a hit from
+    // this rule is told apart from a hit on a line of content.
     for rel in committed_env_files(root) {
         hits.push(SecretHit { path: rel, line: 0 });
         if hits.len() >= 50 {
