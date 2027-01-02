@@ -46,7 +46,16 @@ mkdirSync(WORK, { recursive: true });
  * run publish at all: the guard below refuses to replace the durable record from a --only run, so
  * a test that wants to read a published file gives the run a path of its own.
  */
-const OUT = flag("out", "") || join(WORK, "corpus-compare.jsonl");
+const DURABLE_OUT = join(WORK, "corpus-compare.jsonl");
+const outFlag = flag("out", "");
+const OUT = outFlag ? resolve(outFlag) : DURABLE_OUT;
+// A path of its own is a path of its own: pointing --out at the durable record would let the two
+// rules together - a filtered run may publish when given a path, a run given a path publishes -
+// replace the record from a --only run, which is the truncation the guard exists to prevent,
+// reached by naming the path. Refused rather than silently ignored.
+if (outFlag && resolve(OUT) === resolve(DURABLE_OUT)) {
+  throw new Error(`--out ${OUT} is the durable corpus record; a run may publish there only by measuring the whole corpus, so give --out a path of its own`);
+}
 /**
  * Rows are written here and published to OUT only when the run finishes clean.
  *
