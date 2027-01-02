@@ -377,6 +377,15 @@ mod tests {
     #[test]
     fn every_emitted_code_has_a_row() {
         let (unlisted, built) = emitted_without_row();
+        // Two-sided, and the second half is the one that matters: a scan that stops matching
+        // anything reports zero unlisted codes and passes. So the number of codes the scan can
+        // SEE is asserted too - if it drops, the gate went blind rather than the tree got
+        // cleaner, and that is a red.
+        let seen = codes_in(&source_of("main.rs")).len();
+        assert!(
+            seen >= 12,
+            "the scan found only {seen} code literals in src/main.rs; it has gone blind rather than the tree getting cleaner"
+        );
         assert!(
             unlisted.is_empty(),
             "these codes are emitted in src/main.rs and have no row: {}",
