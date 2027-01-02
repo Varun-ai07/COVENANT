@@ -20,7 +20,7 @@
  *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -330,70 +330,153 @@ const cases = CORPUS.listCases().map((c) => c.id).filter((id) => !only || only.s
  */
 const LOCK = join(WORK, ".lock");
 const startedAt = new Date().toISOString();
+/**
+ * This run's identity, and the only thing that makes a lock ours to remove.
+ *
+ * A pid is not an identity: pids are reused, so a lock left behind by a killed run can name
+ * a pid that a later, unrelated process now owns, and an unguarded "remove the file" then
+ * drops a lock a live run is holding. The token is written by the run that takes the lock
+ * and compared before anything is removed or rewritten. It is portable, where /proc is
+ * Linux-only and this harness has to run on macOS and Windows too.
+ */
+const runToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+/**
+ * The heartbeat, and the staleness it decides.
+ *
+ * The holder rewrites the lock while it works, so its mtime is a liveness signal that
+ * survives a SIGKILL, a reused pid and a host where the pid cannot be asked. A lock whose
+ * mtime is older than the longest a case can take is stale whatever its pid says, because a
+ * live holder would have rewritten it. The window is several times the longest case measured
+ * on this host (build-hangs, about eight minutes), so a live run cannot be declared stale
+ * between two beats.
+ */
+const HEARTBEAT_MS = 30_000;
+const STALE_MS = 15 * 60_000;
+const readLock = () => {
+  try {
+    return JSON.parse(readFileSync(LOCK, "utf-8"));
+  } catch {
+    return null;
+  }
+};
+const lockIsOurs = () => readLock()?.token === runToken;
 /** Take it exclusively; every later call rewrites it with the case in progress. */
 const writeLock = (current, exclusive = false) =>
   writeFileSync(
     LOCK,
-    JSON.stringify({ pid: process.pid, startedAt, head, case: current }, null, 2),
+    JSON.stringify(
+      { pid: process.pid, token: runToken, startedAt, head, case: current, heartbeatAt: new Date().toISOString() },
+      null,
+      2,
+    ),
     exclusive ? { flag: "wx" } : {},
   );
-const heldByALiveProcess = (held) => {
+/**
+ * Why this lock cannot be honoured, or null when it can.
+ *
+ * Alive and fresh means honour it. Either one dead means replace it, and the answer says
+ * which, so a reader can tell "that run died" from "that run stopped beating".
+ */
+const whyStale = (held) => {
+  let age;
+  try {
+    age = Date.now() - statSync(LOCK).mtimeMs;
+  } catch {
+    return "it disappeared while it was being read";
+  }
+  if (!Number.isFinite(age) || age > STALE_MS) {
+    return `its heartbeat is ${Math.round(age / 60000)} minutes old, and a live run rewrites it every ${HEARTBEAT_MS / 1000} seconds`;
+  }
   const pid = Number(held?.pid);
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 0) return "it records no usable pid";
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e) {
     // ESRCH is the only answer that means "not running". EPERM means it is running and we
     // may not signal it, which is still a live holder.
-    return e.code !== "ESRCH";
+    if (e.code === "ESRCH") return `pid ${pid} is no longer running`;
   }
+  return null;
 };
 const takeLock = () => {
+  const force = argv.includes("--force-unlock");
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       writeLock(cases[0] ?? null, true);
       return;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      let held = null;
-      try {
-        held = JSON.parse(readFileSync(LOCK, "utf-8"));
-      } catch {
-        /* a half-written lock is a stale lock */
-      }
-      if (heldByALiveProcess(held)) {
+      const held = readLock();
+      const stale = whyStale(held);
+      if (!stale && !force) {
         console.error(
-          `another corpus run holds ${LOCK}: pid ${held.pid}, started ${held.startedAt ?? "at an unrecorded time"}, at ${held.head ?? "an unrecorded commit"}, on case ${held.case ?? "unrecorded"}.`,
+          `another corpus run holds ${LOCK}: pid ${held?.pid}, started ${held?.startedAt ?? "at an unrecorded time"}, at ${held?.head ?? "an unrecorded commit"}, on case ${held?.case ?? "unrecorded"}.`,
         );
         console.error(
-          "This harness runs one case at a time on purpose: four concurrent sandboxed commands from four processes are measured safe on this host, and eight produced namespace failures and fifty to eighty point false fails about trees that were fine. Let that run finish, or stop it, rather than starting a second.",
+          "This harness runs one case at a time on purpose: four concurrent sandboxed commands from four processes are measured safe on this host, and eight produced namespace failures and fifty to eighty point false fails about trees that were fine. Let that run finish. If it is gone, pass --force-unlock rather than deleting the file by hand, so the next reader knows the lock was taken deliberately.",
         );
         process.exit(1);
       }
-      console.log(`replaced a stale lock from pid ${Number(held?.pid) || "unknown"}, which is no longer running`);
-      rmSync(LOCK, { force: true });
+      console.log(
+        force && !stale
+          ? `--force-unlock: replacing a lock held by live pid ${held?.pid}, started ${held?.startedAt ?? "at an unrecorded time"}`
+          : `replaced a stale lock: ${stale} (pid ${Number(held?.pid) || "unknown"}, started ${held?.startedAt ?? "at an unrecorded time"})`,
+      );
+      try {
+        rmSync(LOCK, { force: true });
+      } catch {}
     }
   }
   throw new Error(`could not take ${LOCK} after replacing a stale one`);
 };
+/**
+ * The one release path, and it removes only a lock this run wrote.
+ *
+ * It used to be an unconditional rmSync called from three places: the SIGINT/SIGTERM
+ * handler, the exit handler and the end of the run. Any of the three could delete a lock
+ * another run had taken in between - a run that finished while a second was starting, or a
+ * signal that arrived after the lock had been replaced - and the second run then ran
+ * unlocked, which is the contention the lock exists to prevent.
+ */
 const releaseLock = () => {
+  const held = readLock();
+  if (held === null) return;
+  if (held.token !== runToken) {
+    console.error(
+      `not removing ${LOCK}: it belongs to pid ${held?.pid ?? "unknown"} started ${held?.startedAt ?? "at an unrecorded time"}, not to this run (pid ${process.pid})`,
+    );
+    return;
+  }
   try {
     rmSync(LOCK, { force: true });
   } catch {}
 };
 takeLock();
+// The heartbeat that keeps the mtime fresh while a case runs, and stops the moment the lock
+// is no longer ours: a run that has lost its lock must not keep writing to it.
+let currentCase = cases[0] ?? null;
+const heartbeat = setInterval(() => {
+  if (!lockIsOurs()) {
+    clearInterval(heartbeat);
+    console.error(`stopped the lock heartbeat: ${LOCK} is no longer held by this run`);
+    return;
+  }
+  try {
+    writeLock(currentCase);
+  } catch {}
+}, HEARTBEAT_MS);
+heartbeat.unref();
 for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.on(sig, () => {
-    releaseLock();
-    process.exit(130);
-  });
+  // One release path: process.exit runs the exit handler below, which is the only caller of
+  // releaseLock. Calling it here as well gave the lock two owners of its lifetime.
+  process.on(sig, () => process.exit(130));
 }
 // A throw anywhere below leaves by way of this, so a failed run does not block the next one.
 process.on("exit", releaseLock);
 
 const rows = [];
 for (const id of cases) {
+  currentCase = id;
   writeLock(id);
   // What the case declares, and what this run does about it, read before the checkpoint so
   // the row is looked up under the mode it was measured in rather than under its case id
@@ -770,4 +853,6 @@ if (replayed.length === 0) {
 // The run reached its end, so its rows become the published file. Everything above this line
 // could still have been a partial comparison; nothing below it can.
 if (existsSync(OUT_PARTIAL)) renameSync(OUT_PARTIAL, OUT);
-releaseLock();
+// The lock is released by the exit handler and nowhere else: a second call here gave its
+// lifetime two owners, and the one that ran after another run had taken the lock removed
+// that run's lock rather than this one's.
