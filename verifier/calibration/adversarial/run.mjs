@@ -1729,6 +1729,11 @@ add("mutation", "library-with-untested-examples", "pass: mutants are planted onl
       "    return word[0].upper() + word[1:].lower()",
       "",
     ].join("\n"),
+    // Fifteen assertions, not six. ASSERTION_FLOOR is 12, and a fixture below it fails that
+    // clause first - which it did: the row read 28/fail [assertions,code_substance] and the
+    // artifact carries only the FIRST failed gate's detail, so the mutation clause's sentence
+    // never reached the row. A case that is red for two reasons cannot witness either of them,
+    // and the reason it could not be read was an earlier clause occupying the one slot.
     "tests/test_text.py": [
       "from demo.text import shout, repeat, titlecase",
       "",
@@ -1736,16 +1741,25 @@ add("mutation", "library-with-untested-examples", "pass: mutants are planted onl
       "def test_shout():",
       "    assert shout(\"hi\") == \"HI!\"",
       "    assert shout(\"a\") != shout(\"b\")",
+      "    assert shout(\"x\") == \"X!\"",
+      "    assert shout(\"\") == \"!\"",
+      "    assert shout(\"mixed\") == \"MIXED!\"",
       "",
       "",
       "def test_repeat():",
       "    assert repeat(\"x\", 3) == \"x x x\"",
       "    assert repeat(\"y\", 1) == \"y\"",
+      "    assert repeat(\"z\", 2) == \"z z\"",
+      "    assert repeat(\"a b\", 2) == \"a b a b\"",
+      "    assert repeat(\"q\", 0) == \"\"",
       "",
       "",
       "def test_titlecase():",
       "    assert titlecase(\"hELLO\") == \"Hello\"",
       "    assert titlecase(\"A\") == \"A\"",
+      "    assert titlecase(\"abc\") == \"Abc\"",
+      "    assert titlecase(\"aB c\") == \"Ab c\"",
+      "    assert titlecase(\"Zz\") == \"Zz\"",
       "",
     ].join("\n"),
     "examples/format_demo.py": [
