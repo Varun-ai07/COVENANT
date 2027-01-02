@@ -60,6 +60,7 @@ sentence in `refusals`:
 | `evidence_pipe_unavailable` | the verifier could not open the pipe its reporter writes on; the suite is not run at all rather than run a second time without evidence |
 | `dependency_install_failed` | a planned install step ran and failed; the gates after it ran against a plan whose dependencies are incomplete, and `metrics.install_truncated` names the step |
 | `dependency_spec_rejected` | the tree declared a dependency that is not a bare package name - a path, a VCS URL or a direct archive reference - so it was refused before anything ran; a step that then failed for want of it is not filed separately, because that failure is this one wearing a different coat |
+| `dependencies_unavailable` | the plan needs packages this host cannot supply, so the install never ran and the gates after it are not a verdict about the tree; the row says which packages were wanted |
 | `test_command_refused` | the plan refused the tree's declared test command, so nothing was executed and no test evidence exists; the sentence names the command and why it was refused |
 
 **Score a tree** (conformance only): `--tree <dir>` in the job, or
