@@ -39,7 +39,14 @@ const bin = resolve(flag("bin", join(ROOT, "verifier", "engine-rs", "target", "r
 const only = flag("only", "");
 const WORK = join(homedir(), ".covenant-conformance", "corpus");
 mkdirSync(WORK, { recursive: true });
-const OUT = join(WORK, "corpus-compare.jsonl");
+/**
+ * Where the run publishes its rows.
+ *
+ * Default: the durable record. `--out` sends a run somewhere else, which is what lets a filtered
+ * run publish at all: the guard below refuses to replace the durable record from a --only run, so
+ * a test that wants to read a published file gives the run a path of its own.
+ */
+const OUT = flag("out", "") || join(WORK, "corpus-compare.jsonl");
 /**
  * Rows are written here and published to OUT only when the run finishes clean.
  *
@@ -1019,7 +1026,7 @@ if (replayed.length === 0) {
 // Not when --only filtered the cases: the published file is the durable record of a whole corpus,
 // and a run of two cases must not replace it with two rows. A debugging flag cannot be allowed to
 // truncate the record.
-if (only) {
+if (only && !flag("out", "")) {
   console.log(`--only ${only}: the rows are in ${OUT_PARTIAL} and ${OUT} is left as it was`);
 } else if (existsSync(OUT_PARTIAL)) {
   renameSync(OUT_PARTIAL, OUT);

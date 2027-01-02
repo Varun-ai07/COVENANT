@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const WORK = join(homedir(), ".covenant-conformance", "corpus");
 const LOCK = join(WORK, ".lock");
-const OUT = join(WORK, "corpus-compare.jsonl");
+const OUT = join(WORK, "lock-injection.jsonl");
 const PARTIAL = `${OUT}.partial`;
 
 // Three cases: the first is slow enough that its row lands before the injection, so the run has
@@ -28,20 +28,27 @@ const CASES = "assert-nothing-at-volume,empty-directory,single-file";
 
 rmSync(LOCK, { force: true });
 
-const child = spawn(process.execPath, [join(here, "corpus-compare.mjs"), "--only", CASES], {
+// --out gives the run a published file of its own. The run is filtered, and a filtered run is
+// refused the durable record by design - so without --out this test could only read the partial
+// file, which would assert that a row object had the flag before it was written rather than that
+// the published file carries it. The rename is the thing being checked, so it has to run.
+const child = spawn(process.execPath, [join(here, "corpus-compare.mjs"), "--only", CASES, "--out", OUT], {
   stdio: ["ignore", "pipe", "pipe"],
 });
 let said = "";
 child.stdout.on("data", (c) => (said += c.toString()));
 child.stderr.on("data", (c) => (said += c.toString()));
 
-const publishedRows = () => {
+const parseRows = (path) => {
   try {
-    return readFileSync(PARTIAL, "utf-8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    return readFileSync(path, "utf-8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   } catch {
     return [];
   }
 };
+// The injection waits on the partial (the only file that exists while the run is going); every
+// assertion below reads the published file, which is what a reader of a corpus run sees.
+const publishedRows = () => parseRows(PARTIAL);
 
 // Wait for the first row rather than guessing a delay: the injection has to land after it, or the
 // run has no clean row to compare against and the two-sided assertion cannot be made.
@@ -71,7 +78,7 @@ child.on("close", (code) => {
   clearInterval(poll);
   if (!injected) fail("the first row never landed, so the injection never happened");
   if (code !== 0) fail(`the run exited ${code}; a lost lock must not stop the run, because the rows are what is read`);
-  const rows = publishedRows();
+  const rows = parseRows(OUT);
   if (rows.length < 2) fail(`only ${rows.length} row(s) were published; the run should have measured all three cases`);
   if (rows[0].lockLost === true) {
     fail("the first row is marked lockLost, but it was written before the lock was taken - the marking is not tracking the loss");
