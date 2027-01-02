@@ -51,7 +51,7 @@ try {
 }
 // A host that cannot make a symlink would otherwise fail this case with ENOENT - the right
 // outcome for the wrong reason, which is the failure mode this whole branch is about.
-if (!linked) console.log("ok: the symlinked-parent case was SKIPPED - this host would not create a symlink");
+if (!linked) console.log("skip: the symlinked-parent case was skipped - this host would not create a symlink");
 const refusals = [
   [["--out", join(WORK, "corpus-compare.jsonl")], "is a file this harness owns"],
   [["--out", join(WORK, "corpus-compare.jsonl.partial")], "is a file this harness owns"],

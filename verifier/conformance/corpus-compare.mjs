@@ -62,6 +62,10 @@ const OUT = outFlag ? resolve(outFlag) : DURABLE_OUT;
  * only a path that does not exist yet is split into its real directory and its name. A directory
  * that does not exist is a path this run cannot publish to, so the throw from the fallback is
  * the right refusal rather than something to catch.
+ *
+ * The case folding is realpath's documented behaviour on the platform, not something this
+ * repo's CI exercises: its runners are case-sensitive, so the half of this guarantee that
+ * matters on APFS and NTFS is the platform's, and only the rest is measured here.
  */
 const canonical = (path) => {
   const full = resolve(path);
