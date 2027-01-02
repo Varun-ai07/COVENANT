@@ -655,6 +655,21 @@ const byCase = new Map(rows.map((r) => [r.case, r]));
 
 const problems = [];
 
+// One set, two lists. The matrix is where a case is defined; guards.json is where it is
+// registered, and the recorder reads guards.json. A case that runs in the matrix but is not a
+// guard's case therefore runs in the corpus, is measured by both engines, and never reaches the
+// golden - and nothing said so. The first case anyone added after the recorder was written
+// landed exactly there. Set equality both ways, with the difference named, so the next case
+// cannot be half-registered.
+{
+  const matrix = new Set((await import(ADVERSARIAL)).listCases().map((c) => `adv:${c.group}/${c.id}`));
+  const registered = new Set(caseIds);
+  const unregistered = [...matrix].filter((id) => !registered.has(id)).sort();
+  const orphaned = [...registered].filter((id) => id.startsWith("adv:") && !matrix.has(id)).sort();
+  if (unregistered.length) problems.push(`${unregistered.length} matrix case(s) no guard registers: ${unregistered.join(", ")}`);
+  if (orphaned.length) problems.push(`${orphaned.length} guard case(s) the matrix does not define: ${orphaned.join(", ")}`);
+}
+
 for (const c of caseIds) {
   const row = byCase.get(c);
   if (!row) problems.push(`case ${c} did not run`);
