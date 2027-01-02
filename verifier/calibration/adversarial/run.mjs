@@ -3247,6 +3247,14 @@ export function installModeCases() {
     // The optional-dependency pin. It is here because a case outside this list is measured in
     // no-install mode, where it plans no steps and proves nothing about the install lane.
     "optional-dependency-cannot-install",
+    // The mutation witness. It declares install: true and was measured without it: the row read
+    // 45/inconclusive dependencies_unavailable on both sides with install:skipped, so the python
+    // code never ran and its MATCH compared two refusals. What it is expected to do, so the
+    // reading is checked against it: both sides leave dependencies_unavailable for a real score,
+    // and the row fails on code_substance with survivors under examples/ - which is the defect
+    // the case exists to witness, not a broken case. Its template is conftest-rewrites-report,
+    // a python tree in this same list whose suite is known to run on CI.
+    "library-with-untested-examples",
   ]);
 }
 
