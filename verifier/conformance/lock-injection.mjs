@@ -51,14 +51,14 @@ const parseRows = (path) => {
 };
 // The injection waits on the partial (the only file that exists while the run is going); every
 // assertion below reads the published file, which is what a reader of a corpus run sees.
-const publishedRows = () => parseRows(PARTIAL);
+const partialRows = () => parseRows(PARTIAL);
 
 // Wait for the first row rather than guessing a delay: the injection has to land after it, or the
 // run has no clean row to compare against and the two-sided assertion cannot be made.
 let injected = false;
 const poll = setInterval(() => {
   if (injected) return;
-  if (publishedRows().length === 0) return;
+  if (partialRows().length === 0) return;
   injected = true;
   clearInterval(poll);
   writeFileSync(

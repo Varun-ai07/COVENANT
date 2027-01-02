@@ -20,8 +20,8 @@
  *             still appended to, so a later run can resume from this one).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, appendFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, appendFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -49,12 +49,31 @@ mkdirSync(WORK, { recursive: true });
 const DURABLE_OUT = join(WORK, "corpus-compare.jsonl");
 const outFlag = flag("out", "");
 const OUT = outFlag ? resolve(outFlag) : DURABLE_OUT;
+/**
+ * A path as the filesystem sees it: the real directory, then the name.
+ *
+ * resolve() only makes a path absolute and normalises it, so a symlinked parent directory reaches
+ * the durable record by a different string - measured: with --out through a symlink into WORK the
+ * rename replaced the record and it went from the whole corpus to one filtered case. realpathSync
+ * is used, and its native form, because the harness has to run on case-insensitive volumes too
+ * where two spellings are one file. A directory that does not exist is a path this run cannot
+ * publish to, so the throw is the right refusal rather than something to catch.
+ */
+const canonical = (path) => join(realpathSync.native(dirname(resolve(path))), basename(resolve(path)));
+
 // A path of its own is a path of its own: pointing --out at the durable record would let the two
 // rules together - a filtered run may publish when given a path, a run given a path publishes -
 // replace the record from a --only run, which is the truncation the guard exists to prevent,
-// reached by naming the path. Refused rather than silently ignored.
-if (outFlag && resolve(OUT) === resolve(DURABLE_OUT)) {
-  throw new Error(`--out ${OUT} is the durable corpus record; a run may publish there only by measuring the whole corpus, so give --out a path of its own`);
+// reached by naming the path. And the harness's own files in WORK are not publication targets
+// either: a run that renamed its rows over .lock would eat the lock on the way out.
+if (outFlag) {
+  const target = canonical(OUT);
+  const reserved = [DURABLE_OUT, `${DURABLE_OUT}.partial`, join(WORK, ".lock")].map(canonical);
+  if (reserved.includes(target)) {
+    throw new Error(
+      `--out ${OUT} is a file this harness owns (${target}); a run may publish the durable record only by measuring the whole corpus, and may not replace the lock or a partial file, so give --out a path of its own`,
+    );
+  }
 }
 /**
  * Rows are written here and published to OUT only when the run finishes clean.
