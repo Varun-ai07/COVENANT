@@ -206,7 +206,9 @@
       "stops": "a leaked key outscored by documentation",
       "observable": true,
       "cases": [
-        "adv:secrets/aws-access-key"
+        "adv:secrets/aws-access-key",
+        "adv:secrets/build-output-in-the-tree",
+        "adv:secrets/clean-export-drops-build-output"
       ],
       "mutation": {
         "file": "src/lib/verify.ts",

@@ -12,7 +12,7 @@
 // after it must be marked.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,22 +41,35 @@ const harnessRefuses = (args, expected) => {
   return null;
 };
 
-const linkDir = join(WORK, "..", "corpus-symlink");
-rmSync(linkDir, { force: true });
-let linked = true;
-try {
-  symlinkSync(WORK, linkDir, "dir");
-} catch {
-  linked = false;
-}
 // A host that cannot make a symlink would otherwise fail this case with ENOENT - the right
-// outcome for the wrong reason, which is the failure mode this whole branch is about.
-if (!linked) console.log("skip: the symlinked-parent case was skipped - this host would not create a symlink");
+// outcome for the wrong reason. The home directory is tried first because it is where the
+// record lives; the temp directory is the fallback, since the case only needs a parent that
+// resolves to WORK. A skip that cannot say why is nearly as bad as a pass, so the reason is
+// printed with it: this case exists because a symlinked --out truncated the durable record
+// when it was run by hand, and it reading as covered while not running is worse than it not
+// existing.
+const linkIn = (parent) => {
+  const link = join(parent, "corpus-symlink");
+  rmSync(link, { force: true });
+  symlinkSync(WORK, link, "dir");
+  return link;
+};
+let linkDir = "";
+let skipReason = "";
+for (const parent of [join(WORK, ".."), tmpdir()]) {
+  try {
+    linkDir = linkIn(parent);
+    break;
+  } catch (e) {
+    skipReason += `${skipReason ? "; " : ""}${parent}: ${e.code ?? e.message}`;
+  }
+}
+if (!linkDir) console.log(`skip: the symlinked-parent case was skipped - no symlink could be made (${skipReason})`);
 const refusals = [
   [["--out", join(WORK, "corpus-compare.jsonl")], "is a file this harness owns"],
   [["--out", join(WORK, "corpus-compare.jsonl.partial")], "is a file this harness owns"],
   [["--out", join(WORK, ".lock")], "is a file this harness owns"],
-  ...(linked ? [[["--out", join(linkDir, "corpus-compare.jsonl")], "is a file this harness owns"]] : []),
+  ...(linkDir ? [[["--out", join(linkDir, "corpus-compare.jsonl")], "is a file this harness owns"]] : []),
   [["--out", join(WORK, "no-such-directory", "rows.jsonl")], "ENOENT"],
 ];
 for (const [args, expected] of refusals) {
@@ -69,7 +82,7 @@ for (const [args, expected] of refusals) {
     process.exit(1);
   }
 }
-console.log(`ok: ${refusals.length} publication targets refused - the durable record, its partial file, the lock,${linked ? " a symlink to the record," : ""} and a directory that does not exist`);
+console.log(`ok: ${refusals.length} publication targets refused - the durable record, its partial file, the lock,${linkDir ? " a symlink to the record," : ""} and a directory that does not exist`);
 
 rmSync(LOCK, { force: true });
 // A stale file from a previous run would be read as this run's published rows.

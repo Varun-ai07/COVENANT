@@ -16,6 +16,7 @@
 import { cpSync, mkdirSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exportWorkingTree } from "./clean-export.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
@@ -58,8 +59,18 @@ async function materialise(entry) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(WORK, { recursive: true });
   if (entry.kind === "local") {
-    // The branch under test is not pushed, so its own tree is scored in place.
-    return resolve(ROOT, entry.path ?? ".");
+    // The branch under test is not pushed, so its own tree is the one measured - but
+    // measured as a clean export, not as the working copy. A working copy is a deliverable
+    // plus whatever the developer's last command left in it: this repository's carried a
+    // stale target/, the secrets gate read it, and three findings were recorded against the
+    // protocol's own tree. The gate was right about what it read; the input was dirty. The
+    // export is what a checkout would contain - tracked plus untracked-but-not-ignored - so
+    // a local build output cannot become the tree under test, and uncommitted work still is.
+    const exported = exportWorkingTree(resolve(ROOT, entry.path ?? "."), dir);
+    if (!asJson) {
+      console.log(`export: ${exported.copied} file(s) from the working tree, .gitignore honoured${exported.notFiles.length ? `, ${exported.notFiles.length} listed path(s) not a regular file` : ""}`);
+    }
+    return dir;
   }
   if (entry.kind === "git") {
     return await cloneRepo(entry.url, entry.commit);
@@ -75,7 +86,9 @@ async function score(entry) {
   // inside a deliverable.
   if (entry.kind === "local") process.env.COVENANT_VERIFIER_CORPUS = "1";
   else delete process.env.COVENANT_VERIFIER_CORPUS;
-  const ephemeral = entry.kind !== "local";
+  // Every case is scored from a directory this harness owns, so every one is removed
+  // afterwards. The local case is no longer an exception: it is scored from its export.
+  const ephemeral = true;
   try {
     // `await` is load-bearing, not decoration. Without it the `finally` below runs
     // the moment the promise is created - at scoreRepository's first internal
