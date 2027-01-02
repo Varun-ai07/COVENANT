@@ -10753,24 +10753,37 @@ fn line_has_credential(
                     if !boundary_ok(line, at, boundary_charset) {
                         continue;
                     }
-                    let tail = &line[at + prefix.len()..];
-                    let digits = tail.chars().take_while(|c| c.is_ascii_digit()).count();
+                    // The shape is anchored at both ends of the TOKEN, not of the line: a
+                    // pattern literal in source ends in punctuation, and a rule that read to
+                    // the end of the line would call every such literal a token.
+                    let bytes = line.as_bytes();
+                    let mut start = at;
+                    while start > 0 && !(bytes[start - 1] as char).is_whitespace() {
+                        start -= 1;
+                    }
+                    let mut end = at;
+                    while end < line.len() && !(bytes[end] as char).is_whitespace() {
+                        end += 1;
+                    }
+                    let token = line[start..end]
+                        .trim_matches(|c: char| "\"'`()[]{}<>,;.".contains(c))
+                        .to_string();
+                    let Some(rest) = token.strip_prefix(prefix) else { continue };
+                    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
                     if digits == 0 {
                         continue;
                     }
-                    let mut rest = &tail[digits..];
-                    while let Some(stripped) = rest.strip_prefix('-') {
+                    let mut remainder = &rest[digits..];
+                    while let Some(stripped) = remainder.strip_prefix('-') {
                         let more = stripped.chars().take_while(|c| c.is_ascii_digit()).count();
                         if more == 0 {
                             break;
                         }
-                        rest = &stripped[more..];
+                        remainder = &stripped[more..];
                     }
-                    if let Some(stripped) = rest.strip_prefix('-') {
-                        let secret = stripped.chars().take_while(|c| c.is_ascii_alphanumeric()).count();
-                        if secret >= 10 && secret == stripped.chars().count() {
-                            return true;
-                        }
+                    let Some(secret) = remainder.strip_prefix('-') else { continue };
+                    if secret.len() >= 10 && secret.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        return true;
                     }
                 }
             }
