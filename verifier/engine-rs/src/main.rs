@@ -490,8 +490,10 @@ fn conformance(args: &[String]) -> ExitCode {
 // ─── scoring ────────────────────────────────────────────────
 
 fn score(job: &Job) -> Result<Result_, String> {
-    // One sandbox re-probe per scoring run, and its answer is kept for the run.
+    // The re-probe's answer belongs to this scoring run: asked when a step fails with
+    // bwrap's own words, and kept only while it is fresh (SANDBOX_REPROBE_MAX_AGE_MS).
     SANDBOX_REPROBE.store(-1, std::sync::atomic::Ordering::SeqCst);
+    SANDBOX_REPROBE_AT.store(0, std::sync::atomic::Ordering::SeqCst);
     // A brief is a job this engine cannot judge, and it says so before it reads
     // anything. The criteria matcher is the TypeScript engine's
     // (mcp/src/lib/brief-criteria.ts, wired into its verify.ts); porting it half
@@ -4559,19 +4561,33 @@ fn sandbox_failed_the_run(stderr: &str, status: Option<std::process::ExitStatus>
     // case that is meant to be refused for its dependency spec came back as
     // sandbox_unavailable on the step after the first prefix. One probe per run, and its
     // answer stands for the whole run - which is what "one re-probe" was for.
-    match SANDBOX_REPROBE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => false,
-        0 => true,
-        _ => {
-            let ok = sandbox_available();
-            SANDBOX_REPROBE.store(if ok { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
-            !ok
-        }
+    // The answer stands only while it is fresh. Back-to-back failures are one saturated host
+    // and reuse the probe they just paid for; a failure seconds later asks the host as it is
+    // now, because the namespace limit is a threshold that clears as quickly as it fills.
+    let cached = SANDBOX_REPROBE.load(std::sync::atomic::Ordering::SeqCst);
+    let asked_at = SANDBOX_REPROBE_AT.load(std::sync::atomic::Ordering::SeqCst);
+    if cached != -1 && asked_at != 0 && now_millis().saturating_sub(asked_at) <= SANDBOX_REPROBE_MAX_AGE_MS {
+        return cached == 0;
     }
+    let ok = sandbox_available();
+    SANDBOX_REPROBE.store(if ok { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+    SANDBOX_REPROBE_AT.store(now_millis(), std::sync::atomic::Ordering::SeqCst);
+    !ok
 }
 
 /// The one re-probe's answer in this scoring run: -1 until it is asked, then 0 or 1.
 static SANDBOX_REPROBE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+/// When that answer was asked, in milliseconds since the epoch. Zero means never asked.
+static SANDBOX_REPROBE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the re-probe's answer stands before the host is asked again.
+const SANDBOX_REPROBE_MAX_AGE_MS: u64 = 5000;
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn probe_temp_root() -> Result<(), String> {
     let root = std::env::temp_dir();

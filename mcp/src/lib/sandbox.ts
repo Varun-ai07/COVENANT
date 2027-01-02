@@ -50,17 +50,21 @@ export interface SandboxResult {
 
 let bwrapProbe: boolean | null = null;
 
+/** How long a re-probe's answer stands before the host is asked again. */
+const REPROBE_MAX_AGE_MS = 5000;
+
 /**
- * The re-probe's answer for this scoring run, and nothing until it is asked.
+ * The re-probe's answer for this scoring run, with when it was asked.
  *
  * A cached "bubblewrap works here" is a fact about the host at one moment, and the host
  * changes under a run: the namespace limit is a threshold, so the same build scores green at
  * four concurrent sandboxes and files namespace failures at eight. The cache is what turns
  * that into a whole run of false fails, so a step that fails with bwrap's own words asks
- * again. Once per run, not once per step: a host that is genuinely out of slots would
- * otherwise pay a five-second probe on every command of every case.
+ * again. The answer is kept only while it is fresh: back-to-back failures are one saturated
+ * host and reuse the probe they just paid for, and a failure seconds later asks the host as
+ * it is now rather than as it was at the start of the run.
  */
-let reprobe: boolean | null = null;
+let reprobe: { at: number; ok: boolean } | null = null;
 
 /** Start a scoring run. The re-probe's answer belongs to the run, not to the process. */
 export function beginSandboxRun(): void {
@@ -86,6 +90,32 @@ export function sandboxAvailable(): boolean {
   if (bwrapProbe !== null) return bwrapProbe;
   bwrapProbe = probeBwrap();
   return bwrapProbe;
+}
+
+/**
+ * What a step returns when this host has no sandbox to run it in.
+ *
+ * There used to be a fallback. When bubblewrap was unavailable the command was spawned as
+ * an ordinary child of the verifier - same user, same filesystem, network reachable - and
+ * `sandboxFailure` returned false because nothing was namespaced, so the result was scored
+ * like any other: the deliverable's code ran unsandboxed and counted towards its verdict.
+ * A host condition that changes what a score means is not a step's result; it is the run's
+ * refusal, and it is filed as one at every site that scores a step. One answer for the
+ * whole host, so no path can reach "score it as normal".
+ */
+function noSandboxResult(): SandboxResult {
+  return {
+    ok: false,
+    stdout: "",
+    stderr:
+      "bubblewrap is not available, so the step was not run: the deliverable's code is never executed without a sandbox",
+    exitCode: null,
+    timedOut: false,
+    outputLimit: false,
+    networkIsolated: false,
+    namespaced: false,
+    sandboxFailed: true,
+  };
 }
 
 /**
@@ -131,8 +161,10 @@ function sandboxFailure(stderr: string, exitCode: number | null, namespaced: boo
   // binary is missing fails with "bwrap: execvp ...: No such file or directory" - and a budget
   // already spent read that as a dead host. One probe per run, and its answer stands for the
   // whole run, which is what "one re-probe" was for.
-  if (reprobe === null) reprobe = probeBwrap();
-  return !reprobe;
+  if (reprobe === null || Date.now() - reprobe.at > REPROBE_MAX_AGE_MS) {
+    reprobe = { at: Date.now(), ok: probeBwrap() };
+  }
+  return !reprobe.ok;
 }
 
 /**
@@ -154,16 +186,7 @@ export function runIsolatedWithNetwork(
   }
 ): SandboxResult {
   if (!sandboxAvailable()) {
-    return {
-      ok: false,
-      stdout: "",
-      stderr: "bubblewrap is not available, so the install cannot be sandboxed",
-      exitCode: null,
-      timedOut: false,
-      outputLimit: false,
-      networkIsolated: false,
-      namespaced: false,
-    };
+    return noSandboxResult();
   }
   const { cwd, timeoutMs } = options;
   const home = mkdtempSync(join(tmpdir(), "covenant-install-home-"));
@@ -267,12 +290,16 @@ export async function runIsolatedAsync(
     ...(options.env ?? {}),
   };
   const namespaced = sandboxAvailable();
+  // No sandbox, no step. The fallback that ran the command on the host is gone: see
+  // noSandboxResult.
+  if (!namespaced) return noSandboxResult();
 
   try {
     const stdio: ("ignore" | "pipe")[] = options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"];
-    const child = namespaced
-      ? spawn("bwrap", bwrapArguments(command, args, options, cwd, home, cleanEnv), { stdio, env: { PATH: SANDBOX_PATH } })
-      : spawn(command, args, { cwd, stdio, env: cleanEnv });
+    const child = spawn("bwrap", bwrapArguments(command, args, options, cwd, home, cleanEnv), {
+      stdio,
+      env: { PATH: SANDBOX_PATH },
+    });
 
     let stdout = "";
     let stderr = "";
@@ -396,60 +423,50 @@ export function runIsolated(
   };
 
   const namespaced = sandboxAvailable();
+  // No sandbox, no step: the same answer as the async path, and for the same reason.
+  if (!namespaced) return noSandboxResult();
   let result: SandboxResult;
 
   try {
-    if (namespaced) {
-      const bwrapArgs = [
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
-        // The shared list, the same one the Rust engine embeds. Name resolution and
-        // the loader cache come with it: without /etc/hosts a runner that resolves
-        // `localhost` fails with EAI_AGAIN, and without /etc/nsswitch.conf a
-        // toolchain that reads it works in one engine and not the other. Every path
-        // is read-only and the network namespace is still unshared.
-        ...SANDBOX_BINDS.base.flatMap((p) => ["--ro-bind", p, p]),
-        ...SANDBOX_BINDS.optional.filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p]),
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--bind", cwd, cwd,
-        "--bind", home, home,
-        ...(options.extraBinds ?? []).flatMap((p) => ["--bind", p, p]),
-        // Read-only: a directory the deliverable's code can write to is a
-        // directory it can replace the next task's runner with. Only the report
-        // directory outside the tree is writable.
-        ...(options.extraRoBinds ?? []).flatMap((p) => ["--ro-bind", p, p]),
-        "--chdir", cwd,
-        ...Object.entries(cleanEnv).flatMap(([k, v]) => ["--setenv", k, String(v)]),
-        "--",
-        command,
-        ...args,
-      ];
-      const proc = spawnSync("bwrap", bwrapArgs, {
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-        // fd 3 is the evidence pipe: the runner's reporter writes JSON lines to
-        // it, and the verifier reads them. It is a descriptor, not a path, so the
-        // deliverable cannot rewrite the results after the run.
-        stdio: options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : "pipe",
-        maxBuffer: 16 * 1024 * 1024,
-        env: { PATH: SANDBOX_PATH },
-      });
-      result = toResult(proc, true, true, options.evidence === true);
-    } else {
-      const proc = spawnSync(command, args, {
-        cwd,
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-        stdio: options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : "pipe",
-        maxBuffer: 16 * 1024 * 1024,
-        env: cleanEnv,
-      });
-      result = toResult(proc, false, false, options.evidence === true);
-    }
+    const bwrapArgs = [
+      "--unshare-all",
+      "--die-with-parent",
+      "--new-session",
+      "--clearenv",
+      // The shared list, the same one the Rust engine embeds. Name resolution and
+      // the loader cache come with it: without /etc/hosts a runner that resolves
+      // `localhost` fails with EAI_AGAIN, and without /etc/nsswitch.conf a
+      // toolchain that reads it works in one engine and not the other. Every path
+      // is read-only and the network namespace is still unshared.
+      ...SANDBOX_BINDS.base.flatMap((p) => ["--ro-bind", p, p]),
+      ...SANDBOX_BINDS.optional.filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p]),
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--tmpfs", "/tmp",
+      "--bind", cwd, cwd,
+      "--bind", home, home,
+      ...(options.extraBinds ?? []).flatMap((p) => ["--bind", p, p]),
+      // Read-only: a directory the deliverable's code can write to is a
+      // directory it can replace the next task's runner with. Only the report
+      // directory outside the tree is writable.
+      ...(options.extraRoBinds ?? []).flatMap((p) => ["--ro-bind", p, p]),
+      "--chdir", cwd,
+      ...Object.entries(cleanEnv).flatMap(([k, v]) => ["--setenv", k, String(v)]),
+      "--",
+      command,
+      ...args,
+    ];
+    const proc = spawnSync("bwrap", bwrapArgs, {
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      // fd 3 is the evidence pipe: the runner's reporter writes JSON lines to
+      // it, and the verifier reads them. It is a descriptor, not a path, so the
+      // deliverable cannot rewrite the results after the run.
+      stdio: options.evidence ? ["ignore", "pipe", "pipe", "pipe"] : "pipe",
+      maxBuffer: 16 * 1024 * 1024,
+      env: { PATH: SANDBOX_PATH },
+    });
+    result = toResult(proc, true, true, options.evidence === true);
   } finally {
     try {
       rmSync(home, { recursive: true, force: true });
