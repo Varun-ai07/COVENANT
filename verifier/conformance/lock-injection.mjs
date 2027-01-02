@@ -1,12 +1,15 @@
-// A corpus run that loses its lock must mark every row from there.
+// A corpus run that loses its lock must mark every row measured after the loss - including the
+// case that was in progress when it happened.
 //
 // The corpus cannot see this path: a fresh CI runner never has a second run take the lock, so
 // every published run reads "0 foreign refusal(s)" and the guard that stops a lost lock from
-// being reclaimed is exercised by nothing. This is that exercise, and it is deliberately
-// small - one child, one case pair, one injected token - because the failure it guards is
-// silent: rows measured while another run held the lock look exactly like clean rows.
+// being reclaimed is exercised by nothing. This is that exercise, and it is deliberately small -
+// one child, three cases, one injected token - because the failure it guards is silent: a row
+// measured while another run held the lock looks exactly like a clean one.
 //
-// It fails on a harness that does not mark rows, which is the point.
+// The assertion is two-sided on purpose. "Something is marked" passes on a regression that marks
+// every row, so the first row - written before the lock was taken - must be unmarked, and a row
+// after it must be marked.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,12 +20,12 @@ const here = dirname(fileURLToPath(import.meta.url));
 const WORK = join(homedir(), ".covenant-conformance", "corpus");
 const LOCK = join(WORK, ".lock");
 const OUT = join(WORK, "corpus-compare.jsonl");
+const PARTIAL = `${OUT}.partial`;
 
-// Two cases: the first takes a few seconds, so the second case's write happens after the
-// injection and is the row that must be marked.
-const CASES = "assert-nothing-at-volume,empty-directory";
+// Three cases: the first is slow enough that its row lands before the injection, so the run has
+// a clean row to protect and at least one later row to mark.
+const CASES = "assert-nothing-at-volume,empty-directory,single-file";
 
-rmSync(OUT, { force: true });
 rmSync(LOCK, { force: true });
 
 const child = spawn(process.execPath, [join(here, "corpus-compare.mjs"), "--only", CASES], {
@@ -32,14 +35,30 @@ let said = "";
 child.stdout.on("data", (c) => (said += c.toString()));
 child.stderr.on("data", (c) => (said += c.toString()));
 
-const inject = setTimeout(() => {
+const publishedRows = () => {
+  try {
+    return readFileSync(PARTIAL, "utf-8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+};
+
+// Wait for the first row rather than guessing a delay: the injection has to land after it, or the
+// run has no clean row to compare against and the two-sided assertion cannot be made.
+let injected = false;
+const poll = setInterval(() => {
+  if (injected) return;
+  if (publishedRows().length === 0) return;
+  injected = true;
+  clearInterval(poll);
   writeFileSync(
     LOCK,
     JSON.stringify({ pid: 1, token: "injected-foreign-token", startedAt: new Date().toISOString(), head: "injected", case: "injected" }, null, 2),
   );
-}, 2000);
+}, 250);
 
 const fail = (why) => {
+  clearInterval(poll);
   console.error(`FAIL: ${why}`);
   console.error(said.split("\n").slice(-12).join("\n"));
   try {
@@ -49,17 +68,17 @@ const fail = (why) => {
 };
 
 child.on("close", (code) => {
-  clearTimeout(inject);
+  clearInterval(poll);
+  if (!injected) fail("the first row never landed, so the injection never happened");
   if (code !== 0) fail(`the run exited ${code}; a lost lock must not stop the run, because the rows are what is read`);
-  let rows = [];
-  try {
-    rows = readFileSync(OUT, "utf-8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  } catch (e) {
-    fail(`no published rows: ${e.message}`);
+  const rows = publishedRows();
+  if (rows.length < 2) fail(`only ${rows.length} row(s) were published; the run should have measured all three cases`);
+  if (rows[0].lockLost === true) {
+    fail("the first row is marked lockLost, but it was written before the lock was taken - the marking is not tracking the loss");
   }
   const marked = rows.filter((r) => r.lockLost === true);
   if (marked.length === 0) {
-    fail(`the run lost its lock and ${rows.length} published row(s) carry no lockLost - a row measured while another run held the lock is indistinguishable from a clean one`);
+    fail(`the run lost its lock after ${rows.length} row(s) and none of the later ones carry lockLost - a row measured while another run held the lock is indistinguishable from a clean one`);
   }
   if (!/lock: this run lost the lock at case \S+; \d+ row\(s\)/.test(said)) {
     fail("the summary did not say which case the lock was lost at");
@@ -67,6 +86,7 @@ child.on("close", (code) => {
   try {
     rmSync(LOCK, { force: true });
   } catch {}
-  console.log(`ok: ${marked.length} of ${rows.length} row(s) marked lockLost after a foreign token replaced the lock`);
+  console.log(`ok: ${rows[0].case} was written before the loss and is unmarked`);
+  console.log(`ok: ${marked.length} of the ${rows.length - 1} row(s) written after the loss are marked lockLost (${marked.map((r) => r.case).join(", ")})`);
   console.log(`ok: the run finished with ${rows.length} row(s) published rather than exiting on the refusal`);
 });

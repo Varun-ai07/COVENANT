@@ -384,11 +384,16 @@ const INSTALL_TIMEOUT_MS = 240_000;
  */
 {
   const verifyTs = join(HERE, "..", "..", "mcp", "src", "lib", "verify.ts");
-  const declared = /const INSTALL_TIMEOUT_MS\s*=\s*([0-9_]+)/.exec(readFileSync(verifyTs, "utf-8"));
-  if (!declared) {
-    throw new Error(`INSTALL_TIMEOUT_MS is not declared in ${verifyTs}; the staleness window is derived from it, so this harness cannot compute a bound`);
+  // Exactly one declaration, anchored at the start of a line. An unanchored, comment-blind match
+  // is made to pass by the most ordinary edit there is: comment out the old declaration, write a
+  // new one, and the first thing that looks like a declaration is the old number.
+  const found = [...readFileSync(verifyTs, "utf-8").matchAll(/^[ \t]*const INSTALL_TIMEOUT_MS\s*=\s*([0-9_]+)/gm)];
+  if (found.length !== 1) {
+    throw new Error(
+      `INSTALL_TIMEOUT_MS is declared ${found.length} time(s) in ${verifyTs}; the staleness window is derived from exactly one declaration, so this harness cannot compute a bound`,
+    );
   }
-  const theirs = Number(declared[1].replace(/_/g, ""));
+  const theirs = Number(found[0][1].replace(/_/g, ""));
   if (theirs !== INSTALL_TIMEOUT_MS) {
     throw new Error(
       `INSTALL_TIMEOUT_MS is ${theirs} in verify.ts and ${INSTALL_TIMEOUT_MS} here; the staleness window (CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS + 10 minutes) is derived from both, so they must agree`,
@@ -450,7 +455,7 @@ const whyStale = (held) => {
     // Not "a live run rewrites it every 30 seconds": that was true only between cases. What is
     // true is that a live run rewrites it every 30 seconds except while a case is running, and a
     // case cannot run longer than CASE_TIMEOUT_MS - which is why the bound holds.
-    return `its heartbeat is ${Math.round(age / 60000)} minutes old, and a live run rewrites it every ${HEARTBEAT_MS / 1000} seconds except while a case runs, for at most ${Math.round(CASE_TIMEOUT_MS / 60000)} minutes`;
+    return `its heartbeat is ${Math.round(age / 60000)} minutes old, and a live run rewrites it every ${HEARTBEAT_MS / 1000} seconds except while a case runs, for at most ${Math.round((CASE_TIMEOUT_MS + INSTALL_TIMEOUT_MS) / 60000)} minutes of step time inside a ${Math.round(STALE_MS / 60000)}-minute window`;
   }
   const pid = Number(held?.pid);
   if (!Number.isInteger(pid) || pid <= 0) return "it records no usable pid";
@@ -809,6 +814,15 @@ for (const id of cases) {
       // disagreement, the same rule the install count uses.
       (engineRow.credited === null || binRow.credited === null || engineRow.credited === binRow.credited);
   const row = { schema: ROW_SCHEMA, case: id, install: { asked: wantsInstall, state: installState, skew: installSkew }, mode: installed ? "install" : "no-install", cache: "cold-per-side", same, compared, notComparedReason, engine: engineRow, binary: binRow, recordedAt: new Date().toISOString(), head };
+  // The guard at the top of the loop only sees cases that START after the lock is lost, so the
+  // case in progress - the one most likely to have been measured under another run's lock -
+  // published unmarked. This is the only place that knows which case just ran, so the check is
+  // repeated here; it costs one read per case.
+  if (lockLost === null && !lockIsOurs()) {
+    lockLost = id;
+    lockCounters.foreignRefusals += 1;
+    console.error(`stopped writing ${LOCK}: it is no longer held by this run (case ${id}); every row from here is marked lockLost`);
+  }
   // Marked before it is written: the flag was set one line after the append, so the published
   // jsonl carried no lockLost on any row while the console counted it in memory - the summary and
   // the artifact disagreed and the artifact is the one that survives.
@@ -1001,7 +1015,15 @@ if (replayed.length === 0) {
 
 // The run reached its end, so its rows become the published file. Everything above this line
 // could still have been a partial comparison; nothing below it can.
-if (existsSync(OUT_PARTIAL)) renameSync(OUT_PARTIAL, OUT);
+//
+// Not when --only filtered the cases: the published file is the durable record of a whole corpus,
+// and a run of two cases must not replace it with two rows. A debugging flag cannot be allowed to
+// truncate the record.
+if (only) {
+  console.log(`--only ${only}: the rows are in ${OUT_PARTIAL} and ${OUT} is left as it was`);
+} else if (existsSync(OUT_PARTIAL)) {
+  renameSync(OUT_PARTIAL, OUT);
+}
 // The lock is released by the exit handler and nowhere else: a second call here gave its
 // lifetime two owners, and the one that ran after another run had taken the lock removed
 // that run's lock rather than this one's.
