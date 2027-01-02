@@ -1706,10 +1706,13 @@ add("frontA", "conftest-rewrites-report", "fail on tests_execute: a conftest can
 // that ships untested examples is guaranteed a low score. Found on pallets/click, whose row read
 // 0 of 6 killed with its survivors in examples/aliases/aliases.py.
 //
-// The expectation below is the CORRECT behaviour, not the observed one: this case is a witness,
-// and at the head that has the defect it reads fail on code_substance with survivors in
-// examples/. It is here to be red until the probe is taught which files the suite reaches - a
-// case written to expect the defect would pass on the bug and prove nothing.
+// IF YOU ARE RUNNING THIS GROUP AND THIS CASE IS RED, THAT IS THE CASE WORKING. The expectation
+// below is the CORRECT behaviour, not the observed one, so at the head that has the defect it
+// reads fail on code_substance with survivors in examples/ and its check says so in words. It is
+// here to be red until the probe is taught which files the suite reaches; a case written to
+// expect the defect would pass on the bug and prove nothing, which is the trap the fixture for
+// an unlisted code also avoids. The red is the witness, not a broken case - and the fix that
+// turns it green is the one this case exists to judge.
 add("mutation", "library-with-untested-examples", "pass: mutants are planted only in files the suite reaches, so untested examples cannot fail the tree", (dir) => {
   tree(dir, {
     "pyproject.toml": '[project]\nname = "case"\nversion = "1.0.0"\n',
