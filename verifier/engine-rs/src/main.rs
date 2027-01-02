@@ -880,7 +880,15 @@ fn score(job: &Job) -> Result<Result_, String> {
         build_output_seen = build_output.clone();
         build_exit = run.exit;
 
-        if run.output_limit {
+        if run.sandbox_failed || run.home_failure.is_some() {
+            // The host could not start the sandbox, so this build did not run. The gate says
+            // that rather than failing it - the engine leaves the same gate evaluated:false with
+            // the same sentence - and nothing below classifies output, because there is none:
+            // "-> exit N" would describe a process that never started.
+            build_gate.evaluated = false;
+            build_gate.passed = false;
+            build_gate.detail = "the sandbox could not start on this host, so the build did not run".into();
+        } else if run.output_limit {
             build_gate.detail = format!("{} -> output limit exceeded", build.label());
         } else if !run.ok {
             // A go build that fails is a package that did not compile, and the
@@ -947,12 +955,16 @@ fn score(job: &Job) -> Result<Result_, String> {
     // the exit status recorded it as a pass: "none" beside a failed build gate, which is
     // the one value this type exists to make unspellable. A pass says "none" because
     // there is nothing to classify; a failure always carries what it was.
-    let outcome = if build_gate.passed {
-        BuildOutcome::Passed
-    } else {
-        BuildOutcome::Failed(build_diagnostic(&build_output_seen))
-    };
-    metrics.insert("build_diagnostic".into(), outcome.as_str().into());
+    // Only a gate that was read carries a diagnostic: a build that did not run has no output to
+    // classify, and "environment" beside an unevaluated gate would read as a fact about the tree.
+    if build_gate.evaluated {
+        let outcome = if build_gate.passed {
+            BuildOutcome::Passed
+        } else {
+            BuildOutcome::Failed(build_diagnostic(&build_output_seen))
+        };
+        metrics.insert("build_diagnostic".into(), outcome.as_str().into());
+    }
     let build_passed = build_gate.passed;
     gates.push(build_gate);
 
@@ -1926,8 +1938,21 @@ fn score(job: &Job) -> Result<Result_, String> {
     // made the answer depend on which compiler printed the output: the same tree scored
     // 27 with one go and 21 with another, and a verdict that moves with the toolchain is
     // not a verdict.
-    let build_failed = gates.iter().any(|g| g.id == "build" && !g.passed);
-    if build_failed {
+    // A build that did not RUN is not a build that failed. When the host could not start the
+    // sandbox the build gate is unevaluated, and downgrading assertions on it would file a false
+    // claim about the tree ("nothing under test was built") for a fact about the host. The
+    // assertions gate is marked unevaluated with a sentence that says which happened, and the
+    // engine does the same with the same words.
+    let build_unevaluated = gates.iter().any(|g| g.id == "build" && !g.evaluated);
+    let build_failed = gates.iter().any(|g| g.id == "build" && g.evaluated && !g.passed);
+    if build_unevaluated {
+        for g in gates.iter_mut() {
+            if g.id == "assertions" {
+                g.evaluated = false;
+                g.detail = format!("{}; the build did not run on this host, so assertions are not credited", g.detail);
+            }
+        }
+    } else if build_failed {
         for g in gates.iter_mut() {
             if g.id == "assertions" && g.passed {
                 g.passed = false;

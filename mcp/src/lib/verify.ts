@@ -958,7 +958,17 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
       deliverableHash,
       commands: [],
       secretFindings: [],
-      inconclusiveReason: "bubblewrap is not available, so no deliverable code was executed",
+      // The same code and the same sentence the binary files for this condition: `same` compares
+      // the reason, and an engine reason of "" against the binary's "sandbox" is a DIFF on every
+      // row of a host with no bubblewrap.
+      refusalCode: "sandbox",
+      refusals: [
+        {
+          code: "sandbox",
+          detail: "bubblewrap is not available on this host, so nothing was executed",
+        },
+      ],
+      inconclusiveReason: "bubblewrap is not available on this host, so nothing was executed",
       timestamp: Date.now(),
     };
   }
@@ -2194,7 +2204,19 @@ export async function scoreRepository(dir: string, options: ScoreOptions = {}): 
   // contained. The gate is built from a static scan of the source plus a count from the
   // test step, and a count from a process that never produced a build is not evidence -
   // it also made the answer depend on which compiler printed the output.
-  if (!build.passed) {
+  // A build that did not RUN is not a build that failed. When the host could not start the
+  // sandbox the build gate is unevaluated, and downgrading assertions on it would file a false
+  // claim about the tree ("nothing under test was built") for a fact about the host. The gate is
+  // marked unevaluated with a sentence that says which happened; the binary does the same with
+  // the same words, so the row reads the same on both sides.
+  if (build.evaluated === false) {
+    for (const g of gates) {
+      if (g.id === "assertions") {
+        g.evaluated = false;
+        g.detail = `${g.detail}; the build did not run on this host, so assertions are not credited`;
+      }
+    }
+  } else if (!build.passed) {
     for (const g of gates) {
       if (g.id === "assertions" && g.passed) {
         g.passed = false;
